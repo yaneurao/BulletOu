@@ -6478,12 +6478,15 @@ impl SfnnTrainStepRunner {
             return Err(CudaCppError::message("invalid SGD momentum rebase ratio"));
         }
         if ratios.iter().all(|ratio| *ratio == 1.0) { return Ok(()); }
-        // Decode and discard the optional FT half cache before changing the
-        // authoritative FP32 buffers; it will be recreated on the next step.
-        self.invalidate_ft_half_moments(ctx)?;
-        // The next epoch may enable FP16 moments after this rebase, including
-        // when resuming into a freshly constructed runner.
-        self.ft_half_moments_defer_once = true;
+        if ratios[0] != 1.0 {
+            // Only FT weights have a half-moment cache. Preserve it when a
+            // different group is rebased so FT precision and update behavior
+            // do not change as a side effect of another layer's restart.
+            self.invalidate_ft_half_moments(ctx)?;
+            // The next epoch may enable FP16 moments after this rebase, including
+            // when resuming into a freshly constructed runner.
+            self.ft_half_moments_defer_once = true;
+        }
         let states = &self.optimizer_states;
         let groups: [&[Option<&RangerParamState>]; 8] = [
             &[Some(&states.l0w)], &[Some(&states.l0b)],
@@ -10957,12 +10960,18 @@ mod tests {
         }
         states.l1fw.as_ref().unwrap().momentum.fill(&ctx, 2.0).unwrap();
         states.l1fb.as_ref().unwrap().momentum.fill(&ctx, 2.0).unwrap();
+        states.l0w.momentum.fill(&ctx, 0.125).unwrap();
+        runner.ft_half_moments_enabled = true;
+        runner.ft_half_moments = Some(FtHalfMoments::new(&ctx, &runner.optimizer_states.l0w, true).unwrap());
         let ratios = [1.0, 0.5, 1.0, 0.25, 2.0, 1.0, 0.0, 1.0];
         runner.rescale_sgd_momentum_by_group(&ctx, ratios).unwrap();
+        assert!(runner.ft_half_moments.is_some());
+        assert!(!runner.ft_half_moments_defer_once);
         let states = &runner.optimizer_states;
-        for (state, ratio) in [&states.l0w, &states.l0b, &states.l1w, &states.l1b,
-            &states.l2w, &states.l2b, &states.l3w, &states.l3b].into_iter().zip(ratios) {
-            assert!(state.momentum.download(&ctx).unwrap().iter().all(|v| (*v - 2.0 * ratio).abs() < 1e-6));
+        for (index, (state, ratio)) in [&states.l0w, &states.l0b, &states.l1w, &states.l1b,
+            &states.l2w, &states.l2b, &states.l3w, &states.l3b].into_iter().zip(ratios).enumerate() {
+            let original = if index == 0 { 0.125 } else { 2.0 };
+            assert!(state.momentum.download(&ctx).unwrap().iter().all(|v| (*v - original * ratio).abs() < 1e-6));
             assert!(state.velocity.download(&ctx).unwrap().iter().all(|v| *v == 0.5));
         }
         assert!(states.l1fw.as_ref().unwrap().momentum.download(&ctx).unwrap().iter().all(|v| *v == 2.0));
