@@ -6463,29 +6463,45 @@ impl SfnnTrainStepRunner {
     /// Keep the previous velocity contribution invariant: lr_new * m_new =
     /// lr_old * m_old. Weight remainders and master weights are untouched.
     pub fn rescale_sgd_momentum(&mut self, ctx: &Context, ratio: f32) -> Result<()> {
+        self.rescale_sgd_momentum_by_group(ctx, [ratio; 8])
+    }
+
+    /// Scale momentum independently for FT, L1, L2 and L3 weights/biases.
+    /// Ratios are ordered [FT weight, FT bias, L1 weight, L1 bias,
+    /// L2 weight, L2 bias, L3 weight, L3 bias]. Factorizer tensors follow
+    /// the corresponding layer and parameter kind.
+    pub fn rescale_sgd_momentum_by_group(&mut self, ctx: &Context, ratios: [f32; 8]) -> Result<()> {
         if self.pending_gradient_batches != 0 {
             return Err(CudaCppError::message("SGD momentum rebase requires an optimizer-update boundary"));
         }
-        if !ratio.is_finite() || ratio < 0.0 {
+        if ratios.iter().any(|ratio| !ratio.is_finite() || *ratio < 0.0) {
             return Err(CudaCppError::message("invalid SGD momentum rebase ratio"));
         }
-        if ratio == 1.0 { return Ok(()); }
+        if ratios.iter().all(|ratio| *ratio == 1.0) { return Ok(()); }
         // Decode and discard the optional FT half cache before changing the
         // authoritative FP32 buffers; it will be recreated on the next step.
         self.invalidate_ft_half_moments(ctx)?;
         // The next epoch may enable FP16 moments after this rebase, including
         // when resuming into a freshly constructed runner.
         self.ft_half_moments_defer_once = true;
-        let scale = F32Buffer::from_host(ctx, &[ratio])?;
         let states = &self.optimizer_states;
-        for state in [&states.l0w, &states.l0b, &states.l1w, &states.l1b,
-            &states.l2w, &states.l2b, &states.l3w, &states.l3b] {
-            scale_axis_rows_f32_device(ctx, &state.momentum, &scale, 1, state.momentum.len())?;
-        }
-        for state in [&states.l1fw, &states.l1fb, &states.l1axw, &states.l1axb,
-            &states.l2fw, &states.l2fb, &states.l2axw, &states.l2axb,
-            &states.l3fw, &states.l3fb, &states.l3axw, &states.l3axb].into_iter().flatten() {
-            scale_axis_rows_f32_device(ctx, &state.momentum, &scale, 1, state.momentum.len())?;
+        let groups: [&[Option<&RangerParamState>]; 8] = [
+            &[Some(&states.l0w)], &[Some(&states.l0b)],
+            &[Some(&states.l1w), states.l1fw.as_ref(), states.l1axw.as_ref()],
+            &[Some(&states.l1b), states.l1fb.as_ref(), states.l1axb.as_ref()],
+            &[Some(&states.l2w), states.l2fw.as_ref(), states.l2axw.as_ref()],
+            &[Some(&states.l2b), states.l2fb.as_ref(), states.l2axb.as_ref()],
+            &[Some(&states.l3w), states.l3fw.as_ref(), states.l3axw.as_ref()],
+            &[Some(&states.l3b), states.l3fb.as_ref(), states.l3axb.as_ref()],
+        ];
+        let mut scales = Vec::new();
+        for (ratio, group) in ratios.into_iter().zip(groups) {
+            if ratio == 1.0 { continue; }
+            let scale = F32Buffer::from_host(ctx, &[ratio])?;
+            for state in group.iter().flatten() {
+                scale_axis_rows_f32_device(ctx, &state.momentum, &scale, 1, state.momentum.len())?;
+            }
+            scales.push(scale);
         }
         // The temporary scale buffer must remain alive until every kernel has
         // consumed it, including when training uses asynchronous uploads.
@@ -10925,6 +10941,33 @@ mod tests {
         assert!(r.ft_half_moments.is_some());
         r.pending_gradient_batches=1;
         assert!(r.rescale_sgd_momentum(&ctx,0.5).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn sgd_restart_scales_only_selected_momentum_groups() {
+        let ctx = Context::new(0).unwrap();
+        let shape = tiny_sfnn_shape();
+        let mut runner = SfnnTrainStepRunner::new(&ctx, tiny_sfnn_weights(shape), 1, 1).unwrap();
+        let states = &runner.optimizer_states;
+        for state in [&states.l0w, &states.l0b, &states.l1w, &states.l1b,
+            &states.l2w, &states.l2b, &states.l3w, &states.l3b] {
+            state.momentum.fill(&ctx, 2.0).unwrap();
+            state.velocity.fill(&ctx, 0.5).unwrap();
+        }
+        states.l1fw.as_ref().unwrap().momentum.fill(&ctx, 2.0).unwrap();
+        states.l1fb.as_ref().unwrap().momentum.fill(&ctx, 2.0).unwrap();
+        let ratios = [1.0, 0.5, 1.0, 0.25, 2.0, 1.0, 0.0, 1.0];
+        runner.rescale_sgd_momentum_by_group(&ctx, ratios).unwrap();
+        let states = &runner.optimizer_states;
+        for (state, ratio) in [&states.l0w, &states.l0b, &states.l1w, &states.l1b,
+            &states.l2w, &states.l2b, &states.l3w, &states.l3b].into_iter().zip(ratios) {
+            assert!(state.momentum.download(&ctx).unwrap().iter().all(|v| (*v - 2.0 * ratio).abs() < 1e-6));
+            assert!(state.velocity.download(&ctx).unwrap().iter().all(|v| *v == 0.5));
+        }
+        assert!(states.l1fw.as_ref().unwrap().momentum.download(&ctx).unwrap().iter().all(|v| *v == 2.0));
+        assert!(states.l1fb.as_ref().unwrap().momentum.download(&ctx).unwrap().iter().all(|v| *v == 0.5));
+        assert!(runner.rescale_sgd_momentum_by_group(&ctx, [f32::NAN; 8]).is_err());
     }
 
     #[test]
