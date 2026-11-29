@@ -60,9 +60,13 @@ impl Context {
         check(unsafe { ffi::bulletou_cuda_cpp_context_set_sfnn_ft_fp16_grad(self.as_ptr(), i32::from(enabled)) })
     }
     pub fn take_ft_half_grad_clipped(&self) -> Result<u64> {
-        let mut count = 0;
-        check(unsafe { ffi::bulletou_cuda_cpp_context_take_ft_half_grad_clipped(self.as_ptr(), &mut count) })?;
-        Ok(count)
+        Ok(self.take_ft_half_grad_counts()?[0])
+    }
+    /// Returns counts of clipped values and NaNs, respectively, and resets both.
+    pub fn take_ft_half_grad_counts(&self) -> Result<[u64; 2]> {
+        let mut counts = [0; 2];
+        check(unsafe { ffi::bulletou_cuda_cpp_context_take_ft_half_grad_counts(self.as_ptr(), counts.as_mut_ptr()) })?;
+        Ok(counts)
     }
     pub fn set_sfnn_ft_fp16(&self, enabled: bool) -> Result<()> {
         check(unsafe { ffi::bulletou_cuda_cpp_context_set_sfnn_ft_fp16(self.as_ptr(), i32::from(enabled)) })?;
@@ -198,10 +202,14 @@ impl FtHalfMoments {
         check(unsafe { ffi::bulletou_cuda_cpp_ft_half_moments_decode(ctx.as_ptr(), self.raw.as_ptr(),
             state.momentum.as_ptr(), state.velocity.as_ptr()) })
     }
+    #[cfg(test)]
     fn take_clipped(&self, ctx: &Context) -> Result<u64> {
-        let mut count = 0;
-        check(unsafe { ffi::bulletou_cuda_cpp_ft_half_moments_take_clipped(ctx.as_ptr(), self.raw.as_ptr(), &mut count) })?;
-        Ok(count)
+        Ok(self.take_counts(ctx)?[0])
+    }
+    fn take_counts(&self, ctx: &Context) -> Result<[u64; 2]> {
+        let mut counts = [0; 2];
+        check(unsafe { ffi::bulletou_cuda_cpp_ft_half_moments_take_counts(ctx.as_ptr(), self.raw.as_ptr(), counts.as_mut_ptr()) })?;
+        Ok(counts)
     }
 }
 
@@ -6190,6 +6198,7 @@ pub struct SfnnTrainStepRunner {
     ft_half_moments_defer_once: bool,
     ft_half_moments: Option<FtHalfMoments>,
     ft_half_moments_clipped_pending: u64,
+    ft_half_moments_nan_pending: u64,
     pub l1_revival_flags: u8,
     /// Encoded last actual L1 reset epoch (0 = none, None = legacy unknown).
     pub l1_last_reset_epoch: Option<usize>,
@@ -6497,7 +6506,9 @@ impl SfnnTrainStepRunner {
     fn invalidate_ft_half_moments(&mut self, ctx: &Context) -> Result<()> {
         if let Some(half) = &self.ft_half_moments {
             half.decode(ctx, &self.optimizer_states.l0w)?;
-            self.ft_half_moments_clipped_pending = self.ft_half_moments_clipped_pending.saturating_add(half.take_clipped(ctx)?);
+            let counts = half.take_counts(ctx)?;
+            self.ft_half_moments_clipped_pending = self.ft_half_moments_clipped_pending.saturating_add(counts[0]);
+            self.ft_half_moments_nan_pending = self.ft_half_moments_nan_pending.saturating_add(counts[1]);
         }
         self.ft_half_moments = None;
         Ok(())
@@ -6514,9 +6525,15 @@ impl SfnnTrainStepRunner {
     }
 
     pub fn take_ft_fp16_moments_clipped(&mut self, ctx: &Context) -> Result<u64> {
-        let count = if let Some(half) = &self.ft_half_moments { half.take_clipped(ctx)? } else { 0 };
-        let total = self.ft_half_moments_clipped_pending.saturating_add(count);
+        Ok(self.take_ft_fp16_moments_counts(ctx)?[0])
+    }
+    /// Returns counts of clipped values and NaNs, respectively, and resets both.
+    pub fn take_ft_fp16_moments_counts(&mut self, ctx: &Context) -> Result<[u64; 2]> {
+        let counts = if let Some(half) = &self.ft_half_moments { half.take_counts(ctx)? } else { [0; 2] };
+        let total = [self.ft_half_moments_clipped_pending.saturating_add(counts[0]),
+            self.ft_half_moments_nan_pending.saturating_add(counts[1])];
         self.ft_half_moments_clipped_pending = 0;
+        self.ft_half_moments_nan_pending = 0;
         Ok(total)
     }
     /// Build the quantized inference model, folding BN on-device when enabled.
@@ -6665,6 +6682,7 @@ impl SfnnTrainStepRunner {
             ft_half_moments_defer_once: false,
             ft_half_moments: None,
             ft_half_moments_clipped_pending: 0,
+            ft_half_moments_nan_pending: 0,
             device_batch: SfnnForwardDeviceBatch {
                 batch_size,
                 max_active,
@@ -9719,7 +9737,7 @@ mod ffi {
         pub fn bulletou_cuda_cpp_context_set_sfnn_ft_fp16_act(ctx: *mut BulletOuCudaCppContext, enabled: i32) -> i32;
         pub fn bulletou_cuda_cpp_context_release_sfnn_ft_fp16_scratch(ctx: *mut BulletOuCudaCppContext,
             weights: i32, gradients: i32, activations: i32) -> i32;
-        pub fn bulletou_cuda_cpp_context_take_ft_half_grad_clipped(ctx: *mut BulletOuCudaCppContext, out: *mut u64) -> i32;
+        pub fn bulletou_cuda_cpp_context_take_ft_half_grad_counts(ctx: *mut BulletOuCudaCppContext, out: *mut u64) -> i32;
         #[cfg(test)]
         pub fn bulletou_test_qat_ft_lattice(ctx: *mut BulletOuCudaCppContext,
             values: *mut BulletOuCudaCppF32Buffer, n: usize, fast: i32) -> i32;
@@ -10656,7 +10674,7 @@ mod ffi {
         pub fn bulletou_cuda_cpp_ft_half_moments_decode(ctx: *mut BulletOuCudaCppContext,
             state: *mut BulletOuCudaCppHalfMoments, momentum: *mut BulletOuCudaCppF32Buffer,
             velocity: *mut BulletOuCudaCppF32Buffer) -> i32;
-        pub fn bulletou_cuda_cpp_ft_half_moments_take_clipped(ctx: *mut BulletOuCudaCppContext,
+        pub fn bulletou_cuda_cpp_ft_half_moments_take_counts(ctx: *mut BulletOuCudaCppContext,
             state: *mut BulletOuCudaCppHalfMoments, out: *mut u64) -> i32;
         pub fn bulletou_cuda_cpp_ft_half_moments_destroy(state: *mut BulletOuCudaCppHalfMoments) -> i32;
         pub fn bulletou_cuda_cpp_ranger_update_stacked_dirty_device(
@@ -11333,6 +11351,16 @@ mod tests {
         let data = state.download(&ctx).unwrap();
         assert!(data.momentum.iter().all(|&x| x == 65504.0 / 268435456.0));
         assert!(data.velocity.iter().all(|&x| x == 65504.0 / 1099511627776.0));
+        let mut anomalies = vec![0.0; n];
+        anomalies[0] = f32::NAN;
+        anomalies[1] = f32::INFINITY;
+        let state = RangerParamState::from_host_state(&ctx, n, RangerParamHostState {
+            momentum: &anomalies, velocity: &vec![0.0; n], slow_params: &initial }).unwrap();
+        let half = FtHalfMoments::new(&ctx, &state, false).unwrap();
+        assert_eq!(half.take_counts(&ctx).unwrap(), [1, 1]);
+        assert_eq!(half.take_counts(&ctx).unwrap(), [0, 0]);
+        half.decode(&ctx, &state).unwrap();
+        assert!(state.download(&ctx).unwrap().momentum[0].is_nan());
     }
 
     #[test]
@@ -11714,7 +11742,7 @@ mod tests {
         let (batch, ft) = (11usize, 2304usize);
         let n = batch * ft;
         let stm = F32Buffer::from_host(&ctx, &(0..n).map(|i| match i % 103 {
-            0 => 0.9999, 1 => 0.00000002, 2 => -0.0001, _ => (i % 103) as f32 / 102.0,
+            0 => 0.999, 1 => 0.0001, 2 => -0.0001, _ => (i % 103) as f32 / 102.0,
         }).collect::<Vec<_>>()).unwrap();
         let nstm = F32Buffer::from_host(&ctx, &(0..n).map(|i| (i % 79) as f32 / 78.0).collect::<Vec<_>>()).unwrap();
         let grad = F32Buffer::from_host(&ctx, &(0..n).map(|i| ((i % 97) as f32 - 48.0) * 1e-9).collect::<Vec<_>>()).unwrap();
@@ -11743,6 +11771,49 @@ mod tests {
             fused.0.as_ptr(), fused.1.as_ptr(), fused.2.as_ptr(), batch, ft, 1) }).unwrap();
         assert!(ctx.take_ft_half_grad_clipped().unwrap() > 0);
         assert_eq!(ctx.take_ft_half_grad_clipped().unwrap(), 0);
+    }
+    #[test]
+    #[ignore = "requires a CUDA-capable NVIDIA GPU"]
+    fn sfnn_half_activation_backward_uses_pre_rounding_clamp() {
+        let ctx = Context::new(0).unwrap();
+        let (batch, ft) = (1usize, 2usize);
+        let stm = F32Buffer::from_host(&ctx, &[0.9999, 0.5]).unwrap();
+        let nstm = F32Buffer::from_host(&ctx, &[0.5, 0.5]).unwrap();
+        let grad = F32Buffer::from_host(&ctx, &[0.001, 0.001]).unwrap();
+        let run = |mode| {
+            let a = F32Buffer::new(&ctx, ft).unwrap();
+            let b = F32Buffer::new(&ctx, ft).unwrap();
+            let bias = F32Buffer::from_host(&ctx, &[0.0; 2]).unwrap();
+            check(unsafe { ffi::bulletou_test_sfnn_half_grad(ctx.as_ptr(), stm.as_ptr(), nstm.as_ptr(), grad.as_ptr(),
+                a.as_ptr(), b.as_ptr(), bias.as_ptr(), batch, ft, mode) }).unwrap();
+            a.download(&ctx).unwrap()
+        };
+        // The cached FP16 value rounds to 1, while the master activation is
+        // below 1. The derivative must use the master value for the clamp.
+        let master_clamp = run(2);
+        let rounded_clamp = run(3);
+        assert!(master_clamp[0] > 0.0);
+        assert_eq!(rounded_clamp[0], 0.0);
+        assert_eq!(master_clamp[1], rounded_clamp[1]);
+    }
+    #[test]
+    #[ignore = "requires a CUDA-capable NVIDIA GPU"]
+    fn sfnn_half_ft_gradient_counts_nan_separately() {
+        let ctx = Context::new(0).unwrap();
+        let (batch, ft) = (2usize, 64usize);
+        let n = batch * ft;
+        let stm = F32Buffer::from_host(&ctx, &vec![0.5; n]).unwrap();
+        let nstm = F32Buffer::from_host(&ctx, &vec![0.5; n]).unwrap();
+        let grad = F32Buffer::from_host(&ctx, &vec![f32::NAN; n]).unwrap();
+        let out_stm = F32Buffer::new(&ctx, n).unwrap();
+        let out_nstm = F32Buffer::new(&ctx, n).unwrap();
+        let out_bias = F32Buffer::from_host(&ctx, &vec![0.0; ft]).unwrap();
+        check(unsafe { ffi::bulletou_test_sfnn_half_grad(ctx.as_ptr(), stm.as_ptr(), nstm.as_ptr(), grad.as_ptr(),
+            out_stm.as_ptr(), out_nstm.as_ptr(), out_bias.as_ptr(), batch, ft, 1) }).unwrap();
+        let [clipped, nan] = ctx.take_ft_half_grad_counts().unwrap();
+        assert_eq!(clipped, 0);
+        assert_eq!(nan, (2 * n) as u64);
+        assert_eq!(ctx.take_ft_half_grad_counts().unwrap(), [0, 0]);
     }
     #[test]
     #[ignore = "requires a CUDA-capable NVIDIA GPU"]

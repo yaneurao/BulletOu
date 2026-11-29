@@ -19739,14 +19739,16 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         if args.sfnn_ft_fp16_grad { ctx.set_sfnn_ft_fp16_grad(false).map_err(|e| e.to_string())?; }
         if args.sfnn_ft_fp16 { ctx.set_sfnn_ft_fp16(false).map_err(|e| e.to_string())?; }
         if args.sfnn_ft_fp16_grad && progress_for_step.is_some_and(|p| p.batch_in_superbatch == p.batches_per_superbatch) {
-            let clipped = ctx.take_ft_half_grad_clipped().map_err(|e| e.to_string())?;
+            let [clipped, nan] = ctx.take_ft_half_grad_counts().map_err(|e| e.to_string())?;
             if clipped != 0 {
                 eprintln!("  WARN: {clipped} scaled FT gradients exceeded FP16 range in this superbatch and were clipped");
             }
+            if nan != 0 { eprintln!("  WARN: {nan} scaled FT gradients were NaN in this superbatch and remain NaN"); }
         }
         if progress_for_step.is_some_and(|p| p.batch_in_superbatch == p.batches_per_superbatch) {
-            let clipped = runner.take_ft_fp16_moments_clipped(&ctx).map_err(|e| e.to_string())?;
+            let [clipped, nan] = runner.take_ft_fp16_moments_counts(&ctx).map_err(|e| e.to_string())?;
             if clipped != 0 { eprintln!("  WARN: {clipped} scaled FT optimizer moments exceeded FP16 range and were clipped"); }
+            if nan != 0 { eprintln!("  WARN: {nan} scaled FT optimizer moments were NaN and remain NaN"); }
         }
         if is_optimizer_step {
             optimizer_updates += 1;
@@ -20157,10 +20159,11 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     .map_err(|e| e.to_string())?;
 
     let args = &epoch_args;
-    let clipped = ctx.take_ft_half_grad_clipped().map_err(|e| e.to_string())?;
+    let [clipped, nan] = ctx.take_ft_half_grad_counts().map_err(|e| e.to_string())?;
     if clipped != 0 {
         eprintln!("  WARN: {clipped} scaled FT gradients exceeded FP16 range since the last superbatch and were clipped");
     }
+    if nan != 0 { eprintln!("  WARN: {nan} scaled FT gradients were NaN since the last superbatch and remain NaN"); }
     ctx.synchronize().map_err(|e| e.to_string())?;
     let elapsed = started.elapsed().as_secs_f64();
     let positions = seen_steps.saturating_mul(batch_size);

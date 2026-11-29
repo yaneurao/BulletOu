@@ -544,9 +544,12 @@ constexpr float FT_VELOCITY_SCALE = 1099511627776.0f;  // 2^40
 
 __device__ __forceinline__ float ft_half_moment_scaled(float x, float scale, unsigned long long* clipped) {
     const float value = x * scale;
-    if (!isfinite(value) || value > 65504.0f || value < -65504.0f) {
+    if (isnan(value)) {
+        if (clipped) atomicAdd(clipped + 1, 1ULL);
+        return value;
+    }
+    if (value > 65504.0f || value < -65504.0f) {
         if (clipped) atomicAdd(clipped, 1ULL);
-        if (isnan(value)) return value;
         return value > 0.0f ? 65504.0f : -65504.0f;
     }
     return value;
@@ -4368,6 +4371,10 @@ __global__ void sfnn_pairwise_l0_sparse_backward_kernel(
 
 __device__ __forceinline__ __half sfnn_scaled_half_gradient(float value, float scale, unsigned long long* clipped=nullptr) {
     value *= scale;
+    if (isnan(value)) {
+        if (clipped) atomicAdd(clipped + 1, 1ULL);
+        return __float2half_rn(value);
+    }
     if (value > 65504.0f || value < -65504.0f) {
         if (clipped) atomicAdd(clipped, 1ULL);
         value = value > 0.0f ? 65504.0f : -65504.0f;
@@ -4877,9 +4884,9 @@ extern "C" int bulletou_test_sfnn_half_grad(BulletOuCudaCppContext* ctx,
     cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&half), 2*n*sizeof(__half));
     if (status != cudaSuccess) return fail("test FT grad allocation", status);
     if (fused && !ctx->sfnn_ft_half_grad_clipped) {
-        status = cudaMalloc(reinterpret_cast<void**>(&ctx->sfnn_ft_half_grad_clipped), sizeof(unsigned long long));
+        status = cudaMalloc(reinterpret_cast<void**>(&ctx->sfnn_ft_half_grad_clipped), 2 * sizeof(unsigned long long));
         if (status != cudaSuccess) { cudaFree(half); return fail("test FT grad counter allocation", status); }
-        status = cudaMemsetAsync(ctx->sfnn_ft_half_grad_clipped, 0, sizeof(unsigned long long), ctx->stream);
+        status = cudaMemsetAsync(ctx->sfnn_ft_half_grad_clipped, 0, 2 * sizeof(unsigned long long), ctx->stream);
         if (status != cudaSuccess) { cudaFree(half); return fail("test FT grad counter initialization", status); }
     }
     const float scale = 16384.0f * static_cast<float>(batch);
@@ -7981,9 +7988,9 @@ int launch_ft_guard_fused_prepare(BulletOuCudaCppContext* ctx,
 
 int prepare_sfnn_ft_half_gradients(BulletOuCudaCppContext* ctx, size_t half_len) {
     if (ctx->sfnn_ft_half_grad_clipped == nullptr) {
-        cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&ctx->sfnn_ft_half_grad_clipped), sizeof(unsigned long long));
+        cudaError_t status = cudaMalloc(reinterpret_cast<void**>(&ctx->sfnn_ft_half_grad_clipped), 2 * sizeof(unsigned long long));
         if (status != cudaSuccess) return fail("FT FP16 gradient counter allocation", status);
-        status = cudaMemsetAsync(ctx->sfnn_ft_half_grad_clipped, 0, sizeof(unsigned long long), ctx->stream);
+        status = cudaMemsetAsync(ctx->sfnn_ft_half_grad_clipped, 0, 2 * sizeof(unsigned long long), ctx->stream);
         if (status != cudaSuccess) return fail("FT FP16 gradient counter initialization", status);
     }
     if (ctx->sfnn_ft_half_grads_len < 2 * half_len) {
@@ -9624,18 +9631,26 @@ extern "C" int bulletou_cuda_cpp_context_set_sfnn_ft_fp16_grad(BulletOuCudaCppCo
     return 0;
 }
 
-extern "C" int bulletou_cuda_cpp_context_take_ft_half_grad_clipped(BulletOuCudaCppContext* ctx, unsigned long long* out) {
+extern "C" int bulletou_cuda_cpp_context_take_ft_half_grad_counts(BulletOuCudaCppContext* ctx, unsigned long long* out) {
     if (!ctx || !out) return fail_message("null FT FP16 gradient counter argument");
-    *out = 0;
+    out[0] = out[1] = 0;
     if (!ctx->sfnn_ft_half_grad_clipped) return 0;
     if (set_context_device(ctx) != 0) return -1;
-    cudaError_t status = cudaMemcpyAsync(out, ctx->sfnn_ft_half_grad_clipped, sizeof(*out), cudaMemcpyDeviceToHost, ctx->stream);
+    cudaError_t status = cudaMemcpyAsync(out, ctx->sfnn_ft_half_grad_clipped, 2 * sizeof(*out), cudaMemcpyDeviceToHost, ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 gradient counter read", status);
     status = cudaStreamSynchronize(ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 gradient counter synchronize", status);
-    status = cudaMemsetAsync(ctx->sfnn_ft_half_grad_clipped, 0, sizeof(*out), ctx->stream);
+    status = cudaMemsetAsync(ctx->sfnn_ft_half_grad_clipped, 0, 2 * sizeof(*out), ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 gradient counter reset", status);
     return 0;
+}
+
+extern "C" int bulletou_cuda_cpp_context_take_ft_half_grad_clipped(BulletOuCudaCppContext* ctx, unsigned long long* out) {
+    if (!out) return fail_message("null FT FP16 gradient counter argument");
+    unsigned long long counts[2] = {};
+    const int result = bulletou_cuda_cpp_context_take_ft_half_grad_counts(ctx, counts);
+    if (!result) *out = counts[0];
+    return result;
 }
 
 extern "C" int bulletou_cuda_cpp_context_set_sfnn_ft_fp16(BulletOuCudaCppContext* ctx, int enabled) {
@@ -10393,10 +10408,10 @@ extern "C" int bulletou_cuda_cpp_ft_half_moments_create(BulletOuCudaCppContext* 
     state->momentum_scale = sgd ? FT_SGD_MOMENTUM_SCALE : FT_MOMENTUM_SCALE;
     if (checked_malloc(&state->momentum, len, "FT FP16 momentum") ||
         checked_malloc(&state->velocity, len, "FT FP16 velocity") ||
-        checked_malloc(&state->clipped, 1, "FT FP16 moment counter")) {
+        checked_malloc(&state->clipped, 2, "FT FP16 moment counter")) {
         cudaFree(state->momentum); cudaFree(state->velocity); cudaFree(state->clipped); delete state; return -1;
     }
-    cudaError_t status = cudaMemsetAsync(state->clipped, 0, sizeof(unsigned long long), ctx->stream);
+    cudaError_t status = cudaMemsetAsync(state->clipped, 0, 2 * sizeof(unsigned long long), ctx->stream);
     if (status != cudaSuccess) { cudaFree(state->momentum); cudaFree(state->velocity); cudaFree(state->clipped); delete state; return fail("FT FP16 moment counter initialization", status); }
     int blocks = 0;
     if (block_count_1d(len, 256, &blocks, "FT FP16 moments encode")) {
@@ -10421,17 +10436,26 @@ extern "C" int bulletou_cuda_cpp_ft_half_moments_decode(BulletOuCudaCppContext* 
     return check_kernel_launch("FT FP16 moments decode");
 }
 
-extern "C" int bulletou_cuda_cpp_ft_half_moments_take_clipped(BulletOuCudaCppContext* ctx,
+extern "C" int bulletou_cuda_cpp_ft_half_moments_take_counts(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppHalfMoments* state, unsigned long long* out) {
     if (!ctx || !state || !out || state->device != ctx->device) return fail_message("invalid FT FP16 moment counter request");
     if (set_context_device(ctx)) return -1;
-    cudaError_t status = cudaMemcpyAsync(out, state->clipped, sizeof(*out), cudaMemcpyDeviceToHost, ctx->stream);
+    cudaError_t status = cudaMemcpyAsync(out, state->clipped, 2 * sizeof(*out), cudaMemcpyDeviceToHost, ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 moment counter copy", status);
     status = cudaStreamSynchronize(ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 moment counter synchronize", status);
-    status = cudaMemsetAsync(state->clipped, 0, sizeof(*out), ctx->stream);
+    status = cudaMemsetAsync(state->clipped, 0, 2 * sizeof(*out), ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 moment counter reset", status);
     return ok();
+}
+
+extern "C" int bulletou_cuda_cpp_ft_half_moments_take_clipped(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppHalfMoments* state, unsigned long long* out) {
+    if (!out) return fail_message("invalid FT FP16 moment counter request");
+    unsigned long long counts[2] = {};
+    const int result = bulletou_cuda_cpp_ft_half_moments_take_counts(ctx, state, counts);
+    if (!result) *out = counts[0];
+    return result;
 }
 
 extern "C" int bulletou_cuda_cpp_ft_half_moments_destroy(BulletOuCudaCppHalfMoments* state) {
