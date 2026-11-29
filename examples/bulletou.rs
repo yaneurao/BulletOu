@@ -1255,6 +1255,10 @@ struct QuantizedTestArgs {
     #[arg(long, default_value = "24")]
     fv_scale: i32,
 
+    /// Target engine's VALUE_MAX_EVAL (normally 32000 - MAX_PLY - 1).
+    #[arg(long, default_value_t = 31_753, value_parser = clap::value_parser!(i32).range(1..))]
+    engine_max_eval: i32,
+
     /// Shift used by YaneuraOu's quantized SFNN feature-transform product.
     /// YaneuraOu's normal x86 builds define USE_SSE2, so the engine path uses 7.
     #[arg(long, default_value = "7")]
@@ -1421,6 +1425,10 @@ struct CompareSfnnQuantizationArgs {
     #[arg(long, default_value = "24")]
     fv_scale: i32,
 
+    /// Target engine's VALUE_MAX_EVAL.
+    #[arg(long, default_value_t = 31_753, value_parser = clap::value_parser!(i32).range(1..))]
+    engine_max_eval: i32,
+
     /// Lambda used by the validation loss target.
     #[arg(long, default_value = "1.0")]
     lambda: f32,
@@ -1559,6 +1567,10 @@ struct AverageSfnnStateArgs {
     /// YaneuraOu FV_SCALE applied before the final sign test.
     #[arg(long, default_value = "40")]
     fv_scale: i32,
+
+    /// Target engine's VALUE_MAX_EVAL.
+    #[arg(long, default_value_t = 31_753, value_parser = clap::value_parser!(i32).range(1..))]
+    engine_max_eval: i32,
 
     /// Teacher eval-score to win-rate sigmoid scale used by the validation loss target.
     #[arg(long, default_value = "600")]
@@ -1784,6 +1796,9 @@ impl QuantizedTestArgs {
         if self.fv_scale < 0 {
             return Err("--fv-scale must be > 0".to_string());
         }
+        if self.engine_max_eval <= 0 {
+            return Err("--engine-max-eval must be > 0".to_string());
+        }
         if !(self.loss_pow_exp.is_finite() && self.loss_pow_exp >= 1.0) {
             return Err(format!("--loss-pow-exp must be finite and >= 1 (got {})", self.loss_pow_exp));
         }
@@ -1816,10 +1831,10 @@ impl QuantizedTestArgs {
         if !self.engine_score_offset.is_finite() {
             return Err(format!("--engine-score-offset must be finite (got {})", self.engine_score_offset));
         }
-        if self.mode == QuantizedTestMode::Gpu && (self.engine_score_offset != 0.0 || self.sfnn_ft_shift != 7
+        if self.mode == QuantizedTestMode::Gpu && (self.engine_score_offset != 0.0 || self.engine_max_eval != 31_753 || self.sfnn_ft_shift != 7
             || self.quant_ft_round != QuantizedRoundMode::Floor || self.quant_crelu_round != QuantizedRoundMode::Floor
             || self.quant_sqrcrelu_round != QuantizedRoundMode::Floor || self.quant_final_div_round != QuantizedRoundMode::Floor) {
-            return Err("GPU proxy does not apply engine score offset, FT shift, or integer rounding options; use --mode cpu-exact".into());
+            return Err("GPU proxy does not apply engine score limit or offset, FT shift, or integer rounding options; use --mode cpu-exact".into());
         }
         Ok(())
     }
@@ -1953,6 +1968,7 @@ impl CompareSfnnQuantizationArgs {
             test_seed: self.test_seed,
             score_drop_abs: self.score_drop_abs,
             fv_scale: self.fv_scale,
+            engine_max_eval: self.engine_max_eval,
             sfnn_ft_shift: self.sfnn_ft_shift,
             lambda: self.lambda,
             scale: self.scale,
@@ -2132,6 +2148,7 @@ impl AverageSfnnStateArgs {
             test_seed: self.test_seed,
             score_drop_abs: self.score_drop_abs,
             fv_scale: self.fv_scale,
+            engine_max_eval: self.engine_max_eval,
             sfnn_ft_shift: 7,
             lambda: 1.0,
             scale: self.scale,
@@ -2230,6 +2247,10 @@ struct QuantizedCalibrateArgs {
     /// `--fv-scale-min..=--fv-scale-max`.
     #[arg(long, default_value = "24", value_name = "FV_SCALE|auto", value_parser = parse_quantized_calibrate_fv_scale)]
     fv_scale: QuantizedCalibrateFvScale,
+
+    /// Target engine's VALUE_MAX_EVAL (normally 32000 - MAX_PLY - 1).
+    #[arg(long, default_value_t = 31_753, value_parser = clap::value_parser!(i32).range(1..))]
+    engine_max_eval: i32,
 
     /// Minimum FV_SCALE to try when `--fv-scale auto` is used.
     #[arg(long, default_value = "16")]
@@ -2357,6 +2378,7 @@ impl QuantizedCalibrateArgs {
             test_seed: self.test_seed,
             score_drop_abs: self.score_drop_abs,
             fv_scale,
+            engine_max_eval: self.engine_max_eval,
             sfnn_ft_shift: self.sfnn_ft_shift,
             lambda: self.lambda,
             scale: self.scale,
@@ -5201,6 +5223,10 @@ struct Args {
     /// enough for watching the training trend.
     #[arg(long)]
     quantized_validation_exact: bool,
+
+    /// Target engine's VALUE_MAX_EVAL for exact integer validation.
+    #[arg(long, default_value_t = 31_753, value_parser = clap::value_parser!(i32).range(1..))]
+    quantized_engine_max_eval: i32,
 
     /// Also save the final superbatch of each epoch even when it is not on a save-rate boundary.
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
@@ -8085,6 +8111,13 @@ fn quantized_final_division(output: i32, fv_scale: i32, round: QuantizedRoundMod
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
+fn quantized_engine_score(raw: i32, args: &QuantizedTestArgs) -> f32 {
+    let score = quantized_final_division(raw, args.fv_scale, args.quant_final_div_round)
+        .clamp(-args.engine_max_eval, args.engine_max_eval);
+    score as f32 + args.engine_score_offset
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
 fn quantized_sfnn_ft_forward_sample(
     weights: &QuantizedSfnnWeights,
     batch: &bulletou_lib::value::FastBatchHost,
@@ -8240,9 +8273,7 @@ fn quantized_test_report_from_outputs(
             .raw
             .checked_add(raw_delta)
             .ok_or_else(|| format!("raw output overflow while applying L3 bias delta {raw_delta}"))?;
-        engine_outputs.push(
-            quantized_final_division(raw, args.fv_scale, args.quant_final_div_round) as f32 + args.engine_score_offset,
-        );
+        engine_outputs.push(quantized_engine_score(raw, args));
     }
     let train_scale = quantized_sfnn_raw_output_scale();
     let mut train_outputs = Vec::with_capacity(outputs.len());
@@ -9374,6 +9405,9 @@ fn run_quantized_test_impl(args: &QuantizedTestArgs, verbose: bool) -> Result<Qu
             "  loss scales       = train raw/(QA*QB) raw/{:.0}, engine Value raw/FV_SCALE",
             quantized_sfnn_raw_output_scale(),
         );
+        if args.mode == QuantizedTestMode::CpuExact {
+            eprintln!("  engine max eval   = {}", args.engine_max_eval);
+        }
         if args.engine_score_offset != 0.0 {
             eprintln!("  engine offset     = {:+.3}", args.engine_score_offset);
         }
@@ -9449,6 +9483,7 @@ fn quantized_test_args_from_training_args(args: &Args, nn_bin: PathBuf) -> Resul
         test_seed: args.test_seed,
         score_drop_abs: args.score_drop_abs,
         fv_scale: fv_scale.round() as i32,
+        engine_max_eval: args.quantized_engine_max_eval,
         sfnn_ft_shift: 7,
         lambda: args.lambda,
         scale: scale.round() as u32,
@@ -9712,9 +9747,10 @@ impl CudaCppSfnnQuantizedValidationCache {
                 batch.layout.batch_size,
             );
             eprintln!(
-                "  quantized validation cache = cpu-exact-integer: positions={}, max_active={}, prepared={}",
+                "  quantized validation cache = cpu-exact-integer: positions={}, max_active={}, engine_max_eval={}, prepared={}",
                 format_count(cache.positions.len()),
                 format_count(batch.layout.max_active),
+                args.quantized_engine_max_eval,
                 format_duration_secs(elapsed)
             );
             return Ok(Some(Self::Exact { cache, batch, progress_params: progress_params.cloned() }));
@@ -10531,7 +10567,7 @@ fn quantized_calibration_engine_report_from_outputs(
             .raw
             .checked_add(raw_delta)
             .ok_or_else(|| format!("raw output overflow while applying L3 bias delta {raw_delta}"))?;
-        let model_score = quantized_final_division(raw, args.fv_scale, args.quant_final_div_round) as f32;
+        let model_score = quantized_engine_score(raw, args);
         let pred = model_score >= 0.0;
         if pred {
             report.predicted_nonnegative += 1;
@@ -10555,7 +10591,7 @@ fn quantized_calibration_engine_report_from_outputs(
                 .raw
                 .checked_add(raw_delta)
                 .ok_or_else(|| format!("raw output overflow while applying L3 bias delta {raw_delta}"))?;
-            let model_score = quantized_final_division(raw, args.fv_scale, args.quant_final_div_round) as f32;
+            let model_score = quantized_engine_score(raw, args);
             let model_p = match loss_kind {
                 ValidationLossKind::SigmoidPow { .. } => quantized_calibration_sigmoid(model_score * model_inv_scale),
                 ValidationLossKind::BceWithLogits { nnue2score, in_scaling, .. } => quantized_calibration_sigmoid(model_score * nnue2score / in_scaling),
@@ -10647,6 +10683,7 @@ fn run_quantized_calibration(args: &QuantizedCalibrateArgs) -> Result<QuantizedC
     eprintln!("  layerstack        = {} ({} stack(s))", layerstack.cli_name(), format_count(weights.num_stacks));
     eprintln!("  objective         = {}", args.objective.cli_name());
     eprintln!("  fv_scale          = {}", args.fv_scale.cli_label());
+    eprintln!("  engine max eval   = {}", args.engine_max_eval);
     if matches!(args.fv_scale, QuantizedCalibrateFvScale::Auto) {
         eprintln!("  fv_scale search   = {}..={} step {}", args.fv_scale_min, args.fv_scale_max, args.fv_scale_step);
     }
@@ -20429,8 +20466,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                     let mut flips=0usize;let mut proxy_only=0usize;let mut exact_only=0usize;
                     for &i in &cache.sample_mask.accuracy_indices {
                         let proxy=inner.outputs[i]>=0.0;
-                        let value=quantized_final_division(outputs[i].raw,test_args.fv_scale,test_args.quant_final_div_round) as f32
-                            +test_args.engine_score_offset;
+                        let value=quantized_engine_score(outputs[i].raw,&test_args);
                         let exact=value>=0.0;let truth=cache.teacher_results[i]>0;
                         if proxy!=exact {flips+=1;proxy_only+=usize::from(proxy==truth);exact_only+=usize::from(exact==truth);}
                     }
@@ -32567,11 +32603,14 @@ mod tests {
             "--quantized-validation-rate",
             "1",
             "--quantized-validation-exact",
+            "--quantized-engine-max-eval",
+            "30000",
         ])
         .unwrap();
 
         assert!(args.quantized_validation_exact);
         assert_eq!(quantized_validation_mode_label(&args), "cpu-exact");
+        assert_eq!(quantized_test_args_from_training_args(&args, PathBuf::from("nn.bin")).unwrap().unwrap().engine_max_eval, 30_000);
 
         let proxy_signature = resume_signature_without_line(&resume_signature(&args), "quantized_validation_exact=");
         assert!(resume_signature_matches(&proxy_signature, &args));
@@ -34391,13 +34430,15 @@ mod tests {
         ];
         let quantized = QuantizedTestArgs::try_parse_from(common).unwrap();
         assert_eq!(quantized.test_positions, Some(ValidationPositionCount::All));
+        assert_eq!(quantized.engine_max_eval, 31_753);
         let compare =
             CompareSfnnQuantizationArgs::try_parse_from(common.into_iter().chain(["--state-bin", "state.bin"]))
                 .unwrap();
         assert_eq!(compare.test_positions.and_then(ValidationPositionCount::limit), None);
         let calibrate =
-            QuantizedCalibrateArgs::try_parse_from(common.into_iter().chain(["--output", "calibrated.bin"])).unwrap();
+            QuantizedCalibrateArgs::try_parse_from(common.into_iter().chain(["--output", "calibrated.bin", "--engine-max-eval", "30000"])).unwrap();
         assert_eq!(calibrate.test_positions.and_then(ValidationPositionCount::limit), None);
+        assert_eq!(calibrate.as_quantized_test_args(24).engine_max_eval, 30_000);
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
@@ -37641,6 +37682,34 @@ mod tests {
 
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
+    fn quantized_engine_scores_and_calibration_clip_to_configured_engine_limit() {
+        let mut args = QuantizedTestArgs::try_parse_from([
+            "quantized-test", "--arch", "SFNN_halfka2_1024_7_64_k3k3", "--nn-bin", "nn.bin",
+            "--test-teacher", "test.psv", "--engine-max-eval", "100",
+        ]).unwrap();
+        assert_eq!(quantized_engine_score(2400, &args), 100.0);
+        assert_eq!(quantized_engine_score(i32::MAX, &args), 100.0);
+        assert_eq!(quantized_engine_score(i32::MIN, &args), -100.0);
+        assert_eq!(quantized_engine_score(2376, &args), 99.0);
+        args.engine_score_offset = 2.0;
+        assert_eq!(quantized_engine_score(i32::MAX, &args), 102.0);
+        args.engine_score_offset = 0.0;
+        let prepared = QuantizedCalibrationPrepared {
+            accuracy_indices: vec![(0, true), (1, false)], loss_targets: vec![(0, 0.5), (1, 0.5)],
+            compared: 2, drawn_games: 0, filtered_by_score_cap: 0,
+        };
+        let extreme = [QuantizedSfnnForwardOutput { raw: i32::MAX }, QuantizedSfnnForwardOutput { raw: i32::MIN }];
+        let clipped = [QuantizedSfnnForwardOutput { raw: 2400 }, QuantizedSfnnForwardOutput { raw: -2400 }];
+        let a = quantized_calibration_engine_report_from_outputs(&prepared, &extreme, &args, 0).unwrap();
+        let b = quantized_calibration_engine_report_from_outputs(&prepared, &clipped, &args, 0).unwrap();
+        assert_eq!(a.sign_matches, b.sign_matches);
+        assert_eq!(a.test_loss, b.test_loss);
+        args.engine_max_eval = 0;
+        assert!(args.validate_arch_flags().is_err());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
     fn quantized_test_loss_defaults_to_wrm_with_engine_scale_output() {
         use clap::Parser as _;
 
@@ -38546,6 +38615,7 @@ mod tests {
         let base = QuantizedTestArgs::try_parse_from(["quantized-test", "--arch", "SFNN_halfka2_1024_7_64_k3k3",
             "--nn-bin", "nn.bin", "--test-teacher", "test.psv", "--mode", "gpu"]).unwrap();
         assert!(base.validate_arch_flags().is_ok());
+        let mut a=base.clone(); a.engine_max_eval=30_000; assert!(a.validate_arch_flags().is_err());
         let mut a=base.clone(); a.engine_score_offset=1.0; assert!(a.validate_arch_flags().is_err());
         let mut a=base.clone(); a.sfnn_ft_shift=6; assert!(a.validate_arch_flags().is_err());
         let mut a=base.clone(); a.quant_ft_round=QuantizedRoundMode::Nearest; assert!(a.validate_arch_flags().is_err());
