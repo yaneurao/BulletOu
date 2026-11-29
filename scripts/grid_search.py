@@ -600,6 +600,22 @@ def has_resume_checkpoint(directory: Path) -> bool:
                for p in directory.glob("*/state.bin"))
 
 
+def reject_interrupted_checkpoint_export(directory: Path) -> None:
+    """Protect staged/invalid checkpoints before any grid files are changed."""
+    if not directory.is_dir():
+        return
+    for path in directory.iterdir():
+        if not path.is_dir():
+            continue
+        numbered = re.fullmatch(r"(?:[0-9]{4,}-[0-9]{4,}sb|[0-9]+)", path.name)
+        if numbered and (path / "nn-export-pending-or-invalid.txt").exists():
+            raise ValueError(f"checkpoint export is pending or invalid: {path}; inspect and preserve it before resuming")
+        if (re.fullmatch(r"[0-9]{4,}-[0-9]{4,}sb\.tmp-[0-9]+(?:-[0-9]+)?", path.name)
+                and any((path / name).exists() for name in
+                        ("state.bin", "state.bin.tmp", "dataloader_pos.txt", "learn.log"))):
+            raise ValueError(f"checkpoint staging directory contains an interrupted save: {path}; inspect and preserve it before resuming")
+
+
 def restart_unsaved_trials(root: Path, plan: dict, selected: set[int]) -> None:
     """Under the grid lock, archive unsaved attempts before parsing their logs.
 
@@ -611,6 +627,7 @@ def restart_unsaved_trials(root: Path, plan: dict, selected: set[int]) -> None:
         if trial["id"] not in selected:
             continue
         directory = trial_dir(root, trial)
+        reject_interrupted_checkpoint_export(directory)
         if not directory.exists() or not any(directory.iterdir()) or has_resume_checkpoint(directory):
             continue
         check_trial_settings_file(directory, trial)
@@ -1153,6 +1170,10 @@ def main(argv=None) -> int:
 
     failures = 0
     with grid_lock(root):
+        if args.resume:
+            for trial in plan["trials"]:
+                if trial["id"] in selected:
+                    reject_interrupted_checkpoint_export(trial_dir(root, trial))
         if manifest_path.is_file():
             if read_json(manifest_path) != stored:
                 raise ValueError("grid manifest changed before lock acquisition")

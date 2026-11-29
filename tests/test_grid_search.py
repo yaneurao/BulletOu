@@ -1168,6 +1168,35 @@ class GridSearchTests(unittest.TestCase):
         code, calls = self.run_grid([*extra, "--resume"], resumed)
         self.assertEqual((code, calls.call_count), (0, 2))
 
+    def test_resume_refuses_interrupted_checkpoint_before_archive_or_launch(self):
+        def interrupted(command, directory, cwd, trial_id):
+            self.summary(directory, [self.metrics(sb=2)])
+            stage = directory / "0001-0002sb.tmp-123-0"
+            stage.mkdir()
+            (stage / "state.bin.tmp").write_bytes(b"partial state")
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_grid(child=interrupted)
+        directory = grid.trial_dir(self.output, self.plan()["trials"][0])
+        stage = directory / "0001-0002sb.tmp-123-0"
+        manifest = (self.output / "grid-manifest.json").read_bytes()
+        summary = (directory / grid.SUMMARY_CSV_NAME).read_bytes()
+        with patch.object(grid, "preflight_exe"), patch.object(grid, "run_child") as child:
+            with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "interrupted save"):
+                grid.main([*self.argv, "--resume"])
+        child.assert_not_called()
+        self.assertEqual((self.output / "grid-manifest.json").read_bytes(), manifest)
+        self.assertEqual((directory / grid.SUMMARY_CSV_NAME).read_bytes(), summary)
+        self.assertEqual((stage / "state.bin.tmp").read_bytes(), b"partial state")
+        self.assertFalse((self.output / "interrupted-runs").exists())
+
+    def test_resume_refuses_checkpoint_with_pending_export(self):
+        directory = self.root / "trial"
+        checkpoint = self.checkpoint(directory, "0001-0002sb")
+        (checkpoint / "nn-export-pending-or-invalid.txt").write_text("invalid")
+        with self.assertRaisesRegex(ValueError, "pending or invalid"):
+            grid.reject_interrupted_checkpoint_export(directory)
+
     def test_resume_archives_unsaved_progress_and_restarts_initial_state(self):
         def interrupted(command, directory, cwd, trial_id):
             self.summary(directory, [self.metrics(sb=2)])
