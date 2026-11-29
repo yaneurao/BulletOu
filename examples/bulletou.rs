@@ -20137,7 +20137,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                                     prior_positions: schedule.prior_positions, train_steps: seen_steps,
                                     test_metrics: None,
                                     lr_start: schedule.lr_for_step(args, sb_start, batch_size),
-                                    lr_end: schedule.lr_for_step(args, seen_steps.saturating_sub(1), batch_size),
+                                    lr_end: schedule.lr_for_step(args, seen_steps.saturating_sub(progress.batches_per_update.max(1)), batch_size),
                                     dataloader_pos,
                                 },
                                 false,
@@ -21477,7 +21477,7 @@ fn append_cuda_cpp_superbatch_summary_log_row(
 ) -> Result<(), String> {
     let sb_steps = progress.batches_per_superbatch.min(seen_steps);
     let sb_start_step = seen_steps.saturating_sub(sb_steps);
-    let sb_end_step = seen_steps.saturating_sub(1);
+    let sb_end_step = seen_steps.saturating_sub(progress.batches_per_update.max(1));
     append_cuda_cpp_direct_summary_log_row(
         &args.output_dir(),
         args,
@@ -27541,7 +27541,9 @@ fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
             cumulative_steps = cumulative_steps.checked_add(steps).ok_or_else(|| {
                 format!("cuda-cpp cumulative step overflow at epoch={epoch}, superbatch={last_superbatch}")
             })?;
-            let chunk_end_step = chunk_start_step.checked_add(steps).ok_or("epoch step overflow")?.saturating_sub(1);
+            // The update uses the LR at the first batch of its accumulated group.
+            let chunk_end_step = chunk_start_step.checked_add(steps).ok_or("epoch step overflow")?
+                .saturating_sub(args.batches_per_update.max(1));
             let lr_start = cuda_cpp_epoch_lr(
                 args,
                 epoch,
@@ -32375,6 +32377,15 @@ mod tests {
         assert!((schedule.chunks[0].lr_start - 0.1).abs() < 1e-6);
         assert!(schedule.chunks[0].lr_end < schedule.chunks[0].lr_start);
         assert!((schedule.chunks[2].lr_start - 0.1).abs() < 1e-6, "LR should warm-restart at epoch 2");
+
+        let mut accumulated = args.clone();
+        accumulated.batches_per_update = 2;
+        let accumulated_schedule = cuda_cpp_run_schedule(&accumulated).unwrap();
+        let first_chunk = &accumulated_schedule.chunks[0];
+        let used_lr = accumulated_schedule.lr_for_step(&accumulated, first_chunk.cumulative_steps - 2, 1024);
+        let last_batch_lr = accumulated_schedule.lr_for_step(&accumulated, first_chunk.cumulative_steps - 1, 1024);
+        assert!((first_chunk.lr_end - used_lr).abs() < 1e-8);
+        assert!((first_chunk.lr_end - last_batch_lr).abs() > 1e-6);
 
         assert_eq!(schedule.progress_for_step(0), None);
         assert_eq!(
