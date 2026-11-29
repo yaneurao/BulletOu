@@ -26000,6 +26000,11 @@ fn load_cuda_cpp_optimizer_record_for(
             expected_len
         ));
     }
+    if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+        return Err(format!(
+            "cuda-cpp {label} optimizer state nnue/{section}/{id}[{index}] is non-finite: {value}"
+        ));
+    }
     Ok(values.clone())
 }
 
@@ -30342,6 +30347,30 @@ mod tests {
         assert!(is_complete_checkpoint_dir(&dir));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(),3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn optimizer_checkpoint_rejects_nonfinite_moments_and_slow_weights() {
+        for section in ["momentum", "velocity", "slow"] {
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut momentum = BTreeMap::from([("l1w".to_string(), vec![0.0, 0.5])]);
+                let mut velocity = momentum.clone();
+                let mut slow = momentum.clone();
+                let target = match section {
+                    "momentum" => &mut momentum,
+                    "velocity" => &mut velocity,
+                    _ => &mut slow,
+                };
+                target.get_mut("l1w").unwrap()[1] = invalid;
+                let err = load_cuda_cpp_ranger_group_state_for("SFNN", "l1w", 2,
+                    &momentum, &velocity, &slow).err().expect("non-finite state must be rejected");
+                assert!(err.contains(&format!("nnue/{section}/l1w[1]")) && err.contains("non-finite"), "{err}");
+            }
+        }
+        let records = BTreeMap::from([("l1w".to_string(), vec![0.0, 0.5])]);
+        assert!(load_cuda_cpp_ranger_group_state_for("SFNN", "l1w", 2,
+            &records, &records, &records).is_ok());
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
