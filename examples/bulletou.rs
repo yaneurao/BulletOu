@@ -19509,11 +19509,11 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 if seen_steps == 1 && resume_enabled(base_args, &base_args.output_dir()) {
                     if let Some(dir)=latest_complete_checkpoint_dir_raw(&base_args.output_dir()) {
                         let path=dir.join("bulletou-settings.json");
-                        let exact_lr = read_checkpoint_sgd_last_lr(&dir);
-                        if let Ok(Some(lr)) = exact_lr {
+                        let exact_lr = read_checkpoint_sgd_last_lr(&dir)?;
+                        if let Some(lr) = exact_lr {
                             old_lr = lr;
                         } else if path.is_file() {
-                            eprintln!("  WARN: checkpoint has no usable exact SGD learning rate ({:?}); estimating from saved settings; CLI overrides may be missing", exact_lr.err());
+                            eprintln!("  WARN: checkpoint has no exact SGD learning rate; estimating from saved settings; CLI overrides may be missing");
                             let saved_progress=latest_checkpoint_epoch_superbatch(&base_args.output_dir());
                             let loaded=sgd_previous_lr_from_checkpoint_settings(&path,progress.epoch,saved_progress);
                             match loaded {
@@ -27885,14 +27885,15 @@ fn sgd_previous_lr_from_checkpoint_settings(path: &Path, epoch: usize, saved_pro
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn read_checkpoint_sgd_last_lr(dir: &Path) -> Result<Option<f32>, String> {
-    let bytes = match std::fs::read(dir.join("sgd-last-lr.bin")) {
+    let path = dir.join("sgd-last-lr.bin");
+    let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.to_string()),
+        Err(err) => return Err(format!("failed to read checkpoint SGD learning rate {}: {err}", path.display())),
     };
-    let bytes: [u8; 4] = bytes.try_into().map_err(|_| "invalid checkpoint SGD learning rate length")?;
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| format!("invalid checkpoint SGD learning rate length in {}", path.display()))?;
     let lr = f32::from_le_bytes(bytes);
-    if !lr.is_finite() || lr < 0.0 { return Err("invalid checkpoint SGD learning rate".into()); }
+    if !lr.is_finite() || lr < 0.0 { return Err(format!("invalid checkpoint SGD learning rate in {}", path.display())); }
     Ok(Some(lr))
 }
 
@@ -30355,7 +30356,12 @@ mod tests {
         std::fs::write(dir.join("sgd-last-lr.bin"),lr.to_le_bytes()).unwrap();
         assert_eq!(read_checkpoint_sgd_last_lr(&dir).unwrap(),Some(lr));
         std::fs::write(dir.join("sgd-last-lr.bin"),f32::NAN.to_le_bytes()).unwrap();
-        assert!(read_checkpoint_sgd_last_lr(&dir).is_err());
+        assert!(read_checkpoint_sgd_last_lr(&dir).unwrap_err().contains("sgd-last-lr.bin"));
+        std::fs::write(dir.join("sgd-last-lr.bin"),[0u8; 3]).unwrap();
+        assert!(read_checkpoint_sgd_last_lr(&dir).unwrap_err().contains("length"));
+        std::fs::remove_file(dir.join("sgd-last-lr.bin")).unwrap();
+        std::fs::create_dir(dir.join("sgd-last-lr.bin")).unwrap();
+        assert!(read_checkpoint_sgd_last_lr(&dir).unwrap_err().contains("sgd-last-lr.bin"));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(feature = "cuda-cpp-backend")]
