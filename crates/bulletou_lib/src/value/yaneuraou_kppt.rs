@@ -480,6 +480,21 @@ pub fn save_yaneuraou_eval(checkpoint_dir: &Path, eval_scale: f32, kpp_format: K
     let bytes = std::fs::read(&weights_path)?;
     let weights = parse_model_weights_bin(&bytes)?;
 
+    // Validate all present components before creating or replacing any output.
+    // Rust's float-to-integer conversion otherwise turns NaN into zero and
+    // saturates infinities, silently publishing an invalid evaluation.
+    if !eval_scale.is_finite() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "KPPT quantization scale is non-finite"));
+    }
+    for id in ["kkw", "kkpw", "kppw"] {
+        if let Some(values) = weights.get(id) {
+            if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("KPPT weight {id}[{index}] is non-finite: {value}")));
+            }
+        }
+    }
+
     let mut wrote_any = false;
 
     if let Some(kkw) = weights.get("kkw") {
@@ -715,6 +730,32 @@ mod tests {
         assert_eq!(nnue_weights["l0w"], vec![1.0, 2.0]);
         assert_eq!(nnue_weights["l0b"], vec![3.0]);
         assert!(!nnue_weights.contains_key(&state_backend_record_id(STATE_BACKEND_LEGACY_RUST_CUDA)));
+    }
+
+    #[test]
+    fn export_rejects_nonfinite_values_before_replacing_any_component() {
+        let tmp = std::env::temp_dir().join(format!("bulletou-kppt-export-nonfinite-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let state = tmp.join("optimiser_state");
+        std::fs::create_dir_all(&state).unwrap();
+        let kkw = vec![0.0; KK_TOTAL];
+        let output = tmp.join("KK_synthesized.bin");
+        std::fs::write(&output, b"existing").unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let kkpw = [1.0, bad];
+            let bytes = write_model_weights_bin([("kkw", kkw.as_slice()), ("kkpw", &kkpw[..])]);
+            std::fs::write(state.join("weights.bin"), &bytes).unwrap();
+            let err = save_yaneuraou_eval(&tmp, 1.0, KppFormat::Kppt).unwrap_err();
+            assert!(err.to_string().contains("kkpw[1]") && err.to_string().contains("non-finite"));
+            assert_eq!(std::fs::read(&output).unwrap(), b"existing");
+            assert_eq!(std::fs::read(state.join("weights.bin")).unwrap(), bytes);
+        }
+        std::fs::write(state.join("weights.bin"), write_model_weights_bin([("kkw", kkw.as_slice())])).unwrap();
+        assert!(save_yaneuraou_eval(&tmp, f32::NAN, KppFormat::Kppt).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing");
+        save_yaneuraou_eval(&tmp, 1.0, KppFormat::Kppt).unwrap();
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), (KK_TOTAL * 2 * 4) as u64);
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
