@@ -14738,6 +14738,7 @@ fn load_cuda_cpp_kppt_initial_state(
     let momentum = sections.remove("momentum").unwrap_or_default();
     let velocity = sections.remove("velocity").unwrap_or_default();
     let slow = sections.remove("slow").unwrap_or_default();
+    validate_cuda_cpp_variance_records(&velocity, component.input_label())?;
     let optimizer_states =
         load_cuda_cpp_kppt_optimizer_state_from_sections(component, &weights, &momentum, &velocity, &slow)?;
     let step_ranger = sections.remove("step_ranger").unwrap_or_default();
@@ -22954,9 +22955,16 @@ fn validate_cuda_cpp_sfnn_variance_records(
 ) -> Result<(), String> {
     // SGD uses this tensor for signed rounding remainders, not variance.
     if !matches!(optimizer, OptimizerKind::RAdam | OptimizerKind::Ranger) { return Ok(()); }
+    validate_cuda_cpp_variance_records(velocity, "nnue")
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn validate_cuda_cpp_variance_records(
+    velocity: &BTreeMap<String, Vec<f32>>, component: &str,
+) -> Result<(), String> {
     for (id, values) in velocity {
         if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| **value < 0.0) {
-            return Err(format!("cuda-cpp SFNN optimizer variance nnue/velocity/{id}[{index}] is negative: {value}"));
+            return Err(format!("cuda-cpp optimizer variance {component}/velocity/{id}[{index}] is negative: {value}"));
         }
     }
     Ok(())
@@ -25947,6 +25955,7 @@ fn load_cuda_cpp_nnue_initial_state(
     let momentum = sections.remove("momentum").unwrap_or_default();
     let velocity = sections.remove("velocity").unwrap_or_default();
     let slow = sections.remove("slow").unwrap_or_default();
+    validate_cuda_cpp_variance_records(&velocity, "nnue")?;
     let optimizer_states = load_cuda_cpp_halfkp_optimizer_state_from_sections(&weights, &momentum, &velocity, &slow)?;
     let step_ranger = sections.remove("step_ranger").unwrap_or_default();
     let completed_steps = load_cuda_cpp_halfkp_completed_steps_from_steps(&step_ranger)?;
@@ -30476,6 +30485,13 @@ mod tests {
         write_cuda_cpp_state_records_atomic(&path, records).unwrap();
         let err = load_cuda_cpp_kppt_initial_state(&path, CudaCppKpptComponent::Kk).unwrap_err();
         assert!(err.contains("momentum/outw[1]") && err.contains("non-finite"), "{err}");
+        write_cuda_cpp_state_records_atomic(&path, vec![
+            ("kk/weights/kkw", &kk), ("kk/weights/kkb", &zero),
+            ("kk/weights/outw", &good), ("kk/weights/outb", &zero),
+            ("kk/velocity/outw", &[0.0, -0.125]),
+        ]).unwrap();
+        let err = load_cuda_cpp_kppt_initial_state(&path, CudaCppKpptComponent::Kk).unwrap_err();
+        assert!(err.contains("kk/velocity/outw[1]") && err.contains("negative"), "{err}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -39673,7 +39689,7 @@ mod tests {
         }
         let weights=NnueTrainWeightsReadback {batch_norm:bn.clone(),l0w:initial.l0w,l0b:initial.l0b,
             l1w:initial.l1w,l1b:initial.l1b,l2w:initial.l2w,l2b:initial.l2b,outw:initial.outw,outb:initial.outb};
-        let optimizer=NnueRangerOptimizerStatesReadback {
+        let mut optimizer=NnueRangerOptimizerStatesReadback {
             l0w:group(&weights.l0w),l0b:group(&weights.l0b),l1w:group(&weights.l1w),l1b:group(&weights.l1b),
             l2w:group(&weights.l2w),l2b:group(&weights.l2b),outw:group(&weights.outw),outb:group(&weights.outb),
         };
@@ -39684,6 +39700,10 @@ mod tests {
         assert_eq!(loaded.batch_norm,bn);assert_eq!(loaded.completed_steps,42);
         assert_eq!(loaded.weights.l0w,weights.l0w);
         assert_eq!(loaded.optimizer_states.unwrap().l1w.momentum,optimizer.l1w.momentum);
+        optimizer.l1w.velocity[1] = -0.125;
+        write_cuda_cpp_halfkp_weights_bin(&dir.join("state.bin"),&weights,&optimizer,42).unwrap();
+        let err = load_cuda_cpp_nnue_initial_state(&dir.join("state.bin"),&args,kind).unwrap_err();
+        assert!(err.contains("nnue/velocity/l1w[1]") && err.contains("negative"), "{err}");
         write_cuda_cpp_nnue_nn_bin(&dir.join("bn.bin"),kind,shape,&weights).unwrap();
         let mut folded=weights.clone();folded.fold_batch_norm(shape).unwrap();
         write_cuda_cpp_nnue_nn_bin(&dir.join("folded.bin"),kind,shape,&folded).unwrap();
