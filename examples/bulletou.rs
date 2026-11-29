@@ -14781,7 +14781,11 @@ fn load_cuda_cpp_kppt_weight_record(
     records: &BTreeMap<String, Vec<f32>>,
     id: &'static str,
 ) -> Result<Vec<f32>, String> {
-    records.get(id).cloned().ok_or_else(|| format!("cuda-cpp KPPT state missing weight `{id}`"))
+    let values = records.get(id).ok_or_else(|| format!("cuda-cpp KPPT state missing weight `{id}`"))?;
+    if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+        return Err(format!("cuda-cpp KPPT weight {id}[{index}] is non-finite: {value}"));
+    }
+    Ok(values.clone())
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -14871,6 +14875,11 @@ fn load_cuda_cpp_kppt_optimizer_record(
             "cuda-cpp KPPT/{label} optimizer state {section}/{id} has length {}, expected {}",
             values.len(),
             expected_len
+        ));
+    }
+    if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+        return Err(format!(
+            "cuda-cpp KPPT/{label} optimizer state {section}/{id}[{index}] is non-finite: {value}"
         ));
     }
     Ok(values.clone())
@@ -30353,6 +30362,67 @@ mod tests {
         atomic_replace_file(&log,format!("{LEARN_LOG_HEADER}\nSFNN,1,2,1,-,-,-,-,0.1,0.1,1,64,teacher\n").as_bytes()).unwrap();
         assert!(is_complete_checkpoint_dir(&dir));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(),3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn kppt_checkpoint_rejects_nonfinite_weights_and_optimizer_state() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let weights = BTreeMap::from([("outw".to_string(), vec![0.5, value])]);
+            let err = load_cuda_cpp_kppt_weight_record(&weights, "outw").unwrap_err();
+            assert!(err.contains("outw[1]") && err.contains("non-finite"), "{err}");
+            for section in ["momentum", "velocity", "slow"] {
+                let mut momentum = BTreeMap::from([("outw".to_string(), vec![0.0, 0.5])]);
+                let mut velocity = momentum.clone();
+                let mut slow = momentum.clone();
+                let target = match section {
+                    "momentum" => &mut momentum,
+                    "velocity" => &mut velocity,
+                    _ => &mut slow,
+                };
+                target.get_mut("outw").unwrap()[1] = value;
+                let err = load_cuda_cpp_kppt_ranger_group_state("KK", "outw", 2,
+                    &momentum, &velocity, &slow).err().expect("non-finite optimizer state must be rejected");
+                assert!(err.contains(&format!("{section}/outw[1]")) && err.contains("non-finite"), "{err}");
+            }
+        }
+        let finite = BTreeMap::from([("outw".to_string(), vec![0.0, 0.5])]);
+        assert_eq!(load_cuda_cpp_kppt_weight_record(&finite, "outw").unwrap(), vec![0.0, 0.5]);
+        assert!(load_cuda_cpp_kppt_ranger_group_state("KK", "outw", 2,
+            &finite, &finite, &finite).is_ok());
+
+        let dir = std::env::temp_dir().join(format!("bulletou-kppt-nonfinite-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.bin");
+        let kk = vec![0.0; CudaCppKpptComponent::Kk.input_size()];
+        let zero = [0.0];
+        let good = [1.0, 1.0];
+        let bad = [1.0, f32::NAN];
+        write_cuda_cpp_state_records_atomic(&path, vec![
+            ("kk/weights/kkw", &kk), ("kk/weights/kkb", &zero),
+            ("kk/weights/outw", &bad), ("kk/weights/outb", &zero),
+        ]).unwrap();
+        let err = load_cuda_cpp_kppt_initial_state(&path, CudaCppKpptComponent::Kk).unwrap_err();
+        assert!(err.contains("outw[1]") && err.contains("non-finite"), "{err}");
+        let mut records: Vec<(&str, &[f32])> = vec![
+            ("kk/weights/kkw", &kk), ("kk/weights/kkb", &zero),
+            ("kk/weights/outw", &good), ("kk/weights/outb", &zero),
+        ];
+        for (prefix, values) in [
+            ("kk/momentum/", &bad[..]), ("kk/velocity/", &good[..]), ("kk/slow/", &good[..]),
+        ] {
+            let names = match prefix {
+                "kk/momentum/" => ["kk/momentum/kkw", "kk/momentum/kkb", "kk/momentum/outw", "kk/momentum/outb"],
+                "kk/velocity/" => ["kk/velocity/kkw", "kk/velocity/kkb", "kk/velocity/outw", "kk/velocity/outb"],
+                _ => ["kk/slow/kkw", "kk/slow/kkb", "kk/slow/outw", "kk/slow/outb"],
+            };
+            records.extend([(names[0], kk.as_slice()), (names[1], &zero), (names[2], values), (names[3], &zero)]);
+        }
+        write_cuda_cpp_state_records_atomic(&path, records).unwrap();
+        let err = load_cuda_cpp_kppt_initial_state(&path, CudaCppKpptComponent::Kk).unwrap_err();
+        assert!(err.contains("momentum/outw[1]") && err.contains("non-finite"), "{err}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
