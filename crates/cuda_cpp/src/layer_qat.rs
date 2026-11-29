@@ -254,6 +254,10 @@ pub(crate) mod tests {
     }
     pub(crate) fn integer_dense_expected(ctx:&Context, fw:&SfnnForwardWorkspace, proxy:&SfnnForwardDeviceWeights,
         shape:SfnnForwardShape, buckets:&[i32]) -> Vec<f32> {
+        integer_dense_expected_with_lattice_input(ctx, fw, proxy, shape, buckets, false)
+    }
+    pub(crate) fn integer_dense_expected_with_lattice_input(ctx:&Context, fw:&SfnnForwardWorkspace,
+        proxy:&SfnnForwardDeviceWeights, shape:SfnnForwardShape, buckets:&[i32], lattice:bool) -> Vec<f32> {
         let combined=fw.combined.download(ctx).unwrap();
         let l1w=proxy.l1w.download(ctx).unwrap(); let l1b=proxy.l1b.download(ctx).unwrap();
         let l2w=proxy.l2w.download(ctx).unwrap(); let l2b=proxy.l2b.download(ctx).unwrap();
@@ -265,7 +269,7 @@ pub(crate) mod tests {
         for (sample,&bucket) in buckets.iter().enumerate() {
             let stack=bucket as usize;
             let x:Vec<i32>=combined[sample*shape.ft_size..(sample+1)*shape.ft_size].iter()
-                .map(|&v| (f64::from(v)*127.0).clamp(0.0,127.0).floor() as i32).collect();
+                .map(|&v| { let x=(f64::from(v)*127.0).clamp(0.0,127.0); if lattice { x.round() as i32 } else { x.floor() as i32 } }).collect();
             let mut r1=vec![0i32;l1out];
             for u in 0..l1out {
                 let row=stack*l1out+u;

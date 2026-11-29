@@ -374,9 +374,6 @@ fn compact_factorizer_switch_qat_and_gradients() {
             };
             let proxy = SfnnForwardDeviceWeights::new_dense(&ctx, ps).unwrap();
             r.build_quantized_proxy(&ctx, s.input_size, 0, &proxy).unwrap();
-            let qfw = SfnnForwardWorkspace::new(&ctx, SfnnForwardWorkspaceLayout::new(ps, 4)).unwrap();
-            sfnn_forward_device(&ctx, &batch, &proxy, &qfw).unwrap();
-            let expected = crate::layer_qat::tests::integer_dense_expected(&ctx, &qfw, &proxy, ps, hb.buckets);
             let masters = r.weights.l1w.download(&ctx).unwrap();
             r.step_no_readback_with_loss_finalize_update_lr_multipliers_and_dirty_buckets(
                 &ctx,
@@ -398,6 +395,11 @@ fn compact_factorizer_switch_qat_and_gradients() {
                 None,
             )
             .unwrap();
+            // Integer FT QAT uses a different product/rounding path from the
+            // floating proxy. Compare the dense layers using the actual FT
+            // lattice values; FT itself has separate integer reference tests.
+            let expected = crate::layer_qat::tests::integer_dense_expected_with_lattice_input(
+                &ctx, &r.forward_workspace, &proxy, ps, hb.buckets, true);
             for (a, b) in expected.iter().zip(r.forward_workspace.download_output(&ctx).unwrap()) {
                 assert!((a - b).abs() < 1e-5, "QAT {mode}: {a} {b}");
             }
