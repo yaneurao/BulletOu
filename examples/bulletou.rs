@@ -10363,6 +10363,12 @@ fn quantized_sfnn_weights_from_cuda_cpp_readback(
         factorizer_axis_confidences.as_deref(),
     )?;
 
+    validate_finite_quantization_inputs(&[
+        ("l0b", &weights.l0b), ("l0w", l0w_for_export),
+        ("l1w", &l1w_for_export), ("l1b", &l1b_for_export),
+        ("l2w", &l2w_for_export), ("l2b", &l2b_for_export),
+        ("l3w", &l3w_for_export), ("l3b", &l3b_for_export),
+    ])?;
     let l1_pad_in = nnue_pad32(shape.ft_size);
     let l2_pad_in = nnue_pad32(l2_in);
     let l3_pad_in = nnue_pad32(shape.l2_size);
@@ -26450,46 +26456,9 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         ));
     };
 
-    if nn16_weight_scale.is_some() && l0w_for_export.iter().any(|x| !x.is_finite()) {
-        return Err("nn16 folded FT contains non-finite values".to_string());
-    }
-    let file = std::fs::File::create(path).map_err(|err| format!("failed to create {}: {err}", path.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
-    let mut arch = format!(
-        "ModelType=SFNNWithoutPsqt;Features={}[{}->{}x2],Network=SFNN-{}{{LayerStack={}}}",
-        feature_set.display_name(),
-        base_input_size,
-        shape.ft_size,
-        shape.ft_size,
-        shape.num_stacks
-    );
-    if let Some(qb) = nn16_weight_scale {
-        export_nn16::validate_scale(qb)?;
-        arch.push_str(&format!(
-            ";FCWeightBits=16;QB={qb};H1={};Skip={};H2={}",
-            shape.l1_hidden,
-            u8::from(shape.l1_skip),
-            shape.l2_size
-        ));
-    }
-    let sfnn_hash = KHASH_SFNN;
-    let version = if nn16_weight_scale.is_some() { export_nn16::VERSION } else { SFNN_NNUE_VERSION };
-    writer
-        .write_all(&version.to_le_bytes())
-        .and_then(|_| writer.write_all(&sfnn_hash.to_le_bytes()))
-        .and_then(|_| writer.write_all(&(arch.len() as u32).to_le_bytes()))
-        .and_then(|_| writer.write_all(arch.as_bytes()))
-        .map_err(|err| format!("failed to write SFNN nn.bin header {}: {err}", path.display()))?;
-    if let Some(qb) = nn16_weight_scale {
-        write_nnue_bin_chunk(&mut writer, path, "nn16 QB", &qb.to_le_bytes())?;
-    }
-    write_nnue_bin_chunk(&mut writer, path, "FT hash", &FT_HASH_SFNN.to_le_bytes())?;
-
-    write_sfnn_leb128_i16_chunk(&mut writer, path, "l0b", &weights.l0b, f32::from(SFNN_QA))?;
-    write_sfnn_leb128_i16_chunk(&mut writer, path, "l0w", l0w_for_export, f32::from(SFNN_QA))?;
-
     let l1_out = shape.l1_out();
     let l2_in = shape.l2_in();
+    if let Some(qb) = nn16_weight_scale { export_nn16::validate_scale(qb)?; }
     let fc_weight_scale = nn16_weight_scale.map_or(f32::from(SFNN_QB), |qb| qb as f32);
     let fc_bias_scale = f32::from(SFNN_QA) * fc_weight_scale;
     let use_axis = factorizer.any_axis();
@@ -26602,6 +26571,13 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         factorizer_axis_confidences,
     )?;
 
+    validate_finite_quantization_inputs(&[
+        ("l0b", &weights.l0b), ("l0w", l0w_for_export),
+        ("l1w", &l1w_for_export), ("l1b", &l1b_for_export),
+        ("l2w", &l2w_for_export), ("l2b", &l2b_for_export),
+        ("l3w", &l3w_for_export), ("l3b", &l3b_for_export),
+    ])?;
+
     if nn16_weight_scale.is_some() {
         // Never silently saturate the new high-precision FC representation.
         for (name, values, scale, min, max) in [
@@ -26615,6 +26591,28 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
             export_nn16::validate_quantization(name, values, scale, min, max)?;
         }
     }
+    let mut arch = format!(
+        "ModelType=SFNNWithoutPsqt;Features={}[{}->{}x2],Network=SFNN-{}{{LayerStack={}}}",
+        feature_set.display_name(), base_input_size, shape.ft_size, shape.ft_size, shape.num_stacks
+    );
+    if let Some(qb) = nn16_weight_scale {
+        arch.push_str(&format!(";FCWeightBits=16;QB={qb};H1={};Skip={};H2={}",
+            shape.l1_hidden, u8::from(shape.l1_skip), shape.l2_size));
+    }
+    // Validate before creating the output so an invalid model cannot truncate
+    // an existing export.
+    let file = std::fs::File::create(path).map_err(|err| format!("failed to create {}: {err}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let version = if nn16_weight_scale.is_some() { export_nn16::VERSION } else { SFNN_NNUE_VERSION };
+    writer.write_all(&version.to_le_bytes())
+        .and_then(|_| writer.write_all(&KHASH_SFNN.to_le_bytes()))
+        .and_then(|_| writer.write_all(&(arch.len() as u32).to_le_bytes()))
+        .and_then(|_| writer.write_all(arch.as_bytes()))
+        .map_err(|err| format!("failed to write SFNN nn.bin header {}: {err}", path.display()))?;
+    if let Some(qb) = nn16_weight_scale { write_nnue_bin_chunk(&mut writer, path, "nn16 QB", &qb.to_le_bytes())?; }
+    write_nnue_bin_chunk(&mut writer, path, "FT hash", &FT_HASH_SFNN.to_le_bytes())?;
+    write_sfnn_leb128_i16_chunk(&mut writer, path, "l0b", &weights.l0b, f32::from(SFNN_QA))?;
+    write_sfnn_leb128_i16_chunk(&mut writer, path, "l0w", l0w_for_export, f32::from(SFNN_QA))?;
     for stack in 0..shape.num_stacks {
         writer
             .write_all(&NETWORK_HASH_SFNN.to_le_bytes())
@@ -26759,6 +26757,12 @@ fn write_cuda_cpp_nnue_nn_bin(
     let l1_input_dim = shape.l1 * 2;
     let l1_bias = l1_bias_scale(NnueActivation::Crelu, false, qa, qb);
 
+    validate_finite_quantization_inputs(&[
+        ("l0b", &weights.l0b), ("l0w", l0w_for_export),
+        ("l1w", &weights.l1w), ("l1b", &weights.l1b),
+        ("l2w", &weights.l2w), ("l2b", &weights.l2b),
+        ("outw", &weights.outw), ("outb", &weights.outb),
+    ])?;
     let file = std::fs::File::create(path).map_err(|err| format!("failed to create {}: {err}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
     writer
@@ -26884,6 +26888,16 @@ fn push_sfnn_signed_leb128_i16(out: &mut Vec<u8>, value: i16) {
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
+fn validate_finite_quantization_inputs(tensors: &[(&str, &[f32])]) -> Result<(), String> {
+    for &(name, values) in tensors {
+        if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+            return Err(format!("cannot quantize {name}[{index}]: non-finite value {value}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
 fn sfnn_quantise_i16(value: f32, scale: f32) -> i16 {
     (f64::from(value) * f64::from(scale)).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
 }
@@ -26933,7 +26947,7 @@ fn write_quantized_i8(
     let mut bytes = Vec::with_capacity(values.len());
     for &value in values {
         let qf = (f64::from(scale) * f64::from(value)).round();
-        if qf < f64::from(i8::MIN) || qf > f64::from(i8::MAX) {
+        if !qf.is_finite() || qf < f64::from(i8::MIN) || qf > f64::from(i8::MAX) {
             return Err(quantization_error(path, name, "i8", value, qf));
         }
         bytes.extend_from_slice(&(qf as i8).to_le_bytes());
@@ -26952,7 +26966,7 @@ fn write_quantized_i16(
     let mut bytes = Vec::with_capacity(values.len() * std::mem::size_of::<i16>());
     for &value in values {
         let qf = (f64::from(scale) * f64::from(value)).round();
-        if qf < f64::from(i16::MIN) || qf > f64::from(i16::MAX) {
+        if !qf.is_finite() || qf < f64::from(i16::MIN) || qf > f64::from(i16::MAX) {
             return Err(quantization_error(path, name, "i16", value, qf));
         }
         bytes.extend_from_slice(&(qf as i16).to_le_bytes());
@@ -26971,7 +26985,7 @@ fn write_quantized_i32(
     let mut bytes = Vec::with_capacity(values.len() * std::mem::size_of::<i32>());
     for &value in values {
         let qf = (f64::from(scale) * f64::from(value)).round();
-        if qf < f64::from(i32::MIN) || qf > f64::from(i32::MAX) {
+        if !qf.is_finite() || qf < f64::from(i32::MIN) || qf > f64::from(i32::MAX) {
             return Err(quantization_error(path, name, "i32", value, qf));
         }
         bytes.extend_from_slice(&(qf as i32).to_le_bytes());
@@ -38049,6 +38063,54 @@ mod tests {
         assert_eq!(a.test_loss, b.test_loss);
         args.engine_max_eval = 0;
         assert!(args.validate_arch_flags().is_err());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn quantization_rejects_non_finite_weights_without_overwriting_existing_export() {
+        let args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
+            "--arch", "SFNN_ka2_32_8_32_k3k3", "--sfnn-l1-factorizer", "shared"]).unwrap();
+        let kind = CudaCppSfnnFeatureKind::Ka2;
+        let initial = build_sfnn_initial_weights_for_cuda_cpp(&args, kind).unwrap();
+        let shape = initial.shape;
+        let weights = sfnn_initial_weights_into_readback(initial);
+        let path = std::env::temp_dir().join(format!("bulletou-nonfinite-export-{}-{}.bin", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::write(&path, b"existing export").unwrap();
+        for layer in 0..8 {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut w = weights.clone();
+                match layer {
+                    0 => w.l0w[0] = bad, 1 => w.l0b[0] = bad,
+                    2 => w.l1w[0] = bad, 3 => w.l1b[0] = bad,
+                    4 => w.l2w[0] = bad, 5 => w.l2b[0] = bad,
+                    6 => w.l3w[0] = bad, _ => w.l3b[0] = bad,
+                }
+                let err = write_cuda_cpp_sfnn_nn_bin(&path, kind, shape, &w,
+                    effective_sfnn_factorizer_spec(&args), effective_sfnn_factorizer_alpha(&args), None, None, None).unwrap_err();
+                assert!(err.contains("non-finite"), "{err}");
+                assert_eq!(std::fs::read(&path).unwrap(), b"existing export");
+                let err = quantized_sfnn_weights_from_cuda_cpp_readback(&args, kind, shape, &w, None).unwrap_err();
+                assert!(err.contains("non-finite"), "{err}");
+            }
+        }
+        // Individually finite factorizer coordinates can overflow when folded.
+        let mut overflow = weights.clone();
+        overflow.l1w[0] = f32::MAX;
+        overflow.l1fw.as_mut().unwrap()[0] = f32::MAX;
+        let err = write_cuda_cpp_sfnn_nn_bin(&path, kind, shape, &overflow,
+            effective_sfnn_factorizer_spec(&args), effective_sfnn_factorizer_alpha(&args), None, None, None).unwrap_err();
+        assert!(err.contains("non-finite"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing export");
+        assert!(quantized_sfnn_weights_from_cuda_cpp_readback(&args, kind, shape, &overflow, None).is_err());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bytes = Vec::new();
+            assert!(write_quantized_i8(&mut bytes, &path, "test", &[bad], 64).is_err());
+            assert!(write_quantized_i16(&mut bytes, &path, "test", &[bad], 127).is_err());
+            assert!(write_quantized_i32(&mut bytes, &path, "test", &[bad], 8128).is_err());
+            assert!(bytes.is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
