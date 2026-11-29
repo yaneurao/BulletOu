@@ -11136,6 +11136,7 @@ struct WorkerSfnnHostSnapshot {
     weights: bulletou_cuda_cpp::SfnnTrainWeightsReadback,
     optimizer_states: bulletou_cuda_cpp::SfnnRangerOptimizerStatesReadback,
     progress_state: Option<CudaCppSfnnProgressTrainState>,
+    l1_suppress_remaining: usize,
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -11193,6 +11194,7 @@ struct WorkerSfnnSession {
     batch_size: usize,
     completed_steps: usize,
     optimizer_steps: usize,
+    l1_suppress_remaining: usize,
     dataloader_pos: Option<bulletou_lib::value::TeacherDataloaderPos>,
     teacher_memory_cache: Option<WorkerTeacherMemoryCache>,
     cached_trial_states: std::collections::HashMap<String, WorkerSfnnCachedTrialState>,
@@ -11283,6 +11285,9 @@ impl WorkerSfnnSession {
         runner.l1_revival_flags = initial_weights.l1_revival_flags;
         runner.l1_last_reset_epoch = initial_weights.l1_last_reset_epoch;
         runner.l1_suppress_until = initial_weights.l1_suppress_until;
+        let (start_epoch, start_sb, _) = production_resume_start(&args);
+        let start = l1_suppression_epoch_start(&args, start_epoch).saturating_add(start_sb.saturating_sub(1));
+        let l1_suppress_remaining = runner.l1_suppress_until.unwrap_or(0).saturating_sub(start);
         runner.l2_revival_flags = initial_weights.l2_revival_flags;
         runner.revival_rng = initial_weights.revival_rng;
         let dataloader_pos =
@@ -11299,6 +11304,7 @@ impl WorkerSfnnSession {
             ctx,
             upload_ctx,
             runner,
+            l1_suppress_remaining,
             validation_cache,
             quantized_validation_cache,
             residual_count_gates: count_settings.residual_count_gates,
@@ -11571,7 +11577,8 @@ impl WorkerSfnnSession {
             "  worker {label} = host RAM: weights + optimizer state readback {}",
             format_duration_secs(started.elapsed())
         );
-        Ok(WorkerSfnnHostSnapshot { weights, optimizer_states, progress_state: self.progress_state.clone() })
+        Ok(WorkerSfnnHostSnapshot { weights, optimizer_states, progress_state: self.progress_state.clone(),
+            l1_suppress_remaining: self.l1_suppress_remaining })
     }
 
     fn save_disk_cached_trial_state(
@@ -11613,7 +11620,7 @@ impl WorkerSfnnSession {
                 &checkpoint_axis_coefficients(self.shape, effective_sfnn_factorizer_alpha(trial_args), self.factorizer_axis_confidences.as_deref()),
                 self.residual_count_gates.as_deref(),
                 trial_args.optimizer,
-                None,
+                Some(self.l1_suppress_remaining),
             )?;
             std::fs::write(
                 tmp_dir.join("dataloader_pos.txt"),
@@ -11651,6 +11658,7 @@ impl WorkerSfnnSession {
             )
             .map_err(|e| e.to_string())?;
         self.progress_state = snapshot.progress_state.clone();
+        self.l1_suppress_remaining = snapshot.l1_suppress_remaining;
         self.runner.revival_rng = snapshot.weights.revival_rng;
         self.runner.l1_revival_flags = snapshot.weights.l1_revival_flags;
         self.runner.l1_last_reset_epoch = snapshot.weights.l1_last_reset_epoch;
@@ -11665,6 +11673,8 @@ impl WorkerSfnnSession {
         let state_path = dir.join("state.bin");
         let started = std::time::Instant::now();
         let state = load_cuda_cpp_sfnn_initial_state(&state_path, args, self.feature_kind)?;
+        let l1_suppress_remaining = state.l1_suppress_remaining
+            .ok_or_else(|| format!("worker disk cache {} lacks L1 suppression remaining", state_path.display()))?;
         let optimizer_states = state
             .optimizer_states
             .as_ref()
@@ -11679,6 +11689,7 @@ impl WorkerSfnnSession {
             )
             .map_err(|e| e.to_string())?;
         self.progress_state = state.progress;
+        self.l1_suppress_remaining = l1_suppress_remaining;
         self.runner.revival_rng = state.weights.revival_rng;
         self.runner.l1_revival_flags = state.weights.l1_revival_flags;
         self.runner.l1_last_reset_epoch = state.weights.l1_last_reset_epoch;
@@ -11801,7 +11812,6 @@ impl WorkerSfnnSession {
         if !schedule.production {
             return Err("worker trial requires production schedule; use --superbatches/--max-epochs".to_string());
         }
-        validate_worker_l1_suppression_geometry(&self.args, &trial_args, self.runner.l1_suppress_until)?;
         let train_steps = schedule.total_steps;
         validate_teacher_shuffle_buffer(&trial_args, schedule.batches_per_superbatch)?;
         let teacher_shuffle_buffer_batches =
@@ -11809,6 +11819,7 @@ impl WorkerSfnnSession {
         let snapshot = if keep { None } else { Some(self.snapshot_host_labeled("base snapshot")?) };
         let base_args = self.args.clone();
         let base_dataloader_pos = self.dataloader_pos;
+        let mut l1_suppress_remaining = self.l1_suppress_remaining;
         self.apply_args_to_runner(&trial_args, true)?;
         let progress_bucket_count = self.layerstack.progress_bucket_count();
         let progress_enabled = progress_bucket_count > 1;
@@ -11921,8 +11932,7 @@ impl WorkerSfnnSession {
             let mut lr_multipliers =
                 cuda_cpp_sfnn_layer_lr_multipliers(&trial_args, schedule.progress_for_step(seen_steps));
             if let Some(progress) = progress_for_step {
-                if l1_lr_suppressed_with_history(&trial_args, progress.epoch, progress.superbatch,
-                    self.runner.l1_last_reset_epoch, self.runner.l1_suppress_until)? {
+                if worker_l1_lr_suppressed(&trial_args, progress, l1_suppress_remaining)? {
                     lr_multipliers.l1 *= 0.1;
                 }
             }
@@ -11990,6 +12000,9 @@ impl WorkerSfnnSession {
                     }
                     dirty_buckets.clear();
                 }
+            }
+            if let Some(p) = progress_for_step {
+                l1_suppress_remaining = worker_l1_remaining_after_batch(l1_suppress_remaining, p);
             }
             let checkpoint_chunk = schedule.chunks.get(checkpoint_chunk_idx);
             if checkpoint_chunk.is_some_and(|chunk| chunk.cumulative_steps == seen_steps) {
@@ -12084,6 +12097,13 @@ impl WorkerSfnnSession {
         }
         .map_err(|e| e.to_string())?;
         self.ctx.synchronize().map_err(|e| e.to_string())?;
+        self.l1_suppress_remaining = l1_suppress_remaining;
+        self.runner.l1_suppress_until = if l1_suppress_remaining == 0 { Some(0) } else {
+            let progress = schedule.progress_for_step(seen_steps).ok_or("worker trial ended without schedule progress")?;
+            Some(l1_suppression_epoch_start(&trial_args, progress.epoch)
+                .checked_add(progress.superbatch).and_then(|p| p.checked_add(l1_suppress_remaining))
+                .ok_or("worker L1 suppression end overflows usize")?)
+        };
         if checkpoint_chunk_idx != schedule.chunks.len() {
             return Err(format!(
                 "worker SFNN schedule ended after {checkpoint_chunk_idx} chunks, expected {}",
@@ -12338,7 +12358,7 @@ impl WorkerSfnnSession {
             &mut self.validation_cache,
         )?;
         self.ctx.synchronize().map_err(|e| e.to_string())?;
-        let weights = self.runner.read_weights(&self.ctx).map_err(|e| e.to_string())?;
+        let mut weights = self.runner.read_weights(&self.ctx).map_err(|e| e.to_string())?;
         let optimizer_states = self.runner.read_optimizer_states(&self.ctx).map_err(|e| e.to_string())?;
         let dataloader_pos =
             self.dataloader_pos.unwrap_or(bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 });
@@ -12353,6 +12373,7 @@ impl WorkerSfnnSession {
             lr_end: save_args.lr_min,
             dataloader_pos,
         };
+        weights.l1_suppress_until = Some(worker_l1_checkpoint_end(&save_args, epoch, superbatch, self.l1_suppress_remaining)?);
         let checkpoint_dir = if let Some(dir) = exact_dir.as_ref() {
             let parent = dir.parent().unwrap_or_else(|| std::path::Path::new("."));
             std::fs::create_dir_all(parent).map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
@@ -27294,18 +27315,21 @@ fn l1_suppression_rebase_end(args: &Args, epoch: usize, sb: usize, remaining: us
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-fn validate_worker_l1_suppression_geometry(base: &Args, trial: &Args, until: Option<usize>) -> Result<(), String> {
-    let Some(end) = until.filter(|&end| end != 0) else { return Ok(()) };
-    let (base_epoch, base_sb, _) = production_resume_start(base);
-    let base_position = l1_suppression_epoch_start(base, base_epoch).saturating_add(base_sb.saturating_sub(1));
-    if end <= base_position { return Ok(()); }
-    let (trial_epoch, trial_sb, _) = production_resume_start(trial);
-    if base.superbatches != trial.superbatches || base.warmup_sb != trial.warmup_sb
-        || (base_epoch, base_sb) != (trial_epoch, trial_sb) {
-        return Err("worker trial cannot change epoch geometry while L1 revival suppression may remain; \
-            reopen the session from a checkpoint with the requested schedule".into());
-    }
-    Ok(())
+fn worker_l1_lr_suppressed(args: &Args, progress: CudaCppScheduleProgress, remaining: usize) -> Result<bool, String> {
+    Ok(remaining > 0 || l1_lr_suppressed_with_history(args, progress.epoch, progress.superbatch, Some(0), Some(0))?)
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn worker_l1_remaining_after_batch(remaining: usize, progress: CudaCppScheduleProgress) -> usize {
+    if progress.batch_in_superbatch == progress.batches_per_superbatch { remaining.saturating_sub(1) } else { remaining }
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn worker_l1_checkpoint_end(args: &Args, epoch: usize, superbatch: usize, remaining: usize) -> Result<usize, String> {
+    if remaining == 0 { return Ok(0); }
+    l1_suppression_epoch_start(args, epoch).checked_add(superbatch)
+        .and_then(|p| p.checked_add(remaining))
+        .ok_or_else(|| "worker checkpoint L1 suppression end overflows usize".into())
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -35579,17 +35603,88 @@ mod tests {
 
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
-    fn worker_rejects_changed_epoch_geometry_with_pending_l1_suppression() {
-        let mut base = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
+    fn worker_l1_suppression_tracks_completed_superbatches_across_trials() {
+        let base = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
             "--arch", "SFNN_ka2_32_8_32_k3k3", "--superbatches", "10", "--max-epochs", "2"]).unwrap();
-        base.output = Some(std::env::temp_dir().join(format!("bulletou-worker-l1-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
         let mut trial = base.clone();
         trial.superbatches = Some(20);
-        assert!(validate_worker_l1_suppression_geometry(&base, &trial, Some(12)).is_err());
-        assert!(validate_worker_l1_suppression_geometry(&base, &base, Some(12)).is_ok());
-        assert!(validate_worker_l1_suppression_geometry(&base, &trial, Some(0)).is_ok());
-        assert!(validate_worker_l1_suppression_geometry(&base, &trial, None).is_ok());
+        let mut p = CudaCppScheduleProgress { epoch: 2, superbatch: 3, superbatches_per_epoch: 20,
+            batch_in_superbatch: 1, batches_per_superbatch: 2, batches_per_update: 1 };
+        let base_remaining = 2;
+        let mut trial_remaining = base_remaining;
+        assert!(worker_l1_lr_suppressed(&trial, p, trial_remaining).unwrap());
+        trial_remaining = worker_l1_remaining_after_batch(trial_remaining, p);
+        assert_eq!(trial_remaining, 2);
+        p.batch_in_superbatch = 2;
+        trial_remaining = worker_l1_remaining_after_batch(trial_remaining, p);
+        assert_eq!(trial_remaining, 1);
+        let end = worker_l1_checkpoint_end(&trial, 2, 3, trial_remaining).unwrap();
+        assert_eq!(l1_suppression_remaining_at_position(&trial, 2, 3, Some(end)), Some(1));
+        assert_eq!(worker_l1_checkpoint_end(&trial, 2, 3, 0).unwrap(), 0);
+        // A discarded trial restores this saved value; an accepted cached
+        // trial carries its own remaining count into the next schedule.
+        assert_eq!(base_remaining, 2);
+        p.superbatch = 4;
+        assert!(worker_l1_lr_suppressed(&base, p, trial_remaining).unwrap());
+        trial_remaining = worker_l1_remaining_after_batch(trial_remaining, p);
+        assert_eq!(trial_remaining, 0);
+        p.superbatch = 5;
+        assert!(!worker_l1_lr_suppressed(&trial, p, trial_remaining).unwrap());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires a CUDA-capable NVIDIA GPU"]
+    fn worker_l1_suppression_survives_trial_discard_cache_and_schedule_change() {
+        let root = std::env::temp_dir().join(format!("bulletou-worker-l1-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let teacher = root.join("teacher.psv");
+        let mut pos = bulletou_lib::shogi::PackedSfenValue::default();
+        // Two kings, empty board and piece-box entries; zero-filled tail
+        // would instead decode as many hand pawns, exceeding legal material.
+        pos.as_bytes_mut()[0] = 8; // black king square 4, black to move
+        pos.as_bytes_mut()[1] = 76; // white king square 76
+        for i in 0..54 {
+            let bit = 94 + i * 3 + 1; // pawn hand code, piece-box flag, color
+            pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8);
+        }
+        pos.as_bytes_mut()[38] = 1;
+        std::fs::write(&teacher, pos.as_bytes().repeat(64)).unwrap();
+        let args = Args::try_parse_from([
+            "bulletou", "--backend", "cuda-cpp", "--teacher", teacher.to_str().unwrap(),
+            "--arch", "SFNN_ka2_32_8_32_k3k3", "--batch-size", "64", "--positions-per-superbatch", "64",
+            "--superbatches", "2", "--max-epochs", "1", "--save-rate", "0", "--quantized-validation-rate", "-1",
+            "--output", root.join("output").to_str().unwrap(),
+        ]).unwrap();
+        let mut session = WorkerSfnnSession::open(args.clone()).unwrap();
+        session.l1_suppress_remaining = 4;
+        session.runner.l1_suppress_until = Some(4);
+
+        session.run_trial(args.clone(), false, Some("memory".into()), None, Vec::new()).unwrap();
+        assert_eq!(session.l1_suppress_remaining, 4);
+        session.accept_cached_trial("memory").unwrap();
+        assert_eq!(session.l1_suppress_remaining, 2);
+        let checkpoint = session.save_exact(None, root.join("checkpoint"), 1, 1).unwrap();
+        let restored = load_cuda_cpp_sfnn_initial_state(&checkpoint.join("state.bin"), &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        assert_eq!(restored.l1_suppress_remaining, Some(2));
+        assert_eq!(restored.weights.l1_suppress_until, Some(3));
+
+        let mut changed = args.clone();
+        changed.superbatches = Some(1);
+        session.run_trial(changed.clone(), false, Some("disk".into()), Some(root.join("cache")), Vec::new()).unwrap();
+        assert_eq!(session.l1_suppress_remaining, 2);
+        session.accept_cached_trial("disk").unwrap();
+        assert_eq!(session.l1_suppress_remaining, 1);
+        assert_eq!(session.runner.l1_suppress_until, Some(2));
+        session.l1_suppress_remaining = 2;
+        session.runner.l1_suppress_until = Some(2);
+        session.run_trial(changed, true, None, None, Vec::new()).unwrap();
+        assert_eq!(session.l1_suppress_remaining, 1);
+        session.run_trial(args, true, None, None, Vec::new()).unwrap();
+        assert_eq!(session.l1_suppress_remaining, 0);
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
