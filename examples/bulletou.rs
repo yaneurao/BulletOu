@@ -28685,6 +28685,22 @@ fn ensure_no_unusable_checkpoint_payloads(output_dir: &std::path::Path) -> std::
     for entry in entries {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        // A process can stop after writing state into the staging directory but
+        // before publishing its final checkpoint name. Do not silently ignore it.
+        if let Some((base, suffix)) = name.split_once(".tmp-") {
+            let mut parts = suffix.split('-');
+            let pid = parts.next().unwrap_or("");
+            let attempt = parts.next();
+            let valid_suffix = !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+                && attempt.is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                && parts.next().is_none();
+            if parse_checkpoint_dir_name(base).is_some() && valid_suffix
+                && ["state.bin", "state.bin.tmp", "dataloader_pos.txt", "learn.log"]
+                    .iter().any(|name| path.join(name).exists()) {
+                return Err(std::io::Error::other(format!(
+                    "checkpoint staging directory {} contains an interrupted save; refusing automatic resume or log changes; inspect and preserve its contents before moving it aside", path.display())));
+            }
+        }
         let started = ["state.bin", "dataloader_pos.txt", "learn.log", "nn.bin"]
             .iter().any(|name| path.join(name).exists());
         if (parse_checkpoint_dir_name(name).is_some() || name.parse::<usize>().is_ok())
@@ -30203,6 +30219,27 @@ mod tests {
         assert!(!err.contains("non-finite"), "{err}");
         assert!(!progress_dir.join("nn-export-pending-or-invalid.txt").exists());
         assert!(progress_dir.join("state.bin").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_checkpoint_staging_blocks_automatic_resume() {
+        let root = std::env::temp_dir().join(format!("bulletou-staged-checkpoint-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let stage = root.join("0002-0324sb.tmp-123-0");
+        std::fs::create_dir_all(&stage).unwrap();
+        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_ok());
+        for filename in ["state.bin.tmp", "state.bin", "dataloader_pos.txt", "learn.log"] {
+            let path = stage.join(filename);
+            std::fs::write(&path, b"partial").unwrap();
+            let err = ensure_no_unusable_checkpoint_payloads(&root).unwrap_err().to_string();
+            assert!(err.contains("interrupted save") && err.contains("0002-0324sb.tmp-123-0"), "{err}");
+            std::fs::remove_file(path).unwrap();
+        }
+        let unrelated = root.join("0002-0324sb.tmp-not-a-pid");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("state.bin"), b"unrelated").unwrap();
+        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 
