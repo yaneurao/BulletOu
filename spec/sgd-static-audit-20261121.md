@@ -6,6 +6,7 @@
 - FT FP16の勾配とmomentumは、範囲超過でclipした値とNaNを別々に数えて警告する。NaNは値を置き換えず保持する。CUDA上でNaNと範囲超過、カウンタのリセットを確認した。
 - FT活性のFP16丸め後と丸め前ではclamp境界の微分が異なり得るため、既存の等価性テストは境界外で比較し、境界では丸め前の活性を使うことを別テストで検証した。
 - CPU整数検証とcalibrationはFV_SCALE除算後にエンジン評価値をclipする。通常のMAX_PLY=246に対応する上限31753を既定とし、異なるエンジンの上限は `--engine-max-eval`（学習中の整数検証は `--quantized-engine-max-eval`）で指定する。GPU proxyとtrain-scale出力はこのclipの対象外。
+- L1 revivalの抑制残りsuperbatch数を新checkpointに保存し、再開先のepoch/sb座標に移す。旧checkpointは保存設定・resume署名・learn.logの位置から復元できない場合、安全のためエラーとする。旧checkpointの過去の再開時にすでに抑制期間が変化していた場合、当時の実際の残り期間は復元できない。
 
 以下の過去の調査記録は当時の状態を示すため、上記項目にも「未修正」と記されている箇所がある。
 

@@ -11613,6 +11613,7 @@ impl WorkerSfnnSession {
                 &checkpoint_axis_coefficients(self.shape, effective_sfnn_factorizer_alpha(trial_args), self.factorizer_axis_confidences.as_deref()),
                 self.residual_count_gates.as_deref(),
                 trial_args.optimizer,
+                None,
             )?;
             std::fs::write(
                 tmp_dir.join("dataloader_pos.txt"),
@@ -11651,6 +11652,10 @@ impl WorkerSfnnSession {
             .map_err(|e| e.to_string())?;
         self.progress_state = snapshot.progress_state.clone();
         self.runner.revival_rng = snapshot.weights.revival_rng;
+        self.runner.l1_revival_flags = snapshot.weights.l1_revival_flags;
+        self.runner.l1_last_reset_epoch = snapshot.weights.l1_last_reset_epoch;
+        self.runner.l1_suppress_until = snapshot.weights.l1_suppress_until;
+        self.runner.l2_revival_flags = snapshot.weights.l2_revival_flags;
         self.apply_args_to_runner(args, false)?;
         eprintln!("  worker restore = host RAM -> existing GPU buffers: {}", format_duration_secs(started.elapsed()));
         Ok(())
@@ -11675,6 +11680,10 @@ impl WorkerSfnnSession {
             .map_err(|e| e.to_string())?;
         self.progress_state = state.progress;
         self.runner.revival_rng = state.weights.revival_rng;
+        self.runner.l1_revival_flags = state.weights.l1_revival_flags;
+        self.runner.l1_last_reset_epoch = state.weights.l1_last_reset_epoch;
+        self.runner.l1_suppress_until = state.weights.l1_suppress_until;
+        self.runner.l2_revival_flags = state.weights.l2_revival_flags;
         self.apply_args_to_runner(args, false)?;
         eprintln!(
             "  worker restore = disk cache -> existing GPU buffers: {} ({})",
@@ -11911,7 +11920,8 @@ impl WorkerSfnnSession {
             let mut lr_multipliers =
                 cuda_cpp_sfnn_layer_lr_multipliers(&trial_args, schedule.progress_for_step(seen_steps));
             if let Some(progress) = progress_for_step {
-                if l1_lr_suppressed(&trial_args, progress.epoch, progress.superbatch)? {
+                if l1_lr_suppressed_with_history(&trial_args, progress.epoch, progress.superbatch,
+                    self.runner.l1_last_reset_epoch, self.runner.l1_suppress_until)? {
                     lr_multipliers.l1 *= 0.1;
                 }
             }
@@ -12379,6 +12389,7 @@ impl WorkerSfnnSession {
                     &checkpoint_axis_coefficients(self.shape, effective_sfnn_factorizer_alpha(&save_args), self.factorizer_axis_confidences.as_deref()),
                     self.residual_count_gates.as_deref(),
                     save_args.optimizer,
+                    l1_suppression_remaining_at_checkpoint(&save_args, log, weights.l1_suppress_until),
                 )?;
                 write_cuda_cpp_direct_checkpoint_metadata_files(&tmp_dir, &save_args, log)?;
                 Ok(())
@@ -19436,6 +19447,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             None,
             sfnn_progress_params.as_ref(),
             args.optimizer,
+            None,
         )?;
         eprintln!("  cuda-cpp SFNN direct output = {} (nn.bin, full-state weights.bin)", direct_output_dir.display());
         if let Some(metrics) = last_checkpoint_metrics {
@@ -20599,6 +20611,8 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         sfnn_progress_train_state.as_ref(),
         final_progress_params.as_ref(),
         args.optimizer,
+        schedule.progress_for_step(seen_steps).and_then(|p|
+            l1_suppression_remaining_at_position(&epoch_args, p.epoch, p.superbatch, trained_weights.l1_suppress_until)),
     )?;
     eprintln!("  cuda-cpp SFNN direct output = {} (nn.bin, full-state weights.bin)", direct_output_dir.display());
     if checkpoint_chunk_idx != schedule.chunks.len() {
@@ -21265,6 +21279,7 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
             &checkpoint_axis_coefficients(shape, effective_sfnn_factorizer_alpha(args), factorizer_axis_confidences),
             residual_count_gates,
             args.optimizer,
+            l1_suppression_remaining_at_checkpoint(args, log, weights.l1_suppress_until),
         )?;
         write_cuda_cpp_direct_checkpoint_metadata_files(&tmp_dir, args, log)?;
         if let Some(lr) = last_sgd_lr {
@@ -22657,6 +22672,7 @@ struct CudaCppSfnnInitialState {
     progress: Option<CudaCppSfnnProgressTrainState>,
     completed_steps: usize,
     optimizer_steps: usize,
+    l1_suppress_remaining: Option<usize>,
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -22749,10 +22765,12 @@ fn build_sfnn_initial_state_for_cuda_cpp(
     args: &Args,
     feature_kind: CudaCppSfnnFeatureKind,
 ) -> Result<CudaCppSfnnInitialState, String> {
+    let resume_path = if args.initial_state.is_none() { cuda_cpp_auto_resume_state_bin(args) } else { None };
+    let source_path = args.initial_state.as_deref().or(resume_path.as_deref());
     let mut state = if let Some(path) = args.initial_state.as_deref() {
         load_cuda_cpp_sfnn_initial_state(path, args, feature_kind)?
-    } else if let Some(path) = cuda_cpp_auto_resume_state_bin(args) {
-        load_cuda_cpp_sfnn_initial_state(&path, args, feature_kind)?
+    } else if let Some(path) = resume_path.as_deref() {
+        load_cuda_cpp_sfnn_initial_state(path, args, feature_kind)?
     } else {
         CudaCppSfnnInitialState {
             weights: build_sfnn_initial_weights_for_cuda_cpp(args, feature_kind)?,
@@ -22762,8 +22780,30 @@ fn build_sfnn_initial_state_for_cuda_cpp(
             )?,
             completed_steps: 0,
             optimizer_steps: 0,
+            l1_suppress_remaining: None,
         }
     };
+
+    if args.cuda_cpp_train_steps.is_none() && args.lr_schedule != LrScheduleKind::Plateau {
+        if state.l1_suppress_remaining.is_some() && state.weights.l1_suppress_until.is_none() {
+            return Err("checkpoint has remaining L1 suppression but no suppression end".into());
+        }
+        if let (Some(path), Some(until)) = (source_path, state.weights.l1_suppress_until) {
+            if state.l1_suppress_remaining.is_some_and(|remaining| remaining > until) {
+                return Err("checkpoint L1 suppression remaining exceeds its saved end position".into());
+            }
+            let remaining = match state.l1_suppress_remaining {
+                Some(remaining) => remaining,
+                None if until == 0 => 0,
+                None => legacy_l1_suppression_remaining(path, until)?,
+            };
+            let (epoch, sb, _) = production_resume_start(args);
+            state.weights.l1_suppress_until = Some(if remaining == 0 { 0 } else {
+                l1_suppression_rebase_end(args, epoch, sb, remaining)?
+            });
+            if remaining > 0 { eprintln!("  L1 revival LR suppression = {remaining} superbatches remaining after resume"); }
+        }
+    }
 
     apply_cuda_cpp_sfnn_progress_bin_override(args, &mut state)?;
     Ok(state)
@@ -23588,6 +23628,8 @@ fn load_cuda_cpp_sfnn_initial_state(
     let mut initial_sections =
         load_cuda_cpp_component_state_sections(path, "nnue", &["weights", "train", "step_ranger"], true)?;
     let weights_records = initial_sections.remove("weights").unwrap_or_default();
+    let l1_suppress_remaining = weights_records.get("l1_suppress_remaining_u16")
+        .map(|v| decode_sfnn_exact_step("l1_suppress_remaining_u16", v)).transpose()?;
 
     validate_sfnn_l1_only_factorizer_checkpoint(&weights_records)?;
 
@@ -23967,7 +24009,7 @@ fn load_cuda_cpp_sfnn_initial_state(
         0
     };
 
-    Ok(CudaCppSfnnInitialState { weights, optimizer_states, progress, completed_steps: if transfer { 0 } else { completed_steps }, optimizer_steps })
+    Ok(CudaCppSfnnInitialState { weights, optimizer_states, progress, completed_steps: if transfer { 0 } else { completed_steps }, optimizer_steps, l1_suppress_remaining })
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -26030,6 +26072,7 @@ fn write_cuda_cpp_sfnn_direct_outputs(
     progress_state: Option<&CudaCppSfnnProgressTrainState>,
     progress_params: Option<&ShogiSfnnProgressQ16Params>,
     optimizer: OptimizerKind,
+    l1_suppress_remaining: Option<usize>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     write_build_info_file(dir)
@@ -26057,6 +26100,7 @@ fn write_cuda_cpp_sfnn_direct_outputs(
         &checkpoint_axis_coefficients(shape, factorizer_alpha, factorizer_axis_confidences),
         residual_count_gates,
         optimizer,
+        l1_suppress_remaining,
     )
 }
 
@@ -26085,12 +26129,14 @@ fn write_cuda_cpp_sfnn_weights_bin(
     axis_coefficients: &[f32],
     residual_count_gates: Option<&[f32]>,
     optimizer: OptimizerKind,
+    l1_suppress_remaining: Option<usize>,
 ) -> Result<(), String> {
     let bn_records=weights.batch_norm.0.iter().map(|s|s.as_ref().map(|s|s.encode()).transpose())
         .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
     let l1_revival_record = [weights.l1_revival_flags as f32];
     let l1_last_reset_record = weights.l1_last_reset_epoch.map(encode_sfnn_exact_step);
     let l1_suppress_until_record = weights.l1_suppress_until.map(encode_sfnn_exact_step);
+    let l1_suppress_remaining_record = l1_suppress_remaining.map(encode_sfnn_exact_step);
     let l2_revival_record = [weights.l2_revival_flags as f32];
     let revival_rng_record = weights.revival_rng.encode();
     let completed_steps_record = [completed_steps as f32];
@@ -26123,6 +26169,7 @@ fn write_cuda_cpp_sfnn_weights_bin(
     records.push(("nnue/weights/l1_revival_flags", &l1_revival_record));
     if let Some(ref value) = l1_last_reset_record { records.push(("nnue/weights/l1_last_reset_epoch_u16", value)); }
     if let Some(ref value) = l1_suppress_until_record { records.push(("nnue/weights/l1_suppress_until_u16", value)); }
+    if let Some(ref value) = l1_suppress_remaining_record { records.push(("nnue/weights/l1_suppress_remaining_u16", value)); }
     records.push(("nnue/weights/l2_revival_flags", &l2_revival_record));
     records.push(("nnue/weights/revival_rng", &revival_rng_record));
     if let Some(progress_state) = progress_state {
@@ -27208,12 +27255,12 @@ fn print_sfnn_qat_mode(args: &Args) {
 
 // Both suppression windows use the same 0.1 multiplier: overlapping windows
 // must not compound. Epoch 0 is the independent warmup, not epoch 1.
-#[cfg(feature = "cuda-cpp-backend")]
+#[cfg(all(feature = "cuda-cpp-backend", test))]
 fn l1_lr_suppressed(args: &Args, epoch: usize, superbatch: usize) -> Result<bool, String> {
     l1_lr_suppressed_with_reset(args, epoch, superbatch, None)
 }
 
-#[cfg(feature = "cuda-cpp-backend")]
+#[cfg(all(feature = "cuda-cpp-backend", test))]
 fn l1_lr_suppressed_with_reset(args: &Args, epoch: usize, superbatch: usize, last_reset: Option<usize>) -> Result<bool, String> {
     l1_lr_suppressed_with_history(args, epoch, superbatch, last_reset, None)
 }
@@ -27222,6 +27269,41 @@ fn l1_lr_suppressed_with_reset(args: &Args, epoch: usize, superbatch: usize, las
 fn l1_suppression_epoch_start(args: &Args, epoch: usize) -> usize {
     if epoch == 0 { return 0; }
     (1..epoch).fold(args.warmup_sb, |sum, e| sum.saturating_add(configured_epoch_superbatches(args, e)))
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn l1_suppression_remaining_at_checkpoint(args: &Args, log: CudaCppCheckpointLog, until: Option<usize>) -> Option<usize> {
+    l1_suppression_remaining_at_position(args, log.epoch, log.superbatch, until)
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn l1_suppression_remaining_at_position(args: &Args, epoch: usize, superbatch: usize, until: Option<usize>) -> Option<usize> {
+    until.map(|end| end.saturating_sub(l1_suppression_epoch_start(args, epoch).saturating_add(superbatch)))
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn l1_suppression_rebase_end(args: &Args, epoch: usize, sb: usize, remaining: usize) -> Result<usize, String> {
+    l1_suppression_epoch_start(args, epoch).saturating_add(sb.saturating_sub(1))
+        .checked_add(remaining).ok_or_else(|| "L1 revival suppression end overflows usize".into())
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn legacy_l1_suppression_remaining(path: &Path, until: usize) -> Result<usize, String> {
+    let dir = path.parent().ok_or_else(|| format!("cannot locate checkpoint metadata for {}", path.display()))?;
+    let recover = || -> Option<usize> {
+        let settings = dir.join("bulletou-settings.json");
+        let raw = vec![std::ffi::OsString::from("bulletou"), std::ffi::OsString::from("--settings-file"), settings.into_os_string()];
+        let saved = Args::try_parse_from(expand_settings_file_args(raw).ok()?).ok()?;
+        // A JSON copy alone does not include command-line overrides.
+        let signature = std::fs::read_to_string(dir.join(RESUME_CONFIG_NAME)).ok()?;
+        if signature.trim_end() != resume_signature(&saved).trim_end() { return None; }
+        let (epoch, sb) = read_checkpoint_epoch_superbatch(dir)?;
+        let position = l1_suppression_epoch_start(&saved, epoch).checked_add(sb)?;
+        Some(until.saturating_sub(position))
+    };
+    recover().ok_or_else(|| format!(
+        "cannot safely recover the remaining L1 revival LR suppression from legacy checkpoint {}; \
+         the saved settings, resume signature, and checkpoint position are required", path.display()))
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -35356,7 +35438,7 @@ mod tests {
             let mut expected_w=w.l1w.clone(); let mut expected_b=w.l1b.clone();
             fold_cuda_cpp_sfnn_l1_axis_into_stacked_l1(shape,&mut expected_w,&mut expected_b,w.l1axw.as_deref(),w.l1axb.as_deref(),
                 effective_sfnn_factorizer_spec(&axis),effective_sfnn_factorizer_alpha(&axis),None).unwrap();
-            let mut state=CudaCppSfnnInitialState{weights:w,optimizer_states:None,progress:None,completed_steps:123,optimizer_steps:42};
+            let mut state=CudaCppSfnnInitialState{weights:w,optimizer_states:None,progress:None,completed_steps:123,optimizer_steps:42,l1_suppress_remaining:None};
             switch_loaded_l1_factorizer(&mut state,&axis,&shared).unwrap();
             assert_eq!(state.weights.l1w,expected_w); assert_eq!(state.weights.l1b,expected_b);
             assert!(state.weights.l1axw.is_none());
@@ -35426,6 +35508,88 @@ mod tests {
         assert!(!resume_signature_matches(&old, &args));
         args.lr_schedule = LrScheduleKind::Plateau;
         assert!(args.validate_arch_flags().is_err());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn l1_suppression_remaining_rebases_across_changed_epoch_lengths() {
+        let base = Args::try_parse_from(["bulletou", "--arch", "SFNN_halfka2_128_8_32_k3k3",
+            "--teacher", "teacher.psv", "--backend", "cuda-cpp", "--superbatches", "10", "--max-epochs", "5"]).unwrap();
+        let log = CudaCppCheckpointLog { epoch: 2, superbatch: 4, curr_batch: 1, prior_positions: 0,
+            train_steps: 1, test_metrics: None, lr_start: 0.1, lr_end: 0.1,
+            dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 } };
+        assert_eq!(l1_suppression_remaining_at_checkpoint(&base, log, Some(26)), Some(12));
+        for first_epoch in [5, 20] {
+            let mut changed = base.clone();
+            changed.epoch_settings_json = Some(serde_json::json!({
+                "superbatches": {"epoch1":first_epoch,"epoch2":10}
+            }).to_string());
+            let end = l1_suppression_rebase_end(&changed, 2, 5, 12).unwrap();
+            for sb in 5..=10 { assert!(l1_lr_suppressed_with_history(&changed, 2, sb, Some(3), Some(end)).unwrap()); }
+            for sb in 1..=6 { assert!(l1_lr_suppressed_with_history(&changed, 3, sb, Some(3), Some(end)).unwrap()); }
+            assert!(!l1_lr_suppressed_with_history(&changed, 3, 7, Some(3), Some(end)).unwrap());
+            let second_log = CudaCppCheckpointLog { epoch: 3, superbatch: 2, ..log };
+            let remaining = l1_suppression_remaining_at_checkpoint(&changed, second_log, Some(end)).unwrap();
+            assert_eq!(remaining, 4);
+            let again = l1_suppression_rebase_end(&base, 3, 3, remaining).unwrap();
+            assert!(l1_lr_suppressed_with_history(&base, 3, 6, Some(3), Some(again)).unwrap());
+            assert!(!l1_lr_suppressed_with_history(&base, 3, 7, Some(3), Some(again)).unwrap());
+        }
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn legacy_l1_suppression_requires_verified_checkpoint_settings() {
+        let root = std::env::temp_dir().join(format!("bulletou-l1-legacy-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("bulletou-settings.json");
+        std::fs::write(&settings, serde_json::json!({"arch":"SFNN_halfka2_128_8_32_k3k3",
+            "teacher":"teacher.psv", "backend":"cuda-cpp", "superbatches":10, "max_epochs":5}).to_string()).unwrap();
+        let raw = vec![std::ffi::OsString::from("bulletou"), std::ffi::OsString::from("--settings-file"), settings.into_os_string()];
+        let args = Args::try_parse_from(expand_settings_file_args(raw).unwrap()).unwrap();
+        std::fs::write(root.join(RESUME_CONFIG_NAME), resume_signature(&args)).unwrap();
+        std::fs::write(root.join("learn.log"), format!("{LEARN_LOG_HEADER}\nSFNN,2,4,1,-,-,-,-,0,0,1,1,t\n")).unwrap();
+        let state = root.join("state.bin");
+        assert_eq!(legacy_l1_suppression_remaining(&state, 26).unwrap(), 12);
+        std::fs::write(root.join(RESUME_CONFIG_NAME), "different settings").unwrap();
+        assert!(legacy_l1_suppression_remaining(&state, 26).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn l1_suppression_checkpoint_is_rebased_when_loading_training_state() {
+        let root = std::env::temp_dir().join(format!("bulletou-l1-resume-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = root.join("0002-0004sb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
+            "--arch", "SFNN_ka2_32_8_32_k3k3", "--superbatches", "10", "--max-epochs", "5", "--resume"]).unwrap();
+        args.output = Some(root.clone());
+        args.epoch_settings_json = Some(serde_json::json!({"superbatches":{"epoch1":20,"epoch2":10}}).to_string());
+        let kind = CudaCppSfnnFeatureKind::Ka2;
+        let w = build_sfnn_initial_weights_for_cuda_cpp(&args, kind).unwrap();
+        let mut records = vec![
+            ("nnue/weights/l1_suppress_until_u16".to_string(), encode_sfnn_exact_step(26).to_vec()),
+            ("nnue/weights/l1_suppress_remaining_u16".to_string(), encode_sfnn_exact_step(12).to_vec()),
+        ];
+        for (name, values) in [("l0w", &w.l0w), ("l0b", &w.l0b), ("l1w", &w.l1w), ("l1b", &w.l1b),
+            ("l2w", &w.l2w), ("l2b", &w.l2b), ("l3w", &w.l3w), ("l3b", &w.l3b)] {
+            records.push((format!("nnue/weights/{name}"), values.clone()));
+        }
+        write_cuda_cpp_state_records_atomic(&dir.join("state.bin"),
+            records.iter().map(|(name, values)| (name.as_str(), values.as_slice())).collect()).unwrap();
+        std::fs::write(dir.join("dataloader_pos.txt"), "0,0\n").unwrap();
+        std::fs::write(dir.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME), "10\n").unwrap();
+        std::fs::write(dir.join("learn.log"), format!("{LEARN_LOG_HEADER}\nSFNN,2,4,1,-,-,-,-,0,0,1,1,teacher.psv\n")).unwrap();
+        assert_eq!(production_resume_start(&args), (2, 5, true));
+        let loaded = build_sfnn_initial_state_for_cuda_cpp(&args, kind).unwrap();
+        assert_eq!(loaded.l1_suppress_remaining, Some(12));
+        assert_eq!(loaded.weights.l1_suppress_until, Some(36));
+        assert!(l1_lr_suppressed_with_history(&args, 3, 6, None, loaded.weights.l1_suppress_until).unwrap());
+        assert!(!l1_lr_suppressed_with_history(&args, 3, 7, None, loaded.weights.l1_suppress_until).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
@@ -36547,7 +36711,7 @@ mod tests {
         let weights = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
             l1_revival_flags: 3,
             l1_last_reset_epoch: Some(0),
-            l1_suppress_until: Some(0),
+            l1_suppress_until: Some(26),
             l2_revival_flags: 3,
             revival_rng: { let mut rng=bulletou_cuda_cpp::revival_rng::RevivalRng::default(); for _ in 0..137 {rng.signed_uniform();} rng },
             batch_norm: Default::default(),
@@ -36600,7 +36764,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
 
-        write_cuda_cpp_sfnn_weights_bin(&path, &weights, &optimizer, None, 1234, 11, [0.5, 0.75], &[0.25, 0.5], Some(&[0.9]), OptimizerKind::Sgd).unwrap();
+        write_cuda_cpp_sfnn_weights_bin(&path, &weights, &optimizer, None, 1234, 11, [0.5, 0.75], &[0.25, 0.5], Some(&[0.9]), OptimizerKind::Sgd, Some(12)).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let records = parse_model_weights_bin(&bytes).unwrap();
@@ -36610,7 +36774,8 @@ mod tests {
         assert_eq!(decode_sfnn_exact_step("completed", &records["nnue/train/completed_steps_u16"]).unwrap(), 1234);
         assert_eq!(decode_sfnn_exact_step("optimizer", &records["nnue/train/optimizer_steps_u16"]).unwrap(), 11);
         assert_eq!(decode_sfnn_exact_step("reset", &records["nnue/weights/l1_last_reset_epoch_u16"]).unwrap(), 0);
-        assert_eq!(decode_sfnn_exact_step("suppress", &records["nnue/weights/l1_suppress_until_u16"]).unwrap(), 0);
+        assert_eq!(decode_sfnn_exact_step("suppress", &records["nnue/weights/l1_suppress_until_u16"]).unwrap(), 26);
+        assert_eq!(decode_sfnn_exact_step("remaining", &records["nnue/weights/l1_suppress_remaining_u16"]).unwrap(), 12);
         assert_eq!(records["nnue/train/axis_coefficients"], vec![0.25, 0.5]);
         assert_eq!(records["nnue/train/residual_count_gates"], vec![0.9]);
         assert_eq!(records["nnue/weights/l1_revival_flags"], vec![3.0]);
