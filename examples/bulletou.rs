@@ -2898,6 +2898,13 @@ fn plateau_metrics_text(metrics: PlateauMetrics) -> String {
     format!("loss={:.6}, accuracy={:.6}", metrics.loss, metrics.accuracy)
 }
 
+fn validate_plateau_metrics(metrics: TestMetrics) -> Result<(), String> {
+    if !metrics.loss.is_finite() || !metrics.accuracy.is_finite() {
+        return Err("plateau validation returned non-finite loss or accuracy; refusing scheduler decision".into());
+    }
+    Ok(())
+}
+
 fn epoch_final_should_stop(
     previous_metrics: Option<PlateauMetrics>,
     current_metrics: PlateauMetrics,
@@ -15323,6 +15330,7 @@ fn run_cuda_cpp_nnue_direct_steps(args: &Args, feature_kind: CudaCppNnueFeatureK
                         || "--backend cuda-cpp plateau requires readable --test-teacher metrics".to_string(),
                     )?;
                 let validation_elapsed = validation_started.elapsed();
+                validate_plateau_metrics(test_metrics)?;
                 let action = plateau_state.observe(test_metrics.into());
                 let reject_update = plateau_action_rejects_update(action);
                 let retry_same_chunk = plateau_action_retries_teacher(action);
@@ -19136,6 +19144,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 let readback_started = std::time::Instant::now();
                 let trained_optimizer_states = runner.read_optimizer_states(&ctx).map_err(|e| e.to_string())?;
                 readback_elapsed = readback_elapsed.saturating_add(readback_started.elapsed());
+                validate_plateau_metrics(test_metrics)?;
                 let action = plateau_state.observe(test_metrics.into());
                 let reject_update = plateau_action_rejects_update(action);
                 let retry_same_chunk = plateau_action_retries_teacher(action);
@@ -19741,6 +19750,16 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         }
         if is_optimizer_step {
             optimizer_updates += 1;
+            if schedule.production && (optimizer_updates == 1 || progress_for_step
+                .is_some_and(|p| p.batch_in_superbatch == p.batches_per_superbatch)) {
+                if let Some(progress) = progress_for_step {
+                    println!(
+                        "  [lr] epoch {} sb {} batch {}/{} base_lr={:.12}",
+                        progress.epoch, progress.superbatch, progress.batch_in_superbatch,
+                        progress.batches_per_superbatch, params.radam.learning_rate
+                    );
+                }
+            }
             if args.sfnn_dirty_bucket_update {
                 for &bucket in &dirty_buckets {
                     dirty_bucket_marks[bucket as usize] = false;
@@ -21015,17 +21034,17 @@ fn cuda_cpp_auto_resume_dataloader_pos(
     let saved_pos = read_latest_dataloader_pos(&output_dir)
         .map(|(byte_offset, plies)| bulletou_lib::value::TeacherDataloaderPos { byte_offset, plies });
 
+    // The saved cursor includes the initial checkpoint's offset.  The number
+    // of positions learned in this run alone cannot reconstruct that offset.
+    if saved_pos.is_some() {
+        return Ok(saved_pos);
+    }
+
     let resume_positions =
         read_latest_saved_positions(&output_dir, component).or_else(|| completed_steps.checked_mul(batch_size));
     if let Some(positions) = resume_positions {
         match cuda_cpp_fixed_record_dataloader_pos_from_positions(args, positions) {
             Ok(Some(pos)) => {
-                if saved_pos.is_some_and(|saved| saved != pos) {
-                    eprintln!(
-                        "  WARN: cuda-cpp PSV resume ignoring saved dataloader_pos and using learn.log positions={positions} -> byte_offset {}, plies {}",
-                        pos.byte_offset, pos.plies
-                    );
-                }
                 return Ok(Some(pos));
             }
             Ok(None) => {}
@@ -29181,7 +29200,9 @@ fn read_latest_nnue_test_metrics_in_top_level_log(top_level_log: &std::path::Pat
         }
         let Ok(accuracy) = parts[3].parse::<f32>() else { continue };
         let Ok(loss) = parts[4].parse::<f32>() else { continue };
-        latest = Some(PlateauMetrics { loss, accuracy });
+        if loss.is_finite() && accuracy.is_finite() {
+            latest = Some(PlateauMetrics { loss, accuracy });
+        }
     }
     latest
 }
@@ -29223,12 +29244,8 @@ fn read_latest_saved_superbatch(output_dir: &std::path::Path) -> Option<usize> {
 /// Read the latest cumulative `positions` value from the latest resumable
 /// complete `<output_dir>/<NNNN>/learn.log` for the requested component.
 ///
-/// This is used by cuda-cpp fixed-record PSV resume. `dataloader_pos.txt`
-/// is a convenient exact loader marker, but older cuda-cpp builds inferred
-/// PSV positions incorrectly when saving every superbatch. The `positions`
-/// column is the durable source of truth for "how many training records were
-/// accepted by the optimizer" and can be converted back into an exact PSV
-/// byte offset even when the teacher length is not divisible by batch size.
+/// This is a fallback for cuda-cpp fixed-record PSV resume when no saved
+/// loader marker is available. It cannot account for a nonzero initial cursor.
 fn read_latest_saved_positions(output_dir: &std::path::Path, component: &str) -> Option<usize> {
     let content = latest_complete_checkpoint_dir_raw(output_dir)
         .and_then(|dir| std::fs::read_to_string(dir.join("learn.log")).ok())?;
@@ -29307,7 +29324,13 @@ fn read_latest_saved_teacher(output_dir: &std::path::Path) -> Option<String> {
     content
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with("eval,") && !line.starts_with('#'))
-        .filter_map(|line| line.splitn(index + 1, ',').nth(index).map(|value| value.trim().to_string()))
+        .filter_map(|line| {
+            let fields = split_log_csv_row(line);
+            let value = fields.get(index)?.trim();
+            Some(if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+                value[1..value.len() - 1].replace("\"\"", "\"")
+            } else { value.to_string() })
+        })
         .last()
 }
 
@@ -34375,7 +34398,7 @@ mod tests {
         ));
         let dir = tmp.join("0001");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("state.bin"), b"").unwrap();
+        std::fs::write(dir.join("state.bin"), b"state").unwrap();
         std::fs::write(dir.join("dataloader_pos.txt"), "76,0\n").unwrap();
         std::fs::write(
             dir.join("learn.log"),
@@ -34433,7 +34456,7 @@ mod tests {
 
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
-    fn cuda_cpp_psv_resume_prefers_learn_log_positions() {
+    fn cuda_cpp_psv_resume_prefers_saved_cursor_over_learn_log_positions() {
         use clap::Parser as _;
 
         let tmp = std::env::temp_dir().join(format!(
@@ -34478,7 +34501,7 @@ mod tests {
         assert_eq!(read_latest_saved_positions(&tmp, "nnue"), Some(12));
         assert_eq!(
             cuda_cpp_auto_resume_dataloader_pos(&args, effective_batch_size(&args), 0, "nnue").unwrap().unwrap(),
-            bulletou_lib::value::TeacherDataloaderPos { byte_offset: (2 * record_size) as u64, plies: 0 }
+            bulletou_lib::value::TeacherDataloaderPos { byte_offset: (5 * record_size) as u64, plies: 0 }
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -40153,6 +40176,13 @@ mod tests {
     }
 
     #[test]
+    fn plateau_rejects_non_finite_validation_metrics() {
+        assert!(validate_plateau_metrics(TestMetrics { accuracy: 0.6, loss: 0.7 }).is_ok());
+        assert!(validate_plateau_metrics(TestMetrics { accuracy: f32::NAN, loss: 0.7 }).is_err());
+        assert!(validate_plateau_metrics(TestMetrics { accuracy: 0.6, loss: f32::INFINITY }).is_err());
+    }
+
+    #[test]
     fn enrich_uses_plateau_lr_override() {
         let ctx = LogContext {
             eval_type: "NNUE_KP",
@@ -40571,7 +40601,7 @@ mod tests {
         std::fs::write(
             d4.join("learn.log"),
             format!(
-                "{LEARN_LOG_HEADER}\nNNUE_KP-NNUE_kp_256x2_32_32,1,4,32,0.6,0.05,0.59,0.04,0.001,0.0008,1.000,2097152,bar.hcpe,baz.hcpe\n"
+                "{LEARN_LOG_HEADER}\nNNUE_KP-NNUE_kp_256x2_32_32,1,4,32,0.6,0.05,0.59,0.04,0.001,0.0008,1.000,2097152,\"bar.hcpe,baz.hcpe\"\n"
             ),
         )
         .unwrap();

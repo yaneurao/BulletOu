@@ -57,6 +57,8 @@ pub struct AccuracyReport {
     /// excluded so the metric is symmetric W vs L (matches dlshogi
     /// author's actual validation set, which contains no draws).
     pub compared: usize,
+    /// Number of decisive samples with a non-finite model output.
+    pub non_finite_outputs: usize,
     /// Of the `compared` decisive positions, how many had
     /// `(model_out >= 0) == (game_result > 0)` (= sign of the model's
     /// output matches the actual winner).
@@ -97,7 +99,7 @@ pub struct AccuracyReport {
 impl AccuracyReport {
     /// `sign_matches / compared`, or `NaN` if no positions were compared.
     pub fn accuracy(&self) -> f32 {
-        if self.compared == 0 { f32::NAN } else { self.sign_matches as f32 / self.compared as f32 }
+        if self.compared == 0 || self.non_finite_outputs != 0 { f32::NAN } else { self.sign_matches as f32 / self.compared as f32 }
     }
 }
 
@@ -404,6 +406,10 @@ pub fn compute_sign_accuracy_with_loss_masked(
 
     for &i in &mask.accuracy_indices {
         let m = model_outputs[i];
+        if !m.is_finite() {
+            report.non_finite_outputs += 1;
+            continue;
+        }
         let pred = m >= 0.0;
         if pred {
             report.predicted_nonnegative += 1;
@@ -755,6 +761,16 @@ impl SeededXorShift {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_finite_decisive_output_does_not_count_as_a_negative_prediction() {
+        let report = super::compute_sign_accuracy_with_loss(
+            &[f32::NAN, -1.0], &[1, -1], &[-1, -1], None, 1.0, 600.0, 1.0,
+            super::ValidationLossKind::SigmoidPow { pow_exp: 2.0 },
+        );
+        assert_eq!(report.non_finite_outputs, 1);
+        assert_eq!(report.sign_matches, 1);
+        assert!(report.accuracy().is_nan());
+    }
     use super::*;
 
     #[test]
