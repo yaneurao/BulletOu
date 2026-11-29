@@ -14691,11 +14691,23 @@ fn run_cuda_cpp_kppt_component_direct_steps(
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
+fn validate_initial_state_export_marker(path: &Path) -> Result<(), String> {
+    if path.file_name().and_then(|name| name.to_str()) != Some("state.bin") { return Ok(()); }
+    let marker = path.with_file_name("nn-export-pending-or-invalid.txt");
+    match std::fs::metadata(&marker) {
+        Ok(_) => Err(format!("refusing --initial-state {}: checkpoint export is pending or invalid ({}); inspect the saved state and marker before using it", path.display(), marker.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed to inspect checkpoint export marker {}: {err}", marker.display())),
+    }
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
 fn build_cuda_cpp_kppt_initial_state(
     args: &Args,
     component: CudaCppKpptComponent,
 ) -> Result<CudaCppKpptInitialState, String> {
     if let Some(path) = args.initial_state.as_deref() {
+        validate_initial_state_export_marker(path)?;
         return load_cuda_cpp_kppt_initial_state(path, component);
     }
     if let Some(path) = cuda_cpp_auto_resume_state_bin(args) {
@@ -22867,6 +22879,7 @@ fn build_sfnn_initial_state_for_cuda_cpp(
     let resume_path = if args.initial_state.is_none() { cuda_cpp_auto_resume_state_bin(args) } else { None };
     let source_path = args.initial_state.as_deref().or(resume_path.as_deref());
     let mut state = if let Some(path) = args.initial_state.as_deref() {
+        validate_initial_state_export_marker(path)?;
         load_cuda_cpp_sfnn_initial_state(path, args, feature_kind)?
     } else if let Some(path) = resume_path.as_deref() {
         load_cuda_cpp_sfnn_initial_state(path, args, feature_kind)?
@@ -25834,6 +25847,7 @@ fn build_nnue_initial_state_for_cuda_cpp(
     feature_kind: CudaCppNnueFeatureKind,
 ) -> Result<CudaCppHalfkpInitialState, String> {
     if let Some(path) = args.initial_state.as_deref() {
+        validate_initial_state_export_marker(path)?;
         return load_cuda_cpp_nnue_initial_state(path, args, feature_kind);
     }
     if let Some(path) = cuda_cpp_auto_resume_state_bin(args) {
@@ -30268,6 +30282,11 @@ mod tests {
         assert!(dir.join("state.bin").metadata().unwrap().len() > 0);
         assert!(!dir.join("nn.bin").exists());
         assert!(dir.join("nn-export-pending-or-invalid.txt").exists());
+        let mut explicit = args.clone();
+        explicit.initial_state = Some(dir.join("state.bin"));
+        let err = build_sfnn_initial_state_for_cuda_cpp(&explicit, kind)
+            .err().expect("marked initial checkpoint must be rejected");
+        assert!(err.contains("export is pending or invalid"), "{err}");
         let bytes = std::fs::read(dir.join("sgd-momentum-references.bin")).unwrap();
         assert_eq!(bulletou_cuda_cpp::SgdMomentumReferences::decode(&bytes).unwrap(), refs);
         assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
@@ -30424,6 +30443,27 @@ mod tests {
         atomic_replace_file(&log,format!("{LEARN_LOG_HEADER}\nSFNN,1,2,1,-,-,-,-,0.1,0.1,1,64,teacher\n").as_bytes()).unwrap();
         assert!(is_complete_checkpoint_dir(&dir));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(),3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn initial_checkpoint_marker_is_checked_for_nnue_and_kppt() {
+        let dir = std::env::temp_dir().join(format!("bulletou-marked-initial-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state.bin");
+        std::fs::write(&state, b"not needed for marker check").unwrap();
+        std::fs::write(dir.join("nn-export-pending-or-invalid.txt"), b"pending").unwrap();
+        let mut args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
+            "--arch", "NNUE_ka2_32x2_8_8"]).unwrap();
+        args.initial_state = Some(state.clone());
+        let err = build_nnue_initial_state_for_cuda_cpp(&args, CudaCppNnueFeatureKind::Ka2).unwrap_err();
+        assert!(err.contains("export is pending or invalid"), "{err}");
+        let err = build_cuda_cpp_kppt_initial_state(&args, CudaCppKpptComponent::Kk).unwrap_err();
+        assert!(err.contains("export is pending or invalid"), "{err}");
+        std::fs::remove_file(dir.join("nn-export-pending-or-invalid.txt")).unwrap();
+        assert!(validate_initial_state_export_marker(&state).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

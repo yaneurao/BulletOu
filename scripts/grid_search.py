@@ -376,6 +376,9 @@ def make_plan(args) -> dict:
         template.pop(key, None)
     if args.checkpoint:
         checkpoint = args.checkpoint.resolve()
+        marker = checkpoint / "nn-export-pending-or-invalid.txt"
+        if marker.exists():
+            raise ValueError(f"common checkpoint export is pending or invalid: {marker}; inspect it before starting")
         for name in ("state.bin", "dataloader_pos.txt"):
             if not (checkpoint / name).is_file() or not (checkpoint / name).stat().st_size:
                 raise ValueError(f"common checkpoint requires a nonempty {checkpoint / name}")

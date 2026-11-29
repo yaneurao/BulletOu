@@ -922,6 +922,11 @@ class GridSearchTests(unittest.TestCase):
         plan = self.plan(["--checkpoint", str(cp)])
         self.assertEqual({t["settings"]["initial_state"] for t in plan["trials"]}, {str(cp / "state.bin")})
         self.assertEqual({t["settings"]["initial_dataloader_pos"] for t in plan["trials"]}, {str(cp / "dataloader_pos.txt")})
+        marker = cp / "nn-export-pending-or-invalid.txt"
+        marker.write_text("pending", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "export is pending or invalid"):
+            self.plan(["--checkpoint", str(cp)])
+        marker.unlink()
         (cp / "dataloader_pos.txt").unlink()
         with self.assertRaisesRegex(ValueError, "dataloader_pos"):
             self.plan(["--checkpoint", str(cp)])
