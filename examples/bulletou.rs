@@ -12394,18 +12394,6 @@ impl WorkerSfnnSession {
             }
             std::fs::create_dir(&tmp_dir).map_err(|err| format!("failed to create {}: {err}", tmp_dir.display()))?;
             let write_result = (|| -> Result<(), String> {
-                write_cuda_cpp_sfnn_nn_bin(
-                    &tmp_dir.join("nn.bin"),
-                    self.feature_kind,
-                    self.shape,
-                    &weights,
-                    effective_sfnn_factorizer_spec(&save_args),
-                    effective_sfnn_factorizer_alpha(&save_args),
-                    self.residual_count_gates.as_deref(),
-                    self.factorizer_axis_confidences.as_deref(),
-                    progress_params.as_ref(),
-                )?;
-                maybe_write_sfnn_progress_params_bin(&tmp_dir, progress_params.as_ref())?;
                 write_cuda_cpp_sfnn_weights_bin(
                     &tmp_dir.join("state.bin"),
                     &weights,
@@ -12429,8 +12417,12 @@ impl WorkerSfnnSession {
             if dir.exists() {
                 std::fs::remove_dir_all(dir).map_err(|err| format!("failed to remove {}: {err}", dir.display()))?;
             }
-            std::fs::rename(&tmp_dir, dir)
-                .map_err(|err| format!("failed to rename {} to {}: {err}", tmp_dir.display(), dir.display()))?;
+            commit_checkpoint_then_export(&tmp_dir, dir, |nn_path| {
+                maybe_write_sfnn_progress_params_bin(dir, progress_params.as_ref())?;
+                write_cuda_cpp_sfnn_nn_bin(nn_path, self.feature_kind, self.shape, &weights,
+                    effective_sfnn_factorizer_spec(&save_args), effective_sfnn_factorizer_alpha(&save_args),
+                    self.residual_count_gates.as_deref(), self.factorizer_axis_confidences.as_deref(), progress_params.as_ref())
+            })?;
             dir.clone()
         } else {
             write_cuda_cpp_sfnn_numbered_checkpoint(
@@ -21251,7 +21243,6 @@ fn write_cuda_cpp_nnue_numbered_checkpoint(
 ) -> Result<std::path::PathBuf, String> {
     let (output_dir, name, dir, tmp_dir) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
     let write_result = (|| -> Result<(), String> {
-        write_cuda_cpp_nnue_nn_bin(&tmp_dir.join("nn.bin"), feature_kind, shape, weights)?;
         write_cuda_cpp_halfkp_weights_bin(&tmp_dir.join("state.bin"), weights, optimizer_states, completed_steps)?;
         write_cuda_cpp_direct_checkpoint_metadata_files(&tmp_dir, args, log)?;
         Ok(())
@@ -21260,7 +21251,16 @@ fn write_cuda_cpp_nnue_numbered_checkpoint(
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(err);
     }
-    commit_cuda_cpp_numbered_checkpoint_dir(&tmp_dir, &dir)?;
+    if let Err(err) = commit_checkpoint_then_export(&tmp_dir, &dir, |nn_path| {
+        write_cuda_cpp_nnue_nn_bin(nn_path, feature_kind, shape, weights)
+    }) {
+        if err.starts_with("checkpoint state saved at ") && is_complete_checkpoint_dir(&dir) {
+            if let Err(summary_err) = append_cuda_cpp_direct_checkpoint_summary(&output_dir, &name, args) {
+                return Err(format!("{err}; checkpoint summary update also failed: {summary_err}"));
+            }
+        }
+        return Err(err);
+    }
     append_cuda_cpp_direct_checkpoint_summary(&output_dir, &name, args)?;
     Ok(dir)
 }
@@ -21284,18 +21284,6 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
 ) -> Result<std::path::PathBuf, String> {
     let (output_dir, name, dir, tmp_dir) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
     let write_result = (|| -> Result<(), String> {
-        write_cuda_cpp_sfnn_nn_bin(
-            &tmp_dir.join("nn.bin"),
-            feature_kind,
-            shape,
-            weights,
-            effective_sfnn_factorizer_spec(args),
-            effective_sfnn_factorizer_alpha(args),
-            residual_count_gates,
-            factorizer_axis_confidences,
-            progress_params,
-        )?;
-        maybe_write_sfnn_progress_params_bin(&tmp_dir, progress_params)?;
         write_cuda_cpp_sfnn_weights_bin(
             &tmp_dir.join("state.bin"),
             weights,
@@ -21320,7 +21308,19 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(err);
     }
-    commit_cuda_cpp_numbered_checkpoint_dir(&tmp_dir, &dir)?;
+    if let Err(err) = commit_checkpoint_then_export(&tmp_dir, &dir, |nn_path| {
+        maybe_write_sfnn_progress_params_bin(&dir, progress_params)?;
+        write_cuda_cpp_sfnn_nn_bin(nn_path, feature_kind, shape, weights,
+            effective_sfnn_factorizer_spec(args), effective_sfnn_factorizer_alpha(args),
+            residual_count_gates, factorizer_axis_confidences, progress_params)
+    }) {
+        if publish_summary && err.starts_with("checkpoint state saved at ") && is_complete_checkpoint_dir(&dir) {
+            if let Err(summary_err) = append_cuda_cpp_direct_checkpoint_summary(&output_dir, &name, args) {
+                return Err(format!("{err}; checkpoint summary update also failed: {summary_err}"));
+            }
+        }
+        return Err(err);
+    }
     if publish_summary {
         append_cuda_cpp_direct_checkpoint_summary(&output_dir, &name, args)?;
     }
@@ -21447,6 +21447,38 @@ fn commit_cuda_cpp_numbered_checkpoint_dir(tmp_dir: &std::path::Path, dir: &std:
     }
     std::fs::rename(tmp_dir, dir)
         .map_err(|err| format!("failed to rename {} to {}: {err}", tmp_dir.display(), dir.display()))
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn commit_checkpoint_then_export(
+    tmp_dir: &Path,
+    dir: &Path,
+    export: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    // While export is in progress, do not let another process resume a state
+    // that may contain non-finite weights before the exporter validates it.
+    let marker_name = "nn-export-pending-or-invalid.txt";
+    std::fs::write(tmp_dir.join(marker_name), b"nn.bin export has not completed\n")
+        .map_err(|e| format!("failed to create checkpoint export marker; state remains in {}: {e}", tmp_dir.display()))?;
+    commit_cuda_cpp_numbered_checkpoint_dir(tmp_dir, dir)?;
+    let temporary_nn = dir.join("nn.bin.tmp");
+    let result = export(&temporary_nn).and_then(|()| {
+        std::fs::rename(&temporary_nn, dir.join("nn.bin"))
+            .map_err(|e| format!("failed to publish nn.bin: {e}"))
+    });
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temporary_nn);
+        if err.contains("non-finite") {
+            let _ = std::fs::write(dir.join(marker_name), format!("nn.bin export rejected invalid weights: {err}\n"));
+            return Err(format!("checkpoint state saved at {}, but is not resumable because nn.bin export rejected non-finite weights: {err}", dir.display()));
+        }
+        std::fs::remove_file(dir.join(marker_name)).map_err(|e| format!(
+            "checkpoint state saved at {}; nn.bin export failed: {err}; failed to clear export marker: {e}", dir.display()))?;
+        return Err(format!("checkpoint state saved at {}; nn.bin export failed: {err}", dir.display()));
+    }
+    std::fs::remove_file(dir.join(marker_name)).map_err(|e| format!(
+        "checkpoint state and nn.bin saved at {}, but failed to clear export marker: {e}", dir.display()))?;
+    Ok(())
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -28616,6 +28648,7 @@ fn numbered_checkpoint_dirs_desc(output_dir: &std::path::Path) -> Vec<(usize, st
 }
 
 fn is_complete_checkpoint_dir(dir: &std::path::Path) -> bool {
+    if dir.join("nn-export-pending-or-invalid.txt").exists() { return false; }
     if !std::fs::metadata(dir.join("state.bin")).is_ok_and(|m| m.is_file() && m.len() > 0) { return false; }
     let Ok(pos) = std::fs::read_to_string(dir.join("dataloader_pos.txt")) else { return false };
     if parse_dataloader_pos_text(&pos).is_err() { return false; }
@@ -30066,6 +30099,86 @@ fn run_one_test_pass(cache: &TestPositionsCache, args: &Args, trainer_outputs: &
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn checkpoint_state_survives_nn_export_failure() {
+        let root = std::env::temp_dir().join(format!("bulletou-state-before-export-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let stage = root.join("stage");
+        let final_dir = root.join("0001-0001sb");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("state.bin"), b"state").unwrap();
+        std::fs::write(stage.join("dataloader_pos.txt"), "0,0\n").unwrap();
+        std::fs::write(stage.join("learn.log"), format!("{LEARN_LOG_HEADER}\nSFNN,1,1,1,-,-,-,-,0,0,1,1,t\n")).unwrap();
+        let err = commit_checkpoint_then_export(&stage, &final_dir, |path| {
+            assert!(!is_complete_checkpoint_dir(path.parent().unwrap()));
+            assert!(ensure_no_unusable_checkpoint_payloads(path.parent().unwrap().parent().unwrap()).is_err());
+            std::fs::write(path, b"partial").unwrap();
+            Err("simulated export failure".into())
+        }).unwrap_err();
+        assert!(err.contains("checkpoint state saved") && err.contains("simulated export failure"));
+        assert!(is_complete_checkpoint_dir(&final_dir));
+        assert_eq!(std::fs::read(final_dir.join("state.bin")).unwrap(), b"state");
+        assert!(!final_dir.join("nn.bin").exists());
+        assert!(!final_dir.join("nn.bin.tmp").exists());
+        assert!(!final_dir.join("nn-export-pending-or-invalid.txt").exists());
+
+        let stage2 = root.join("stage2");
+        let final2 = root.join("0001-0002sb");
+        std::fs::create_dir(&stage2).unwrap();
+        std::fs::write(stage2.join("state.bin"), b"state2").unwrap();
+        commit_checkpoint_then_export(&stage2, &final2, |path| {
+            std::fs::write(path, b"network").map_err(|e| e.to_string())
+        }).unwrap();
+        assert_eq!(std::fs::read(final2.join("nn.bin")).unwrap(), b"network");
+        assert!(!final2.join("nn.bin.tmp").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn_checkpoint_keeps_state_when_nonfinite_nn_export_fails() {
+        fn group(values: &[f32]) -> bulletou_cuda_cpp::RangerParamStateReadback {
+            bulletou_cuda_cpp::RangerParamStateReadback {
+                momentum: vec![0.0; values.len()], velocity: vec![0.0; values.len()], slow_params: values.to_vec(),
+            }
+        }
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn-state-first-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
+            "--arch", "SFNN_ka2_32_8_32_k3k3", "--superbatches", "2", "--max-epochs", "1"]).unwrap();
+        args.output = Some(root.clone());
+        let kind = CudaCppSfnnFeatureKind::Ka2;
+        let initial = build_sfnn_initial_weights_for_cuda_cpp(&args, kind).unwrap();
+        let shape = initial.shape;
+        let mut w = sfnn_initial_weights_into_readback(initial);
+        w.l1b[0] = f32::NAN;
+        let opt = bulletou_cuda_cpp::SfnnRangerOptimizerStatesReadback {
+            l0w: group(&w.l0w), l0b: group(&w.l0b), l1w: group(&w.l1w), l1b: group(&w.l1b),
+            l1fw: w.l1fw.as_deref().map(group), l1fb: w.l1fb.as_deref().map(group),
+            l1axw: w.l1axw.as_deref().map(group), l1axb: w.l1axb.as_deref().map(group),
+            l2w: group(&w.l2w), l2b: group(&w.l2b),
+            l2fw: w.l2fw.as_deref().map(group), l2fb: w.l2fb.as_deref().map(group),
+            l2axw: w.l2axw.as_deref().map(group), l2axb: w.l2axb.as_deref().map(group),
+            l3w: group(&w.l3w), l3b: group(&w.l3b),
+            l3fw: w.l3fw.as_deref().map(group), l3fb: w.l3fb.as_deref().map(group),
+            l3axw: w.l3axw.as_deref().map(group), l3axb: w.l3axb.as_deref().map(group),
+        };
+        let log = CudaCppCheckpointLog { epoch: 1, superbatch: 1, curr_batch: 1, prior_positions: 0,
+            train_steps: 1, test_metrics: None, lr_start: 0.1, lr_end: 0.1,
+            dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 } };
+        let err = write_cuda_cpp_sfnn_numbered_checkpoint(&args, kind, shape, &w, &opt, 1, 1,
+            None, None, None, None, None, log, true).unwrap_err();
+        assert!(err.contains("checkpoint state saved") && err.contains("non-finite"), "{err}");
+        let dir = root.join("0001-0001sb");
+        assert!(!is_complete_checkpoint_dir(&dir));
+        assert!(dir.join("state.bin").metadata().unwrap().len() > 0);
+        assert!(!dir.join("nn.bin").exists());
+        assert!(dir.join("nn-export-pending-or-invalid.txt").exists());
+        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn checkpoint_legacy_headers_and_bad_metadata_do_not_cause_silent_rollback() {
         use super::*;

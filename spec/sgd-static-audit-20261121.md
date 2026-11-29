@@ -11,6 +11,8 @@
 - worker trialはL1抑制の残りsuperbatch数をsession内で追跡し、trialごとにepoch長が変わっても引き継ぐ。合成局面のGPU試験で、trial破棄・メモリ/ディスクcache受け入れ・checkpoint保存とstate読込・連続trialを確認した。
 - 検証lossの対象局面にNaNまたは無限大のモデル出力があると、sigmoidやWRMで有限の確率に変換される場合もlossをNaNとする。引き分け局面はaccuracyから除かれるがlossには含まれるため、引き分け局面の非有限出力もlossを無効にする。score filterで除外した局面は対象外。
 - SFNNのnn.bin出力とCPU整数検証はfold後の非有限重みを拒否する。NNUE出力も非有限値を拒否する。GPU proxyの量子化とCReLUは非有限値を有限値に置き換えず、使用された異常が検証出力に伝わる。全パラメーターが検証局面で使用される保証はない。
+- optimizerの重みclipはNaNを有限な下限値へ変換せず保持する。SGD/RAdam、FP32/FP16 optimizer状態とLookaheadあり・なしでGPU確認した。
+- checkpointはstate.binと再開用情報を先に確定してからnn.binを一時ファイルへ出力する。出力エラー時もstateは残す。非有限重みや出力途中停止ではマーカーを残し、自動再開や古いcheckpointへの暗黙の巻き戻しを拒否する。通常の出力I/Oエラーではマーカーを除去し、stateから再開できる。
 
 以下の過去の調査記録は当時の状態を示すため、上記項目にも「未修正」と記されている箇所がある。
 
