@@ -433,6 +433,13 @@ pub fn compute_sign_accuracy_with_loss_masked(
         for &i in &mask.loss_indices {
             let s = teacher_scores[i];
             let m = model_outputs[i];
+            // Sigmoid and WRM can map infinite logits to finite probabilities.
+            // An invalid model output must still invalidate the reported loss,
+            // including for draws excluded from the accuracy subset.
+            if !m.is_finite() {
+                loss_sum = f64::NAN;
+                break;
+            }
             let result_norm = match teacher_results[i].signum() {
                 1 => 1.0,
                 -1 => 0.0,
@@ -761,6 +768,32 @@ impl SeededXorShift {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_finite_loss_samples_including_draws_invalidate_loss() {
+        use super::*;
+        let kinds = [ValidationLossKind::SigmoidPow { pow_exp: 2.0 },
+            ValidationLossKind::BceWithLogits { nnue2score: 1.0, in_scaling: 600.0, target: Default::default() },
+            ValidationLossKind::WinRateModel { pow_exp: 2.0, nnue2score: 1.0, in_offset: 0.0,
+                in_scaling: 600.0, target: Default::default() }];
+        for kind in kinds {
+            for result in [0, 1] {
+                for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+                    let report = compute_sign_accuracy_with_loss(
+                        &[invalid, 0.0], &[0, 1], &[result, 1], None, 1.0, 600.0, 1.0, kind,
+                    );
+                    assert!(report.test_loss.unwrap().is_nan());
+                    if result == 0 { assert!(report.accuracy().is_finite()); }
+                    else { assert!(report.accuracy().is_nan()); }
+                }
+            }
+        }
+        let filtered = compute_sign_accuracy_with_loss(
+            &[f32::INFINITY, 0.0], &[32_000, 1], &[0, 1], Some(32_000), 1.0, 600.0, 1.0,
+            ValidationLossKind::SigmoidPow { pow_exp: 2.0 },
+        );
+        assert!(filtered.test_loss.unwrap().is_finite());
+    }
+
     #[test]
     fn non_finite_decisive_output_does_not_count_as_a_negative_prediction() {
         let report = super::compute_sign_accuracy_with_loss(
