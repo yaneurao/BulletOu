@@ -24,7 +24,9 @@ class FtCheckpointResumeTests(unittest.TestCase):
         directory.mkdir()
         (directory / "state.bin").write_bytes(b"state")
         (directory / "dataloader_pos.txt").write_text("12,0\n")
-        (directory / "learn.log").write_text(f"epoch,superbatch\n{epoch},{sb}\n")
+        (directory / "learn.log").write_text(
+            "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,quantized_value_accuracy,quantized_value_loss,lr_start,lr_end,lambda,positions,teacher\n"
+            f"SFNN,{epoch},{sb},1,-,-,-,-,0,0,1,1,teacher\n")
         (directory / "epoch_superbatches.txt").write_text(str(total))
         (directory / "bulletou-settings.json").write_text(json.dumps({
             "superbatches": total, "sfnn_ft_factorizer": factorizer,
@@ -66,6 +68,22 @@ class FtCheckpointResumeTests(unittest.TestCase):
         self.assertEqual(summary.read_bytes(), original)
         summary.write_bytes(b"eval,epoch,superbatch\na,4,100\n")
         self.assertIsNone(grid_search.backup_summary_before_rollback(self.root))
+
+    def test_latest_checkpoint_uses_maximum_logged_position(self):
+        later = self.checkpoint(5, 10, True)
+        with (later / "learn.log").open("a") as f:
+            f.write("SFNN,4,100,1,-,-,-,-,0,0,1,1,teacher\n")
+        legacy = self.root / "0042"
+        legacy.mkdir()
+        (legacy / "state.bin").write_bytes(b"state")
+        (legacy / "dataloader_pos.txt").write_text("12,0\n")
+        (legacy / "learn.log").write_text(
+            "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,quantized_value_accuracy,quantized_value_loss,lr_start,lr_end,lambda,positions,teacher\n"
+            "SFNN,5,5,1,-,-,-,-,0,0,1,1,teacher\n"
+            "SFNN,3,1,1,-,-,-,-,0,0,1,1,teacher\n")
+        self.assertEqual(grid_search.latest_resume_checkpoint(self.root), (later, (5, 10)))
+        (later / "nn-export-pending-or-invalid.txt").write_text("pending")
+        self.assertEqual(grid_search.latest_resume_checkpoint(self.root), (legacy, (5, 5)))
 
 
 if __name__ == "__main__":

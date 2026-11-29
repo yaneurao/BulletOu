@@ -600,8 +600,8 @@ def has_resume_checkpoint(directory: Path) -> bool:
                for p in directory.glob("*/state.bin"))
 
 
-def checkpoint_metadata_valid(path: Path) -> bool:
-    """Check the checkpoint metadata required by the native auto-resume guard."""
+def checkpoint_metadata_position(path: Path) -> tuple[int, int] | None:
+    """Return the native auto-resume position, or None for invalid metadata."""
     headers = {
         "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,quantized_value_accuracy,quantized_value_loss,lr_start,lr_end,lambda,positions,teacher",
         "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,train_value_loss,lr_start,lr_end,lambda,positions,teacher",
@@ -609,14 +609,14 @@ def checkpoint_metadata_valid(path: Path) -> bool:
     }
     try:
         if not (path / "state.bin").is_file() or (path / "state.bin").stat().st_size == 0:
-            return False
+            return None
         pos = (path / "dataloader_pos.txt").read_text(encoding="utf-8").strip().split(",")
         if len(pos) not in (1, 2) or any(not re.fullmatch(r"[0-9]+", value.strip()) or int(value) > 2**64 - 1 for value in pos):
-            return False
+            return None
         with (path / "learn.log").open(encoding="utf-8", newline="") as f:
             lines = f.read().splitlines()
         if not lines or lines[0] not in headers:
-            return False
+            return None
         def split_native_row(line):
             fields, start, quoted = [], 0, False
             for index, char in enumerate(line):
@@ -630,12 +630,16 @@ def checkpoint_metadata_valid(path: Path) -> bool:
         if not rows or any(len(row) != len(lines[0].split(",")) or
                            any(not re.fullmatch(r"[0-9]+", v) or int(v) > 2**64 - 1 for v in row[1:3])
                            for row in rows):
-            return False
+            return None
         position = max((int(row[1]), int(row[2])) for row in rows)
         match = re.fullmatch(r"([0-9]{4,})-([0-9]{4,})sb", path.name)
-        return not match or position == (int(match[1]), int(match[2]))
+        return position if not match or position == (int(match[1]), int(match[2])) else None
     except (OSError, UnicodeError, ValueError, csv.Error):
-        return False
+        return None
+
+
+def checkpoint_metadata_valid(path: Path) -> bool:
+    return checkpoint_metadata_position(path) is not None
 
 
 def reject_interrupted_checkpoint_export(directory: Path) -> None:
@@ -778,36 +782,24 @@ def latest_resume_checkpoint(directory: Path):
     if not directory.is_dir():
         return None
     for path in directory.iterdir():
-        if not path.is_dir() or not all((path / name).is_file() for name in
-                                        ("state.bin", "learn.log", "dataloader_pos.txt")):
+        if not path.is_dir() or (path / "nn-export-pending-or-invalid.txt").exists():
+            continue
+        position = checkpoint_metadata_position(path)
+        if position is None:
             continue
         match = re.fullmatch(r"([0-9]{4,})-([0-9]{4,})sb", path.name)
         if match:
-            named.append(((int(match[1]), int(match[2])), path))
+            named.append((position, path))
         elif path.name.isdigit():
-            legacy.append((int(path.name), path))
+            legacy.append((int(path.name), position, path))
     candidates = [max(named, default=(None, None))] if named else []
     if legacy:
-        _, path = max(legacy)
-        try:
-            with (path / "learn.log").open(newline="", encoding="utf-8-sig") as f:
-                rows = list(csv.DictReader(f))
-            candidates.append(((int(rows[-1]["epoch"]), int(rows[-1]["superbatch"])), path))
-        except (OSError, ValueError, KeyError, IndexError, csv.Error):
-            pass
+        _, position, path = max(legacy)
+        candidates.append((position, path))
     if not candidates:
         return None
-    _, path = max(candidates, key=lambda item: item[0])
-    try:
-        with (path / "learn.log").open(newline="", encoding="utf-8-sig") as f:
-            rows = list(csv.DictReader(f))
-        row = rows[-1]
-        position = (int(row["epoch"]), int(row["superbatch"]))
-        if (path / "state.bin").stat().st_size == 0 or (path / "dataloader_pos.txt").stat().st_size == 0:
-            return None
-        return path, position
-    except (OSError, ValueError, KeyError, IndexError, csv.Error):
-        return None
+    position, path = max(candidates, key=lambda item: item[0])
+    return path, position
 
 
 def ft_factorizer_schedule_compatible(directory: Path, requested: dict) -> bool:
