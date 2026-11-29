@@ -25269,7 +25269,11 @@ fn extend_cuda_cpp_sfnn_axis_pair_for_progress_tail(
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn load_cuda_cpp_weight_record(records: &BTreeMap<String, Vec<f32>>, id: &'static str) -> Result<Vec<f32>, String> {
-    records.get(id).cloned().ok_or_else(|| format!("cuda-cpp state missing weight `{id}`"))
+    let values = records.get(id).ok_or_else(|| format!("cuda-cpp state missing weight `{id}`"))?;
+    if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+        return Err(format!("cuda-cpp weight nnue/weights/{id}[{index}] is non-finite: {value}"));
+    }
+    Ok(values.clone())
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -30196,6 +30200,9 @@ mod tests {
         assert!(!dir.join("nn.bin").exists());
         assert!(dir.join("nn-export-pending-or-invalid.txt").exists());
         assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
+        let err = load_cuda_cpp_sfnn_initial_state(&dir.join("state.bin"), &args, kind)
+            .err().expect("loading non-finite weights must fail");
+        assert!(err.contains("nnue/weights/l1b[0]") && err.contains("non-finite"), "{err}");
 
         // A failing progress.bin write must not hide a non-finite weight.
         // The exporter validates the effective weights before opening either file.
@@ -30347,6 +30354,18 @@ mod tests {
         assert!(is_complete_checkpoint_dir(&dir));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(),3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn checkpoint_weight_record_rejects_nonfinite_values() {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let records = BTreeMap::from([("l0w".to_string(), vec![0.25, value])]);
+            let err = load_cuda_cpp_weight_record(&records, "l0w").unwrap_err();
+            assert!(err.contains("nnue/weights/l0w[1]") && err.contains("non-finite"), "{err}");
+        }
+        let records = BTreeMap::from([("l0w".to_string(), vec![0.25, -0.5])]);
+        assert_eq!(load_cuda_cpp_weight_record(&records, "l0w").unwrap(), vec![0.25, -0.5]);
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
