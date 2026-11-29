@@ -6431,6 +6431,16 @@ impl SfnnLayerLrMultipliers {
         self.layer_multiplier(layer) * factor
     }
 
+    /// Whether each SGD momentum group is updated, in the same order used by
+    /// `rescale_sgd_momentum_by_group`. Call after validating multipliers.
+    pub fn active_momentum_groups(self) -> [bool; 8] {
+        use SfnnUpdateLayer::{L0, L1, L2, L3};
+        use SfnnUpdateParamKind::{Bias, Weight};
+        [(L0, Weight), (L0, Bias), (L1, Weight), (L1, Bias),
+         (L2, Weight), (L2, Bias), (L3, Weight), (L3, Bias)]
+            .map(|(layer, kind)| self.param_multiplier(layer, kind) > 0.0)
+    }
+
     fn clip_params(
         self,
         mut params: RangerUpdateParams,
@@ -11045,6 +11055,21 @@ mod tests {
     }
 
     #[test]
+    fn sgd_momentum_references_follow_optimizer_update_scope() {
+        let mut state = SgdMomentumReferences::new();
+        let full = SfnnLayerLrMultipliers::default();
+        state.update(0.0005, full.active_momentum_groups(), false).unwrap();
+        let frozen = SfnnLayerLrMultipliers { l1: 0.0, l2_bias: 0.0, ..full };
+        let ratios = state.update(0.004, frozen.active_momentum_groups(), true).unwrap();
+        assert_eq!([ratios[2], ratios[3], ratios[5]], [1.0; 3]);
+        state.update(0.0005, frozen.active_momentum_groups(), false).unwrap();
+        let restored = SgdMomentumReferences::decode(&state.encode()).unwrap();
+        let mut resumed = restored;
+        let ratios = resumed.update(0.004, full.active_momentum_groups(), true).unwrap();
+        for ratio in ratios { assert!((ratio - 0.125).abs() < 1e-6); }
+    }
+
+    #[test]
     #[ignore = "requires CUDA"]
     fn sgd_restart_scales_only_selected_momentum_groups() {
         let ctx = Context::new(0).unwrap();
@@ -13440,22 +13465,29 @@ mod tests {
     #[test]
     fn sfnn_update_scope_selects_expected_parameter_groups() {
         let all = SfnnLayerLrMultipliers::default();
+        assert_eq!(all.active_momentum_groups(), [true; 8]);
         assert_eq!(all.param_multiplier(SfnnUpdateLayer::L0, SfnnUpdateParamKind::Weight), 1.0);
         assert_eq!(all.param_multiplier(SfnnUpdateLayer::L3, SfnnUpdateParamKind::Bias), 1.0);
 
         let l3_bias_only = SfnnLayerLrMultipliers { update_scope: SfnnUpdateScope::L3BiasOnly, ..Default::default() };
+        assert_eq!(l3_bias_only.active_momentum_groups(), [false, false, false, false, false, false, false, true]);
         assert_eq!(l3_bias_only.param_multiplier(SfnnUpdateLayer::L3, SfnnUpdateParamKind::Bias), 1.0);
         assert_eq!(l3_bias_only.param_multiplier(SfnnUpdateLayer::L3, SfnnUpdateParamKind::Weight), 0.0);
         assert_eq!(l3_bias_only.param_multiplier(SfnnUpdateLayer::L2, SfnnUpdateParamKind::Bias), 0.0);
 
         let bias_only = SfnnLayerLrMultipliers { update_scope: SfnnUpdateScope::BiasOnly, ..Default::default() };
+        assert_eq!(bias_only.active_momentum_groups(), [false, true, false, true, false, true, false, true]);
         assert_eq!(bias_only.param_multiplier(SfnnUpdateLayer::L1, SfnnUpdateParamKind::Bias), 1.0);
         assert_eq!(bias_only.param_multiplier(SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight), 0.0);
 
         let l2_l3 = SfnnLayerLrMultipliers { update_scope: SfnnUpdateScope::L2L3, ..Default::default() };
+        assert_eq!(l2_l3.active_momentum_groups(), [false, false, false, false, true, true, true, true]);
         assert_eq!(l2_l3.param_multiplier(SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight), 0.0);
         assert_eq!(l2_l3.param_multiplier(SfnnUpdateLayer::L2, SfnnUpdateParamKind::Weight), 1.0);
         assert_eq!(l2_l3.param_multiplier(SfnnUpdateLayer::L3, SfnnUpdateParamKind::Bias), 1.0);
+
+        let frozen = SfnnLayerLrMultipliers { l1: 0.0, l2_bias: 0.0, ..Default::default() };
+        assert_eq!(frozen.active_momentum_groups(), [true, true, false, false, true, false, true, true]);
 
         let residual_decay = SfnnLayerLrMultipliers { factorizer_residual_decay: 0.000001, ..Default::default() };
         assert!(residual_decay.validate().is_ok());
