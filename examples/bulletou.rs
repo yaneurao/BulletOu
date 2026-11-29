@@ -12437,6 +12437,7 @@ impl WorkerSfnnSession {
                 self.residual_count_gates.as_deref(),
                 self.factorizer_axis_confidences.as_deref(),
                 None,
+                None,
                 log,
             true,
             )?
@@ -19283,6 +19284,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                         sfnn_residual_count_gates.as_deref(),
                         sfnn_factorizer_axis_confidences.as_deref(),
                         None,
+                        None,
                         CudaCppCheckpointLog {
                             epoch: chunk.epoch,
                             superbatch: chunk.superbatch,
@@ -19496,6 +19498,36 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     let mut epoch_args = args.clone();
     let mut l1_suppress_cache: Option<(usize, usize, bool)> = None;
     let mut active_epoch = None;
+    let mut sgd_references = bulletou_cuda_cpp::SgdMomentumReferences::new();
+    if base_args.optimizer == OptimizerKind::Sgd && initial_state.optimizer_states.is_some() {
+        if let Some(state_path) = auto_resume_state_bin.as_deref() {
+            let dir = state_path.parent().ok_or("checkpoint state has no parent directory")?;
+            let refs_path = dir.join("sgd-momentum-references.bin");
+            match std::fs::read(&refs_path) {
+                Ok(bytes) => {
+                    sgd_references = bulletou_cuda_cpp::SgdMomentumReferences::decode(&bytes)
+                        .map_err(|e| format!("invalid SGD momentum references {}: {e}", refs_path.display()))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let lr = if let Some(lr) = read_checkpoint_sgd_last_lr(dir)? { lr } else {
+                        let position = read_checkpoint_epoch_superbatch(dir).ok_or("checkpoint has no SGD progress")?;
+                        let path = dir.join("bulletou-settings.json");
+                        match sgd_previous_lr_from_checkpoint_settings(&path, position.0 + 1, Some(position)) {
+                            Ok(lr) => lr,
+                            Err(err) => {
+                                eprintln!("  WARN: cannot recover legacy SGD checkpoint LR from {}: {err}; estimating from current schedule", path.display());
+                                sgd_epoch_restart_lrs(base_args, position.0 + 1, batch_size)?.0
+                            }
+                        }
+                    };
+                    eprintln!("  WARN: legacy SGD checkpoint has no per-group momentum references; using last saved LR for all groups; earlier freeze history cannot be reconstructed");
+                    sgd_references = bulletou_cuda_cpp::SgdMomentumReferences::from_legacy_lr(lr)
+                        .map_err(|e| e.to_string())?;
+                }
+                Err(e) => return Err(format!("failed to read {}: {e}", refs_path.display())),
+            }
+        }
+    }
     let trace_batch_stride = std::env::var("BULLETOU_SGD_TRACE_BATCH_HASH").ok().map(|s| {
         s.parse::<usize>().ok().filter(|&n| n>0)
             .ok_or_else(|| "BULLETOU_SGD_TRACE_BATCH_HASH must be a positive batch interval".to_string())
@@ -19508,39 +19540,6 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         let revival_resume_pos = last_dataloader_pos.or(config.dataloader_resume_pos);
         last_dataloader_pos = teacher_batch.dataloader_pos;
         let mut progress_for_step = schedule.progress_for_step(seen_steps);
-        if let Some(progress) = progress_for_step.as_ref() {
-            let starts_after_warmup = progress.epoch == 1 && (base_args.warmup_sb > 0
-                || (seen_steps == 1 && resume_enabled(base_args, &base_args.output_dir())
-                    && latest_checkpoint_epoch_superbatch(&base_args.output_dir()).is_some_and(|(epoch, _)| epoch == 0)));
-            if base_args.optimizer == OptimizerKind::Sgd && (progress.epoch > 1 || starts_after_warmup)
-                && progress.superbatch == 1 && progress.batch_in_superbatch == 1 {
-                let (mut old_lr,new_lr) = sgd_epoch_restart_lrs(base_args, progress.epoch, batch_size)?;
-                if seen_steps == 1 && resume_enabled(base_args, &base_args.output_dir()) {
-                    if let Some(dir)=latest_complete_checkpoint_dir_raw(&base_args.output_dir()) {
-                        let path=dir.join("bulletou-settings.json");
-                        let exact_lr = read_checkpoint_sgd_last_lr(&dir)?;
-                        if let Some(lr) = exact_lr {
-                            old_lr = lr;
-                        } else if path.is_file() {
-                            eprintln!("  WARN: checkpoint has no exact SGD learning rate; estimating from saved settings; CLI overrides may be missing");
-                            let saved_progress=latest_checkpoint_epoch_superbatch(&base_args.output_dir());
-                            let loaded=sgd_previous_lr_from_checkpoint_settings(&path,progress.epoch,saved_progress);
-                            match loaded {
-                                Ok(lr) => old_lr=lr,
-                                Err(e) => eprintln!("  WARN: cannot recover prior checkpoint LR from {}: {}; using current schedule",path.display(),e),
-                            }
-                        } else {
-                            eprintln!("  WARN: checkpoint settings unavailable for SGD momentum rebase; using current schedule");
-                        }
-                    }
-                }
-                if old_lr >= 0.0 && new_lr > 0.0 && old_lr != new_lr {
-                    runner.rescale_sgd_momentum(&ctx, old_lr / new_lr).map_err(|e|e.to_string())?;
-                    eprintln!("  [SGD momentum] epoch={} LR restart {:.9} -> {:.9}; previous momentum scaled by {:.9}",
-                        progress.epoch, old_lr, new_lr, old_lr / new_lr);
-                }
-            }
-        }
         if let Some(progress) = progress_for_step.as_mut() {
             if active_epoch != Some(progress.epoch) && base_args.epoch_settings_json.is_some() {
                 ctx.synchronize().map_err(|e| e.to_string())?;
@@ -19673,6 +19672,25 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 l1_suppress_cache = Some((key.0, key.1, l1_lr_suppressed_with_history(base_args, key.0, key.1, runner.l1_last_reset_epoch, runner.l1_suppress_until)?));
             }
             if l1_suppress_cache.is_some_and(|(_, _, active)| active) { lr_multipliers.l1 *= 0.1; }
+        }
+        if args.optimizer == OptimizerKind::Sgd && schedule.production {
+            if let Some(progress) = progress_for_step {
+                if (progress.batch_in_superbatch - 1) % batches_per_update == 0 {
+                    let lr = schedule.lr_for_step(args, seen_steps - 1, batch_size);
+                    let starts_after_warmup = progress.epoch == 1 && (base_args.warmup_sb > 0
+                        || (seen_steps == 1 && auto_resume_state_bin.as_deref().and_then(Path::parent)
+                            .and_then(read_checkpoint_epoch_superbatch).is_some_and(|(epoch, _)| epoch == 0)));
+                    let restart = progress.superbatch == 1 && progress.batch_in_superbatch == 1
+                        && (progress.epoch > 1 || starts_after_warmup);
+                    let ratios = sgd_references.update(lr, lr_multipliers.active_momentum_groups(), restart)
+                        .map_err(|e| e.to_string())?;
+                    if ratios.iter().any(|ratio| *ratio != 1.0) {
+                        eprintln!("  [SGD momentum] epoch={} sb={} group ratios={ratios:?}",
+                            progress.epoch, progress.superbatch);
+                    }
+                    runner.rescale_sgd_momentum_by_group(&ctx, ratios).map_err(|e| e.to_string())?;
+                }
+            }
         }
         let buckets = if let Some(progress_params) = frozen_progress_params.as_ref() {
             if let Some(progress) = fast.progress.as_ref() {
@@ -19922,6 +19940,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                         sfnn_residual_count_gates.as_deref(),
                         sfnn_factorizer_axis_confidences.as_deref(),
                         (args.optimizer == OptimizerKind::Sgd && is_optimizer_step).then_some(params.radam.learning_rate),
+                        (args.optimizer == OptimizerKind::Sgd).then_some(&sgd_references),
                         CudaCppCheckpointLog {
                             epoch: chunk.epoch,
                             superbatch: chunk.superbatch,
@@ -20210,6 +20229,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                                 sfnn_progress_train_state.as_ref(), progress_params.as_ref(),
                                 sfnn_residual_count_gates.as_deref(), sfnn_factorizer_axis_confidences.as_deref(),
                                 (args.optimizer == OptimizerKind::Sgd).then_some(params.radam.learning_rate),
+                                (args.optimizer == OptimizerKind::Sgd).then_some(&sgd_references),
                                 CudaCppCheckpointLog {
                                     epoch: progress.epoch, superbatch: progress.superbatch,
                                     curr_batch: progress.batches_per_superbatch,
@@ -20558,6 +20578,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             current_progress_params.as_ref(),
             sfnn_residual_count_gates.as_deref(),
             sfnn_factorizer_axis_confidences.as_deref(),
+            None,
             None,
             CudaCppCheckpointLog {
                 epoch: chunk.epoch,
@@ -21287,6 +21308,7 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
     residual_count_gates: Option<&[f32]>,
     factorizer_axis_confidences: Option<&[f32]>,
     last_sgd_lr: Option<f32>,
+    sgd_references: Option<&bulletou_cuda_cpp::SgdMomentumReferences>,
     log: CudaCppCheckpointLog,
     publish_summary: bool,
 ) -> Result<std::path::PathBuf, String> {
@@ -21309,6 +21331,10 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
         if let Some(lr) = last_sgd_lr {
             std::fs::write(tmp_dir.join("sgd-last-lr.bin"), lr.to_le_bytes())
                 .map_err(|err| format!("failed to save SGD checkpoint learning rate: {err}"))?;
+        }
+        if let Some(references) = sgd_references {
+            std::fs::write(tmp_dir.join("sgd-momentum-references.bin"), references.encode())
+                .map_err(|err| format!("failed to save SGD momentum references: {err}"))?;
         }
         Ok(())
     })();
@@ -30200,14 +30226,18 @@ mod tests {
         let log = CudaCppCheckpointLog { epoch: 1, superbatch: 1, curr_batch: 1, prior_positions: 0,
             train_steps: 1, test_metrics: None, lr_start: 0.1, lr_end: 0.1,
             dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 } };
+        let mut refs = bulletou_cuda_cpp::SgdMomentumReferences::new();
+        refs.update(0.1, [true; 8], false).unwrap();
         let err = write_cuda_cpp_sfnn_numbered_checkpoint(&args, kind, shape, &w, &opt, 1, 1,
-            None, None, None, None, None, log, true).unwrap_err();
+            None, None, None, None, None, Some(&refs), log, true).unwrap_err();
         assert!(err.contains("checkpoint state saved") && err.contains("non-finite"), "{err}");
         let dir = root.join("0001-0001sb");
         assert!(!is_complete_checkpoint_dir(&dir));
         assert!(dir.join("state.bin").metadata().unwrap().len() > 0);
         assert!(!dir.join("nn.bin").exists());
         assert!(dir.join("nn-export-pending-or-invalid.txt").exists());
+        let bytes = std::fs::read(dir.join("sgd-momentum-references.bin")).unwrap();
+        assert_eq!(bulletou_cuda_cpp::SgdMomentumReferences::decode(&bytes).unwrap(), refs);
         assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
         let err = load_cuda_cpp_sfnn_initial_state(&dir.join("state.bin"), &args, kind)
             .err().expect("loading non-finite weights must fail");
@@ -35945,6 +35975,54 @@ mod tests {
         assert_eq!(trial_remaining, 0);
         p.superbatch = 5;
         assert!(!worker_l1_lr_suppressed(&trial, p, trial_remaining).unwrap());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn sgd_freeze_production_checkpoint_resume_matches_continuous() {
+        let root = std::env::temp_dir().join(format!("bulletou-sgd-freeze-resume-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let teacher = root.join("teacher.psv");
+        let mut pos = bulletou_lib::shogi::PackedSfenValue::default();
+        pos.as_bytes_mut()[0] = 8;
+        pos.as_bytes_mut()[1] = 76;
+        for i in 0..54 { let bit = 94 + i * 3 + 1; pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
+        pos.as_bytes_mut()[38] = 1;
+        std::fs::write(&teacher, pos.as_bytes().repeat(256)).unwrap();
+        let mut args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", teacher.to_str().unwrap(),
+            "--arch", "SFNN_ka2_32_8_32_k3k3", "--batch-size", "64", "--positions-per-superbatch", "64",
+            "--superbatches", "1", "--max-epochs", "3", "--save-rate", "1", "--quantized-validation-rate", "-1",
+            "--optimizer", "sgd", "--lr", "0.004", "--lr-min", "0.0005"]).unwrap();
+        args.epoch_settings_json = Some(serde_json::json!({
+            "sfnn_freeze_l1": {"epoch1": false, "epoch2": true, "epoch3": false},
+            "sfnn_l2_bias_lr_mult": {"epoch1": 1.0, "epoch2": 0.0, "epoch3": 1.0}
+        }).to_string());
+        args.batches_per_update = 2;
+        args.positions_per_superbatch = 128;
+        args.output = Some(root.join("continuous"));
+        run_cuda_cpp_sfnn_direct_steps(&args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let continuous = root.join("continuous/0003-0001sb/state.bin");
+        let mut first = args.clone();
+        first.output = Some(root.join("resumed"));
+        first.max_epochs = Some(2);
+        run_cuda_cpp_sfnn_direct_steps(&first, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let checkpoint = root.join("resumed/0002-0001sb");
+        assert!(checkpoint.join("sgd-momentum-references.bin").is_file());
+        let mut resumed = args.clone();
+        resumed.output = first.output.clone();
+        resumed.resume = Some(true);
+        run_cuda_cpp_sfnn_direct_steps(&resumed, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let a = load_cuda_cpp_sfnn_initial_state(&continuous, &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let b = load_cuda_cpp_sfnn_initial_state(&root.join("resumed/0003-0001sb/state.bin"), &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        for (x, y) in [(&a.weights.l1w, &b.weights.l1w), (&a.weights.l2b, &b.weights.l2b),
+            (&a.optimizer_states.as_ref().unwrap().l1w.momentum, &b.optimizer_states.as_ref().unwrap().l1w.momentum),
+            (&a.optimizer_states.as_ref().unwrap().l2b.momentum, &b.optimizer_states.as_ref().unwrap().l2b.momentum)] {
+            assert_eq!(x.len(), y.len());
+            assert!(x.iter().zip(y).all(|(x, y)| (x - y).abs() < 1e-6));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "cuda-cpp-backend")]

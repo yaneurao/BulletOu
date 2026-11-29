@@ -6479,6 +6479,14 @@ pub struct SgdMomentumReferences {
 impl SgdMomentumReferences {
     pub fn new() -> Self { Self { last_lr: [None; 8], active: [false; 8] } }
 
+    /// Bootstrap older checkpoints that stored a single last-update LR.
+    pub fn from_legacy_lr(lr: f32) -> Result<Self> {
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(CudaCppError::message("invalid legacy SGD momentum reference LR"));
+        }
+        Ok(Self { last_lr: [Some(lr); 8], active: [true; 8] })
+    }
+
     /// Call once per optimizer update; `restart` denotes an epoch LR restart.
     /// A newly active group with no reference is assumed to have zero momentum.
     pub fn update(&mut self, lr: f32, active: [bool; 8], restart: bool) -> Result<[f32; 8]> {
@@ -11100,6 +11108,50 @@ mod tests {
         assert!(states.l1fw.as_ref().unwrap().momentum.download(&ctx).unwrap().iter().all(|v| *v == 2.0));
         assert!(states.l1fb.as_ref().unwrap().momentum.download(&ctx).unwrap().iter().all(|v| *v == 0.5));
         assert!(runner.rescale_sgd_momentum_by_group(&ctx, [f32::NAN; 8]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn sgd_freeze_resume_matches_continuous_updates() {
+        let ctx = Context::new(0).unwrap();
+        let shape = tiny_sfnn_shape();
+        let mut continuous = SfnnTrainStepRunner::new(&ctx, tiny_sfnn_weights(shape), 1, 1).unwrap();
+        for state in [&continuous.optimizer_states.l1w, &continuous.optimizer_states.l2b,
+            &continuous.optimizer_states.l3b] { state.momentum.fill(&ctx, 0.2).unwrap(); }
+        let mut refs = SgdMomentumReferences::new();
+        let full = SfnnLayerLrMultipliers::default();
+        let frozen = SfnnLayerLrMultipliers { l1: 0.0, l2_bias: 0.0, ..full };
+        let step = |runner: &mut SfnnTrainStepRunner, refs: &mut SgdMomentumReferences,
+                    lr: f32, policy: SfnnLayerLrMultipliers, restart: bool| {
+            let ratios = refs.update(lr, policy.active_momentum_groups(), restart).unwrap();
+            runner.rescale_sgd_momentum_by_group(&ctx, ratios).unwrap();
+            let mut p = RangerUpdateParams::default();
+            p.sgd_momentum = Some(0.9);
+            p.radam.learning_rate = lr;
+            runner.update_weights_with_lr_multipliers_and_dirty_buckets(&ctx, p, policy, None).unwrap();
+        };
+        step(&mut continuous, &mut refs, 0.0005, full, false);
+        step(&mut continuous, &mut refs, 0.004, frozen, true);
+        step(&mut continuous, &mut refs, 0.0005, frozen, false);
+        let snapshot = continuous.snapshot_device(&ctx).unwrap();
+        let saved = refs.encode();
+        let mut resumed = SfnnTrainStepRunner::new(&ctx, tiny_sfnn_weights(shape), 1, 1).unwrap();
+        resumed.copy_state_from_device(&ctx, &snapshot).unwrap();
+        let mut restored = SgdMomentumReferences::decode(&saved).unwrap();
+        step(&mut continuous, &mut refs, 0.004, full, true);
+        step(&mut resumed, &mut restored, 0.004, full, true);
+        for state in [&continuous.optimizer_states.l1w, &continuous.optimizer_states.l2b] {
+            assert!(state.momentum.download(&ctx).unwrap().iter()
+                .all(|v| (*v - 0.2 * 0.9 * 0.125 * 0.9).abs() < 1e-6));
+        }
+        for (a, b) in [(&continuous.optimizer_states.l1w, &resumed.optimizer_states.l1w),
+            (&continuous.optimizer_states.l2b, &resumed.optimizer_states.l2b),
+            (&continuous.optimizer_states.l3b, &resumed.optimizer_states.l3b)] {
+            assert_eq!(a.momentum.download(&ctx).unwrap(), b.momentum.download(&ctx).unwrap());
+            assert_eq!(a.velocity.download(&ctx).unwrap(), b.velocity.download(&ctx).unwrap());
+        }
+        assert_eq!(continuous.weights.l1w.download(&ctx).unwrap(), resumed.weights.l1w.download(&ctx).unwrap());
+        assert_eq!(refs, restored);
     }
 
     #[test]
