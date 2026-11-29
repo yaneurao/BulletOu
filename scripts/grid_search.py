@@ -600,6 +600,44 @@ def has_resume_checkpoint(directory: Path) -> bool:
                for p in directory.glob("*/state.bin"))
 
 
+def checkpoint_metadata_valid(path: Path) -> bool:
+    """Check the checkpoint metadata required by the native auto-resume guard."""
+    headers = {
+        "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,quantized_value_accuracy,quantized_value_loss,lr_start,lr_end,lambda,positions,teacher",
+        "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,train_value_loss,lr_start,lr_end,lambda,positions,teacher",
+        "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,train_value_loss,lr_start,lr_end,lambda,positions,quantized_value_accuracy,quantized_value_loss,teacher",
+    }
+    try:
+        if not (path / "state.bin").is_file() or (path / "state.bin").stat().st_size == 0:
+            return False
+        pos = (path / "dataloader_pos.txt").read_text(encoding="utf-8").strip().split(",")
+        if len(pos) not in (1, 2) or any(not re.fullmatch(r"[0-9]+", value.strip()) or int(value) > 2**64 - 1 for value in pos):
+            return False
+        with (path / "learn.log").open(encoding="utf-8", newline="") as f:
+            lines = f.read().splitlines()
+        if not lines or lines[0] not in headers:
+            return False
+        def split_native_row(line):
+            fields, start, quoted = [], 0, False
+            for index, char in enumerate(line):
+                if char == '"':
+                    quoted = not quoted
+                elif char == "," and not quoted:
+                    fields.append(line[start:index])
+                    start = index + 1
+            return [*fields, line[start:]]
+        rows = [split_native_row(line) for line in lines[1:] if line.strip()]
+        if not rows or any(len(row) != len(lines[0].split(",")) or
+                           any(not re.fullmatch(r"[0-9]+", v) or int(v) > 2**64 - 1 for v in row[1:3])
+                           for row in rows):
+            return False
+        position = max((int(row[1]), int(row[2])) for row in rows)
+        match = re.fullmatch(r"([0-9]{4,})-([0-9]{4,})sb", path.name)
+        return not match or position == (int(match[1]), int(match[2]))
+    except (OSError, UnicodeError, ValueError, csv.Error):
+        return False
+
+
 def reject_interrupted_checkpoint_export(directory: Path) -> None:
     """Protect staged/invalid checkpoints before any grid files are changed."""
     if not directory.is_dir():
@@ -610,6 +648,10 @@ def reject_interrupted_checkpoint_export(directory: Path) -> None:
         numbered = re.fullmatch(r"(?:[0-9]{4,}-[0-9]{4,}sb|[0-9]+)", path.name)
         if numbered and (path / "nn-export-pending-or-invalid.txt").exists():
             raise ValueError(f"checkpoint export is pending or invalid: {path}; inspect and preserve it before resuming")
+        if (numbered and any((path / name).exists() for name in
+                             ("state.bin", "dataloader_pos.txt", "learn.log", "nn.bin"))
+                and not checkpoint_metadata_valid(path)):
+            raise ValueError(f"checkpoint is incomplete or has invalid metadata: {path}; inspect and preserve it before resuming")
         if (re.fullmatch(r"[0-9]{4,}-[0-9]{4,}sb\.tmp-[0-9]+(?:-[0-9]+)?", path.name)
                 and any((path / name).exists() for name in
                         ("state.bin", "state.bin.tmp", "dataloader_pos.txt", "learn.log"))):

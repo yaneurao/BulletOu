@@ -743,6 +743,10 @@ class GridSearchTests(unittest.TestCase):
         (cp / "state.bin").write_bytes(b"test-state")
         (cp / "dataloader_pos.txt").write_text("12345,0", encoding="utf-8")
         (cp / "nn.bin").write_bytes(b"test-nn")
+        epoch, sb = ((int(number[:4]), int(number[5:-2])) if "sb" in number else (int(number), 4))
+        (cp / "learn.log").write_text(
+            "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,quantized_value_accuracy,quantized_value_loss,lr_start,lr_end,lambda,positions,teacher\n"
+            f"SFNN,{epoch},{sb},1,-,-,-,-,0,0,1,1,teacher\n", encoding="utf-8")
         return cp
 
     def metrics(self, epoch=1, sb=4, checkpoint="-"):
@@ -1197,6 +1201,21 @@ class GridSearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pending or invalid"):
             grid.reject_interrupted_checkpoint_export(directory)
 
+    def test_resume_rejects_corrupt_or_mismatched_checkpoint_metadata(self):
+        directory = self.root / "trial"
+        checkpoint = self.checkpoint(directory, "0001-0002sb")
+        self.assertTrue(grid.checkpoint_metadata_valid(checkpoint))
+        original_log = (checkpoint / "learn.log").read_text(encoding="utf-8")
+        for contents in ("bad", original_log.replace("SFNN,1,2,", "SFNN,1,3,"),
+                         original_log + "SFNN,2,3\n"):
+            (checkpoint / "learn.log").write_text(contents, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid metadata"):
+                grid.reject_interrupted_checkpoint_export(directory)
+        (checkpoint / "learn.log").write_text(original_log, encoding="utf-8")
+        (checkpoint / "dataloader_pos.txt").write_text("broken", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "invalid metadata"):
+            grid.reject_interrupted_checkpoint_export(directory)
+
     def test_resume_archives_unsaved_progress_and_restarts_initial_state(self):
         def interrupted(command, directory, cwd, trial_id):
             self.summary(directory, [self.metrics(sb=2)])
@@ -1369,17 +1388,16 @@ class GridSearchTests(unittest.TestCase):
                          ["done", "done", "incomplete", "incomplete", "incomplete", "incomplete", "incomplete"])
         self.assertEqual({r["trial_status"] for r in rows if r["trial"] == 1}, {"done"})
 
-    def test_extension_with_missing_checkpoint_restarts_only_that_condition(self):
+    def test_extension_with_missing_checkpoint_refuses_restart(self):
         argv, old = self.saved_scale_grid()
         (grid.trial_dir(self.output, old["trials"][1]) / "0002" / "state.bin").unlink()
-        def child(command,directory,cwd,trial_id):
-            self.assertEqual("--resume" in command,trial_id != 2)
-            return self.fake_run(command,directory,cwd,trial_id)
-        with patch.object(grid,"preflight_exe"),patch.object(grid,"run_child",side_effect=child),redirect_stdout(io.StringIO()):
-            self.assertEqual(grid.main([*argv,"--resume","--epochs","7"]),0)
-        archives=list((self.output / "interrupted-runs").iterdir())
-        self.assertEqual(len(archives),1)
-        self.assertTrue(archives[0].name.startswith(old["trials"][1]["name"]))
+        before = (self.output / grid.MANIFEST).read_bytes()
+        with patch.object(grid,"preflight_exe"),patch.object(grid,"run_child") as child,redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "checkpoint is incomplete"):
+                grid.main([*argv,"--resume","--epochs","7"])
+        child.assert_not_called()
+        self.assertEqual((self.output / grid.MANIFEST).read_bytes(), before)
+        self.assertFalse((self.output / "interrupted-runs").exists())
 
     def test_resume_adds_conditions_without_changing_existing_results(self):
         argv, old = self.saved_scale_grid()
