@@ -8,6 +8,7 @@
 - CPU整数検証とcalibrationはFV_SCALE除算後にエンジン評価値をclipする。通常のMAX_PLY=246に対応する上限31753を既定とし、異なるエンジンの上限は `--engine-max-eval`（学習中の整数検証は `--quantized-engine-max-eval`）で指定する。GPU proxyとtrain-scale出力はこのclipの対象外。
 - L1 revivalの抑制残りsuperbatch数を新checkpointに保存し、再開先のepoch/sb座標に移す。旧checkpointは保存設定・resume署名・learn.logの位置から復元できない場合、安全のためエラーとする。旧checkpointの過去の再開時にすでに抑制期間が変化していた場合、当時の実際の残り期間は復元できない。
 - 抑制終了位置がなく最終revival epochのみを持つ旧checkpointも、保存時の設定から復元する。以前のrevivalによる長い抑制期間が重複していた可能性を排除できない場合はエラーとする。revival履歴自体が存在しないさらに古いcheckpointは従来の設定による推定が残る。
+- worker trialは抑制期間が残る可能性がある間のepoch長・開始位置の変更を拒否する。worker内での抑制残り期間を独立して追跡し、設定変更後のtrialへ移す実装はまだない。checkpointから希望する設定でsessionを開き直せる。
 
 以下の過去の調査記録は当時の状態を示すため、上記項目にも「未修正」と記されている箇所がある。
 

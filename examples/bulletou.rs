@@ -11801,6 +11801,7 @@ impl WorkerSfnnSession {
         if !schedule.production {
             return Err("worker trial requires production schedule; use --superbatches/--max-epochs".to_string());
         }
+        validate_worker_l1_suppression_geometry(&self.args, &trial_args, self.runner.l1_suppress_until)?;
         let train_steps = schedule.total_steps;
         validate_teacher_shuffle_buffer(&trial_args, schedule.batches_per_superbatch)?;
         let teacher_shuffle_buffer_batches =
@@ -27293,6 +27294,21 @@ fn l1_suppression_rebase_end(args: &Args, epoch: usize, sb: usize, remaining: us
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
+fn validate_worker_l1_suppression_geometry(base: &Args, trial: &Args, until: Option<usize>) -> Result<(), String> {
+    let Some(end) = until.filter(|&end| end != 0) else { return Ok(()) };
+    let (base_epoch, base_sb, _) = production_resume_start(base);
+    let base_position = l1_suppression_epoch_start(base, base_epoch).saturating_add(base_sb.saturating_sub(1));
+    if end <= base_position { return Ok(()); }
+    let (trial_epoch, trial_sb, _) = production_resume_start(trial);
+    if base.superbatches != trial.superbatches || base.warmup_sb != trial.warmup_sb
+        || (base_epoch, base_sb) != (trial_epoch, trial_sb) {
+        return Err("worker trial cannot change epoch geometry while L1 revival suppression may remain; \
+            reopen the session from a checkpoint with the requested schedule".into());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
 fn legacy_l1_suppression_remaining(path: &Path, until: Option<usize>, last_reset: Option<usize>) -> Result<usize, String> {
     let dir = path.parent().ok_or_else(|| format!("cannot locate checkpoint metadata for {}", path.display()))?;
     let recover = || -> Option<usize> {
@@ -35559,6 +35575,21 @@ mod tests {
             assert!(l1_lr_suppressed_with_history(&base, 3, 6, Some(3), Some(again)).unwrap());
             assert!(!l1_lr_suppressed_with_history(&base, 3, 7, Some(3), Some(again)).unwrap());
         }
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn worker_rejects_changed_epoch_geometry_with_pending_l1_suppression() {
+        let mut base = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
+            "--arch", "SFNN_ka2_32_8_32_k3k3", "--superbatches", "10", "--max-epochs", "2"]).unwrap();
+        base.output = Some(std::env::temp_dir().join(format!("bulletou-worker-l1-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())));
+        let mut trial = base.clone();
+        trial.superbatches = Some(20);
+        assert!(validate_worker_l1_suppression_geometry(&base, &trial, Some(12)).is_err());
+        assert!(validate_worker_l1_suppression_geometry(&base, &base, Some(12)).is_ok());
+        assert!(validate_worker_l1_suppression_geometry(&base, &trial, Some(0)).is_ok());
+        assert!(validate_worker_l1_suppression_geometry(&base, &trial, None).is_ok());
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
