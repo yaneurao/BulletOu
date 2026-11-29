@@ -22937,13 +22937,29 @@ fn apply_cuda_cpp_sfnn_progress_bin_override(args: &Args, state: &mut CudaCppSfn
 fn load_cuda_cpp_sfnn_optimizer_state_from_path(
     path: &Path,
     weights: &CudaCppSfnnInitialWeights,
+    checkpoint_optimizer: OptimizerKind,
 ) -> Result<Option<CudaCppSfnnOptimizerState>, String> {
     let mut optimizer_sections =
         load_cuda_cpp_component_state_sections(path, "nnue", &["momentum", "velocity", "slow"], false)?;
     let momentum = optimizer_sections.remove("momentum").unwrap_or_default();
     let velocity = optimizer_sections.remove("velocity").unwrap_or_default();
     let slow = optimizer_sections.remove("slow").unwrap_or_default();
+    validate_cuda_cpp_sfnn_variance_records(&velocity, checkpoint_optimizer)?;
     load_cuda_cpp_sfnn_optimizer_state_from_sections(weights, &momentum, &velocity, &slow)
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn validate_cuda_cpp_sfnn_variance_records(
+    velocity: &BTreeMap<String, Vec<f32>>, optimizer: OptimizerKind,
+) -> Result<(), String> {
+    // SGD uses this tensor for signed rounding remainders, not variance.
+    if !matches!(optimizer, OptimizerKind::RAdam | OptimizerKind::Ranger) { return Ok(()); }
+    for (id, values) in velocity {
+        if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| **value < 0.0) {
+            return Err(format!("cuda-cpp SFNN optimizer variance nnue/velocity/{id}[{index}] is negative: {value}"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -23898,7 +23914,9 @@ fn load_cuda_cpp_sfnn_initial_state(
     let mut pre_migration_optimizer_states = if (optimizer_changed && !transfer) || created_factorizers.any() || progress_axis_appended {
         None
     } else {
-        load_cuda_cpp_sfnn_optimizer_state_from_path(path, &weights)?
+        // The RAdam-to-tatara transfer discards the old variance before use.
+        let variance_kind = if transfer { OptimizerKind::TataraSgd } else { checkpoint_optimizer };
+        load_cuda_cpp_sfnn_optimizer_state_from_path(path, &weights, variance_kind)?
     };
     let target_counts = WorkerSfnnSession::compute_count_settings(args, weights.shape)?;
     let old_gates = if source_has_factorizer { train.get("residual_count_gates").map(Vec::as_slice) } else { None };
@@ -24092,7 +24110,7 @@ fn load_cuda_cpp_sfnn_initial_state(
     } else {
         match pre_migration_optimizer_states.take() {
             Some(optimizer_states) => Some(optimizer_states),
-            None => load_cuda_cpp_sfnn_optimizer_state_from_path(path, &weights)?,
+            None => load_cuda_cpp_sfnn_optimizer_state_from_path(path, &weights, checkpoint_optimizer)?,
         }
     };
     let optimizer_steps = if transfer {
@@ -30471,6 +30489,34 @@ mod tests {
         }
         let records = BTreeMap::from([("l0w".to_string(), vec![0.25, -0.5])]);
         assert_eq!(load_cuda_cpp_weight_record(&records, "l0w").unwrap(), vec![0.25, -0.5]);
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn_negative_variance_is_rejected_but_sgd_remainder_is_allowed() {
+        let valid = BTreeMap::from([("l1w".to_string(), vec![0.0, -0.0, 0.5])]);
+        for optimizer in [OptimizerKind::RAdam, OptimizerKind::Ranger, OptimizerKind::Sgd] {
+            assert!(validate_cuda_cpp_sfnn_variance_records(&valid, optimizer).is_ok());
+        }
+        let negative = BTreeMap::from([("l1w".to_string(), vec![0.0, -0.125])]);
+        for optimizer in [OptimizerKind::RAdam, OptimizerKind::Ranger] {
+            let err = validate_cuda_cpp_sfnn_variance_records(&negative, optimizer).unwrap_err();
+            assert!(err.contains("nnue/velocity/l1w[1]") && err.contains("negative"), "{err}");
+        }
+        assert!(validate_cuda_cpp_sfnn_variance_records(&negative, OptimizerKind::Sgd).is_ok());
+        let dir = std::env::temp_dir().join(format!("bulletou-negative-variance-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.bin");
+        write_cuda_cpp_state_records_atomic(&path, vec![("nnue/velocity/l1w", &[0.0, -0.125])]).unwrap();
+        let args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.psv",
+            "--arch", "SFNN_ka2_32_8_32_k3k3"]).unwrap();
+        let weights = build_sfnn_initial_weights_for_cuda_cpp(&args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let err = load_cuda_cpp_sfnn_optimizer_state_from_path(&path, &weights, OptimizerKind::RAdam).unwrap_err();
+        assert!(err.contains("nnue/velocity/l1w[1]") && err.contains("negative"), "{err}");
+        let err = load_cuda_cpp_sfnn_optimizer_state_from_path(&path, &weights, OptimizerKind::Sgd).unwrap_err();
+        assert!(err.contains("partial"), "SGD should pass the sign check: {err}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
