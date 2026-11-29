@@ -1664,6 +1664,7 @@ fn shogi_sfnn_progress_sum_q16_from_board_explicit(board: &ShogiBoard, params: &
     let bk_base = board.black_king_sq.index() * FE_OLD_END;
     let wk_base = board.white_king_sq.inverse().index() * FE_OLD_END;
     let mut sum_q16 = 0i64;
+    let mut present_pieces = 0usize;
 
     // ShogiBoard::pieces scans all 81 squares. Visit the board once instead
     // of once for each of 13 piece types x 2 colors. Integer addition keeps
@@ -1672,6 +1673,7 @@ fn shogi_sfnn_progress_sum_q16_from_board_explicit(board: &ShogiBoard, params: &
         if piece.is_none() || piece.piece_type == PieceType::King {
             continue;
         }
+        present_pieces += 1;
         let sq = Square::from_index(sq_index);
         let bp_b = BonaPiece::from_piece_square(piece, sq, Color::Black);
         if bp_b != BonaPiece::ZERO {
@@ -1687,6 +1689,7 @@ fn shogi_sfnn_progress_sum_q16_from_board_explicit(board: &ShogiBoard, params: &
         let hand = if owner == Color::Black { board.black_hand } else { board.white_hand };
         for &pt in &HAND_PIECE_TYPES {
             let count = hand.count(pt);
+            present_pieces += usize::from(count);
             for c in 1..=count {
                 let bp_b = BonaPiece::from_hand_piece(Color::Black, owner, pt, c);
                 if bp_b != BonaPiece::ZERO {
@@ -1701,7 +1704,10 @@ fn shogi_sfnn_progress_sum_q16_from_board_explicit(board: &ShogiBoard, params: &
         }
     }
 
-    sum_q16
+    // YaneuraOu's eval list has 38 non-king slots. Unused slots contain
+    // BONA_PIECE_ZERO and contribute once from each king's perspective.
+    let missing = 38usize.saturating_sub(present_pieces) as i64;
+    sum_q16 + missing * (i64::from(weights[bk_base]) + i64::from(weights[wk_base]))
 }
 
 /// Map scalar progress `0..=255` into an arbitrary YaneuraOu progress bucket count.
@@ -1855,10 +1861,12 @@ impl ShogiProgressKPAbs {
 
         let sq_bk = board.black_king_sq.index();
         let sq_wk = board.white_king_sq.inverse().index();
+        let mut present_pieces = 0usize;
 
         for &pt in &BOARD_PIECE_TYPES {
             for color in [Color::Black, Color::White] {
                 for sq in board.pieces(color, pt) {
+                    present_pieces += 1;
                     let piece = Piece::new(color, pt);
 
                     let bp_b = BonaPiece::from_piece_square(piece, sq, Color::Black);
@@ -1878,6 +1886,7 @@ impl ShogiProgressKPAbs {
             let hand = if owner == Color::Black { board.black_hand } else { board.white_hand };
             for &pt in &HAND_PIECE_TYPES {
                 let count = hand.count(pt);
+                present_pieces += usize::from(count);
                 for c in 1..=count {
                     let bp_b = BonaPiece::from_hand_piece(Color::Black, owner, pt, c);
                     if bp_b != BonaPiece::ZERO {
@@ -1890,6 +1899,10 @@ impl ShogiProgressKPAbs {
                     }
                 }
             }
+        }
+        for _ in 0..38usize.saturating_sub(present_pieces) {
+            f(sq_bk * FE_OLD_END);
+            f(sq_wk * FE_OLD_END);
         }
     }
 
@@ -2648,6 +2661,34 @@ mod tests {
             ShogiProgressKPAbs::collect_active_indices_from_board(&board, &mut indices);
             let reference = indices.iter().fold(0i64, |sum, &idx| sum + i64::from(params.weights_q16[idx]));
             assert_eq!(shogi_sfnn_progress_sum_q16_from_board_explicit(&board, &params), reference);
+        }
+    }
+
+    #[test]
+    fn progress_missing_piece_slots_contribute_zero_features() {
+        let mut board = ShogiBoard::default();
+        board.black_king_sq = Square::from_index(10);
+        board.white_king_sq = Square::from_index(20);
+        board.board[10] = Piece::new(Color::Black, PieceType::King);
+        board.board[20] = Piece::new(Color::White, PieceType::King);
+        let bk = 10 * FE_OLD_END;
+        let wk = board.white_king_sq.inverse().index() * FE_OLD_END;
+        let mut params = ShogiSfnnProgressQ16Params::zero();
+        params.weights_q16[bk] = 100;
+        params.weights_q16[wk] = -30;
+        let mut indices = Vec::new();
+        for present in 0..=2 {
+            if present == 1 {
+                board.board[30] = Piece::new(Color::Black, PieceType::Pawn);
+            }
+            if present == 2 {
+                board.white_hand.add(PieceType::Rook, 1);
+            }
+            let expected = (38 - present) * 70;
+            assert_eq!(shogi_sfnn_progress_sum_q16_from_board_explicit(&board, &params), expected);
+            ShogiProgressKPAbs::collect_active_indices_from_board(&board, &mut indices);
+            assert_eq!(indices.len(), 76);
+            assert_eq!(indices.iter().map(|&i| i64::from(params.weights_q16[i])).sum::<i64>(), expected);
         }
     }
 
