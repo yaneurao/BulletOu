@@ -22788,20 +22788,25 @@ fn build_sfnn_initial_state_for_cuda_cpp(
         if state.l1_suppress_remaining.is_some() && state.weights.l1_suppress_until.is_none() {
             return Err("checkpoint has remaining L1 suppression but no suppression end".into());
         }
-        if let (Some(path), Some(until)) = (source_path, state.weights.l1_suppress_until) {
-            if state.l1_suppress_remaining.is_some_and(|remaining| remaining > until) {
+        if let Some(path) = source_path {
+            let until = state.weights.l1_suppress_until;
+            if until.is_some_and(|end| state.l1_suppress_remaining.is_some_and(|remaining| remaining > end)) {
                 return Err("checkpoint L1 suppression remaining exceeds its saved end position".into());
             }
-            let remaining = match state.l1_suppress_remaining {
-                Some(remaining) => remaining,
-                None if until == 0 => 0,
-                None => legacy_l1_suppression_remaining(path, until)?,
+            let remaining = match (state.l1_suppress_remaining, until, state.weights.l1_last_reset_epoch) {
+                (Some(remaining), _, _) => Some(remaining),
+                (None, Some(0), _) | (None, None, Some(0)) => Some(0),
+                (None, Some(end), reset) => Some(legacy_l1_suppression_remaining(path, Some(end), reset)?),
+                (None, None, Some(reset)) => Some(legacy_l1_suppression_remaining(path, None, Some(reset))?),
+                (None, None, None) => None,
             };
-            let (epoch, sb, _) = production_resume_start(args);
-            state.weights.l1_suppress_until = Some(if remaining == 0 { 0 } else {
-                l1_suppression_rebase_end(args, epoch, sb, remaining)?
-            });
-            if remaining > 0 { eprintln!("  L1 revival LR suppression = {remaining} superbatches remaining after resume"); }
+            if let Some(remaining) = remaining {
+                let (epoch, sb, _) = production_resume_start(args);
+                state.weights.l1_suppress_until = Some(if remaining == 0 { 0 } else {
+                    l1_suppression_rebase_end(args, epoch, sb, remaining)?
+                });
+                if remaining > 0 { eprintln!("  L1 revival LR suppression = {remaining} superbatches remaining after resume"); }
+            }
         }
     }
 
@@ -27288,7 +27293,7 @@ fn l1_suppression_rebase_end(args: &Args, epoch: usize, sb: usize, remaining: us
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-fn legacy_l1_suppression_remaining(path: &Path, until: usize) -> Result<usize, String> {
+fn legacy_l1_suppression_remaining(path: &Path, until: Option<usize>, last_reset: Option<usize>) -> Result<usize, String> {
     let dir = path.parent().ok_or_else(|| format!("cannot locate checkpoint metadata for {}", path.display()))?;
     let recover = || -> Option<usize> {
         let settings = dir.join("bulletou-settings.json");
@@ -27299,6 +27304,25 @@ fn legacy_l1_suppression_remaining(path: &Path, until: usize) -> Result<usize, S
         if signature.trim_end() != resume_signature(&saved).trim_end() { return None; }
         let (epoch, sb) = read_checkpoint_epoch_superbatch(dir)?;
         let position = l1_suppression_epoch_start(&saved, epoch).checked_add(sb)?;
+        let until = match until {
+            Some(end) => end,
+            None => {
+                let reset_epoch = last_reset?.checked_sub(1)?;
+                if reset_epoch > epoch { return None; }
+                let at_reset = args_at_epoch(&saved, reset_epoch).ok()?;
+                let end = l1_suppression_epoch_start(&saved, reset_epoch)
+                    .checked_add(at_reset.sfnn_l1_revive_lr_suppress_sb)?;
+                // Only the most recent reset is recorded. An older, longer
+                // window may still overlap; its actual reset is unknowable.
+                for earlier in 0..reset_epoch {
+                    if earlier == 0 && saved.warmup_sb == 0 { continue; }
+                    let at = args_at_epoch(&saved, earlier).ok()?;
+                    if at.sfnn_l1_revive && l1_suppression_epoch_start(&saved, earlier)
+                        .checked_add(at.sfnn_l1_revive_lr_suppress_sb)? > end.max(position) { return None; }
+                }
+                end
+            }
+        };
         Some(until.saturating_sub(position))
     };
     recover().ok_or_else(|| format!(
@@ -35545,15 +35569,26 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let settings = root.join("bulletou-settings.json");
         std::fs::write(&settings, serde_json::json!({"arch":"SFNN_halfka2_128_8_32_k3k3",
-            "teacher":"teacher.psv", "backend":"cuda-cpp", "superbatches":10, "max_epochs":5}).to_string()).unwrap();
-        let raw = vec![std::ffi::OsString::from("bulletou"), std::ffi::OsString::from("--settings-file"), settings.into_os_string()];
+            "teacher":"teacher.psv", "backend":"cuda-cpp", "superbatches":10, "max_epochs":5,
+            "sfnn_l1_revive_lr_suppress_sb":16}).to_string()).unwrap();
+        let raw = vec![std::ffi::OsString::from("bulletou"), std::ffi::OsString::from("--settings-file"), settings.clone().into_os_string()];
         let args = Args::try_parse_from(expand_settings_file_args(raw).unwrap()).unwrap();
         std::fs::write(root.join(RESUME_CONFIG_NAME), resume_signature(&args)).unwrap();
         std::fs::write(root.join("learn.log"), format!("{LEARN_LOG_HEADER}\nSFNN,2,4,1,-,-,-,-,0,0,1,1,t\n")).unwrap();
         let state = root.join("state.bin");
-        assert_eq!(legacy_l1_suppression_remaining(&state, 26).unwrap(), 12);
+        assert_eq!(legacy_l1_suppression_remaining(&state, Some(26), None).unwrap(), 12);
+        assert_eq!(legacy_l1_suppression_remaining(&state, None, Some(3)).unwrap(), 12);
+        assert!(legacy_l1_suppression_remaining(&state, None, Some(4)).is_err());
         std::fs::write(root.join(RESUME_CONFIG_NAME), "different settings").unwrap();
-        assert!(legacy_l1_suppression_remaining(&state, 26).is_err());
+        assert!(legacy_l1_suppression_remaining(&state, Some(26), None).is_err());
+        std::fs::write(&settings, serde_json::json!({"arch":"SFNN_halfka2_128_8_32_k3k3",
+            "teacher":"teacher.psv", "backend":"cuda-cpp", "superbatches":10, "max_epochs":5,
+            "sfnn_l1_revive":{"epoch1":true,"epoch2":true},
+            "sfnn_l1_revive_lr_suppress_sb":{"epoch1":100,"epoch2":1}}).to_string()).unwrap();
+        let raw = vec![std::ffi::OsString::from("bulletou"), std::ffi::OsString::from("--settings-file"), settings.into_os_string()];
+        let args = Args::try_parse_from(expand_settings_file_args(raw).unwrap()).unwrap();
+        std::fs::write(root.join(RESUME_CONFIG_NAME), resume_signature(&args)).unwrap();
+        assert!(legacy_l1_suppression_remaining(&state, None, Some(3)).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -35589,6 +35624,23 @@ mod tests {
         assert_eq!(loaded.weights.l1_suppress_until, Some(36));
         assert!(l1_lr_suppressed_with_history(&args, 3, 6, None, loaded.weights.l1_suppress_until).unwrap());
         assert!(!l1_lr_suppressed_with_history(&args, 3, 7, None, loaded.weights.l1_suppress_until).unwrap());
+
+        // Old checkpoints recorded the last reset epoch but not an end or
+        // remaining count. Reconstruct from verified save-time settings.
+        records.retain(|(name, _)| !name.contains("l1_suppress_"));
+        records.push(("nnue/weights/l1_last_reset_epoch_u16".into(), encode_sfnn_exact_step(3).to_vec()));
+        write_cuda_cpp_state_records_atomic(&dir.join("state.bin"),
+            records.iter().map(|(name, values)| (name.as_str(), values.as_slice())).collect()).unwrap();
+        let settings = dir.join("bulletou-settings.json");
+        std::fs::write(&settings, serde_json::json!({"arch":"SFNN_ka2_32_8_32_k3k3",
+            "teacher":"teacher.psv", "backend":"cuda-cpp", "superbatches":10, "max_epochs":5,
+            "sfnn_l1_revive_lr_suppress_sb":16}).to_string()).unwrap();
+        let raw = vec![std::ffi::OsString::from("bulletou"), std::ffi::OsString::from("--settings-file"), settings.into_os_string()];
+        let saved = Args::try_parse_from(expand_settings_file_args(raw).unwrap()).unwrap();
+        std::fs::write(dir.join(RESUME_CONFIG_NAME), resume_signature(&saved)).unwrap();
+        let loaded = build_sfnn_initial_state_for_cuda_cpp(&args, kind).unwrap();
+        assert_eq!(loaded.l1_suppress_remaining, None);
+        assert_eq!(loaded.weights.l1_suppress_until, Some(36));
         std::fs::remove_dir_all(root).unwrap();
     }
 
