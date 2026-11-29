@@ -8100,6 +8100,13 @@ impl SfnnTrainStepRunner {
         if lr_multipliers.saturation_penalty == 0.0 {
             return Ok(());
         }
+        if self.shape.has_compact_l1()
+            && lr_multipliers.param_multiplier(SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight) != 0.0
+        {
+            return Err(CudaCppError::message(
+                "SFNN saturation penalty does not support compact/grouped L1; refusing to silently skip L1",
+            ));
+        }
 
         let dirty_buckets = dirty_update.map(|(buckets, _)| buckets);
         let dirty_count = dirty_update.map(|(_, count)| count).unwrap_or(0);
@@ -9265,8 +9272,8 @@ impl RAdamUpdateParams {
             Err(CudaCppError::message("RAdam beta1 must be finite and in [0, 1)"))
         } else if !(self.beta2.is_finite() && (0.0..1.0).contains(&self.beta2)) {
             Err(CudaCppError::message("RAdam beta2 must be finite and in [0, 1)"))
-        } else if !(self.n_sma_threshold.is_finite() && self.n_sma_threshold >= 0.0) {
-            Err(CudaCppError::message("RAdam n_sma_threshold must be finite and non-negative"))
+        } else if !(self.n_sma_threshold.is_finite() && self.n_sma_threshold >= 4.0) {
+            Err(CudaCppError::message("RAdam n_sma_threshold must be finite and at least 4"))
         } else if !(self.epsilon.is_finite() && self.epsilon > 0.0) {
             Err(CudaCppError::message("RAdam epsilon must be finite and positive"))
         } else if !(self.min_weight.is_finite() && self.max_weight.is_finite() && self.min_weight <= self.max_weight) {
@@ -9289,10 +9296,13 @@ impl RAdamUpdateParams {
             let p1 = (n_sma - 4.0) / (n_sma_max - 4.0);
             let p2 = (n_sma - 2.0) / n_sma;
             let p3 = n_sma_max / (n_sma_max - 2.0);
-            (p1 * p2 * p3).sqrt() / bias_correction1
+            ((1.0 - beta2_t) * p1 * p2 * p3).sqrt() / bias_correction1
         } else {
             1.0 / bias_correction1
         };
+        if !step_size.is_finite() {
+            return Err(CudaCppError::message("RAdam step scale is non-finite"));
+        }
         Ok(RAdamStepScale { step_size, use_denom })
     }
 }
@@ -13103,8 +13113,16 @@ mod tests {
         assert!((step1.step_size - 10.0).abs() < 0.00001);
 
         let step6 = RAdamUpdateParams { step: 6, ..Default::default() }.step_scale().unwrap();
-        assert!(step6.step_size.is_finite());
-        assert!(step6.step_size > 0.0);
+        assert!(step6.use_denom);
+        let beta2 = 0.999f32;
+        let t = 6.0f32;
+        let b2t = beta2.powf(t);
+        let max = 2.0 / (1.0 - beta2) - 1.0;
+        let n = max - 2.0 * t * b2t / (1.0 - b2t);
+        let expected = ((1.0 - b2t) * (n - 4.0) / (max - 4.0) * (n - 2.0) / n * max / (max - 2.0)).sqrt()
+            / (1.0 - 0.9f32.powf(t));
+        assert!((step6.step_size - expected).abs() < 1e-6);
+        assert!(RAdamUpdateParams { n_sma_threshold: 0.0, ..Default::default() }.step_scale().is_err());
     }
 
     #[test]
