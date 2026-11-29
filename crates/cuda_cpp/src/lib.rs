@@ -6458,6 +6458,74 @@ impl SfnnLayerLrMultipliers {
     }
 }
 
+/// Learning-rate reference for each SGD momentum group. A group keeps its
+/// last active reference while frozen, including across checkpoint resumes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgdMomentumReferences {
+    last_lr: [Option<f32>; 8],
+    active: [bool; 8],
+}
+
+impl SgdMomentumReferences {
+    pub fn new() -> Self { Self { last_lr: [None; 8], active: [false; 8] } }
+
+    /// Call once per optimizer update; `restart` denotes an epoch LR restart.
+    /// A newly active group with no reference is assumed to have zero momentum.
+    pub fn update(&mut self, lr: f32, active: [bool; 8], restart: bool) -> Result<[f32; 8]> {
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(CudaCppError::message("SGD momentum reference LR must be finite and positive"));
+        }
+        let mut ratios = [1.0; 8];
+        for i in 0..8 {
+            if active[i] {
+                if (restart || !self.active[i]) && self.last_lr[i].is_some() {
+                    ratios[i] = self.last_lr[i].unwrap() / lr;
+                    if !ratios[i].is_finite() {
+                        return Err(CudaCppError::message("SGD momentum reference ratio overflow"));
+                    }
+                }
+            }
+        }
+        for i in 0..8 {
+            if active[i] { self.last_lr[i] = Some(lr); }
+            self.active[i] = active[i];
+        }
+        Ok(ratios)
+    }
+
+    /// Versioned fixed-size checkpoint payload; zero LR denotes no reference.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = vec![1u8];
+        for i in 0..8 {
+            bytes.extend_from_slice(&self.last_lr[i].unwrap_or(0.0).to_le_bytes());
+            bytes.push(u8::from(self.active[i]));
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 41 || bytes[0] != 1 {
+            return Err(CudaCppError::message("invalid SGD momentum reference checkpoint format"));
+        }
+        let mut result = Self::new();
+        for i in 0..8 {
+            let offset = 1 + 5 * i;
+            let lr = f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+            let flag = bytes[offset + 4];
+            if !lr.is_finite() || lr < 0.0 || flag > 1 || (flag == 1 && lr == 0.0) {
+                return Err(CudaCppError::message(format!("invalid SGD momentum reference group {i}")));
+            }
+            result.last_lr[i] = (lr > 0.0).then_some(lr);
+            result.active[i] = flag == 1;
+        }
+        Ok(result)
+    }
+}
+
+impl Default for SgdMomentumReferences {
+    fn default() -> Self { Self::new() }
+}
+
 impl SfnnTrainStepRunner {
     /// Rebase gradient-buffer SGD momentum when the learning rate is restarted.
     /// Keep the previous velocity contribution invariant: lr_new * m_new =
@@ -10944,6 +11012,36 @@ mod tests {
         assert!(r.ft_half_moments.is_some());
         r.pending_gradient_batches=1;
         assert!(r.rescale_sgd_momentum(&ctx,0.5).is_err());
+    }
+
+    #[test]
+    fn sgd_momentum_references_survive_freeze_and_checkpoint() {
+        let mut state = SgdMomentumReferences::new();
+        let all = [true; 8];
+        assert_eq!(state.update(0.001, all, false).unwrap(), [1.0; 8]);
+        state.update(0.0005, all, false).unwrap();
+        let mut frozen = all;
+        frozen[2] = false;
+        let ratios = state.update(0.004, frozen, true).unwrap();
+        assert_eq!(ratios[2], 1.0);
+        assert!((ratios[1] - 0.125).abs() < 1e-6);
+        state.update(0.0005, frozen, false).unwrap();
+        state.update(0.004, frozen, true).unwrap();
+        let mut resumed = SgdMomentumReferences::decode(&state.encode()).unwrap();
+        state.update(0.0005, frozen, false).unwrap();
+        resumed.update(0.0005, frozen, false).unwrap();
+        let continuous = state.update(0.004, all, true).unwrap();
+        let restored = resumed.update(0.004, all, true).unwrap();
+        assert_eq!(continuous, restored);
+        assert!((continuous[2] - 0.125).abs() < 1e-6);
+        assert!((continuous[1] - 0.125).abs() < 1e-6);
+        assert_eq!(state, resumed);
+        let mut bad = state.encode();
+        bad[5] = 2;
+        assert!(SgdMomentumReferences::decode(&bad).is_err());
+        let before = state.clone();
+        assert!(state.update(f32::NAN, all, false).is_err());
+        assert_eq!(state, before);
     }
 
     #[test]
