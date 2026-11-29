@@ -11048,6 +11048,34 @@ mod tests {
     }
     #[test]
     #[ignore = "requires a CUDA-capable NVIDIA GPU"]
+    fn optimizer_weight_clip_does_not_turn_nan_into_finite_weight() {
+        let ctx = Context::new(0).unwrap();
+        for sgd in [false, true] {
+            for half_mode in [false, true] {
+                for step in [1, 6] {
+                    let initial = [0.0, 2.0, -2.0, 0.0];
+                    let weights = F32Buffer::from_host(&ctx, &initial).unwrap();
+                    let gradients = F32Buffer::from_host(&ctx, &[f32::NAN, 0.0, 0.0, 0.0]).unwrap();
+                    let state = RangerParamState::from_host_weights(&ctx, &initial).unwrap();
+                    let half = if half_mode { Some(FtHalfMoments::new(&ctx, &state, sgd).unwrap()) } else { None };
+                    let params = RangerUpdateParams { sgd_momentum: sgd.then_some(0.0),
+                        radam: RAdamUpdateParams { step, learning_rate: 0.01, decay: 0.0,
+                            min_weight: -1.0, max_weight: 1.0, ..Default::default() },
+                        ..Default::default() };
+                    ranger_update_device_with_half_moments(&ctx, params, RangerDeviceStateMut {
+                        gradients: &gradients, weights: &weights, momentum: &state.momentum,
+                        velocity: &state.velocity, slow_params: &state.slow_params,
+                    }, half.as_ref()).unwrap();
+                    let actual = weights.download(&ctx).unwrap();
+                    assert!(actual[0].is_nan(), "sgd={sgd} half={half_mode} step={step}: {actual:?}");
+                    assert_eq!(actual[1], 1.0);
+                    assert_eq!(actual[2], -1.0);
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "requires a CUDA-capable NVIDIA GPU"]
     fn sgd_preserves_small_weight_decay_and_discards_clipped_remainder() {
         use super::*;
         let ctx = Context::new(0).unwrap();

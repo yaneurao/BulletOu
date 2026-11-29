@@ -470,6 +470,8 @@ __device__ __forceinline__ float clip_updated_weight(float weight, float min_wei
     if (min_weight == -FLT_MAX && max_weight == FLT_MAX) {
         return weight;
     }
+    // fmin/fmax otherwise turn NaN into the finite lower bound.
+    if (isnan(weight)) return weight;
     return fminf(fmaxf(weight, min_weight), max_weight);
 }
 
