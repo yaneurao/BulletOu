@@ -494,6 +494,14 @@ pub fn save_yaneuraou_eval(checkpoint_dir: &Path, eval_scale: f32, kpp_format: K
             }
         }
     }
+    for (id, expected) in [("kkw", KK_TOTAL), ("kkpw", KKP_TOTAL), ("kppw", KPP_TOTAL)] {
+        if let Some(values) = weights.get(id) {
+            if values.len() != expected {
+                return Err(io::Error::new(io::ErrorKind::InvalidData,
+                    format!("{id} size {} != expected {expected}", values.len())));
+            }
+        }
+    }
 
     let mut wrote_any = false;
 
@@ -733,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn export_rejects_nonfinite_values_before_replacing_any_component() {
+    fn export_rejects_invalid_weights_before_replacing_any_component() {
         let tmp = std::env::temp_dir().join(format!("bulletou-kppt-export-nonfinite-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let state = tmp.join("optimiser_state");
@@ -750,6 +758,13 @@ mod tests {
             assert_eq!(std::fs::read(&output).unwrap(), b"existing");
             assert_eq!(std::fs::read(state.join("weights.bin")).unwrap(), bytes);
         }
+        let incomplete = [1.0, 2.0];
+        let bytes = write_model_weights_bin([("kkw", kkw.as_slice()), ("kkpw", &incomplete[..])]);
+        std::fs::write(state.join("weights.bin"), &bytes).unwrap();
+        let err = save_yaneuraou_eval(&tmp, 1.0, KppFormat::Kppt).unwrap_err();
+        assert!(err.to_string().contains("kkpw size 2"), "{err}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing");
+        assert_eq!(std::fs::read(state.join("weights.bin")).unwrap(), bytes);
         std::fs::write(state.join("weights.bin"), write_model_weights_bin([("kkw", kkw.as_slice())])).unwrap();
         assert!(save_yaneuraou_eval(&tmp, f32::NAN, KppFormat::Kppt).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), b"existing");
