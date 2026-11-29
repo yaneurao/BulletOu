@@ -12418,7 +12418,6 @@ impl WorkerSfnnSession {
                 std::fs::remove_dir_all(dir).map_err(|err| format!("failed to remove {}: {err}", dir.display()))?;
             }
             commit_checkpoint_then_export(&tmp_dir, dir, |nn_path| {
-                maybe_write_sfnn_progress_params_bin(dir, progress_params.as_ref())?;
                 write_cuda_cpp_sfnn_nn_bin(nn_path, self.feature_kind, self.shape, &weights,
                     effective_sfnn_factorizer_spec(&save_args), effective_sfnn_factorizer_alpha(&save_args),
                     self.residual_count_gates.as_deref(), self.factorizer_axis_confidences.as_deref(), progress_params.as_ref())
@@ -21309,7 +21308,6 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
         return Err(err);
     }
     if let Err(err) = commit_checkpoint_then_export(&tmp_dir, &dir, |nn_path| {
-        maybe_write_sfnn_progress_params_bin(&dir, progress_params)?;
         write_cuda_cpp_sfnn_nn_bin(nn_path, feature_kind, shape, weights,
             effective_sfnn_factorizer_spec(args), effective_sfnn_factorizer_alpha(args),
             residual_count_gates, factorizer_axis_confidences, progress_params)
@@ -30176,6 +30174,35 @@ mod tests {
         assert!(!dir.join("nn.bin").exists());
         assert!(dir.join("nn-export-pending-or-invalid.txt").exists());
         assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
+
+        // A failing progress.bin write must not hide a non-finite weight.
+        // The exporter validates the effective weights before opening either file.
+        let stage = root.join("stage-progress");
+        let progress_dir = root.join("0001-0002sb");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("state.bin"), b"state").unwrap();
+        let progress = ShogiSfnnProgressQ16Params::zero();
+        let err = commit_checkpoint_then_export(&stage, &progress_dir, |path| {
+            std::fs::create_dir(path.with_file_name("progress.bin")).unwrap();
+            write_cuda_cpp_sfnn_nn_bin(path, kind, shape, &w, effective_sfnn_factorizer_spec(&args),
+                effective_sfnn_factorizer_alpha(&args), None, None, Some(&progress))
+        }).unwrap_err();
+        assert!(err.contains("non-finite"), "{err}");
+        assert!(progress_dir.join("nn-export-pending-or-invalid.txt").exists());
+
+        w.l1b[0] = 0.0;
+        let stage = root.join("stage-progress-io");
+        let progress_dir = root.join("0001-0003sb");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("state.bin"), b"state").unwrap();
+        let err = commit_checkpoint_then_export(&stage, &progress_dir, |path| {
+            std::fs::create_dir(path.with_file_name("progress.bin")).unwrap();
+            write_cuda_cpp_sfnn_nn_bin(path, kind, shape, &w, effective_sfnn_factorizer_spec(&args),
+                effective_sfnn_factorizer_alpha(&args), None, None, Some(&progress))
+        }).unwrap_err();
+        assert!(!err.contains("non-finite"), "{err}");
+        assert!(!progress_dir.join("nn-export-pending-or-invalid.txt").exists());
+        assert!(progress_dir.join("state.bin").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
