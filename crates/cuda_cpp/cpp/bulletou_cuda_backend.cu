@@ -1001,6 +1001,9 @@ __global__ void ranger_lookahead_stacked_dirty_vec4_kernel(
 }
 
 __device__ float crelu(float value) {
+    // CUDA fmin/fmax otherwise turn NaN into a finite endpoint, hiding an
+    // invalid activation from validation and subsequent layers.
+    if (isnan(value)) return value;
     return fminf(fmaxf(value, 0.0f), 1.0f);
 }
 
@@ -1650,6 +1653,10 @@ __device__ __forceinline__ float sfnn_quantize_dequant_clamped(
     float scale,
     float qmin,
     float qmax, bool precise=false) {
+    // fmin/fmax treat NaN as the other operand and would silently turn a
+    // corrupted weight into a finite quantized value. Preserve the error for
+    // both the QAT and GPU validation forward paths.
+    if (!isfinite(value)) return __int_as_float(0x7fc00000);
     if(precise) {
         // CPU nn.bin export multiplies in f64 before rounding, then dequantizes in f32.
         double q=round(double(value)*double(scale));

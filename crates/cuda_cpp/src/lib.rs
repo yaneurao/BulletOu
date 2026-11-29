@@ -13615,6 +13615,39 @@ mod tests {
 
     #[test]
     #[ignore = "requires a CUDA-capable NVIDIA GPU"]
+    fn sfnn_quantized_proxy_preserves_non_finite_as_nan() {
+        let ctx = Context::new(0).unwrap();
+        let shape = SfnnForwardShape { input_size: 4, ft_size: 4, l1_hidden: 2, l1_skip: true,
+            l2_size: 2, num_stacks: 1, l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
+            factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0, factorizer_progress_axis: false,
+            factorizer_king_hand_pair: false, factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false };
+        let weights = SfnnForwardDeviceWeights::new_dense(&ctx, shape).unwrap();
+        for b in [&weights.l0w, &weights.l0b, &weights.l1w, &weights.l1b,
+            &weights.l2w, &weights.l2b, &weights.l3w, &weights.l3b] { b.fill(&ctx, 0.0).unwrap(); }
+        let mut values = vec![0.0; shape.input_size * shape.ft_size];
+        values[..4].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25]);
+        weights.l0w.upload(&ctx, &values).unwrap();
+        weights.l3b.upload(&ctx, &[f32::NAN]).unwrap();
+        let proxy = SfnnForwardDeviceWeights::new_dense(&ctx, shape).unwrap();
+        sfnn_build_quantized_proxy_device(&ctx, shape.input_size, 0, &weights, &proxy,
+            SfnnFactorizerActive::NONE, SfnnFactorizerAlpha::ONE, None, None).unwrap();
+        let actual = proxy.l0w.download(&ctx).unwrap();
+        assert!(actual[..3].iter().all(|v| v.is_nan()));
+        assert!((actual[3] - 32.0 / 127.0).abs() < 1e-7);
+        assert!(proxy.l3b.download(&ctx).unwrap()[0].is_nan());
+        // A non-finite FT weight used by a position must also reach the
+        // output rather than being converted to zero by CReLU.
+        proxy.l3b.fill(&ctx, 0.0).unwrap();
+        let batch = SfnnForwardDeviceBatch::from_host(&ctx, SfnnForwardHostBatch {
+            stm_indices: &[0], nstm_indices: &[0], buckets: &[0], batch_size: 1, max_active: 1,
+        }).unwrap();
+        let workspace = SfnnForwardWorkspace::new(&ctx, SfnnForwardWorkspaceLayout::new(shape, 1)).unwrap();
+        sfnn_forward_device(&ctx, &batch, &proxy, &workspace).unwrap();
+        assert!(workspace.download_output(&ctx).unwrap()[0].is_nan());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA-capable NVIDIA GPU"]
     fn sfnn_quantized_proxy_gpu_matches_cpu_fold() {
         fn seq(len: usize, scale: f32, offset: f32) -> Vec<f32> {
             (0..len).map(|i| ((i as f32 % 11.0) - 5.0) * scale + offset).collect()
