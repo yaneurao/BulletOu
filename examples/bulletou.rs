@@ -19684,7 +19684,9 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                         || (seen_steps == 1 && auto_resume_state_bin.as_deref().and_then(Path::parent)
                             .and_then(read_checkpoint_epoch_superbatch).is_some_and(|(epoch, _)| epoch == 0)));
                     let restart = progress.superbatch == 1 && progress.batch_in_superbatch == 1
-                        && (progress.epoch > 1 || starts_after_warmup);
+                        && (progress.epoch > 1 || starts_after_warmup
+                            || (seen_steps == 1 && base_args.initial_state.is_some()
+                                && initial_state.optimizer_states.is_some()));
                     let ratios = sgd_references.update(lr, lr_multipliers.active_momentum_groups(), restart)
                         .map_err(|e| e.to_string())?;
                     if ratios.iter().any(|ratio| *ratio != 1.0) {
@@ -36026,6 +36028,9 @@ mod tests {
         let a = load_cuda_cpp_sfnn_initial_state(&continuous, &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
         let b = load_cuda_cpp_sfnn_initial_state(&root.join("resumed/0003-0002sb/state.bin"), &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
         let c = load_cuda_cpp_sfnn_initial_state(&root.join("transferred/0001-0002sb/state.bin"), &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let cm = &c.optimizer_states.as_ref().unwrap().l3b.momentum;
+        let am = &a.optimizer_states.as_ref().unwrap().l3b.momentum;
+        assert!(am.iter().zip(cm).all(|(x, y)| (x - y).abs() < 1e-12), "active L3 momentum differs: {am:?} vs {cm:?}");
         for (x, y) in [(&a.weights.l1w, &b.weights.l1w), (&a.weights.l2b, &b.weights.l2b),
             (&a.optimizer_states.as_ref().unwrap().l1w.momentum, &b.optimizer_states.as_ref().unwrap().l1w.momentum),
             (&a.optimizer_states.as_ref().unwrap().l2b.momentum, &b.optimizer_states.as_ref().unwrap().l2b.momentum)] {
@@ -36038,6 +36043,29 @@ mod tests {
             assert_eq!(x.len(), y.len());
             assert!(x.iter().zip(y).all(|(x, y)| (x - y).abs() < 1e-6));
         }
+        // Make the already-active L3 momentum large enough that a missing
+        // epoch-one rebase is observable independently of teacher gradients.
+        let injected = root.join("injected");
+        std::fs::create_dir(&injected).unwrap();
+        let mut records = bulletou_lib::value::yaneuraou_kppt::parse_model_weights_bin(
+            &std::fs::read(checkpoint.join("state.bin")).unwrap()).unwrap();
+        records.get_mut("nnue/momentum/l3b").unwrap().fill(0.5);
+        records.retain(|id, _| !id.starts_with("meta/state_backend/"));
+        write_cuda_cpp_state_records_atomic(&injected.join("state.bin"),
+            records.iter().map(|(id, values)| (id.as_str(), values.as_slice())).collect()).unwrap();
+        std::fs::copy(checkpoint.join("sgd-momentum-references.bin"), injected.join("sgd-momentum-references.bin")).unwrap();
+        transferred.initial_state = Some(injected.join("state.bin"));
+        transferred.output = Some(root.join("injected-with-refs"));
+        run_cuda_cpp_sfnn_direct_steps(&transferred, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        std::fs::remove_file(injected.join("sgd-momentum-references.bin")).unwrap();
+        transferred.output = Some(root.join("injected-without-refs"));
+        run_cuda_cpp_sfnn_direct_steps(&transferred, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let with_refs = load_cuda_cpp_sfnn_initial_state(&root.join("injected-with-refs/0001-0002sb/state.bin"), &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let without_refs = load_cuda_cpp_sfnn_initial_state(&root.join("injected-without-refs/0001-0002sb/state.bin"), &args, CudaCppSfnnFeatureKind::Ka2).unwrap();
+        let wm = &with_refs.optimizer_states.as_ref().unwrap().l3b.momentum;
+        let nm = &without_refs.optimizer_states.as_ref().unwrap().l3b.momentum;
+        assert!(wm.iter().zip(nm).all(|(x, y)| (x - y).abs() > 0.2), "L3 momentum was not rebased: {wm:?} vs {nm:?}");
+        transferred.initial_state = Some(checkpoint.join("state.bin"));
         std::fs::write(checkpoint.join("sgd-momentum-references.bin"), [255u8]).unwrap();
         transferred.output = Some(root.join("corrupt-transfer"));
         let err = run_cuda_cpp_sfnn_direct_steps(&transferred, CudaCppSfnnFeatureKind::Ka2).unwrap_err();
