@@ -4329,7 +4329,9 @@ __global__ void sfnn_pairwise_l0_sparse_backward_kernel(
     float bias_grad0 = stm_grad0 + nstm_grad0;
     float bias_grad1 = stm_grad1 + nstm_grad1;
 
-    if (bias_grad0 == 0.0f && bias_grad1 == 0.0f) {
+    // Opposite-view gradients may cancel for the shared bias while still
+    // updating different sparse features. Skip only if every view is zero.
+    if (stm_grad0 == 0.0f && stm_grad1 == 0.0f && nstm_grad0 == 0.0f && nstm_grad1 == 0.0f) {
         return;
     }
     if (bias_grad0 != 0.0f) {
