@@ -74,6 +74,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use bulletou_lib::value::nnue_save_sfnn1536::{
     FT_HASH_SFNN, KHASH_SFNN, NETWORK_HASH_SFNN, QA as SFNN_QA, QB as SFNN_QB,
 };
+#[cfg(feature = "cuda-cpp-backend")]
+use bulletou_lib::value::sfnn_l1x::{
+    SfnnL1xBlock, sfnn_l1x_blocks, sfnn_l1x_dims, sfnn_l1x_group_offset, sfnn_l1x_hash_xor, sfnn_l1x_progress_buckets,
+    sfnn_l1x_spec, sfnn_l1x_suffix,
+};
 
 #[cfg(feature = "cuda-cpp-backend")]
 const FT_HASH_SFNN_LEGACY_SUISHO11PLUS: u32 = 0x5F1348B8;
@@ -676,6 +681,11 @@ struct NnueArch {
     sfnn_l1_group_count: Option<usize>,
     sfnn_l1_common_size: Option<usize>,
     sfnn_l1_shard_size: Option<usize>,
+    /// fc_0 (L1) に足す入力の spec (`value::sfnn_l1x`)。
+    /// bit 0 = `_l1decl` (入玉宣言の点数と枚数。32 個)、bit 1 = `_l1kingpos` (双方の玉の段と筋。24 個)、
+    /// bit 2 = `_l1hand` (持ち駒の枚数。76 個)、bit 3 = `_l1progressN` (進行度。N-1 個。N は bit 8..15)、
+    /// bit 4 = `_l1pawnfile` (筋ごとの双方の歩の有無。18 個)、bit 5 = `_l1pawnrank` (筋ごとの双方の歩の有無と段。144 個)。
+    sfnn_l1x: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,7 +725,17 @@ impl NnueArch {
             sfnn_l1_group_count: None,
             sfnn_l1_common_size: None,
             sfnn_l1_shard_size: None,
+            sfnn_l1x: 0,
         }
+    }
+
+    fn has_sfnn_l1x(self) -> bool {
+        self.family == NnueArchFamily::Sfnn && self.sfnn_l1x != 0
+    }
+
+    /// fc_0 に足す入力の spec (SFNN でなければ 0)。
+    fn sfnn_l1x_spec(self) -> u32 {
+        if self.family == NnueArchFamily::Sfnn { self.sfnn_l1x } else { 0 }
     }
 
     /// `(l1, l2, l3)` triple.
@@ -760,6 +780,11 @@ impl NnueArch {
 
     /// The arch's canonical CLI value.
     fn cli_name(self) -> String {
+        if self.has_sfnn_l1x() {
+            let mut plain = self;
+            plain.sfnn_l1x = 0;
+            return format!("{}{}", plain.cli_name(), bulletou_lib::value::sfnn_l1x::sfnn_l1x_suffix(self.sfnn_l1x));
+        }
         match self.family {
             NnueArchFamily::Nnue => {
                 format!("NNUE_{}_{}x2_{}_{}", self.feature.arch_suffix(), self.l1, self.l2, self.l3)
@@ -919,7 +944,7 @@ impl std::fmt::Display for NnueArch {
 }
 
 const SFNN_LAYERSTACK_EXPECTED: &str = "[hand4|hand16|hand64|hand64z|hand256|hand1024] [k3k3|k9k9|k9k9z|k13k13z|k21k21|k21k21z|k29k29] [progress2|progress3|progress4|progress8|progress16|progress32]";
-const SFNN_ARCH_EXPECTED: &str = "SFNN_<feature>_<FT>_<H1>_<H2>[_cN_sMxG][_<hand*>][_<k*>][_<progress*>]";
+const SFNN_ARCH_EXPECTED: &str = "SFNN_<feature>_<FT>_<H1>_<H2>[_cN_sMxG][_<hand*>][_<k*>][_<progress*>][_l1decl][_l1kingpos][_l1hand][_l1progressN][_l1pawnfile|_l1pawnrank]";
 
 impl std::str::FromStr for NnueArch {
     type Err = String;
@@ -941,6 +966,40 @@ impl std::str::FromStr for NnueArch {
                 Some(LayerStackMode::Kingrank3by3),
             )
             .validate_dims(s);
+        }
+
+        // `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank` (SFNN だけ): fc_0 (L1) に入力を足す。
+        // 最後に付ける (いくつ付けても順不同)。
+        let ends_with_ignore_case = |suffix: &str| {
+            s.len() > suffix.len()
+                && s.is_char_boundary(s.len() - suffix.len())
+                && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        };
+        if ends_with_ignore_case("_ek") {
+            return Err(format!(
+                "invalid arch `{s}`: `_ek` was removed; use `_l1decl` and/or `_l1kingpos` (e.g. `..._l1decl_l1kingpos`)"
+            ));
+        }
+        if let Some((base_len, part)) = bulletou_lib::value::sfnn_l1x::sfnn_l1x_split_suffix(s) {
+            use bulletou_lib::value::sfnn_l1x::{SFNN_L1X_GROUP_BITS, sfnn_l1x_validate, sfnn_l1x_with_progress};
+            let suffix = &s[base_len..];
+            sfnn_l1x_validate(part).map_err(|err| format!("invalid arch `{s}`: {err}"))?;
+            let base = &s[..base_len];
+            let mut arch: NnueArch = base.parse()?;
+            if arch.family != NnueArchFamily::Sfnn {
+                return Err(format!("invalid arch `{s}`: `{suffix}` is only supported for SFNN"));
+            }
+            if arch.sfnn_l1x & part & SFNN_L1X_GROUP_BITS != 0 {
+                return Err(format!("invalid arch `{s}`: `{suffix}` is given twice"));
+            }
+            if arch.has_compact_sfnn_l1() {
+                return Err(format!("invalid arch `{s}`: `{suffix}` does not support common+shard L1"));
+            }
+            let n = bulletou_lib::value::sfnn_l1x::sfnn_l1x_progress_buckets(part);
+            arch.sfnn_l1x = if n > 0 { sfnn_l1x_with_progress(arch.sfnn_l1x, n) } else { arch.sfnn_l1x | part };
+            // 組み合わせとして正しいか (`_l1pawnfile` と `_l1pawnrank` は一緒に使えない、など)
+            sfnn_l1x_validate(arch.sfnn_l1x).map_err(|err| format!("invalid arch `{s}`: {err}"))?;
+            return Ok(arch);
         }
 
         let tokens: Vec<&str> = s.split('_').collect();
@@ -1204,6 +1263,9 @@ impl NerfArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.arch.has_sfnn_l1x() {
+            return Err(format!("--arch {} (`_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`) is not supported by this subcommand", self.arch.cli_name()));
+        }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; nerf currently supports only SFNN nn.bin layouts",
@@ -1784,6 +1846,9 @@ impl QuantizedTestArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.arch.has_sfnn_l1x() {
+            return Err(format!("--arch {} (`_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`) is not supported by this subcommand", self.arch.cli_name()));
+        }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; quantized-test currently supports only SFNN nn.bin layouts",
@@ -1847,6 +1912,9 @@ impl QuantizedWeightStatsArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.arch.has_sfnn_l1x() {
+            return Err(format!("--arch {} (`_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`) is not supported by this subcommand", self.arch.cli_name()));
+        }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; quantized-weight-stats currently supports only SFNN nn.bin layouts",
@@ -6209,9 +6277,11 @@ impl Args {
                 return Err("--sfnn-progress-bin applies to SFNN / LayerStack eval types only".to_string());
             }
             let layerstack = self.effective_layerstack().unwrap_or(LayerStackMode::Kingrank3by3);
-            if layerstack.progress_bucket_count() <= 1 {
+            if layerstack.progress_bucket_count() <= 1
+                && bulletou_lib::value::sfnn_l1x::sfnn_l1x_progress_buckets(self.arch().sfnn_l1x_spec()) == 0
+            {
                 return Err(format!(
-                    "--sfnn-progress-bin requires a progressN architecture; arch {} has no progress bucket axis",
+                    "--sfnn-progress-bin requires a progressN or l1progressN architecture; arch {} uses no progress",
                     self.arch().cli_name()
                 ));
             }
@@ -9084,6 +9154,7 @@ fn sfnn_initial_weights_into_readback(
     weights: CudaCppSfnnInitialWeights,
 ) -> bulletou_cuda_cpp::SfnnTrainWeightsReadback {
     bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+        l1xw: None,
         batch_norm: weights.batch_norm,
         l1_revival_flags: weights.l1_revival_flags,
         l1_last_reset_epoch: weights.l1_last_reset_epoch,
@@ -9822,14 +9893,14 @@ impl CudaCppSfnnQuantizedValidationCache {
                             .map_err(|e| e.to_string())?,
                     );
                 }
-                let device_weights_ref = device_weights.as_ref().expect("device weights initialized");
-                runner.build_quantized_proxy(
+                runner.build_quantized_proxy_mut(
                     ctx,
                     feature_kind.base_input_size(),
                     feature_kind.virtual_rows(),
-                    device_weights_ref,
+                    device_weights.as_mut().expect("device weights initialized"),
                 )
                 .map_err(|e| e.to_string())?;
+                let device_weights_ref = device_weights.as_ref().expect("device weights initialized");
                 inner.run_device_weights_with_factorizer(
                     args,
                     ctx,
@@ -11115,6 +11186,9 @@ fn worker_args_from_json(request: &serde_json::Value, program: &str) -> Result<A
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn worker_require_sfnn_feature(args: &Args) -> Result<CudaCppSfnnFeatureKind, String> {
+    if args.arch().has_sfnn_l1x() {
+        return Err("worker does not support SFNN `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank` architectures".to_string());
+    }
     match args.eval_type() {
         EvalType::SfnnHalfka1hm => Ok(CudaCppSfnnFeatureKind::Halfka1hm),
         EvalType::SfnnHalfka2hm => Ok(CudaCppSfnnFeatureKind::Halfka2hm),
@@ -12440,6 +12514,7 @@ impl WorkerSfnnSession {
                 None,
                 log,
             true,
+            None,
             )?
         };
         if exact_dir.is_some() && save_args.sfnn_gptq {
@@ -12765,6 +12840,22 @@ fn run_worker(args: &WorkerArgs) -> Result<(), String> {
 
 fn main() {
     let mut raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank` (fc_0 に足す入力) は
+    // 学習本体と checkpoint の nn.bin 出力だけが対応している。
+    const L1X_UNSUPPORTED_SUBCOMMANDS: &[&str] = &[
+        "worker", "nerf", "quantized-test", "quantized-weight-stats", "compare-sfnn-quantization",
+        "calibrate-nn-bin", "export-nn16", "average-sfnn-state",
+    ];
+    if let Some(sub) = raw_args.get(1).and_then(|a| a.to_str()) {
+        if L1X_UNSUPPORTED_SUBCOMMANDS.contains(&sub)
+            && raw_args.iter().skip(2).filter_map(|a| a.to_str()).any(|a| {
+                bulletou_lib::value::sfnn_l1x::sfnn_l1x_split_suffix(a).is_some()
+            })
+        {
+            eprintln!("error: `{sub}` does not support SFNN `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank` architectures");
+            std::process::exit(2);
+        }
+    }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("worker")) {
         raw_args.remove(1);
         if let Some(program) = raw_args.get_mut(0) {
@@ -18142,15 +18233,16 @@ fn run_sfnn_ft_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
         return Err("FT revival requires fixed progress parameters for validation bucket selection".into());
     }
     let shape=cuda_cpp_sfnn_quantized_proxy_shape(args,feature_kind,runner.shape);
-    let proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
-    runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
-    let measure=|c:&mut ft_revive::Calibration, stats:&mut SfnnUnitSaturationStats, means:bool| -> std::result::Result<(),String> {
+    let mut proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
+    runner.build_quantized_proxy_mut(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&mut proxy).map_err(|e|e.to_string())?;
+    let measure=|proxy:&SfnnForwardDeviceWeights, c:&mut ft_revive::Calibration, stats:&mut SfnnUnitSaturationStats, means:bool| -> std::result::Result<(),String> {
         for chunk in positions.chunks(batch_size) {
             let fast=build_sfnn_validation_fast_batch(feature_kind,layerstack,chunk,config.hard_progress_params.as_ref())?;
-            let batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch{stm_indices:&fast.stm,nstm_indices:&fast.nstm,
+            let mut batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch{stm_indices:&fast.stm,nstm_indices:&fast.nstm,
                 buckets:&fast.buckets,batch_size:fast.layout.batch_size,max_active:fast.layout.max_active}).map_err(|e|e.to_string())?;
+            if let Some(bits)=fast.l1x_bits.as_deref() { batch.set_l1x_bits(ctx,bits).map_err(|e|e.to_string())?; }
             let workspace=SfnnForwardWorkspace::new(ctx,SfnnForwardWorkspaceLayout::new(shape,chunk.len())).map_err(|e|e.to_string())?;
-            sfnn_forward_device(ctx,&batch,&proxy,&workspace).map_err(|e|e.to_string())?;
+            sfnn_forward_device(ctx,&batch,proxy,&workspace).map_err(|e|e.to_string())?;
             stats.accumulate(ctx,&workspace,&batch.buckets).map_err(|e|e.to_string())?;
             if means { c.add(&fast.buckets,&workspace.combined.download(ctx).map_err(|e|e.to_string())?,&fast.weights).map_err(|e|e.to_string())?; }
         }
@@ -18161,7 +18253,7 @@ fn run_sfnn_ft_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     let mut stats=SfnnUnitSaturationStats::new(ctx,shape).map_err(|e|e.to_string())?;
     let threshold=args.sfnn_ft_revive_saturation_threshold.unwrap_or(0.99);
     eprintln!("  [FT REVIVE] validation positions={}, upper saturation >= {:.2}% across both views",limit,threshold*100.0);
-    measure(&mut c,&mut stats,args.sfnn_ft_revive)?;
+    measure(&proxy,&mut c,&mut stats,args.sfnn_ft_revive)?;
     let (hits,perspectives)=stats.ft_upper_counts();
     let units=ft_revive::saturated_units(hits,perspectives,threshold).map_err(|e|e.to_string())?;
     let pairs=shape.ft_size/2;
@@ -18174,10 +18266,10 @@ fn run_sfnn_ft_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     }
     if !ids.is_empty() {
         runner.revive_ft_units(ctx,&c,&units,feature_kind.base_input_size()).map_err(|e|e.to_string())?;
-        runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
+        runner.build_quantized_proxy_mut(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&mut proxy).map_err(|e|e.to_string())?;
         let mut new=ft_revive::Calibration::new(shape.ft_size,shape.num_stacks);
         let mut new_stats=SfnnUnitSaturationStats::new(ctx,shape).map_err(|e|e.to_string())?;
-        measure(&mut new,&mut new_stats,true)?;
+        measure(&proxy,&mut new,&mut new_stats,true)?;
         if new.counts!=c.counts {return Err("FT revival replay bucket counts changed".into());}
         runner.compensate_ft_revival_mean(ctx,&ids,&new).map_err(|e|e.to_string())?;
         eprintln!("  WARNING: FT revival uses global mean for unobserved buckets; compensation is approximate.");
@@ -18202,26 +18294,27 @@ fn run_sfnn_l1_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     }
     let mut cfg=config.clone();cfg.teacher_shuffle_buffer_batches=0;
     let shape=cuda_cpp_sfnn_quantized_proxy_shape(args,feature_kind,runner.shape);
-    let proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
-    runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
+    let mut proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
+    runner.build_quantized_proxy_mut(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&mut proxy).map_err(|e|e.to_string())?;
     let workspace=SfnnForwardWorkspace::new(ctx,SfnnForwardWorkspaceLayout::new(shape,cfg.batch_size)).map_err(|e|e.to_string())?;
     let mut calibration=l1_revive::Calibration::new(shape.ft_size,shape.l1_hidden,shape.num_stacks);
     eprintln!("  [L1 REVIVE] teacher calibration: 16 batches, min 1024 positions/bucket; contribution < {}%; learning cursor unchanged",
         100.0*args.sfnn_l1_revive_contribution_threshold());
-    let measure = |calibration: &mut l1_revive::Calibration| -> std::result::Result<(),String> {
+    let measure = |proxy: &SfnnForwardDeviceWeights, calibration: &mut l1_revive::Calibration| -> std::result::Result<(),String> {
         for_each_cuda_cpp_sfnn_teacher_batch(feature_kind,&cfg,16,|teacher| {
             let fast=teacher.batch;
             let strip=|src:&[i32]|src.iter().map(|&i|if i>=shape.input_size as i32 {-1} else {i}).collect::<Vec<_>>();
             let stm=strip(&fast.stm);let nstm=strip(&fast.nstm);
-            let batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch {stm_indices:&stm,nstm_indices:&nstm,
+            let mut batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch {stm_indices:&stm,nstm_indices:&nstm,
                 buckets:&fast.buckets,batch_size:fast.layout.batch_size,max_active:fast.layout.max_active}).map_err(|e|e.to_string())?;
-            sfnn_forward_device(ctx,&batch,&proxy,&workspace).map_err(|e|e.to_string())?;
+            if let Some(bits)=fast.l1x_bits.as_deref() { batch.set_l1x_bits(ctx,bits).map_err(|e|e.to_string())?; }
+            sfnn_forward_device(ctx,&batch,proxy,&workspace).map_err(|e|e.to_string())?;
             calibration.add_masked(&fast.buckets,&workspace.combined.download(ctx).map_err(|e|e.to_string())?,
                 &workspace.l2_input.download(ctx).map_err(|e|e.to_string())?,Some(&fast.weights)).map_err(|e|e.to_string())
         })?;
         Ok(())
     };
-    measure(&mut calibration)?;
+    measure(&proxy,&mut calibration)?;
     calibration.contribution.finish(&proxy.l2w.download(ctx).map_err(|e|e.to_string())?,
         shape.l2_size, 2, args.sfnn_l1_revive_contribution_threshold()).map_err(|e|e.to_string())?;
     let candidates=calibration.candidates_for(true,false);
@@ -18242,11 +18335,13 @@ fn run_sfnn_l1_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     }
     let path=&audit.path;
     let ids=runner.revive_l1_selected(ctx,&calibration,upper,zero).map_err(|e|e.to_string())?;
+    // l1x: 作り直した unit の l1x の重みも 0 から (平均の補正は、この後の replay で l1x 込みで測る)。
+    runner.reset_l1x_l1_units(ctx,&ids).map_err(|e|e.to_string())?;
     if !ids.is_empty() {
         eprintln!("  [L1 REVIVE] mean compensation: replay same 16 teacher batches with new quantized branches; learning cursor unchanged");
-        runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
+        runner.build_quantized_proxy_mut(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&mut proxy).map_err(|e|e.to_string())?;
         let mut means=l1_revive::Calibration::new(shape.ft_size,shape.l1_hidden,shape.num_stacks);
-        measure(&mut means)?;
+        measure(&proxy,&mut means)?;
         if means.counts!=calibration.counts { return Err("L1 revival replay bucket counts changed".into()); }
         runner.compensate_l1_revival_mean(ctx,&ids,&means).map_err(|e|e.to_string())?;
     }
@@ -18291,8 +18386,8 @@ fn run_sfnn_l2_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
     }
     let mut cfg=config.clone();cfg.teacher_shuffle_buffer_batches=0;
     let shape=cuda_cpp_sfnn_quantized_proxy_shape(args,feature_kind,runner.shape);
-    let proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
-    runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
+    let mut proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
+    runner.build_quantized_proxy_mut(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&mut proxy).map_err(|e|e.to_string())?;
     let workspace=SfnnForwardWorkspace::new(ctx,SfnnForwardWorkspaceLayout::new(shape,cfg.batch_size)).map_err(|e|e.to_string())?;
     let mut calibration=l2_revive::Calibration::new(shape.l2_in(),shape.l2_size,shape.num_stacks);
     eprintln!("  [L2 REVIVE] teacher calibration: 16 batches, min 1024 positions/bucket; contribution < {}%; learning cursor unchanged",
@@ -18301,8 +18396,9 @@ fn run_sfnn_l2_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
         let fast=teacher.batch;
         let strip=|src:&[i32]|src.iter().map(|&i|if i>=shape.input_size as i32 {-1} else {i}).collect::<Vec<_>>();
         let stm=strip(&fast.stm);let nstm=strip(&fast.nstm);
-        let batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch {stm_indices:&stm,nstm_indices:&nstm,
+        let mut batch=SfnnForwardDeviceBatch::from_host(ctx,SfnnForwardHostBatch {stm_indices:&stm,nstm_indices:&nstm,
             buckets:&fast.buckets,batch_size:fast.layout.batch_size,max_active:fast.layout.max_active}).map_err(|e|e.to_string())?;
+        if let Some(bits)=fast.l1x_bits.as_deref() { batch.set_l1x_bits(ctx,bits).map_err(|e|e.to_string())?; }
         sfnn_forward_device(ctx,&batch,&proxy,&workspace).map_err(|e|e.to_string())?;
         calibration.add_masked(&fast.buckets,&workspace.l2_input.download(ctx).map_err(|e|e.to_string())?,
             &workspace.l2.download(ctx).map_err(|e|e.to_string())?,Some(&fast.weights)).map_err(|e|e.to_string())
@@ -18470,6 +18566,12 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     let mut schedule = cuda_cpp_run_schedule(args)?;
     let starting_args = args_at_epoch(args, schedule.chunks.first().map(|c| c.epoch).unwrap_or(1))?;
     let args = &starting_args;
+    let l1x_spec = args.arch().sfnn_l1x_spec();
+    let l1x_enabled = l1x_spec != 0;
+    if l1x_enabled {
+        validate_cuda_cpp_sfnn_l1x_args(args)?;
+    }
+    bulletou_lib::value::sfnn_l1x::set_sfnn_l1x_spec(l1x_spec);
     schedule.batches_per_update = args.batches_per_update;
     let train_steps = schedule.total_steps;
     let batch_size = effective_batch_size(args);
@@ -18480,6 +18582,8 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     let num_stacks = layerstack.num_stacks();
     let progress_bucket_count = layerstack.progress_bucket_count();
     let progress_enabled = progress_bucket_count > 1;
+    // 進行度のパラメーター (progress.bin) を使うか (LayerStack の progressN か `_l1progressN`)。
+    let uses_progress_params = sfnn_uses_progress_params(args);
     let device = args.cuda_cpp_device;
 
     if progress_enabled && schedule.production && args.lr_schedule == LrScheduleKind::Plateau {
@@ -18535,7 +18639,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     let initial_state = build_sfnn_initial_state_for_cuda_cpp(args, feature_kind)?;
     let sfnn_progress_train_state = initial_state.progress.clone();
     let sfnn_progress_params = cuda_cpp_sfnn_progress_params_for_state(sfnn_progress_train_state.as_ref())?;
-    let frozen_progress_params = if progress_enabled {
+    let frozen_progress_params = if uses_progress_params {
         Some(
             sfnn_progress_params
                 .clone()
@@ -18776,7 +18880,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             ConsoleColor::Magenta,
         );
     }
-    if progress_enabled {
+    if uses_progress_params {
         let source = if let Some(path) = args.sfnn_progress_bin.as_deref() {
             format!("progress.bin {}", path.display())
         } else if initial_state.completed_steps > 0 {
@@ -18785,11 +18889,17 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             "scratch tiny-random".to_string()
         };
         let mode = "hard-bucket fixed";
+        let l1_progress = sfnn_l1x_progress_buckets(l1x_spec);
+        let buckets = match (progress_enabled, l1_progress) {
+            (true, 0) => format!("{progress_bucket_count}"),
+            (true, n) => format!("{progress_bucket_count} (LayerStack), {n} (l1progress)"),
+            (false, n) => format!("{n} (l1progress only)"),
+        };
         print_startup_kv_colored(
             "SFNN progress",
             format!(
                 "{mode}: buckets={}, params={} ({source}), export=external f64 progress.bin (no bias; nn.bin has no progress payload)",
-                progress_bucket_count,
+                buckets,
                 format_count(sfnn_progress_parameter_count())
             ),
             ConsoleColor::Magenta,
@@ -18959,6 +19069,15 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         print_startup_kv("BN affine LR", format!("current LR x {}; gamma/beta only, 0 freezes affine optimizer; independent of running-stat freeze", args.sfnn_bn_affine_lr_multiplier));
     }
     runner.configure_bn_qat_mode(&ctx,args.sfnn_bn_qat,feature_kind.base_input_size(),feature_kind.virtual_rows(),args.sfnn_bn_qat_freeze_stats).map_err(|e|e.to_string())?;
+    if l1x_enabled {
+        let state_path = args.initial_state.clone().or_else(|| auto_resume_state_bin.clone());
+        let (l1x_state, l1x_note) = load_cuda_cpp_sfnn_l1x_sidecar(state_path.as_deref(), cuda_shape, l1x_spec)?;
+        print_startup_kv(
+            "l1x inputs",
+            format!("on: {} ({} inputs) -> L1 ({l1x_note})", sfnn_l1x_suffix(l1x_spec), sfnn_l1x_dims(l1x_spec)),
+        );
+        runner.enable_l1x(&ctx, sfnn_l1x_dims(l1x_spec), l1x_state.as_ref()).map_err(|e| e.to_string())?;
+    }
     let sgd_trace_layers = if std::env::var_os("BULLETOU_SGD_TRACE_LAYERS").is_some() {
         Some((runner.weights.l1w.download(&ctx).map_err(|e| e.to_string())?,
             runner.weights.l1b.download(&ctx).map_err(|e| e.to_string())?,
@@ -19310,6 +19429,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                             dataloader_pos: accepted_dataloader_pos,
                         },
                     true,
+                    None,
                     )?;
                     let save_elapsed = save_started.elapsed();
                     let checkpoint_elapsed = checkpoint_started.elapsed();
@@ -19490,6 +19610,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             None,
             sfnn_progress_params.as_ref(),
             args.optimizer,
+            None,
             None,
         )?;
         eprintln!("  cuda-cpp SFNN direct output = {} (nn.bin, full-state weights.bin)", direct_output_dir.display());
@@ -19764,6 +19885,10 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         } else {
             None
         };
+        if runner.l1x_enabled() {
+            let bits = fast.l1x_bits.as_deref().ok_or("SFNN l1x training batch has no l1x bits")?;
+            runner.stage_l1x_bits(bits).map_err(|e| e.to_string())?;
+        }
         if args.sfnn_ft_fp16 { ctx.set_sfnn_ft_fp16(true).map_err(|e| e.to_string())?; }
         if args.sfnn_ft_fp16_grad { ctx.set_sfnn_ft_fp16_grad(true).map_err(|e| e.to_string())?; }
         if args.sfnn_ft_fp16_act { ctx.set_sfnn_ft_fp16_act(true).map_err(|e| e.to_string())?; }
@@ -19943,6 +20068,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                     };
                     let readback_started = std::time::Instant::now();
                     let trained_optimizer_states = runner.read_optimizer_states(&ctx).map_err(|e| e.to_string())?;
+                    let l1x_readback = runner.read_l1x(&ctx).map_err(|e| e.to_string())?;
                     readback_elapsed = readback_elapsed.saturating_add(readback_started.elapsed());
                     let save_started = std::time::Instant::now();
                     let checkpoint_dir = write_cuda_cpp_sfnn_numbered_checkpoint(
@@ -19971,6 +20097,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                             dataloader_pos,
                         },
                     true,
+                    l1x_readback.as_ref(),
                     )?;
                     let save_elapsed = save_started.elapsed();
                     let checkpoint_elapsed = checkpoint_started.elapsed();
@@ -20239,6 +20366,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                             )?;
                             let weights = runner.read_weights(&ctx).map_err(|e| e.to_string())?;
                             let optimizer_states = runner.read_optimizer_states(&ctx).map_err(|e| e.to_string())?;
+                            let l1x_readback = runner.read_l1x(&ctx).map_err(|e| e.to_string())?;
                             let progress_params = cuda_cpp_sfnn_progress_params_for_state(sfnn_progress_train_state.as_ref())?;
                             let sb_start = seen_steps.saturating_sub(progress.batches_per_superbatch);
                             write_cuda_cpp_sfnn_numbered_checkpoint(
@@ -20258,6 +20386,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                                     dataloader_pos,
                                 },
                                 false,
+                                l1x_readback.as_ref(),
                             )
                         })();
                         match emergency {
@@ -20568,6 +20697,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     let final_readback_started = std::time::Instant::now();
     let trained_weights = runner.read_weights(&ctx).map_err(|e| e.to_string())?;
     let trained_optimizer_states = runner.read_optimizer_states(&ctx).map_err(|e| e.to_string())?;
+    let l1x_readback = runner.read_l1x(&ctx).map_err(|e| e.to_string())?;
     let final_readback_elapsed = final_readback_started.elapsed();
     if let Some((chunk, dataloader_pos)) = deferred_direct_checkpoint {
         let checkpoint_started = std::time::Instant::now();
@@ -20610,6 +20740,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 dataloader_pos,
             },
         true,
+        l1x_readback.as_ref(),
         )?;
         let save_elapsed = save_started.elapsed();
         let checkpoint_elapsed = final_readback_elapsed.saturating_add(checkpoint_started.elapsed());
@@ -20680,6 +20811,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         args.optimizer,
         schedule.progress_for_step(seen_steps).and_then(|p|
             l1_suppression_remaining_at_position(&epoch_args, p.epoch, p.superbatch, trained_weights.l1_suppress_until)),
+        l1x_readback.as_ref(),
     )?;
     eprintln!("  cuda-cpp SFNN direct output = {} (nn.bin, full-state weights.bin)", direct_output_dir.display());
     if checkpoint_chunk_idx != schedule.chunks.len() {
@@ -20941,7 +21073,7 @@ impl CudaCppSfnnResidentValidationCache {
 
         for positions in cache.positions.chunks(batch_size) {
             let batch = build_sfnn_validation_fast_batch(feature_kind, layerstack, positions, progress_params)?;
-            let device_batch = bulletou_cuda_cpp::SfnnForwardDeviceBatch::from_host(
+            let mut device_batch = bulletou_cuda_cpp::SfnnForwardDeviceBatch::from_host(
                 ctx,
                 bulletou_cuda_cpp::SfnnForwardHostBatch {
                     stm_indices: &batch.stm,
@@ -20952,6 +21084,9 @@ impl CudaCppSfnnResidentValidationCache {
                 },
             )
             .map_err(|e| e.to_string())?;
+            if let Some(bits) = batch.l1x_bits.as_deref() {
+                device_batch.set_l1x_bits(ctx, bits).map_err(|e| e.to_string())?;
+            }
             let workspace_index =
                 match workspaces.iter().position(|workspace: &bulletou_cuda_cpp::SfnnForwardWorkspace| {
                     workspace.layout.shape == shape && workspace.layout.batch_size == batch.layout.batch_size
@@ -21329,9 +21464,16 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
     sgd_references: Option<&bulletou_cuda_cpp::SgdMomentumReferences>,
     log: CudaCppCheckpointLog,
     publish_summary: bool,
+    l1x: Option<&bulletou_cuda_cpp::SfnnL1xReadback>,
 ) -> Result<std::path::PathBuf, String> {
+    if args.arch().has_sfnn_l1x() && l1x.is_none() {
+        return Err("SFNN l1x checkpoint requires the l1x weights/optimizer state".to_string());
+    }
     let (output_dir, name, dir, tmp_dir) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
     let write_result = (|| -> Result<(), String> {
+        if let Some(l1x) = l1x {
+            write_cuda_cpp_sfnn_l1x_sidecar(&tmp_dir.join("l1x.bin"), l1x, args.arch().sfnn_l1x_spec())?;
+        }
         write_cuda_cpp_sfnn_weights_bin(
             &tmp_dir.join("state.bin"),
             weights,
@@ -21383,8 +21525,226 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
     Ok(dir)
 }
 
+/// l1x (`_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`) の学習状態の sidecar (`l1x.bin`) の場所。
+/// `state.bin` と同じフォルダ。
+#[cfg(feature = "cuda-cpp-backend")]
+fn l1x_sidecar_path(state_bin: &std::path::Path) -> std::path::PathBuf {
+    state_bin.with_file_name("l1x.bin")
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+const SFNN_L1X_SIDECAR_MAGIC: u32 = 0x314C_4F42; // "BOL1"
+#[cfg(feature = "cuda-cpp-backend")]
+const SFNN_L1X_SIDECAR_VERSION: u32 = 1;
+#[cfg(feature = "cuda-cpp-backend")]
+const SFNN_L1X_SIDECAR_HEADER: usize = 24;
+
+/// `l1x.bin`: magic, version, spec, stacks, l1_out, len,
+/// weights[len], momentum[len], velocity[len], slow_params[len] (すべて LE。各配列は `[stack][bit][l1_out]`)。
+/// `spec` は `value::sfnn_l1x` の spec (どのグループで学習したか)。
+#[cfg(feature = "cuda-cpp-backend")]
+fn write_cuda_cpp_sfnn_l1x_sidecar(
+    path: &std::path::Path,
+    l1x: &bulletou_cuda_cpp::SfnnL1xReadback,
+    spec: u32,
+) -> Result<(), String> {
+    let len = l1x.weights.len();
+    if l1x.momentum.len() != len || l1x.velocity.len() != len || l1x.slow_params.len() != len {
+        return Err("SFNN l1x state length mismatch".to_string());
+    }
+    if sfnn_l1x_dims(spec) != l1x.dims {
+        return Err(format!(
+            "SFNN l1x state has {} inputs, but {} has {}",
+            l1x.dims,
+            sfnn_l1x_suffix(spec),
+            sfnn_l1x_dims(spec)
+        ));
+    }
+    let per_bit = l1x.stacks * l1x.dims;
+    if per_bit == 0 || len % per_bit != 0 {
+        return Err("SFNN l1x state length is not a multiple of stacks * inputs".to_string());
+    }
+    let l1_out = len / per_bit;
+    let mut bytes = Vec::with_capacity(SFNN_L1X_SIDECAR_HEADER + 16 * len);
+    bytes.extend_from_slice(&SFNN_L1X_SIDECAR_MAGIC.to_le_bytes());
+    bytes.extend_from_slice(&SFNN_L1X_SIDECAR_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&spec.to_le_bytes());
+    bytes.extend_from_slice(&(l1x.stacks as u32).to_le_bytes());
+    bytes.extend_from_slice(&(l1_out as u32).to_le_bytes());
+    bytes.extend_from_slice(&(len as u32).to_le_bytes());
+    for values in [&l1x.weights, &l1x.momentum, &l1x.velocity, &l1x.slow_params] {
+        for v in values.iter() {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(path, bytes).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+/// `l1x.bin` を読む。戻り値は (保存されていた spec, 状態)。
+#[cfg(feature = "cuda-cpp-backend")]
+fn read_cuda_cpp_sfnn_l1x_sidecar(
+    path: &std::path::Path,
+    shape: bulletou_cuda_cpp::SfnnForwardShape,
+) -> Result<(u32, bulletou_cuda_cpp::SfnnL1xReadback), String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    if bytes.len() < SFNN_L1X_SIDECAR_HEADER {
+        return Err(format!("{} is not a BulletOu SFNN l1x sidecar", path.display()));
+    }
+    let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    if u32_at(0) != SFNN_L1X_SIDECAR_MAGIC {
+        return Err(format!("{} is not a BulletOu SFNN l1x sidecar", path.display()));
+    }
+    if u32_at(4) != SFNN_L1X_SIDECAR_VERSION {
+        return Err(format!("{}: unsupported l1x sidecar version {}", path.display(), u32_at(4)));
+    }
+    let spec = u32_at(8);
+    let (stacks, l1_out, len) = (u32_at(12) as usize, u32_at(16) as usize, u32_at(20) as usize);
+    let dims = sfnn_l1x_dims(spec);
+    if dims == 0 || bulletou_lib::value::sfnn_l1x::sfnn_l1x_validate(spec).is_err() {
+        return Err(format!("{}: unknown l1x input groups {spec:#x}", path.display()));
+    }
+    if stacks != shape.num_stacks || l1_out != shape.l1_out() {
+        return Err(format!(
+            "{}: l1x state is for {stacks} stacks x {l1_out} L1 outputs, expected {} x {} (arch mismatch?)",
+            path.display(), shape.num_stacks, shape.l1_out()
+        ));
+    }
+    if len != stacks * dims * l1_out || bytes.len() != SFNN_L1X_SIDECAR_HEADER + 16 * len {
+        return Err(format!("{}: truncated or oversized l1x sidecar", path.display()));
+    }
+    let read = |k: usize| -> Vec<f32> {
+        let base = SFNN_L1X_SIDECAR_HEADER + 4 * len * k;
+        (0..len).map(|i| f32::from_le_bytes(bytes[base + 4 * i..base + 4 * i + 4].try_into().unwrap())).collect()
+    };
+    Ok((spec, bulletou_cuda_cpp::SfnnL1xReadback {
+        dims,
+        stacks,
+        weights: read(0),
+        momentum: read(1),
+        velocity: read(2),
+        slow_params: read(3),
+    }))
+}
+
+/// 2 つの spec の同じグループか (同じ種類で、入力の数も同じ。`_l1progressN` は N も同じ)。
+#[cfg(feature = "cuda-cpp-backend")]
+fn find_cuda_cpp_sfnn_l1x_block<'a>(blocks: &'a [SfnnL1xBlock], group: &SfnnL1xBlock) -> Option<&'a SfnnL1xBlock> {
+    blocks.iter().find(|g| g.bit == group.bit && g.dims == group.dims)
+}
+
+/// `src_spec` の l1x の状態を `dst_spec` の並びに組み替える。
+/// `dst_spec` にあって `src_spec` にないグループは 0 から、`src_spec` にだけあるグループは捨てる。
+#[cfg(feature = "cuda-cpp-backend")]
+fn remap_cuda_cpp_sfnn_l1x_state(
+    src: &bulletou_cuda_cpp::SfnnL1xReadback,
+    src_spec: u32,
+    dst_spec: u32,
+    l1_out: usize,
+) -> bulletou_cuda_cpp::SfnnL1xReadback {
+    let stacks = src.stacks;
+    let (src_dims, dst_dims) = (sfnn_l1x_dims(src_spec), sfnn_l1x_dims(dst_spec));
+    let src_blocks = sfnn_l1x_blocks(src_spec);
+    let dst_blocks = sfnn_l1x_blocks(dst_spec);
+    let remap = |values: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0f32; stacks * dst_dims * l1_out];
+        for stack in 0..stacks {
+            for group in &dst_blocks {
+                if find_cuda_cpp_sfnn_l1x_block(&src_blocks, group).is_none() {
+                    continue;
+                }
+                let from = sfnn_l1x_group_offset(src_spec, group.bit).expect("group is in src");
+                let to = sfnn_l1x_group_offset(dst_spec, group.bit).expect("group is in dst");
+                let s = (stack * src_dims + from) * l1_out;
+                let d = (stack * dst_dims + to) * l1_out;
+                out[d..d + group.dims * l1_out].copy_from_slice(&values[s..s + group.dims * l1_out]);
+            }
+        }
+        out
+    };
+    bulletou_cuda_cpp::SfnnL1xReadback {
+        dims: dst_dims,
+        stacks,
+        weights: remap(&src.weights),
+        momentum: remap(&src.momentum),
+        velocity: remap(&src.velocity),
+        slow_params: remap(&src.slow_params),
+    }
+}
+
+/// 再開/`--initial-state` のとき、`state.bin` の隣の `l1x.bin` を読む。
+/// なければ 0 から (警告を出す)。グループの組み合わせが違うときは、共通のグループだけを引き継ぐ。
+/// 戻り値は (状態, 起動時に表示する説明)。
+#[cfg(feature = "cuda-cpp-backend")]
+fn load_cuda_cpp_sfnn_l1x_sidecar(
+    state_bin: Option<&std::path::Path>,
+    shape: bulletou_cuda_cpp::SfnnForwardShape,
+    spec: u32,
+) -> Result<(Option<bulletou_cuda_cpp::SfnnL1xReadback>, String), String> {
+    let Some(state_bin) = state_bin else { return Ok((None, "l1x weights start at 0".to_string())) };
+    let path = l1x_sidecar_path(state_bin);
+    if !path.exists() {
+        eprintln!(
+            "  WARN: {} not found; SFNN l1x weights start at 0 (OK when starting from a checkpoint without {})",
+            path.display(),
+            sfnn_l1x_suffix(spec)
+        );
+        return Ok((None, format!("no {}; l1x weights start at 0", path.display())));
+    }
+    let (src_spec, state) = read_cuda_cpp_sfnn_l1x_sidecar(&path, shape)?;
+    if src_spec == spec {
+        return Ok((Some(state), format!("{} loaded", path.display())));
+    }
+    let src_blocks = sfnn_l1x_blocks(src_spec);
+    let dst_blocks = sfnn_l1x_blocks(spec);
+    let mut notes = Vec::new();
+    for group in &dst_blocks {
+        if find_cuda_cpp_sfnn_l1x_block(&src_blocks, group).is_some() {
+            notes.push(format!("{} loaded", group.suffix));
+        } else {
+            notes.push(format!("{} starts at 0", group.suffix));
+        }
+    }
+    for group in &src_blocks {
+        if find_cuda_cpp_sfnn_l1x_block(&dst_blocks, group).is_none() {
+            notes.push(format!("{} dropped", group.suffix));
+        }
+    }
+    eprintln!(
+        "  WARN: {} is for {}; {}",
+        path.display(),
+        sfnn_l1x_suffix(src_spec),
+        notes.join(", ")
+    );
+    let remapped = remap_cuda_cpp_sfnn_l1x_state(&state, src_spec, spec, shape.l1_out());
+    Ok((Some(remapped), format!("{} ({})", path.display(), notes.join(", "))))
+}
+
+/// `_l1decl` / `_l1kingpos` で使えない組み合わせを弾く。
+#[cfg(feature = "cuda-cpp-backend")]
+fn validate_cuda_cpp_sfnn_l1x_args(args: &Args) -> Result<(), String> {
+    let mut bad = Vec::new();
+    if args.sfnn_bn_ft || args.sfnn_bn_l1 || args.sfnn_bn_l2 || args.sfnn_bn_qat {
+        bad.push("BatchNorm (--sfnn-bn-*)");
+    }
+    if args.sfnn_gptq {
+        bad.push("--sfnn-gptq");
+    }
+    if args.quantized_validation_exact {
+        bad.push("--quantized-validation-exact");
+    }
+    if args.lr_schedule == LrScheduleKind::Plateau {
+        bad.push("--lr-schedule plateau");
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("SFNN `_l1decl` / `_l1kingpos` architecture does not support: {}", bad.join(", ")))
+    }
+}
+
 #[cfg(feature = "cuda-cpp-backend")]
 fn write_cuda_cpp_direct_checkpoint_metadata_files(
+
     dir: &std::path::Path,
     args: &Args,
     log: CudaCppCheckpointLog,
@@ -22545,6 +22905,7 @@ fn build_nnue_validation_fast_batch(
     }
 
     let batch = FastBatchHost {
+        l1x_bits: None,
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm,
         nstm,
@@ -22620,6 +22981,13 @@ fn build_sfnn_validation_fast_batch(
     let mut stm = vec![-1_i32; sparse_len];
     let mut nstm = vec![-1_i32; sparse_len];
     let mut buckets = vec![0_i32; batch_size];
+    let l1x_spec = bulletou_lib::value::sfnn_l1x::sfnn_l1x_spec();
+    let l1x_enabled = l1x_spec != 0;
+    const L1X_WORDS: usize = bulletou_lib::value::sfnn_l1x::SFNN_L1X_WORDS_PER_SAMPLE;
+    if sfnn_l1x_progress_buckets(l1x_spec) > 0 && progress_params.is_none() {
+        return Err("SFNN l1progressN validation requires fixed progress params".to_string());
+    }
+    let mut l1x_bits = if l1x_enabled { vec![0_i32; L1X_WORDS * batch_size] } else { Vec::new() };
     for (sample, pos) in positions.iter().enumerate() {
         let sparse_offset = sample * max_active;
         let (stm_count, nstm_count) = match feature_kind {
@@ -22671,9 +23039,14 @@ fn build_sfnn_validation_fast_batch(
         let board = pos.decode();
         buckets[sample] =
             layerstack.bucket_kind().bucket_from_board_with_progress_params(&board, progress_params) as i32;
+        if l1x_enabled {
+            let words = bulletou_lib::value::sfnn_l1x::sfnn_l1x_bits_words(&board, l1x_spec, progress_params);
+            l1x_bits[L1X_WORDS * sample..L1X_WORDS * (sample + 1)].copy_from_slice(&words);
+        }
     }
 
     let batch = FastBatchHost {
+        l1x_bits: l1x_enabled.then_some(l1x_bits),
         layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
         stm,
         nstm,
@@ -22887,9 +23260,7 @@ fn build_sfnn_initial_state_for_cuda_cpp(
         CudaCppSfnnInitialState {
             weights: build_sfnn_initial_weights_for_cuda_cpp(args, feature_kind)?,
             optimizer_states: None,
-            progress: build_cuda_cpp_sfnn_progress_train_state_for_scratch(
-                args.effective_layerstack().unwrap_or(LayerStackMode::Kingrank3by3),
-            )?,
+            progress: build_cuda_cpp_sfnn_progress_train_state_for_scratch(sfnn_uses_progress_params(args))?,
             completed_steps: 0,
             optimizer_steps: 0,
             l1_suppress_remaining: None,
@@ -22926,15 +23297,22 @@ fn build_sfnn_initial_state_for_cuda_cpp(
     Ok(state)
 }
 
+/// 進行度のパラメーター (progress.bin) を使うか。LayerStack の progressN か `_l1progressN` があるとき。
+/// どちらも学習中は固定 (hard-bucket fixed) で、checkpoint の progress.bin に書き出す。
+#[cfg(feature = "cuda-cpp-backend")]
+fn sfnn_uses_progress_params(args: &Args) -> bool {
+    let layerstack = args.effective_layerstack().unwrap_or(LayerStackMode::Kingrank3by3);
+    layerstack.progress_bucket_count() > 1 || sfnn_l1x_progress_buckets(args.arch().sfnn_l1x_spec()) > 0
+}
+
 #[cfg(feature = "cuda-cpp-backend")]
 fn apply_cuda_cpp_sfnn_progress_bin_override(args: &Args, state: &mut CudaCppSfnnInitialState) -> Result<(), String> {
     let Some(path) = args.sfnn_progress_bin.as_deref() else {
         return Ok(());
     };
-    let layerstack = args.effective_layerstack().unwrap_or(LayerStackMode::Kingrank3by3);
-    if layerstack.progress_bucket_count() <= 1 {
+    if !sfnn_uses_progress_params(args) {
         return Err(format!(
-            "--sfnn-progress-bin requires a progressN architecture; arch {} has no progress bucket axis",
+            "--sfnn-progress-bin requires a progressN or l1progressN architecture; arch {} uses no progress",
             args.arch().cli_name()
         ));
     }
@@ -22985,9 +23363,9 @@ fn validate_cuda_cpp_variance_records(
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn build_cuda_cpp_sfnn_progress_train_state_for_scratch(
-    layerstack: LayerStackMode,
+    uses_progress_params: bool,
 ) -> Result<Option<CudaCppSfnnProgressTrainState>, String> {
-    if layerstack.progress_bucket_count() <= 1 {
+    if !uses_progress_params {
         return Ok(None);
     }
     CudaCppSfnnProgressTrainState::scratch().map(Some)
@@ -22996,10 +23374,10 @@ fn build_cuda_cpp_sfnn_progress_train_state_for_scratch(
 #[cfg(feature = "cuda-cpp-backend")]
 fn load_cuda_cpp_sfnn_progress_train_state_from_path(
     path: &Path,
-    layerstack: LayerStackMode,
+    uses_progress_params: bool,
     weights_records: &BTreeMap<String, Vec<f32>>,
 ) -> Result<Option<CudaCppSfnnProgressTrainState>, String> {
-    if layerstack.progress_bucket_count() <= 1 {
+    if !uses_progress_params {
         return Ok(None);
     }
 
@@ -23878,7 +24256,7 @@ fn load_cuda_cpp_sfnn_initial_state(
                 args.arch().cli_name()
             )
         })?;
-    let mut progress = load_cuda_cpp_sfnn_progress_train_state_from_path(path, layerstack, &weights_records)?;
+    let mut progress = load_cuda_cpp_sfnn_progress_train_state_from_path(path, sfnn_uses_progress_params(args), &weights_records)?;
     let source_has_factorizer = weights.l1fw.is_some() || weights.l1axw.is_some();
     let wants_l1f = effective_sfnn_factorized_l1(args);
     let wants_l1ax = effective_sfnn_axis_factorized_l1(args);
@@ -26226,10 +26604,14 @@ fn write_cuda_cpp_sfnn_direct_outputs(
     progress_params: Option<&ShogiSfnnProgressQ16Params>,
     optimizer: OptimizerKind,
     l1_suppress_remaining: Option<usize>,
+    l1x: Option<&bulletou_cuda_cpp::SfnnL1xReadback>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
     write_build_info_file(dir)
         .map_err(|err| format!("failed to write {}: {err}", dir.join(BUILD_INFO_NAME).display()))?;
+    if let Some(l1x) = l1x {
+        write_cuda_cpp_sfnn_l1x_sidecar(&dir.join("l1x.bin"), l1x, sfnn_l1x_spec())?;
+    }
     write_cuda_cpp_sfnn_nn_bin(
         &dir.join("nn.bin"),
         feature_kind,
@@ -26719,6 +27101,29 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         arch.push_str(&format!(";FCWeightBits=16;QB={qb};H1={};Skip={};H2={}",
             shape.l1_hidden, u8::from(shape.l1_skip), shape.l2_size));
     }
+    // `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`: fc_0 に足す入力の重み
+    // (L1 の後ろに、グループごとに int8 で入る)。グループの組み合わせは学習中の spec (`sfnn_l1x_spec()`)。
+    let l1x_weights = weights.l1xw.as_deref();
+    let mut l1x_spec = 0u32;
+    if let Some(dw) = l1x_weights {
+        if nn16_weight_scale.is_some() {
+            return Err("SFNN l1x inputs (l1decl / l1kingpos / l1hand / l1progressN) are not supported by the nn16 exporter".to_string());
+        }
+        l1x_spec = sfnn_l1x_spec();
+        let expected = shape.num_stacks * sfnn_l1x_dims(l1x_spec) * shape.l1_out();
+        if l1x_spec == 0 || dw.len() != expected {
+            return Err(format!(
+                "SFNN l1x weights length {} != expected {expected} for `{}`",
+                dw.len(),
+                sfnn_l1x_suffix(l1x_spec)
+            ));
+        }
+        // 出力ファイルを作る前に調べる (他の重みと同じく、壊れた重みで既存の nn.bin を消さないため)。
+        validate_finite_quantization_inputs(&[("l1xw", dw)])?;
+        for group in sfnn_l1x_blocks(l1x_spec) {
+            arch.push_str(&format!(";{}={}", group.arch_key, group.arch_value));
+        }
+    }
     // Validate before creating the output so an invalid model cannot truncate
     // an existing export.
     let file = std::fs::File::create(path).map_err(|err| format!("failed to create {}: {err}", path.display()))?;
@@ -26734,8 +27139,9 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
     write_sfnn_leb128_i16_chunk(&mut writer, path, "l0b", &weights.l0b, f32::from(SFNN_QA))?;
     write_sfnn_leb128_i16_chunk(&mut writer, path, "l0w", l0w_for_export, f32::from(SFNN_QA))?;
     for stack in 0..shape.num_stacks {
+        let stack_hash = NETWORK_HASH_SFNN ^ sfnn_l1x_hash_xor(l1x_spec);
         writer
-            .write_all(&NETWORK_HASH_SFNN.to_le_bytes())
+            .write_all(&stack_hash.to_le_bytes())
             .map_err(|err| format!("failed to write SFNN nn.bin stack hash {}: {err}", path.display()))?;
 
         let mut l1b_bytes = Vec::with_capacity(l1_out * std::mem::size_of::<i32>());
@@ -26767,6 +27173,23 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
             }
         }
         write_nnue_bin_chunk(&mut writer, path, "sfnn l1w", &l1w_bytes)?;
+
+        if let Some(dw) = l1x_weights {
+            // グループごとに (_l1decl、_l1kingpos、_l1hand、_l1progressN の順) magic, 入力数, int8[bit][l1_out] (64 倍)。
+            let l1_out = shape.l1_out();
+            let dims = sfnn_l1x_dims(l1x_spec);
+            for group in sfnn_l1x_blocks(l1x_spec) {
+                let offset = sfnn_l1x_group_offset(l1x_spec, group.bit).expect("group is in the spec");
+                let mut l1x_bytes = Vec::with_capacity(8 + group.dims * l1_out);
+                l1x_bytes.extend_from_slice(&group.magic.to_le_bytes());
+                l1x_bytes.extend_from_slice(&(group.dims as u32).to_le_bytes());
+                let base = (stack * dims + offset) * l1_out;
+                for v in &dw[base..base + group.dims * l1_out] {
+                    l1x_bytes.push(sfnn_quantise_i8(*v, fc_weight_scale) as u8);
+                }
+                write_nnue_bin_chunk(&mut writer, path, "sfnn l1x", &l1x_bytes)?;
+            }
+        }
 
         let mut l2b_bytes = Vec::with_capacity(shape.l2_size * std::mem::size_of::<i32>());
         for out_col in 0..shape.l2_size {
@@ -30275,7 +30698,7 @@ mod tests {
         let mut refs = bulletou_cuda_cpp::SgdMomentumReferences::new();
         refs.update(0.1, [true; 8], false).unwrap();
         let err = write_cuda_cpp_sfnn_numbered_checkpoint(&args, kind, shape, &w, &opt, 1, 1,
-            None, None, None, None, None, Some(&refs), log, true).unwrap_err();
+            None, None, None, None, None, Some(&refs), log, true, None).unwrap_err();
         assert!(err.contains("checkpoint state saved") && err.contains("non-finite"), "{err}");
         let dir = root.join("0001-0001sb");
         assert!(!is_complete_checkpoint_dir(&dir));
@@ -37137,6 +37560,275 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sfnn_l1x_arch_suffix_parses() {
+        use bulletou_lib::value::sfnn_l1x::{
+            SFNN_L1X_DECL, SFNN_L1X_HAND, SFNN_L1X_KINGPOS, sfnn_l1x_with_progress,
+        };
+        let decl: NnueArch = "SFNN_halfka2_1024_7_64_k3k3_l1decl".parse().unwrap();
+        assert!(decl.has_sfnn_l1x());
+        assert_eq!(decl.sfnn_l1x_spec(), SFNN_L1X_DECL);
+        assert_eq!(decl.cli_name(), "SFNN_halfka2_1024_7_64_k3k3_l1decl");
+        assert_eq!(decl.layerstack, Some(LayerStackMode::Kingrank3by3));
+        assert_eq!(decl.dims(), (1024, 7, 64));
+        let kingpos: NnueArch = "SFNN_halfka2_1024_7_64_k3k3_l1kingpos".parse().unwrap();
+        assert_eq!(kingpos.sfnn_l1x_spec(), SFNN_L1X_KINGPOS);
+        let hand: NnueArch = "SFNN_halfka2_1024_7_64_k3k3_l1hand".parse().unwrap();
+        assert_eq!(hand.sfnn_l1x_spec(), SFNN_L1X_HAND);
+        assert_eq!(hand.cli_name(), "SFNN_halfka2_1024_7_64_k3k3_l1hand");
+        let prog: NnueArch = "SFNN_halfka2_1024_7_64_k3k3_l1progress8".parse().unwrap();
+        assert_eq!(prog.sfnn_l1x_spec(), sfnn_l1x_with_progress(0, 8));
+        assert_eq!(prog.cli_name(), "SFNN_halfka2_1024_7_64_k3k3_l1progress8");
+        assert_eq!(prog.layerstack, Some(LayerStackMode::Kingrank3by3));
+        let plain: NnueArch = "SFNN_halfka2_1024_7_64_k3k3".parse().unwrap();
+        assert!(!plain.has_sfnn_l1x());
+        assert_ne!(decl, plain);
+        assert_ne!(decl, kingpos);
+        assert_eq!("SFNN_halfka2_1024_7_64_k3k3_L1DECL".parse::<NnueArch>().unwrap().sfnn_l1x_spec(), SFNN_L1X_DECL);
+        // LayerStack の progress8 と l1progress16 は別のもの
+        let all: NnueArch = "SFNN_halfka2_1024_7_64_progress8_l1decl_l1kingpos_l1hand_l1progress16".parse().unwrap();
+        assert_eq!(all.sfnn_l1x_spec(), sfnn_l1x_with_progress(SFNN_L1X_DECL | SFNN_L1X_KINGPOS | SFNN_L1X_HAND, 16));
+        assert_eq!(all.layerstack.unwrap().progress_bucket_count(), 8);
+        assert_eq!(all.cli_name(), "SFNN_halfka2_1024_7_64_progress8_l1decl_l1kingpos_l1hand_l1progress16");
+        // 順番が違ってもよい (名前は決まった順にそろえる)
+        let rev: NnueArch = "SFNN_halfka2_1024_7_64_progress8_l1progress16_l1hand_l1kingpos_l1decl".parse().unwrap();
+        assert_eq!(rev, all);
+        assert_eq!(rev.cli_name(), all.cli_name());
+        assert!("SFNN_halfka2_1024_7_64_progress8_ek".parse::<NnueArch>().unwrap_err().contains("removed"));
+        assert!("SFNN_halfka2_1024_7_64_progress8_decl".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1decl_l1decl".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1hand_l1kingpos_l1hand".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1progress8_l1progress4".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1progress5".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1progress".parse::<NnueArch>().is_err());
+        assert!("NNUE_halfkp_256x2_32_32_l1decl".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_4096_7_64_c0_s1024x4_k3k3_l1kingpos".parse::<NnueArch>().is_err());
+
+        // `_l1pawnfile` / `_l1pawnrank` は `_l1progressN` の後ろに並ぶ。一緒には使えない
+        use bulletou_lib::value::sfnn_l1x::{SFNN_L1X_PAWNFILE, SFNN_L1X_PAWNRANK};
+        let pf: NnueArch = "SFNN_halfka2_1024_7_64_k3k3_l1pawnfile".parse().unwrap();
+        assert_eq!(pf.sfnn_l1x_spec(), SFNN_L1X_PAWNFILE);
+        assert_eq!(pf.cli_name(), "SFNN_halfka2_1024_7_64_k3k3_l1pawnfile");
+        let pr: NnueArch = "SFNN_halfka2_1024_7_64_k3k3_l1pawnrank_l1progress8_l1hand_l1kingpos_l1decl".parse().unwrap();
+        assert_eq!(
+            pr.sfnn_l1x_spec(),
+            sfnn_l1x_with_progress(SFNN_L1X_DECL | SFNN_L1X_KINGPOS | SFNN_L1X_HAND, 8) | SFNN_L1X_PAWNRANK
+        );
+        assert_eq!(pr.cli_name(), "SFNN_halfka2_1024_7_64_k3k3_l1decl_l1kingpos_l1hand_l1progress8_l1pawnrank");
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1pawnfile_l1pawnrank".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1pawnrank_l1pawnfile".parse::<NnueArch>().is_err());
+        assert!("SFNN_halfka2_1024_7_64_k3k3_l1pawnrank_l1pawnrank".parse::<NnueArch>().is_err());
+    }
+
+    /// `l1x.bin` の書き込みと読み込み、グループの組み合わせが違うときの引き継ぎ。
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn_l1x_sidecar_roundtrip_and_remap() {
+        use bulletou_lib::value::sfnn_l1x::{
+            SFNN_L1X_DECL, SFNN_L1X_HAND, SFNN_L1X_KINGPOS, sfnn_l1x_with_progress,
+        };
+        let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            input_size: 16,
+            ft_size: 32,
+            l1_hidden: 7,
+            l1_skip: true,
+            l2_size: 32,
+            num_stacks: 3,
+            l1_group_count: 1,
+            l1_common_size: 0,
+            l1_shard_size: 0,
+            factorizer_king_axis_dim: 0,
+            factorizer_hand_axis_dim: 0,
+            factorizer_progress_axis: false,
+            factorizer_king_hand_pair: false,
+            factorizer_king_progress_pair: false,
+            factorizer_hand_progress_pair: false,
+        };
+        let l1_out = shape.l1_out();
+        let stacks = shape.num_stacks;
+        // 値 = 配列の種類 * 1e6 + stack * 1e5 + (グループの bit) * 1e3 + グループ内の bit * 10 + o
+        // (`_l1progressN` は N も値に入れて、N が違うものと区別する)
+        let make = |spec: u32| {
+            let dims = sfnn_l1x_dims(spec);
+            let values = |kind: usize| {
+                let mut v = vec![0.0f32; stacks * dims * l1_out];
+                for stack in 0..stacks {
+                    for group in sfnn_l1x_blocks(spec) {
+                        let off = sfnn_l1x_group_offset(spec, group.bit).unwrap();
+                        let tag = group.bit as usize * 1_000 + group.arch_value * 10_000;
+                        for k in 0..group.dims {
+                            for o in 0..l1_out {
+                                v[(stack * dims + off + k) * l1_out + o] =
+                                    (kind * 10_000_000 + stack * 1_000_000 + tag + k * 10 + o) as f32;
+                            }
+                        }
+                    }
+                }
+                v
+            };
+            bulletou_cuda_cpp::SfnnL1xReadback {
+                dims,
+                stacks,
+                weights: values(1),
+                momentum: values(2),
+                velocity: values(3),
+                slow_params: values(4),
+            }
+        };
+        // `make(src)` から `dst` のグループのうち `keep` だけを残したもの (ほかは 0)
+        let expect = |dst: u32, keep: &[u32]| {
+            let mut e = make(dst);
+            let dims = sfnn_l1x_dims(dst);
+            for values in [&mut e.weights, &mut e.momentum, &mut e.velocity, &mut e.slow_params] {
+                for stack in 0..stacks {
+                    for group in sfnn_l1x_blocks(dst) {
+                        if keep.contains(&group.bit) {
+                            continue;
+                        }
+                        let off = sfnn_l1x_group_offset(dst, group.bit).unwrap();
+                        let base = (stack * dims + off) * l1_out;
+                        values[base..base + group.dims * l1_out].fill(0.0);
+                    }
+                }
+            }
+            e
+        };
+        let dir = std::env::temp_dir().join(format!("bulletou_l1x_sidecar_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_bin = dir.join("state.bin");
+        let sidecar = l1x_sidecar_path(&state_bin);
+        let all = sfnn_l1x_with_progress(SFNN_L1X_DECL | SFNN_L1X_KINGPOS | SFNN_L1X_HAND, 8);
+
+        // 同じ組み合わせなら、そのまま読める
+        write_cuda_cpp_sfnn_l1x_sidecar(&sidecar, &make(all), all).unwrap();
+        let (loaded, _) = load_cuda_cpp_sfnn_l1x_sidecar(Some(&state_bin), shape, all).unwrap();
+        assert_eq!(loaded.unwrap(), make(all));
+        // spec と状態の入力の数が合わないと書けない
+        assert!(write_cuda_cpp_sfnn_l1x_sidecar(&sidecar, &make(SFNN_L1X_DECL), all).is_err());
+
+        // 全部 → 一部: 共通のグループだけ取り出す
+        for spec in [SFNN_L1X_DECL, SFNN_L1X_KINGPOS, SFNN_L1X_HAND, sfnn_l1x_with_progress(SFNN_L1X_HAND, 8)] {
+            let (loaded, note) = load_cuda_cpp_sfnn_l1x_sidecar(Some(&state_bin), shape, spec).unwrap();
+            assert_eq!(loaded.unwrap(), make(spec), "{note}");
+        }
+        // l1progress の N が違うものは引き継がない
+        let p16 = sfnn_l1x_with_progress(SFNN_L1X_HAND, 16);
+        let (loaded, note) = load_cuda_cpp_sfnn_l1x_sidecar(Some(&state_bin), shape, p16).unwrap();
+        assert!(note.contains("_l1progress16 starts at 0") && note.contains("_l1progress8 dropped"), "{note}");
+        assert_eq!(loaded.unwrap(), expect(p16, &[SFNN_L1X_HAND]));
+
+        // 一部 → 全部: ないグループは 0 から
+        write_cuda_cpp_sfnn_l1x_sidecar(&sidecar, &make(SFNN_L1X_KINGPOS), SFNN_L1X_KINGPOS).unwrap();
+        let (loaded, note) = load_cuda_cpp_sfnn_l1x_sidecar(Some(&state_bin), shape, all).unwrap();
+        assert!(note.contains("_l1decl starts at 0") && note.contains("_l1kingpos loaded"), "{note}");
+        assert_eq!(loaded.unwrap(), expect(all, &[SFNN_L1X_KINGPOS]));
+
+        // shape が違うとエラー、ファイルがなければ 0 から
+        let mut other = shape;
+        other.num_stacks = 4;
+        assert!(load_cuda_cpp_sfnn_l1x_sidecar(Some(&state_bin), other, all).is_err());
+        std::fs::remove_file(&sidecar).unwrap();
+        let (loaded, _) = load_cuda_cpp_sfnn_l1x_sidecar(Some(&state_bin), shape, all).unwrap();
+        assert!(loaded.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// l1x (`_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank`) の nn.bin をやねうら王で読めるかの確認用 (手動で実行)。
+    /// FT などは 0、L1 の shortcut の出力 (unit 7) にだけ l1x の重みを入れた nn.bin を書く。
+    /// `BULLETOU_L1X_EXPORT_DIR=dir cargo test --example bulletou --features cuda-cpp-backend sfnn_l1x_export -- --ignored`
+    /// `dir/<接尾辞>/bits{j}/nn.bin` は、bit 8j..8j+7 に 1,2,4,..,64,-128 (/64) を入れたもの。
+    /// 接尾辞は `l1decl`、`l1kingpos`、`l1decl_l1kingpos`、`l1hand`、`l1progress8`、`l1progress3`、
+    /// `l1decl_l1kingpos_l1hand_l1progress32`、`l1pawnfile`、`l1decl_l1kingpos_l1hand_l1progress32_l1pawnrank`。
+    /// 最後の bit{j} が入力の数を超える部分は重みを入れない。
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore]
+    fn sfnn_l1x_export_probe_files() {
+        let dir = std::path::PathBuf::from(std::env::var("BULLETOU_L1X_EXPORT_DIR").expect("BULLETOU_L1X_EXPORT_DIR"));
+        let feature_kind = CudaCppSfnnFeatureKind::Halfka2;
+        let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            input_size: feature_kind.base_input_size(),
+            ft_size: 1024,
+            l1_hidden: 7,
+            l1_skip: true,
+            l2_size: 64,
+            num_stacks: 9,
+            l1_group_count: 1,
+            l1_common_size: 0,
+            l1_shard_size: 0,
+            factorizer_king_axis_dim: 0,
+            factorizer_hand_axis_dim: 0,
+            factorizer_progress_axis: false,
+            factorizer_king_hand_pair: false,
+            factorizer_king_progress_pair: false,
+            factorizer_hand_progress_pair: false,
+        };
+        let mut weights = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1xw: None,
+            l1_revival_flags: 0,
+            l1_last_reset_epoch: Some(0),
+            l1_suppress_until: Some(0),
+            l2_revival_flags: 0,
+            revival_rng: Default::default(),
+            batch_norm: Default::default(),
+            l0w: vec![0.0; shape.input_size * shape.ft_size],
+            l0b: vec![0.0; shape.ft_size],
+            l1w: vec![0.0; cuda_cpp_sfnn_l1w_len_for_shape(shape).unwrap()],
+            l1b: vec![0.0; shape.num_stacks * shape.l1_out()],
+            l1fw: None,
+            l1fb: None,
+            l1axw: None,
+            l1axb: None,
+            l2w: vec![0.0; shape.num_stacks * shape.l2_size * shape.l2_in()],
+            l2b: vec![0.0; shape.num_stacks * shape.l2_size],
+            l2fw: None,
+            l2fb: None,
+            l2axw: None,
+            l2axb: None,
+            l3w: vec![0.0; shape.num_stacks * shape.l2_size],
+            l3b: vec![0.0; shape.num_stacks],
+            l3fw: None,
+            l3fb: None,
+            l3axw: None,
+            l3axb: None,
+        };
+        let l1_out = shape.l1_out();
+        use bulletou_lib::value::sfnn_l1x::{
+            SFNN_L1X_DECL, SFNN_L1X_HAND, SFNN_L1X_KINGPOS, SFNN_L1X_PAWNFILE, SFNN_L1X_PAWNRANK, set_sfnn_l1x_spec,
+            sfnn_l1x_with_progress,
+        };
+        for spec in [
+            SFNN_L1X_DECL,
+            SFNN_L1X_KINGPOS,
+            SFNN_L1X_DECL | SFNN_L1X_KINGPOS,
+            SFNN_L1X_HAND,
+            sfnn_l1x_with_progress(0, 8),
+            sfnn_l1x_with_progress(0, 3),
+            sfnn_l1x_with_progress(SFNN_L1X_DECL | SFNN_L1X_KINGPOS | SFNN_L1X_HAND, 32),
+            SFNN_L1X_PAWNFILE,
+            sfnn_l1x_with_progress(SFNN_L1X_DECL | SFNN_L1X_KINGPOS | SFNN_L1X_HAND, 32) | SFNN_L1X_PAWNRANK,
+        ] {
+            // nn.bin の出力は学習中の spec を使う
+            set_sfnn_l1x_spec(spec);
+            let dims = sfnn_l1x_dims(spec);
+            for j in 0..dims.div_ceil(8) {
+                let mut dw = vec![0.0f32; shape.num_stacks * dims * l1_out];
+                for stack in 0..shape.num_stacks {
+                    for b in 0..8.min(dims - 8 * j) {
+                        let q = if b == 7 { -128.0 } else { f32::from(1u8 << b) };
+                        dw[(stack * dims + 8 * j + b) * l1_out + 7] = q / 64.0;
+                    }
+                }
+                weights.l1xw = Some(dw);
+                let out = dir.join(&sfnn_l1x_suffix(spec)[1..]).join(format!("bits{j}"));
+                std::fs::create_dir_all(&out).unwrap();
+                write_cuda_cpp_sfnn_nn_bin(&out.join("nn.bin"), feature_kind, shape, &weights,
+                    SfnnFactorizerSpec::NONE, SfnnFactorizerAlphaSpec::ONE, None, None, None).unwrap();
+            }
+        }
+        set_sfnn_l1x_spec(0);
+    }
+
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn cuda_cpp_sfnn_common_shard_export_allows_inactive_l1_factorizer() {
@@ -37163,6 +37855,7 @@ mod tests {
         assert_eq!(cuda_cpp_sfnn_dense_l1w_len_for_shape(shape).unwrap(), 32);
 
         let weights = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1xw: None,
             l1_revival_flags: 0,
             l1_last_reset_epoch: Some(0),
             l1_suppress_until: Some(0),
@@ -37436,6 +38129,7 @@ mod tests {
         }
 
         let weights = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1xw: None,
             l1_revival_flags: 3,
             l1_last_reset_epoch: Some(0),
             l1_suppress_until: Some(26),

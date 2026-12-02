@@ -323,9 +323,9 @@ impl MiniPosition {
             let sq = file * 9; // rank=0
             pos.board[sq] = Piece::new(Color::White, pt);
         }
-        // 2段目 (rank=1): 角(8二=file7*9+1=64), 飛(2二=file1*9+1=10)
-        pos.board[7 * 9 + 1] = Piece::new(Color::White, PieceType::Bishop);
-        pos.board[9 + 1] = Piece::new(Color::White, PieceType::Rook);
+        // 2段目 (rank=1): 飛(8二=file7*9+1=64), 角(2二=file1*9+1=10)
+        pos.board[7 * 9 + 1] = Piece::new(Color::White, PieceType::Rook);
+        pos.board[9 + 1] = Piece::new(Color::White, PieceType::Bishop);
         // 3段目 (rank=2): 歩9枚
         for file in 0..9 {
             pos.board[file * 9 + 2] = Piece::new(Color::White, PieceType::Pawn);
@@ -338,9 +338,9 @@ impl MiniPosition {
             let sq = file * 9 + 8;
             pos.board[sq] = Piece::new(Color::Black, pt);
         }
-        // 8段目 (rank=7): 飛(8八=file7*9+7=70), 角(2八=file1*9+7=16)
-        pos.board[7 * 9 + 7] = Piece::new(Color::Black, PieceType::Rook);
-        pos.board[9 + 7] = Piece::new(Color::Black, PieceType::Bishop);
+        // 8段目 (rank=7): 角(8八=file7*9+7=70), 飛(2八=file1*9+7=16)
+        pos.board[7 * 9 + 7] = Piece::new(Color::Black, PieceType::Bishop);
+        pos.board[9 + 7] = Piece::new(Color::Black, PieceType::Rook);
         // 7段目 (rank=6): 歩9枚
         for file in 0..9 {
             pos.board[file * 9 + 6] = Piece::new(Color::Black, PieceType::Pawn);
@@ -1263,15 +1263,98 @@ mod tests {
         assert_eq!(p.piece_type, PieceType::Pawn);
         assert_eq!(p.color, Color::Black);
 
-        // 後手飛 (2二 = file1*9+1 = 10)
+        // 後手角 (2二 = file1*9+1 = 10)、後手飛 (8二 = file7*9+1 = 64)
         let p = board.board[10];
+        assert_eq!(p.piece_type, PieceType::Bishop);
+        assert_eq!(p.color, Color::White);
+        let p = board.board[64];
         assert_eq!(p.piece_type, PieceType::Rook);
         assert_eq!(p.color, Color::White);
 
-        // 先手角 (8八 = file7*9+7 = 70 ではなく 2八 = file1*9+7 = 16)
-        let p = board.board[16];
+        // 先手角 (8八 = file7*9+7 = 70)、先手飛 (2八 = file1*9+7 = 16)
+        let p = board.board[70];
         assert_eq!(p.piece_type, PieceType::Bishop);
         assert_eq!(p.color, Color::Black);
+        let p = board.board[16];
+        assert_eq!(p.piece_type, PieceType::Rook);
+        assert_eq!(p.color, Color::Black);
+    }
+
+    /// cshogi の平手 (startpos) の HuffmanCodedPos (`Board().to_hcp()`)
+    const STARTPOS_HCP: [u8; 32] = [
+        88, 164, 73, 33, 12, 215, 87, 33, 126, 142, 77, 33, 44, 175, 66, 120, 20, 194, 171, 16, 158, 77, 33, 44,
+        215, 95, 33, 62, 142, 73, 33, 12,
+    ];
+    /// cshogi の平手 (startpos) の PackedSfen (`Board().to_psfen()`。やねうら王の PSV と同じ形式)
+    const STARTPOS_PSFEN: [u8; 32] = [
+        88, 164, 81, 34, 12, 235, 103, 34, 126, 150, 83, 34, 28, 175, 68, 120, 36, 194, 43, 17, 158, 83, 34, 28,
+        235, 111, 34, 62, 150, 81, 34, 12,
+    ];
+
+    /// 平手初期局面が、やねうら王 / cshogi の平手 (startpos) と同じであること。
+    /// 以前は角と飛車が入れ替わっていて、start_flag 1 (平手) で始まる .pack を読むと、
+    /// 違う局面から指し手を進めていた。
+    #[test]
+    fn test_hirate_matches_startpos() {
+        assert_eq!(MiniPosition::hirate().pack_to_psfen(), STARTPOS_PSFEN);
+
+        let decoded = MiniPosition::from_hcp(&STARTPOS_HCP, 1).expect("decode startpos HCP");
+        assert_eq!(decoded.board, MiniPosition::hirate().board);
+        assert_eq!(decoded.side_to_move, Color::Black);
+        assert_eq!(decoded.pack_to_psfen(), STARTPOS_PSFEN);
+    }
+
+    /// start_flag 1 (平手) と start_flag 0 (平手の HCP) の .pack が、同じ局面列に展開されること。
+    #[test]
+    fn test_hirate_flag_equals_hcp_start() {
+        // 7六歩 3四歩 2二角成 で終わる (勝敗は先手勝ち、reason 0)
+        let moves: [u16; 3] = [
+            59 | (60 << 7),           // 7六歩 (7七→7六)
+            21 | (20 << 7),           // 3四歩 (3三→3四: file2 rank2 → rank3)
+            10 | (70 << 7) | 0x4000, // 2二角成 (8八→2二)
+        ];
+        let end_marker: u16 = 1 | (1 << 7); // from == to, result 1 (先手勝ち)
+
+        let mut by_flag = vec![1u8];
+        let mut by_hcp = vec![0u8];
+        by_hcp.extend_from_slice(&STARTPOS_HCP);
+        by_hcp.extend_from_slice(&1u16.to_le_bytes());
+        for buf in [&mut by_flag, &mut by_hcp] {
+            for (i, m) in moves.iter().enumerate() {
+                buf.extend_from_slice(&m.to_le_bytes());
+                buf.extend_from_slice(&(10 * i as i16).to_le_bytes());
+            }
+            buf.extend_from_slice(&end_marker.to_le_bytes());
+            buf.push(0);
+        }
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let path_flag = dir.join(format!("bulletou_hirate_flag_{pid}.pack"));
+        let path_hcp = dir.join(format!("bulletou_hirate_hcp_{pid}.pack"));
+        std::fs::write(&path_flag, &by_flag).expect("write flag pack");
+        std::fs::write(&path_hcp, &by_hcp).expect("write hcp pack");
+
+        let read = |path: &std::path::Path| {
+            let mut reader = ShogiPackGameReader::open(path).expect("open pack");
+            let game = reader.next_game().expect("read game").expect("one game");
+            assert!(reader.next_game().expect("read eof").is_none());
+            game
+        };
+        let a = read(&path_flag);
+        let b = read(&path_hcp);
+        assert_eq!(a.len(), 3);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.as_bytes(), y.as_bytes());
+        }
+        // 3 手目の局面で、8八 (sq 70) に先手の角がいる (2二角成が指せる局面)
+        let third = a[2].decode();
+        assert_eq!(third.board[70].piece_type, PieceType::Bishop);
+        assert_eq!(third.board[70].color, Color::Black);
+
+        std::fs::remove_file(path_flag).ok();
+        std::fs::remove_file(path_hcp).ok();
     }
 
     #[test]

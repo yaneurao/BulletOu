@@ -710,6 +710,7 @@ mod tests {
     fn tiny_batch() -> FastBatchHost {
         let layout = FastBatchLayout { batch_size: 2, max_active: 3, output_size: 1, hand_count_dim: 0 };
         FastBatchHost {
+            l1x_bits: None,
             layout,
             stm: vec![0, 1, -1, 3, -1, -1],
             nstm: vec![2, -1, -1, 0, 2, -1],

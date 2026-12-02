@@ -44,6 +44,9 @@ pub struct FastBatchHost {
     pub weights: Vec<f32>,
     pub hand_count: Option<Vec<f32>>,
     pub progress: Option<FastBatchProgressHost>,
+    /// `_l1decl` / `_l1kingpos` の SFNN だけ: 局面ごとの fc_0 に足す入力の bit (`value::sfnn_l1x`)。
+    /// 1 局面あたり i32 16 個 (word k は bit 32k..32k+31。`value::sfnn_l1x::SFNN_L1X_WORDS_PER_SAMPLE`)。
+    pub l1x_bits: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +385,7 @@ where
             weights: prepared.weights,
             hand_count: prepared.hand_count,
             progress: None,
+            l1x_bits: None,
         }
     }
 }
@@ -403,6 +407,7 @@ mod tests {
     fn validate_accepts_matching_buffers() {
         let layout = FastBatchLayout { batch_size: 2, max_active: 3, output_size: 1, hand_count_dim: 0 };
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout,
             stm: vec![0; layout.sparse_len()],
             nstm: vec![0; layout.sparse_len()],
@@ -420,6 +425,7 @@ mod tests {
     fn validate_rejects_shape_mismatch() {
         let layout = FastBatchLayout { batch_size: 2, max_active: 3, output_size: 1, hand_count_dim: 0 };
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout,
             stm: vec![0; layout.sparse_len() - 1],
             nstm: vec![0; layout.sparse_len()],
@@ -438,6 +444,7 @@ mod tests {
     fn prepared_batch_conversion_matches_fast_layout() {
         let layout = FastBatchLayout { batch_size: 2, max_active: 3, output_size: 1, hand_count_dim: 2 };
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout,
             stm: vec![1, 2, 0, 3, 4, 0],
             nstm: vec![5, 6, 0, 7, 8, 0],
@@ -457,6 +464,7 @@ mod tests {
     fn sparse_samples_are_sliced_per_position() {
         let layout = FastBatchLayout { batch_size: 2, max_active: 3, output_size: 1, hand_count_dim: 0 };
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout,
             stm: vec![1, 2, -1, 3, 4, -1],
             nstm: vec![5, -1, -1, 6, 7, -1],
@@ -484,6 +492,7 @@ mod tests {
     fn prepared_batch_comparison_reports_mismatch() {
         let layout = FastBatchLayout { batch_size: 1, max_active: 2, output_size: 1, hand_count_dim: 0 };
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout,
             stm: vec![1, 0],
             nstm: vec![2, 0],

@@ -515,6 +515,7 @@ mod tests {
         ])
         .unwrap();
         let batch = bulletou_lib::value::FastBatchHost {
+            l1x_bits: None,
             layout: bulletou_lib::value::FastBatchLayout {
                 batch_size: 1,
                 max_active: 1,
