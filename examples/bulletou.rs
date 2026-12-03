@@ -7774,6 +7774,15 @@ fn read_sfnn_leb128_i16_chunk(
         )
     })?;
 
+    // Each encoded value consumes at least one byte. Reject impossible lengths
+    // before allocating an output vector based on the expected tensor size.
+    if payload.len() < count {
+        return Err(format!(
+            "{label}: payload has {} byte(s), too short to encode {count} i16 values",
+            payload.len()
+        ));
+    }
+
     let mut payload_pos = 0usize;
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
@@ -30224,6 +30233,17 @@ mod tests {
         let (decoded, end) = read_sfnn_leb128_i16_chunk(&bytes, 0, values.len(), "test").unwrap();
         assert_eq!(decoded, [-128, -64, -1, 0, 63, 64, 128]);
         assert_eq!(end, bytes.len());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn_leb128_rejects_impossible_count_before_allocation() {
+        let mut bytes = Vec::from(LEB128_MAGIC);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.push(0);
+        let error = read_sfnn_leb128_i16_chunk(&bytes, 0, usize::MAX, "test").unwrap_err();
+        assert!(error.contains("too short to encode"));
+        assert_eq!(read_sfnn_leb128_i16_chunk(&bytes, 0, 1, "test").unwrap().0, [0]);
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
