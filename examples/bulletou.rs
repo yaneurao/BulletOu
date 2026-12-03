@@ -21339,6 +21339,7 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
     log: CudaCppCheckpointLog,
     publish_summary: bool,
 ) -> Result<std::path::PathBuf, String> {
+    let state_started = std::time::Instant::now();
     let (output_dir, name, dir, tmp_dir) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
     let write_result = (|| -> Result<(), String> {
         write_cuda_cpp_sfnn_weights_bin(
@@ -21369,6 +21370,8 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(err);
     }
+    let state_elapsed = state_started.elapsed();
+    let export_started = std::time::Instant::now();
     if let Err(err) = commit_checkpoint_then_export(&tmp_dir, &dir, |nn_path| {
         write_cuda_cpp_sfnn_nn_bin(nn_path, feature_kind, shape, weights,
             effective_sfnn_factorizer_spec(args), effective_sfnn_factorizer_alpha(args),
@@ -21381,6 +21384,8 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
         }
         return Err(err);
     }
+    let export_elapsed = export_started.elapsed();
+    let metadata_started = std::time::Instant::now();
     if publish_summary {
         append_cuda_cpp_direct_checkpoint_summary(&output_dir, &name, args)?;
     }
@@ -21388,6 +21393,14 @@ fn write_cuda_cpp_sfnn_numbered_checkpoint(
         if let Err(err) = gptq::run_automatic(args, &dir, log.epoch, log.superbatch) {
             eprintln!("  WARNING: GPTQ export failed for {}: {err}; the normal checkpoint was saved", dir.display());
         }
+    }
+    if publish_summary {
+        eprintln!(
+            "  [checkpoint-save] state-and-metadata={} publish-and-nn-export={} summary-and-gptq={}",
+            format_duration_secs(state_elapsed),
+            format_duration_secs(export_elapsed),
+            format_duration_secs(metadata_started.elapsed()),
+        );
     }
     Ok(dir)
 }
