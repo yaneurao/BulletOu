@@ -26985,11 +26985,17 @@ fn write_sfnn_leb128_i16_chunk(
     for &value in values {
         push_sfnn_signed_leb128_i16(&mut payload, sfnn_quantise_i16(value, scale));
     }
+    let payload_size = sfnn_leb128_payload_size(payload.len())?;
     let mut block = Vec::with_capacity(LEB128_MAGIC.len() + std::mem::size_of::<u32>() + payload.len());
     block.extend_from_slice(LEB128_MAGIC);
-    block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    block.extend_from_slice(&payload_size.to_le_bytes());
     block.extend_from_slice(&payload);
     write_nnue_bin_chunk(writer, path, name, &block)
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn sfnn_leb128_payload_size(len: usize) -> Result<u32, String> {
+    u32::try_from(len).map_err(|_| format!("SFNN LEB128 payload exceeds u32 length: {len} bytes"))
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -30204,6 +30210,22 @@ fn run_one_test_pass(cache: &TestPositionsCache, args: &Args, trainer_outputs: &
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn_leb128_length_rejects_u32_overflow() {
+        assert_eq!(sfnn_leb128_payload_size(0).unwrap(), 0);
+        assert_eq!(sfnn_leb128_payload_size(u32::MAX as usize).unwrap(), u32::MAX);
+        if usize::BITS > 32 {
+            assert!(sfnn_leb128_payload_size((u32::MAX as usize) + 1).unwrap_err().contains("exceeds u32"));
+        }
+        let values = [-128.0, -64.0, -1.0, 0.0, 63.0, 64.0, 128.0];
+        let mut bytes = Vec::new();
+        write_sfnn_leb128_i16_chunk(&mut bytes, Path::new("test"), "test", &values, 1.0).unwrap();
+        let (decoded, end) = read_sfnn_leb128_i16_chunk(&bytes, 0, values.len(), "test").unwrap();
+        assert_eq!(decoded, [-128, -64, -1, 0, 63, 64, 128]);
+        assert_eq!(end, bytes.len());
+    }
+
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn checkpoint_state_survives_nn_export_failure() {
