@@ -98,6 +98,12 @@ struct BnConfig {
 
 struct BulletOuCudaCppContext {
     BnConfig bn[3];
+    // Extra 0/1 L1 inputs for `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` arches
+    // (SFNN_L1X_WORDS ints per sample). Set only during a forward call.
+    const int* l1x_bits = nullptr;
+    const float* l1x_w = nullptr;
+    size_t l1x_dims = 0;
+    int l1x_fake_quant = 0;
     FtSaturationConfig ft_guard;
     float* norm_loss_scratch = nullptr;
     float* bn_qat_partials = nullptr; // double partial sums, allocated in float-sized units
@@ -6427,6 +6433,119 @@ extern "C" int bulletou_test_dense_qat_exact_ft(BulletOuCudaCppContext* ctx,
     return check_kernel_launch("test exact FT");
 }
 
+// ---- Extra 0/1 L1 inputs for `_l1decl` / `_l1kingpos` / `_l1hand` / `_l1progressN` / `_l1pawnfile` / `_l1pawnrank` arches ----
+// Adds w[stack][bit][o] of every set bit to the L1 output z[o]. This equals `dims` extra
+// 0/1 inputs of fc_0. Weight layout: [stack][bit][l1_out] (dims <= 512).
+// bits: SFNN_L1X_WORDS ints per sample; bit i is bit (i % 32) of word (i / 32).
+constexpr size_t SFNN_L1X_MAX_DIMS = 512;  // same as SFNN_L1X_MAX_DIMS in the Rust crates
+constexpr size_t SFNN_L1X_WORDS = SFNN_L1X_MAX_DIMS / 32;
+
+// 64-bit word `word` (bits 64*word .. 64*word+63) of the sample's bit mask.
+__device__ __forceinline__ unsigned long long sfnn_l1x_load_bits(const int* bits, size_t sample, size_t word) {
+    const int* p = bits + SFNN_L1X_WORDS * sample + 2 * word;
+    const unsigned long long lo = static_cast<unsigned int>(p[0]);
+    const unsigned long long hi = static_cast<unsigned int>(p[1]);
+    return lo | (hi << 32);
+}
+
+__device__ __forceinline__ int sfnn_l1x_quantize_i8(float w) {
+    // Same as the exporter (sfnn_quantise_i8): ties round away from zero.
+    const float q = roundf(w * 64.0f);
+    return static_cast<int>(fminf(127.0f, fmaxf(-128.0f, q)));
+}
+
+// mode 0: FP32. mode 1: L1 QAT (weights on the 1/64 grid). mode 2: dense QAT (also updates the integer raw).
+__global__ void sfnn_l1x_l1_add_kernel(const int* bits, const int* buckets, const float* w,
+    float* l1, int* raw, size_t batch, size_t l1_out, size_t stacks, size_t dims, int mode) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * l1_out) return;
+    const size_t sample = i / l1_out, o = i % l1_out;
+    const int bucket = buckets[sample];
+    if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) return;
+    const float* ws = w + static_cast<size_t>(bucket) * dims * l1_out + o;
+    const size_t words = (dims + 63) / 64;
+    long long add_q = 0;
+    float add = 0.0f;
+    for (size_t word = 0; word < words; ++word) {
+        unsigned long long b = sfnn_l1x_load_bits(bits, sample, word);
+        while (b) {
+            const size_t k = word * 64 + static_cast<size_t>(__ffsll(static_cast<long long>(b)) - 1);
+            b &= b - 1ull;
+            if (mode == 2) add_q += 127LL * sfnn_l1x_quantize_i8(ws[k * l1_out]);
+            else if (mode == 1) add += static_cast<float>(sfnn_l1x_quantize_i8(ws[k * l1_out])) / 64.0f;
+            else add += ws[k * l1_out];
+        }
+    }
+    if (mode == 2) {
+        if (add_q == 0) return;
+        const int v = static_cast<int>(static_cast<long long>(raw[i]) + add_q);
+        raw[i] = v;
+        l1[i] = static_cast<float>(static_cast<double>(v) / 8128.0);
+    } else if (add != 0.0f) {
+        l1[i] += add;
+    }
+}
+
+// dL/dw[stack][bit][o] += dL/dz[sample][o] (only samples whose bit is set).
+__global__ void sfnn_l1x_l1_backward_kernel(const int* bits, const int* buckets, const float* l1_grad,
+    float* w_grad, size_t batch, size_t l1_out, size_t stacks, size_t dims) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * l1_out) return;
+    const size_t sample = i / l1_out, o = i % l1_out;
+    const float g = l1_grad[i];
+    if (g == 0.0f) return;
+    const int bucket = buckets[sample];
+    if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) return;
+    float* gs = w_grad + static_cast<size_t>(bucket) * dims * l1_out + o;
+    const size_t words = (dims + 63) / 64;
+    for (size_t word = 0; word < words; ++word) {
+        unsigned long long b = sfnn_l1x_load_bits(bits, sample, word);
+        while (b) {
+            const size_t k = word * 64 + static_cast<size_t>(__ffsll(static_cast<long long>(b)) - 1);
+            b &= b - 1ull;
+            atomicAdd(gs + k * l1_out, g);
+        }
+    }
+}
+
+static int sfnn_l1x_apply(BulletOuCudaCppContext* ctx, const int* buckets, float* l1,
+    size_t batch, size_t l1_out, size_t stacks) {
+    if (ctx->l1x_bits == nullptr) return 0;
+    const int mode = ctx->dense_qat ? 2 : (ctx->l1x_fake_quant ? 1 : 0);
+    if (mode == 2 && ctx->dense_qat_l1_raw == nullptr) return fail_message("l1x: dense QAT raw buffer missing");
+    int blocks = 0;
+    if (block_count_1d(batch * l1_out, 256, &blocks, "sfnn l1x L1") != 0) return -1;
+    sfnn_l1x_l1_add_kernel<<<blocks, 256, 0, ctx->stream>>>(ctx->l1x_bits, buckets, ctx->l1x_w, l1,
+        mode == 2 ? ctx->dense_qat_l1_raw : nullptr, batch, l1_out, stacks, ctx->l1x_dims, mode);
+    return check_kernel_launch("sfnn l1x L1");
+}
+
+int sfnn_l1x_backward_device_impl(
+    BulletOuCudaCppContext* ctx,
+    const BulletOuCudaCppI32Buffer* bits,
+    const BulletOuCudaCppI32Buffer* buckets,
+    const BulletOuCudaCppF32Buffer* l1_gradients,
+    BulletOuCudaCppF32Buffer* w_gradients,
+    size_t batch,
+    size_t l1_out,
+    size_t stacks,
+    size_t dims) {
+    if (!ctx) return fail_message("null CUDA context");
+    if (dims == 0 || dims > SFNN_L1X_MAX_DIMS) return fail_message("sfnn l1x: dims must be 1..512");
+    if (validate_i32_buffer(ctx, const_cast<BulletOuCudaCppI32Buffer*>(bits), SFNN_L1X_WORDS * batch, "sfnn l1x bits") != 0 ||
+        validate_i32_buffer(ctx, const_cast<BulletOuCudaCppI32Buffer*>(buckets), batch, "sfnn l1x buckets") != 0 ||
+        validate_buffer(ctx, const_cast<BulletOuCudaCppF32Buffer*>(l1_gradients), batch * l1_out, "sfnn l1x l1 gradients") != 0 ||
+        validate_buffer(ctx, w_gradients, stacks * dims * l1_out, "sfnn l1x weight gradients") != 0) {
+        return -1;
+    }
+    if (set_context_device(ctx) != 0) return -1;
+    int blocks = 0;
+    if (block_count_1d(batch * l1_out, 256, &blocks, "sfnn l1x backward") != 0) return -1;
+    sfnn_l1x_l1_backward_kernel<<<blocks, 256, 0, ctx->stream>>>(bits->ptr, buckets->ptr, l1_gradients->ptr,
+        w_gradients->ptr, batch, l1_out, stacks, dims);
+    return check_kernel_launch("sfnn l1x backward");
+}
+
 int launch_sfnn_forward_kernels(
     BulletOuCudaCppContext* ctx,
     size_t input_size,
@@ -6732,6 +6851,7 @@ int launch_sfnn_forward_kernels(
         else dense_qat_l1_warp_kernel<<<blocks,256,0,ctx->stream>>>(combined,l1w,ctx->dense_qat_l1_bias,buckets,
             l1,ctx->dense_qat_l1_raw,batch,ft_size,l1_out,num_stacks,l1_group_count,l1_common_size,l1_shard_size);
         if(check_kernel_launch("dense QAT L1"))return -1;
+        if(sfnn_l1x_apply(ctx,buckets,l1,batch,l1_out,num_stacks))return -1;
         if(block_count_1d(batch*l1_hidden,threads,&blocks,"dense QAT L1 activation"))return -1;
         dense_qat_l1_activations_kernel<<<blocks,threads,0,ctx->stream>>>(ctx->dense_qat_l1_raw,l2_input,batch,l1_hidden,l1_skip);
         if(check_kernel_launch("dense QAT L1 activation"))return -1;
@@ -6856,6 +6976,7 @@ int launch_sfnn_forward_kernels(
         }
     }
 
+    if (sfnn_l1x_apply(ctx, buckets, l1, batch, l1_out, num_stacks) != 0) return -1;
     const bool fuse_bn_branches=ctx->bn[1].params && ctx->bn[1].training && !bn_use_reference();
     if(bn_forward_bound(ctx,1,l1,nullptr,buckets,batch,l1_out,nullptr,0,fuse_bn_branches?l2_input:nullptr)) return -1;
     if (block_count_1d(batch * l2_in, threads, &blocks, "sfnn_l2_input_kernel") != 0) {
@@ -9323,6 +9444,20 @@ int launch_nnue_backward_kernels(
 
 } // namespace
 
+// `_l1decl` / `_l1kingpos`: accumulates the L1 weight gradients of the extra inputs (impl is in the namespace).
+extern "C" int bulletou_cuda_cpp_sfnn_l1x_backward_device(
+    BulletOuCudaCppContext* ctx,
+    const BulletOuCudaCppI32Buffer* bits,
+    const BulletOuCudaCppI32Buffer* buckets,
+    const BulletOuCudaCppF32Buffer* l1_gradients,
+    BulletOuCudaCppF32Buffer* w_gradients,
+    size_t batch,
+    size_t l1_out,
+    size_t stacks,
+    size_t dims) {
+    return sfnn_l1x_backward_device_impl(ctx, bits, buckets, l1_gradients, w_gradients, batch, l1_out, stacks, dims);
+}
+
 #include "bn_qat.cuh"
 
 template<int KIND> __global__ void layer_qat_vector_kernel(const float* src,float* dst,size_t n) {
@@ -11450,9 +11585,35 @@ extern "C" int bulletou_cuda_cpp_sfnn_forward_device(
     BulletOuCudaCppF32Buffer* output,
     BulletOuCudaCppF32Buffer* qat_l1w,
     BulletOuCudaCppF32Buffer* qat_l1b,
-    int refresh_qat_l1) {
+    int refresh_qat_l1,
+    const BulletOuCudaCppI32Buffer* l1x_bits,
+    const BulletOuCudaCppF32Buffer* l1x_w,
+    size_t l1x_dims) {
     const size_t l1_out = sfnn_l1_out_for_shape(l1_hidden, l1_skip);
     const size_t l2_in = l1_hidden * 2;
+    if ((l1x_bits == nullptr) != (l1x_w == nullptr)) {
+        return fail_message("sfnn l1x bits and weights must be passed together");
+    }
+    if (l1x_bits != nullptr) {
+        if (!ctx) return fail_message("null CUDA context");
+        if (l1x_dims == 0 || l1x_dims > SFNN_L1X_MAX_DIMS) return fail_message("sfnn l1x: dims must be 1..512");
+        if (validate_i32_buffer(ctx, const_cast<BulletOuCudaCppI32Buffer*>(l1x_bits), SFNN_L1X_WORDS * batch, "sfnn l1x bits") != 0 ||
+            validate_buffer(ctx, const_cast<BulletOuCudaCppF32Buffer*>(l1x_w), num_stacks * l1x_dims * l1_out,
+                "sfnn l1x weights") != 0) {
+            return -1;
+        }
+        if (ctx->bn[1].params) return fail_message("sfnn l1x does not support L1 batch norm");
+    }
+    struct L1xScope {
+        BulletOuCudaCppContext* ctx;
+        ~L1xScope() { if (ctx) { ctx->l1x_bits = nullptr; ctx->l1x_w = nullptr; ctx->l1x_dims = 0; ctx->l1x_fake_quant = 0; } }
+    } l1x_scope{l1x_bits != nullptr ? ctx : nullptr};
+    if (l1x_bits != nullptr) {
+        ctx->l1x_bits = l1x_bits->ptr;
+        ctx->l1x_w = l1x_w->ptr;
+        ctx->l1x_dims = l1x_dims;
+        ctx->l1x_fake_quant = (qat_l1w != nullptr && refresh_qat_l1 >= 0) ? 1 : 0;
+    }
     const size_t axis_count = sfnn_factorizer_axis_count(
         num_stacks,
         factorizer_king_axis_dim,

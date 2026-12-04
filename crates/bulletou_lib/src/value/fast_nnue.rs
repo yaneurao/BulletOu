@@ -346,6 +346,7 @@ mod tests {
         let shape = NnueForwardShape { input_size: 4, l1: 2, l2: 2, l3: 1 };
         let weights = tiny_weights(shape);
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout: FastBatchLayout { batch_size: 1, max_active: 3, output_size: 1, hand_count_dim: 0 },
             stm: vec![0, 1, -1],
             nstm: vec![2, -1, -1],
@@ -367,6 +368,7 @@ mod tests {
         let shape = NnueForwardShape { input_size: 4, l1: 2, l2: 2, l3: 1 };
         let weights = tiny_weights(shape);
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout: FastBatchLayout { batch_size: 1, max_active: 3, output_size: 1, hand_count_dim: 0 },
             stm: vec![0, 1, -1],
             nstm: vec![2, -1, -1],
@@ -404,6 +406,7 @@ mod tests {
             outb: borrowed.outb.to_vec(),
         };
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout: FastBatchLayout { batch_size: 1, max_active: 3, output_size: 1, hand_count_dim: 0 },
             stm: vec![0, 1, -1],
             nstm: vec![2, -1, -1],
@@ -456,6 +459,7 @@ mod tests {
         let shape = NnueForwardShape { input_size: 4, l1: 2, l2: 2, l3: 1 };
         let weights = tiny_weights(shape);
         let batch = FastBatchHost {
+            l1x_bits: None,
             layout: FastBatchLayout { batch_size: 2, max_active: 3, output_size: 1, hand_count_dim: 0 },
             stm: vec![0, 1, -1, 3, -1, -1],
             nstm: vec![2, -1, -1, 1, 2, -1],
