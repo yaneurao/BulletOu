@@ -6,6 +6,7 @@ pub mod fast_nnue;
 pub mod fast_sfnn;
 pub mod loader;
 pub mod nnue_save;
+pub mod nnue_save_cyf_ft8;
 pub mod nnue_save_sfnn1536;
 mod save;
 pub mod teacher_batch;
