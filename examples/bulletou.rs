@@ -5828,7 +5828,19 @@ impl Args {
 
     fn validate_arch_flags(&self) -> Result<(), String> {
         if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_ft8) {
-            return Err("CYF FT8 training is not yet enabled: quantized validation and trainer integration are incomplete".into());
+            if self.backend != BackendKind::CudaCpp {
+                return Err("CYF FT8 training requires the cuda-cpp backend".into());
+            }
+            if self.sfnn_bn_ft || self.sfnn_bn_l1 || self.sfnn_bn_l2 || self.sfnn_bn_qat {
+                return Err("CYF FT8 training does not yet support batch normalization".into());
+            }
+            if self.sfnn_gptq {
+                return Err("CYF FT8 training does not yet support GPTQ export".into());
+            }
+            if self.test_teacher.is_some() && !self.quantized_validation_exact
+                && !self.quantized_validation_rate.is_some_and(|rate| rate < 0) {
+                return Err("CYF FT8 quantized validation requires --quantized-validation-exact; the GPU proxy does not implement FT8 arithmetic".into());
+            }
         }
         if self.sfnn_gptq {
             if self.backend != BackendKind::CudaCpp || !self.eval_type().uses_layerstack() {
@@ -30450,7 +30462,7 @@ mod tests {
         assert_eq!(actual, expected);
     }
     #[test]
-    fn cyf_ft8_arch_is_distinct_and_training_is_guarded() {
+    fn cyf_ft8_arch_and_training_options_are_checked() {
         let name = "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8";
         let arch: NnueArch = name.parse().unwrap();
         assert!(arch.cyf_ft8);
@@ -30460,7 +30472,14 @@ mod tests {
         assert_ne!(arch, "SFNN_halfkahm2_1024_15_64_progress8".parse::<NnueArch>().unwrap());
         assert_eq!(name.to_ascii_uppercase().parse::<NnueArch>().unwrap(), arch);
         let args = Args::try_parse_from(["bulletou", "--teacher", "unused.psv", "--arch", name]).unwrap();
-        assert!(args.validate_arch_flags().unwrap_err().contains("CYF FT8 training is not yet enabled"));
+        assert!(args.validate_arch_flags().is_ok());
+        let mut invalid = args.clone();
+        invalid.test_teacher = Some("test.psv".into());
+        assert!(invalid.validate_arch_flags().unwrap_err().contains("--quantized-validation-exact"));
+        invalid.quantized_validation_exact = true;
+        assert!(invalid.validate_arch_flags().is_ok());
+        invalid.sfnn_bn_ft = true;
+        assert!(invalid.validate_arch_flags().unwrap_err().contains("batch normalization"));
         #[cfg(feature = "cuda-cpp-backend")]
         {
             assert_eq!(cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap(), CudaCppSfnnFeatureKind::Halfka2hmCyf);
