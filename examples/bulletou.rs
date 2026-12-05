@@ -1797,7 +1797,9 @@ impl QuantizedTestArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
-        if self.arch.cyf_ft8 { return Err("quantized-test does not yet support CYF FT8 models".into()); }
+        if self.arch.cyf_ft8 && self.mode != QuantizedTestMode::CpuExact {
+            return Err("CYF FT8 quantized-test currently requires --mode cpu-exact".into());
+        }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; quantized-test currently supports only SFNN nn.bin layouts",
@@ -7722,6 +7724,14 @@ fn read_i32_le(bytes: &[u8], pos: usize, label: &str) -> Result<i32, String> {
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
+fn read_i16_vec_le(bytes: &[u8], pos: usize, count: usize, label: &str) -> Result<(Vec<i16>, usize), String> {
+    let size = count.checked_mul(2).ok_or_else(|| format!("{label}: byte count overflow"))?;
+    let end = pos.checked_add(size).ok_or_else(|| format!("{label}: offset overflow"))?;
+    let slice = bytes.get(pos..end).ok_or_else(|| format!("{label}: truncated at byte {pos}"))?;
+    Ok((slice.chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])).collect(), end))
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
 fn read_i32_vec_le(bytes: &[u8], pos: usize, count: usize, label: &str) -> Result<(Vec<i32>, usize), String> {
     let byte_len =
         count.checked_mul(std::mem::size_of::<i32>()).ok_or_else(|| format!("{label}: byte count overflow"))?;
@@ -7928,9 +7938,10 @@ fn parse_quantized_sfnn_nn_bin(
     }
     let feature_kind = cuda_cpp_sfnn_feature_kind_from_arch(arch)?;
     let version = read_u32_le(&bytes, 0, "NNUE header version")?;
-    if version != SFNN_NNUE_VERSION {
+    let expected_version = if arch.cyf_ft8 { 0x3854_4659 } else { SFNN_NNUE_VERSION };
+    if version != expected_version {
         return Err(format!(
-            "{}: NNUE version mismatch: expected 0x{SFNN_NNUE_VERSION:08X}, got 0x{version:08X}",
+            "{}: NNUE version mismatch: expected 0x{expected_version:08X}, got 0x{version:08X}",
             path.display()
         ));
     }
@@ -7946,9 +7957,16 @@ fn parse_quantized_sfnn_nn_bin(
         )
     })?;
     let arch_desc = String::from_utf8_lossy(desc_bytes).to_string();
+    if arch.cyf_ft8 {
+        let expected = bulletou_lib::value::nnue_save_cyf_ft8::FT8_ARCH;
+        let legacy = expected.replace("HALFKAHM2", "HALFKA_HM2");
+        if !arch_desc.eq_ignore_ascii_case(expected) && !arch_desc.eq_ignore_ascii_case(&legacy) {
+            return Err(format!("{}: CYF FT8 architecture description mismatch: {arch_desc}", path.display()));
+        }
+    }
     let ft_hash_pos = desc_end;
     let ft_hash = read_u32_le(&bytes, ft_hash_pos, "FeatureTransformer hash")?;
-    if ft_hash != FT_HASH_SFNN && ft_hash != FT_HASH_SFNN_LEGACY_SUISHO11PLUS {
+    if ft_hash != FT_HASH_SFNN && (arch.cyf_ft8 || ft_hash != FT_HASH_SFNN_LEGACY_SUISHO11PLUS) {
         return Err(format!(
             "{}: FeatureTransformer hash mismatch: expected 0x{FT_HASH_SFNN:08X} or legacy 0x{FT_HASH_SFNN_LEGACY_SUISHO11PLUS:08X}, got 0x{ft_hash:08X}",
             path.display()
@@ -7958,7 +7976,9 @@ fn parse_quantized_sfnn_nn_bin(
         eprintln!("  WARN: accepting legacy SFNN FeatureTransformer hash 0x{ft_hash:08X} in {}", path.display());
     }
     let expected_hash = KHASH_SFNN;
-    if model_hash != expected_hash {
+    if arch.cyf_ft8 && model_hash != expected_hash {
+        return Err(format!("{}: CYF FT8 model hash mismatch: got 0x{model_hash:08X}", path.display()));
+    } else if model_hash != expected_hash {
         eprintln!(
             "  WARN: NNUE header hash 0x{model_hash:08X} differs from expected 0x{expected_hash:08X} for --arch {}",
             arch.cli_name()
@@ -7979,12 +7999,22 @@ fn parse_quantized_sfnn_nn_bin(
     let l3_pad_in = nnue_pad32(l2_size);
 
     let mut pos = ft_hash_pos + 4;
-    let (l0b, next) = read_sfnn_leb128_i16_chunk(&bytes, pos, ft_size, "FeatureTransformer biases")?;
+    let (l0b, next) = if arch.cyf_ft8 {
+        read_i16_vec_le(&bytes, pos, ft_size, "FeatureTransformer biases")?
+    } else {
+        read_sfnn_leb128_i16_chunk(&bytes, pos, ft_size, "FeatureTransformer biases")?
+    };
     pos = next;
     let l0w_count = input_size.checked_mul(ft_size).ok_or_else(|| {
         format!("FeatureTransformer weight shape overflow: input_size={input_size}, ft_size={ft_size}")
     })?;
-    let (l0w, next) = read_sfnn_leb128_i16_chunk(&bytes, pos, l0w_count, "FeatureTransformer weights")?;
+    let (l0w, next) = if arch.cyf_ft8 {
+        let end = pos.checked_add(l0w_count).ok_or_else(|| "FeatureTransformer weight offset overflow".to_string())?;
+        let slice = bytes.get(pos..end).ok_or_else(|| "FeatureTransformer weights are truncated".to_string())?;
+        (slice.iter().map(|&v| i16::from(v as i8)).collect(), end)
+    } else {
+        read_sfnn_leb128_i16_chunk(&bytes, pos, l0w_count, "FeatureTransformer weights")?
+    };
     pos = next;
 
     let progress_params = read_sfnn_progress_sidecar(path, arch, layerstack)?;
@@ -7997,7 +8027,7 @@ fn parse_quantized_sfnn_nn_bin(
     let mut l3w = Vec::with_capacity(num_stacks * l3_pad_in);
     for stack in 0..num_stacks {
         let hash = read_u32_le(&bytes, pos, "SFNN network hash")?;
-        if hash != NETWORK_HASH_SFNN && hash != NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS {
+        if hash != NETWORK_HASH_SFNN && (arch.cyf_ft8 || hash != NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS) {
             return Err(format!(
                 "{}: SFNN stack {stack} network hash mismatch: expected 0x{NETWORK_HASH_SFNN:08X} or legacy 0x{NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS:08X}, got 0x{hash:08X}",
                 path.display()
@@ -30312,6 +30342,66 @@ fn run_one_test_pass(cache: &TestPositionsCache, args: &Args, trainer_outputs: &
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires BULLETOU_CYF_REFERENCE and approximately 1 GiB RAM"]
+    fn cyf_ft8_cpu_forward_matches_engine_golden_scores() {
+        use bulletou_lib::shogi::{ShogiBoard, types::{Color, Piece, PieceType, Square}};
+        let path = std::env::var_os("BULLETOU_CYF_REFERENCE").expect("BULLETOU_CYF_REFERENCE");
+        let arch: NnueArch = "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8".parse().unwrap();
+        let mut w = parse_quantized_sfnn_nn_bin(Path::new(&path), arch, arch.layerstack.unwrap()).unwrap();
+        for (row, value) in [(73305 + 884, 48), (290025 + 35, 16), (73305 + 108360 + 12 * 72 + 19, 63)] {
+            w.l0w[row * 1024] = value; w.l0w[row * 1024 + 512] = value;
+        }
+        for stack in 0..8 { w.l1w[stack * 16 * 1024 + 15 * 1024] = 16; }
+        let mut board = ShogiBoard::default(); board.black_king_sq = Square(35); board.white_king_sq = Square(36);
+        for (sq, color, kind) in [(35,Color::Black,PieceType::King), (36,Color::White,PieceType::King),
+            (23,Color::Black,PieceType::Pawn), (22,Color::White,PieceType::Silver), (21,Color::White,PieceType::Pawn)] {
+            board.board[sq] = Piece::new(color, kind);
+        }
+        let mut mirrored = board.clone();
+        for i in 0..81 { mirrored.board[Square(i as u8).mirror_file().index()] = board.board[i]; }
+        mirrored.black_king_sq = board.black_king_sq.mirror_file();
+        mirrored.white_king_sq = board.white_king_sq.mirror_file();
+        let mut no_pawn = board.clone(); no_pawn.board[23] = Piece::NONE;
+        for (position, expected) in [(&board,32), (&mirrored,32), (&no_pawn,2)] {
+            let max = bulletou_lib::game::inputs::CYF_MAX_ACTIVE;
+            let mut stm = vec![-1; max]; let mut nstm = stm.clone();
+            bulletou_lib::game::inputs::fill_halfkahm2_cyf_indices(position, &mut stm, &mut nstm);
+            let batch = bulletou_lib::value::FastBatchHost {
+                layout: bulletou_lib::value::FastBatchLayout { batch_size: 1, max_active: max, output_size: 1, hand_count_dim: 0 },
+                stm, nstm, buckets: vec![0], targets: vec![0.0], weights: vec![1.0], hand_count: None, progress: None,
+            };
+            let mut state = QuantizedSfnnThreadState::new(&w);
+            let out = quantized_sfnn_forward_sample(&w, &batch, 0, 7, QuantizedRoundMode::Floor,
+                QuantizedRoundMode::Floor, QuantizedRoundMode::Floor, &mut state).unwrap();
+            assert_eq!(quantized_final_division(out.raw, 16, QuantizedRoundMode::Floor), expected);
+        }
+    }
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires BULLETOU_CYF_RANDOM_REFERENCE and approximately 1 GiB RAM"]
+    fn cyf_ft8_parser_and_integer_ft_match_reference() {
+        let path = std::env::var_os("BULLETOU_CYF_RANDOM_REFERENCE").expect("BULLETOU_CYF_RANDOM_REFERENCE");
+        let arch: NnueArch = "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8".parse().unwrap();
+        let weights = parse_quantized_sfnn_nn_bin(Path::new(&path), arch, arch.layerstack.unwrap()).unwrap();
+        assert_eq!(weights.input_size, 291321); assert_eq!(weights.num_stacks, 8);
+        let selected = [0usize, 73305 + 884, 290025 + 35];
+        let mut compact = Vec::with_capacity(selected.len() * weights.ft_size);
+        for &row in &selected {
+            compact.extend(weights.l0w[row * weights.ft_size..(row + 1) * weights.ft_size].iter().map(|&v| v as i8));
+        }
+        let expected = bulletou_lib::value::fast_cyf_ft8::ft8_transform(&weights.l0b, &compact, &[0,1,1], &[2]).unwrap();
+        let batch = bulletou_lib::value::FastBatchHost {
+            layout: bulletou_lib::value::FastBatchLayout { batch_size: 1, max_active: 3, output_size: 1, hand_count_dim: 0 },
+            stm: vec![selected[0] as i32, selected[1] as i32, selected[1] as i32],
+            nstm: vec![selected[2] as i32, -1, -1], buckets: vec![0], targets: vec![0.0],
+            weights: vec![1.0], hand_count: None, progress: None,
+        };
+        let mut actual = vec![0u8; weights.ft_size];
+        quantized_sfnn_ft_forward_sample(&weights, &batch, 0, 7, QuantizedRoundMode::Floor, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
     #[test]
     fn cyf_ft8_arch_is_distinct_and_training_is_guarded() {
         let name = "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8";
@@ -30328,6 +30418,12 @@ mod tests {
         {
             assert_eq!(cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap(), CudaCppSfnnFeatureKind::Halfka2hmCyf);
             assert_eq!(worker_require_sfnn_feature(&args).unwrap(), CudaCppSfnnFeatureKind::Halfka2hmCyf);
+            let cpu = QuantizedTestArgs::try_parse_from(["quantized-test", "--arch", name,
+                "--nn-bin", "nn.bin", "--test-teacher", "test.psv", "--mode", "cpu-exact"]).unwrap();
+            assert!(cpu.validate_arch_flags().is_ok());
+            let gpu = QuantizedTestArgs::try_parse_from(["quantized-test", "--arch", name,
+                "--nn-bin", "nn.bin", "--test-teacher", "test.psv", "--mode", "gpu"]).unwrap();
+            assert!(gpu.validate_arch_flags().unwrap_err().contains("requires --mode cpu-exact"));
         }
         let nerf = NerfArgs::try_parse_from(["nerf", "--input", "a", "--output", "b", "--arch", name, "--count", "1"]).unwrap();
         assert!(nerf.validate_arch_flags().unwrap_err().contains("does not yet support"));
