@@ -6343,6 +6343,8 @@ pub struct SfnnLayerLrMultipliers {
     /// Training-only L1 fake quantization; FP32 master parameters use identity STE.
     pub qat_l1: bool,
     pub qat_ft: bool,
+    /// Quantize FT weights to i8 at QA=127 while retaining i16 FT biases.
+    pub qat_ft_i8: bool,
     pub qat_l2: bool,
     pub qat_l3: bool,
     pub qat_ft_virtual_rows: usize,
@@ -6371,6 +6373,7 @@ impl Default for SfnnLayerLrMultipliers {
             tatara_weight_clip: false,
             qat_l1: false,
             qat_ft: false,
+            qat_ft_i8: false,
             qat_l2: false,
             qat_l3: false,
             qat_ft_virtual_rows: 0,
@@ -6380,6 +6383,9 @@ impl Default for SfnnLayerLrMultipliers {
 
 impl SfnnLayerLrMultipliers {
     pub fn validate(self) -> Result<()> {
+        if self.qat_ft_i8 && (!self.qat_ft || self.qat_ft_virtual_rows != 0) {
+            return Err(CudaCppError::message("FT8 QAT requires FT QAT enabled and no virtual FT rows"));
+        }
         if !self.ft_saturation_penalty.is_finite() || self.ft_saturation_penalty < 0.0
             || !self.ft_saturation_rate.is_finite() || self.ft_saturation_rate <= 0.0 || self.ft_saturation_rate > 1.0
             || self.ft_saturation_patience == 0 || self.ft_saturation_patience > i32::MAX as usize {

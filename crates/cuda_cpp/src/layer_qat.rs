@@ -7,7 +7,7 @@ pub(crate) struct State {
     ft: Option<(F32Buffer, F32Buffer)>,
     l2: Option<(F32Buffer, F32Buffer)>,
     l3: Option<(F32Buffer, F32Buffer)>,
-    signature: Option<(bool, bool, bool, usize, u32)>,
+    signature: Option<(bool, bool, bool, bool, usize, u32)>,
 }
 
 pub(crate) fn enabled(lr: SfnnLayerLrMultipliers) -> bool {
@@ -17,6 +17,32 @@ pub(crate) fn enabled(lr: SfnnLayerLrMultipliers) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires CUDA; checks FT8 QAT through the training step"]
+    fn ft8_qat_step_clips_weights_but_not_biases() {
+        let ctx = Context::new(0).unwrap();
+        let shape = crate::tests::tiny_sfnn_shape();
+        let mut w = crate::tests::tiny_sfnn_weights(shape);
+        let ft = vec![2.0; w.l0w.len()];
+        let bias = vec![-0.5; shape.ft_size];
+        w.l0w = &ft; w.l0b = &bias;
+        w.l2fw = None; w.l2fb = None; w.l3fw = None; w.l3fb = None;
+        let batch = SfnnTrainStepHostBatch { stm_indices: &[0], nstm_indices: &[0], buckets: &[0],
+            targets: &[0.5], entry_weights: &[1.0], batch_size: 1, max_active: 1 };
+        for (ft8, expected) in [(false, 126.0f32 / 127.0), (true, 31.0 / 127.0)] {
+            let mut r = SfnnTrainStepRunner::new(&ctx, w, 1, 1).unwrap();
+            let lr = SfnnLayerLrMultipliers { qat_ft: true, qat_ft_i8: ft8,
+                qat_l1: true, qat_l2: true, qat_l3: true, ..Default::default() };
+            r.step_no_readback_with_loss_finalize_update_and_lr_multipliers(&ctx, RangerUpdateParams::default(),
+                ScalarLossKind::BceWithLogits, 1.0, batch, true, false, lr).unwrap();
+            for actual in r.forward_workspace.combined.download(&ctx).unwrap() {
+                assert!((actual - expected).abs() < 1e-6, "ft8={ft8}: {actual} != {expected}");
+            }
+        }
+        assert!(SfnnLayerLrMultipliers { qat_ft_i8: true, ..Default::default() }.validate().is_err());
+        assert!(SfnnLayerLrMultipliers { qat_ft: true, qat_ft_i8: true, qat_ft_virtual_rows: 1,
+            ..Default::default() }.validate().is_err());
+    }
     #[test]
     #[ignore = "requires CUDA; compares FT8 i8 weights and i16 biases against scalar quantization"]
     fn ft8_qat_weight_range_differs_from_bias_range() {
@@ -553,7 +579,7 @@ pub(crate) mod tests {
         let w = F32Buffer::from_host(&ctx, &[0.002, -0.002]).unwrap();
         let b = F32Buffer::from_host(&ctx, &[0.0]).unwrap();
         let mut pair = None;
-        prepare(&ctx, &mut pair, &w, &b, true, true, 0, 0, 1, 1.0).unwrap();
+        prepare(&ctx, &mut pair, &w, &b, true, true, 0, 0, 1, 1.0, false).unwrap();
         let (qw, qb) = pair.as_ref().unwrap();
         assert!(reject_zero_ft(&ctx, qw, qb).unwrap_err().to_string().contains("rounded every"));
         let nonzero = F32Buffer::from_host(&ctx, &[1.0 / 127.0]).unwrap();
@@ -710,12 +736,12 @@ pub(crate) mod tests {
         let w = F32Buffer::from_host(&ctx, &[-0.0669291317_f32]).unwrap();
         let b = F32Buffer::from_host(&ctx, &[-1.96770418_f32, 1032.0859375_f32, -1032.0859375_f32]).unwrap();
         let mut q = None;
-        prepare(&ctx, &mut q, &w, &b, true, true, 0, 0, 1, 1.0).unwrap();
+        prepare(&ctx, &mut q, &w, &b, true, true, 0, 0, 1, 1.0, false).unwrap();
         let actual = q.as_ref().unwrap().0.download(&ctx).unwrap()[0];
         let expected = ((f64::from(-0.0669291317_f32) * 127.0).round() as f32) / 127.0;
         assert!((actual - expected).abs() < 1e-7, "{actual} != {expected}");
         let mut q = None;
-        prepare(&ctx, &mut q, &w, &b, true, false, 0, 0, 1, 1.0).unwrap();
+        prepare(&ctx, &mut q, &w, &b, true, false, 0, 0, 1, 1.0, false).unwrap();
         let actual = q.as_ref().unwrap().1.download(&ctx).unwrap()[0];
         let expected = ((f64::from(-1.96770418_f32) * 8128.0).round() as f32) / 8128.0;
         assert!((actual - expected).abs() < 1e-7, "{actual} != {expected}");
@@ -732,7 +758,7 @@ pub(crate) mod tests {
         let w = F32Buffer::from_host(&ctx, &[0.101, -0.205, 1.25, -1.5, 0.033, -0.071]).unwrap();
         let b = F32Buffer::from_host(&ctx, &[0.0123, -0.1234]).unwrap();
         let mut q = None;
-        prepare(&ctx, &mut q, &w, &b, true, true, 2, 1, 2, 0.5).unwrap();
+        prepare(&ctx, &mut q, &w, &b, true, true, 2, 1, 2, 0.5, false).unwrap();
         let (qw, qb) = q.as_ref().unwrap();
         let actual = qw.download(&ctx).unwrap();
         let source = w.download(&ctx).unwrap();
@@ -744,7 +770,7 @@ pub(crate) mod tests {
         assert!((qb.download(&ctx).unwrap()[0] - (0.0123f32 * 127.0).round() / 127.0).abs() < 1e-6);
         let w = F32Buffer::from_host(&ctx, &[-3.0, -0.101, 0.205, 3.0]).unwrap();
         q = None;
-        prepare(&ctx, &mut q, &w, &b, true, false, 0, 0, 1, 1.0).unwrap();
+        prepare(&ctx, &mut q, &w, &b, true, false, 0, 0, 1, 1.0, false).unwrap();
         let actual = q.as_ref().unwrap().0.download(&ctx).unwrap();
         assert_eq!(actual, vec![-2.0, -6.0 / 64.0, 13.0 / 64.0, 127.0 / 64.0]);
     }
@@ -887,6 +913,7 @@ fn prepare(
     vr: usize,
     width: usize,
     alpha: f32,
+    ft_i8: bool,
 ) -> Result<()> {
     if !on {
         *pair = None;
@@ -901,8 +928,8 @@ fn prepare(
             w,
             qw,
             if ft { 127.0 } else { 64.0 },
-            if ft { -32768.0 } else { -128.0 },
-            if ft { 32767.0 } else { 127.0 },
+            if ft && !ft_i8 { -32768.0 } else { -128.0 },
+            if ft && !ft_i8 { 32767.0 } else { 127.0 },
             vr,
         ),
         (
@@ -995,7 +1022,7 @@ pub(crate) fn step<T>(
     }
     let mut q = std::mem::take(&mut r.layer_qat);
     let result = (|| {
-        let signature = (lr.qat_ft, lr.qat_l2, lr.qat_l3, vr, r.factorizer_alpha.ft.to_bits());
+        let signature = (lr.qat_ft, lr.qat_ft_i8, lr.qat_l2, lr.qat_l3, vr, r.factorizer_alpha.ft.to_bits());
         // Masters are unchanged within a gradient-accumulation group. Never
         // reuse across an update or restore (both reset pending batches).
         let refresh = r.pending_gradient_batches == 0 || q.signature != Some(signature);
@@ -1011,14 +1038,15 @@ pub(crate) fn step<T>(
                 vr,
                 r.shape.ft_size,
                 r.factorizer_alpha.ft,
+                lr.qat_ft_i8,
             )?;
             // One scalar readback only on activation/layout change/restore,
             // never on every batch. Check actual folded, quantized tensors.
             if q.signature != Some(signature) {
                 if let Some((w, b)) = &q.ft { reject_zero_ft(ctx, w, b)?; }
             }
-            prepare(ctx, &mut q.l2, &r.weights.l2w, &r.weights.l2b, lr.qat_l2, false, 0, 0, 1, 1.0)?;
-            prepare(ctx, &mut q.l3, &r.weights.l3w, &r.weights.l3b, lr.qat_l3, false, 0, 0, 1, 1.0)?;
+            prepare(ctx, &mut q.l2, &r.weights.l2w, &r.weights.l2b, lr.qat_l2, false, 0, 0, 1, 1.0, false)?;
+            prepare(ctx, &mut q.l3, &r.weights.l3w, &r.weights.l3b, lr.qat_l3, false, 0, 0, 1, 1.0, false)?;
             q.signature = Some(signature);
         }
         let dense = lr.qat_l1 && lr.qat_l2 && lr.qat_l3;
@@ -1031,7 +1059,7 @@ pub(crate) fn step<T>(
                 r.batch_size, r.shape.l1_out(), r.shape.l2_size, r.shape.num_stacks, i32::from(lr.qat_ft)) })?;
         }
         q.swap(&mut r.weights);
-        let inner = SfnnLayerLrMultipliers { qat_ft: false, qat_l2: false, qat_l3: false, ..lr };
+        let inner = SfnnLayerLrMultipliers { qat_ft: false, qat_ft_i8: false, qat_l2: false, qat_l3: false, ..lr };
         let value = run(r, inner);
         if dense {
             // SAFETY: this only clears context-local mode and borrowed pointers.

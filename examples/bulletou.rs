@@ -27676,6 +27676,7 @@ fn cuda_cpp_sfnn_layer_lr_multipliers(
         tatara_weight_clip: uses_tatara_weight_clip(args),
         qat_l1: args.effective_sfnn_qat_l1(),
         qat_ft: args.sfnn_qat_ft && args.non_bn_layer_qat(),
+        qat_ft_i8: args.arch().cyf_ft8 && args.sfnn_qat_ft && args.non_bn_layer_qat(),
         qat_l2: args.sfnn_qat_l2 && args.non_bn_layer_qat(),
         qat_l3: args.sfnn_qat_l3 && args.non_bn_layer_qat(),
         qat_ft_virtual_rows: if args.ft_factorizer && matches!(args.eval_type(), EvalType::SfnnHalfka2 | EvalType::SfnnHalfka2hm) {
