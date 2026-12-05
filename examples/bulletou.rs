@@ -669,6 +669,7 @@ fn parse_sfnn_layerstack_spec(raw: &str, arch: &str) -> Result<LayerStackMode, S
 struct NnueArch {
     family: NnueArchFamily,
     feature: NnueArchFeature,
+    cyf_ft8: bool,
     l1: usize,
     l2: usize,
     l3: usize,
@@ -708,6 +709,7 @@ impl NnueArch {
         Self {
             family,
             feature,
+            cyf_ft8: false,
             l1,
             l2,
             l3,
@@ -760,6 +762,9 @@ impl NnueArch {
 
     /// The arch's canonical CLI value.
     fn cli_name(self) -> String {
+        if self.cyf_ft8 {
+            return "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8".to_string();
+        }
         match self.family {
             NnueArchFamily::Nnue => {
                 format!("NNUE_{}_{}x2_{}_{}", self.feature.arch_suffix(), self.l1, self.l2, self.l3)
@@ -930,6 +935,13 @@ impl std::str::FromStr for NnueArch {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         if s.to_ascii_uppercase().starts_with("YANEURAOU_ENGINE_") {
             return Err(format!("invalid arch `{s}`: pass the architecture name without the YANEURAOU_ENGINE_ prefix"));
+        }
+        if s.eq_ignore_ascii_case("SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8") {
+            let layerstack = parse_sfnn_layerstack_spec("progress8", s)?;
+            let mut arch = NnueArch::new(NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm2,
+                1024, 15, 64, Some(layerstack)).validate_dims(s)?;
+            arch.cyf_ft8 = true;
+            return Ok(arch);
         }
         if s.eq_ignore_ascii_case("SFNN1536") {
             return NnueArch::new(
@@ -1204,6 +1216,7 @@ impl NerfArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.arch.cyf_ft8 { return Err("nerf does not yet support CYF FT8 models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; nerf currently supports only SFNN nn.bin layouts",
@@ -1784,6 +1797,7 @@ impl QuantizedTestArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.arch.cyf_ft8 { return Err("quantized-test does not yet support CYF FT8 models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; quantized-test currently supports only SFNN nn.bin layouts",
@@ -1847,6 +1861,7 @@ impl QuantizedWeightStatsArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.arch.cyf_ft8 { return Err("quantized-weight-stats does not yet support CYF FT8 models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; quantized-weight-stats currently supports only SFNN nn.bin layouts",
@@ -1860,6 +1875,7 @@ impl QuantizedWeightStatsArgs {
 #[cfg(feature = "cuda-cpp-backend")]
 impl CompareSfnnQuantizationArgs {
     fn validate(&self) -> Result<(), String> {
+        if self.arch.cyf_ft8 { return Err("compare-sfnn-quantization does not yet support CYF FT8 models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!(
                 "--arch {} is not an SFNN architecture; compare-sfnn-quantization supports only SFNN",
@@ -2101,6 +2117,7 @@ impl BucketCountArgs {
 #[cfg(feature = "cuda-cpp-backend")]
 impl AverageSfnnStateArgs {
     fn validate(&self) -> Result<(), String> {
+        if self.arch.cyf_ft8 { return Err("average-sfnn-state does not yet support CYF FT8 models".into()); }
         if self.arch.family != NnueArchFamily::Sfnn {
             return Err(format!("--arch {} is not an SFNN architecture", self.arch.cli_name()));
         }
@@ -2431,6 +2448,7 @@ impl QuantizedCalibrateArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.arch.cyf_ft8 { return Err("calibrate-nn-bin does not yet support CYF FT8 models".into()); }
         match self.fv_scale {
             QuantizedCalibrateFvScale::Fixed(value) => {
                 if value <= 0 {
@@ -5807,6 +5825,9 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_ft8) {
+            return Err("CYF FT8 training is not yet enabled: quantized validation and trainer integration are incomplete".into());
+        }
         if self.sfnn_gptq {
             if self.backend != BackendKind::CudaCpp || !self.eval_type().uses_layerstack() {
                 return Err("--sfnn-gptq requires the cuda-cpp SFNN trainer".into());
@@ -7799,6 +7820,9 @@ fn read_sfnn_leb128_i16_chunk(
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn cuda_cpp_sfnn_feature_kind_from_arch(arch: NnueArch) -> Result<CudaCppSfnnFeatureKind, String> {
+    if arch.cyf_ft8 {
+        return Err("CYF FT8 model evaluation is not yet connected".into());
+    }
     match (arch.family, arch.feature) {
         (NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm1) => Ok(CudaCppSfnnFeatureKind::Halfka1hm),
         (NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm2) => Ok(CudaCppSfnnFeatureKind::Halfka2hm),
@@ -30281,6 +30305,21 @@ fn run_one_test_pass(cache: &TestPositionsCache, args: &Args, trainer_outputs: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cyf_ft8_arch_is_distinct_and_training_is_guarded() {
+        let name = "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8";
+        let arch: NnueArch = name.parse().unwrap();
+        assert!(arch.cyf_ft8);
+        assert_eq!(arch.cli_name(), name);
+        assert_eq!(arch.dims(), (1024, 15, 64));
+        assert_eq!(arch.layerstack.unwrap().num_stacks(), 8);
+        assert_ne!(arch, "SFNN_halfkahm2_1024_15_64_progress8".parse::<NnueArch>().unwrap());
+        assert_eq!(name.to_ascii_uppercase().parse::<NnueArch>().unwrap(), arch);
+        let args = Args::try_parse_from(["bulletou", "--teacher", "unused.psv", "--arch", name]).unwrap();
+        assert!(args.validate_arch_flags().unwrap_err().contains("CYF FT8 training is not yet enabled"));
+        let nerf = NerfArgs::try_parse_from(["nerf", "--input", "a", "--output", "b", "--arch", name, "--count", "1"]).unwrap();
+        assert!(nerf.validate_arch_flags().unwrap_err().contains("does not yet support"));
+    }
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn cyf_validation_batch_uses_cyf_feature_dimensions_and_progress() {
