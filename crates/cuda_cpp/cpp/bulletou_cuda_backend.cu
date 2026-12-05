@@ -9328,9 +9328,9 @@ int launch_nnue_backward_kernels(
 template<int KIND> __global__ void layer_qat_vector_kernel(const float* src,float* dst,size_t n) {
     size_t j=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if(j>=n)return;
-    constexpr float scale=KIND==0?127.0f:KIND==1?64.0f:8128.0f;
-    constexpr float lo=KIND==0?-32768.0f:KIND==1?-128.0f:-2147483648.0f;
-    constexpr float hi=KIND==0?32767.0f:KIND==1?127.0f:2147483647.0f;
+    constexpr float scale=KIND==0 || KIND==3?127.0f:KIND==1?64.0f:8128.0f;
+    constexpr float lo=KIND==0?-32768.0f:KIND==1 || KIND==3?-128.0f:-2147483648.0f;
+    constexpr float hi=KIND==0?32767.0f:KIND==1 || KIND==3?127.0f:2147483647.0f;
     dst[j]=sfnn_quantize_dequant_clamped(src[j],scale,lo,hi);
 }
 __global__ void layer_qat_ft_fold_kernel(const float* src,float* dst,size_t base,size_t vr,size_t width,float alpha) {
@@ -9478,8 +9478,11 @@ extern "C" int bulletou_layer_qat(BulletOuCudaCppContext* ctx,
     const unsigned blocks=static_cast<unsigned>((src->len+255)/256);
     if(vr) {
         if(!width || src->len!=(base+vr)*width) return fail_message("invalid layer QAT FT layout");
+        if(scale!=127.0f || lo!=-32768.0f || hi!=32767.0f)
+            return fail_message("factorized FT QAT currently supports only i16 weights");
         layer_qat_ft_fold_kernel<<<static_cast<unsigned>(base+vr),256,0,ctx->stream>>>(src->ptr,dst->ptr,base,vr,width,alpha);
-    } else if(scale==127.0f) layer_qat_vector_kernel<0><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
+    } else if(scale==127.0f && lo==-128.0f && hi==127.0f) layer_qat_vector_kernel<3><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
+    else if(scale==127.0f && lo==-32768.0f && hi==32767.0f) layer_qat_vector_kernel<0><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
     else if(scale==64.0f) layer_qat_vector_kernel<1><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
     else if(scale==8128.0f) layer_qat_vector_kernel<2><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
     else return fail_message("unsupported layer QAT scale");

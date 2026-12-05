@@ -18,6 +18,27 @@ pub(crate) fn enabled(lr: SfnnLayerLrMultipliers) -> bool {
 pub(crate) mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires CUDA; compares FT8 i8 weights and i16 biases against scalar quantization"]
+    fn ft8_qat_weight_range_differs_from_bias_range() {
+        let ctx = Context::new(0).unwrap();
+        let values = [-1000.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 1000.0];
+        let input = F32Buffer::from_host(&ctx, &values).unwrap();
+        for (lo, hi) in [(-128.0f32, 127.0f32), (-32768.0, 32767.0)] {
+            let out = F32Buffer::new(&ctx, values.len()).unwrap();
+            check(unsafe { bulletou_layer_qat(ctx.as_ptr(), input.as_ptr(), out.as_ptr(),
+                127.0, lo, hi, 0, 0, 1, 1.0) }).unwrap();
+            let actual = out.download(&ctx).unwrap();
+            for (&x, &v) in values.iter().zip(&actual) {
+                let expected = (f64::from(x) * 127.0).round().clamp(f64::from(lo), f64::from(hi)) as f32 / 127.0;
+                assert!((v - expected).abs() < 1e-5, "x={x}, expected={expected}, actual={v}");
+            }
+        }
+        let source = F32Buffer::from_host(&ctx, &[1.0, 0.5]).unwrap();
+        let out = F32Buffer::new(&ctx, 2).unwrap();
+        assert!(check(unsafe { bulletou_layer_qat(ctx.as_ptr(), source.as_ptr(), out.as_ptr(),
+            127.0, -128.0, 127.0, 1, 1, 1, 1.0) }).is_err());
+    }
+    #[test]
     #[ignore = "requires CUDA; exact integer FT must be used by dense QAT"]
     fn dense_qat_ft_forward_uses_integer_pair_product() {
         let ctx=Context::new(0).unwrap();
