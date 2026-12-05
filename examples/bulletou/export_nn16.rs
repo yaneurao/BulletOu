@@ -43,6 +43,7 @@ pub(super) fn validate_quantization(name: &str, values: &[f32], scale: f32, min:
 }
 
 pub(super) fn run(args: &ExportNn16Args) -> Result<(), String> {
+    if args.arch.cyf_ft8 { return Err("export-nn16 does not support CYF FT8 models".into()); }
     validate_scale(args.weight_scale)?;
     let feature = cuda_cpp_sfnn_feature_kind_from_arch(args.arch)?;
     if args.output.exists() {

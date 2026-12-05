@@ -7821,7 +7821,7 @@ fn read_sfnn_leb128_i16_chunk(
 #[cfg(feature = "cuda-cpp-backend")]
 fn cuda_cpp_sfnn_feature_kind_from_arch(arch: NnueArch) -> Result<CudaCppSfnnFeatureKind, String> {
     if arch.cyf_ft8 {
-        return Err("CYF FT8 model evaluation is not yet connected".into());
+        return Ok(CudaCppSfnnFeatureKind::Halfka2hmCyf);
     }
     match (arch.family, arch.feature) {
         (NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm1) => Ok(CudaCppSfnnFeatureKind::Halfka1hm),
@@ -11148,6 +11148,9 @@ fn worker_args_from_json(request: &serde_json::Value, program: &str) -> Result<A
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn worker_require_sfnn_feature(args: &Args) -> Result<CudaCppSfnnFeatureKind, String> {
+    if args.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_ft8) {
+        return Ok(CudaCppSfnnFeatureKind::Halfka2hmCyf);
+    }
     match args.eval_type() {
         EvalType::SfnnHalfka1hm => Ok(CudaCppSfnnFeatureKind::Halfka1hm),
         EvalType::SfnnHalfka2hm => Ok(CudaCppSfnnFeatureKind::Halfka2hm),
@@ -18006,6 +18009,7 @@ fn run_cuda_cpp_sfnn_teacher_prepare_benchmark(args: &Args) -> Result<(), String
     }
     let feature_kind = match args.eval_type() {
         EvalType::SfnnHalfka1hm => CudaCppSfnnFeatureKind::Halfka1hm,
+        EvalType::SfnnHalfka2hm if args.arch().cyf_ft8 => CudaCppSfnnFeatureKind::Halfka2hmCyf,
         EvalType::SfnnHalfka2hm => CudaCppSfnnFeatureKind::Halfka2hm,
         EvalType::SfnnHalfka2 => CudaCppSfnnFeatureKind::Halfka2,
         EvalType::SfnnKa2 => CudaCppSfnnFeatureKind::Ka2,
@@ -18126,7 +18130,9 @@ fn run_cuda_cpp_sfnn_halfka1hm_direct_steps(args: &Args) -> Result<(), String> {
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn run_cuda_cpp_sfnn_halfka2hm_direct_steps(args: &Args) -> Result<(), String> {
-    run_cuda_cpp_sfnn_direct_steps(args, CudaCppSfnnFeatureKind::Halfka2hm)
+    let kind = if args.arch().cyf_ft8 { CudaCppSfnnFeatureKind::Halfka2hmCyf }
+        else { CudaCppSfnnFeatureKind::Halfka2hm };
+    run_cuda_cpp_sfnn_direct_steps(args, kind)
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -30317,6 +30323,11 @@ mod tests {
         assert_eq!(name.to_ascii_uppercase().parse::<NnueArch>().unwrap(), arch);
         let args = Args::try_parse_from(["bulletou", "--teacher", "unused.psv", "--arch", name]).unwrap();
         assert!(args.validate_arch_flags().unwrap_err().contains("CYF FT8 training is not yet enabled"));
+        #[cfg(feature = "cuda-cpp-backend")]
+        {
+            assert_eq!(cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap(), CudaCppSfnnFeatureKind::Halfka2hmCyf);
+            assert_eq!(worker_require_sfnn_feature(&args).unwrap(), CudaCppSfnnFeatureKind::Halfka2hmCyf);
+        }
         let nerf = NerfArgs::try_parse_from(["nerf", "--input", "a", "--output", "b", "--arch", name, "--count", "1"]).unwrap();
         assert!(nerf.validate_arch_flags().unwrap_err().contains("does not yet support"));
     }
