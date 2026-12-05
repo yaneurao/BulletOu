@@ -7,7 +7,8 @@ pub fn fold_rows(values: &mut Vec<f32>, base: usize, virtual_rows: usize, width:
     }
     let rows = base.checked_add(virtual_rows).ok_or_else(|| CudaCppError::message("FT fold overflow"))?;
     expect_len("FT fold weights", checked_product("FT fold", &[rows, width])?, values.len())?;
-    for row in 0..base {
+    let folded_rows = if base == 291_321 && virtual_rows == 1_629 { 73_305 } else { base };
+    for row in 0..folded_rows {
         for u in 0..width {
             let value = values[row*width+u] + alpha*values[(base+row%virtual_rows)*width+u];
             if !value.is_finite() { return Err(CudaCppError::message("non-finite FT fold result")); }
@@ -96,6 +97,20 @@ mod tests {
         fold_rows(&mut v,4,2,2,0.5).unwrap();
         assert_eq!(v,vec![6.,12.,18.,24.,10.,16.,22.,28.]);
         assert!(fold_rows(&mut v,4,2,2,1.0).is_err());
+    }
+
+    #[test]
+    fn cyf_host_fold_leaves_threat_and_ek_untouched() {
+        let base = 291_321;
+        let vr = 1_629;
+        let mut weights = vec![0.0; base + vr];
+        weights[0] = 1.0;
+        weights[73_305] = 3.0;
+        weights[base - 1] = 4.0;
+        weights[base] = 2.0;
+        fold_rows(&mut weights, base, vr, 1, 0.5).unwrap();
+        assert_eq!(weights.len(), base);
+        assert_eq!((weights[0], weights[73_305], weights[base - 1]), (2.0, 3.0, 4.0));
     }
 
     #[test]

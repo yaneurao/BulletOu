@@ -6383,8 +6383,8 @@ impl Default for SfnnLayerLrMultipliers {
 
 impl SfnnLayerLrMultipliers {
     pub fn validate(self) -> Result<()> {
-        if self.qat_ft_i8 && (!self.qat_ft || self.qat_ft_virtual_rows != 0) {
-            return Err(CudaCppError::message("FT8 QAT requires FT QAT enabled and no virtual FT rows"));
+        if self.qat_ft_i8 && !self.qat_ft {
+            return Err(CudaCppError::message("FT8 QAT requires FT QAT enabled"));
         }
         if !self.ft_saturation_penalty.is_finite() || self.ft_saturation_penalty < 0.0
             || !self.ft_saturation_rate.is_finite() || self.ft_saturation_rate <= 0.0 || self.ft_saturation_rate > 1.0
@@ -12748,6 +12748,58 @@ mod tests {
             let expected: Vec<_> =
                 folded.iter().map(|x| (x * 127.0).round().clamp(-32768.0, 32767.0) / 127.0).collect();
             assert_close_slice("FT quantization", &proxy.l0w.download(&ctx).unwrap(), &expected, 1e-6);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; checks CYF forward and factorizer gradients"]
+    fn cyf_factorizer_forward_and_gradients() {
+        const BASE: usize = 291_321;
+        const VR: usize = 1_629;
+        const PIECE_END: usize = 73_305;
+        let ctx = Context::new(0).unwrap();
+        let mut weights = tiny_sfnn_weights(tiny_sfnn_shape());
+        weights.l2fw = None; weights.l2fb = None; weights.l3fw = None; weights.l3fb = None;
+        weights.shape.input_size = BASE + VR;
+        let shape = weights.shape;
+        let l0w: Vec<f32> = (0..shape.input_size * shape.ft_size)
+            .map(|i| 0.01 * ((i % 11) as f32 - 4.0)).collect();
+        weights.l0w = &l0w;
+        let batch = SfnnForwardHostBatch {
+            stm_indices: &[0, 73_305, 291_320, 1, 73_304, -1],
+            nstm_indices: &[1, 73_306, -1, 0, 291_320, -1],
+            buckets: &[0, 1], batch_size: 2, max_active: 3,
+        };
+        let device_batch = SfnnForwardDeviceBatch::from_host(&ctx, batch).unwrap();
+        let device_weights = SfnnForwardDeviceWeights::from_host(&ctx, weights).unwrap();
+        let active = SfnnFactorizerActive::from_available(&device_weights);
+        let forward = SfnnForwardWorkspace::new(&ctx, SfnnForwardWorkspaceLayout::new(shape, 2)).unwrap();
+        let backward = SfnnBackwardWorkspace::new(&ctx, SfnnBackwardWorkspaceLayout::new(shape, 2, 3)).unwrap();
+        let loss = ScalarLossWorkspace::new(&ctx, ScalarLossWorkspaceLayout::new(2)).unwrap();
+        let target = F32Buffer::from_host(&ctx, &[0.25, 0.75]).unwrap();
+        let ew = F32Buffer::from_host(&ctx, &[1.0, 1.0]).unwrap();
+        let alpha = 0.5;
+        let a = SfnnFactorizerAlpha { ft: alpha, ..SfnnFactorizerAlpha::ONE };
+        let folded: Vec<_> = (0..BASE * shape.ft_size).map(|i| {
+            l0w[i] + if i / shape.ft_size < PIECE_END {
+                alpha * l0w[BASE * shape.ft_size + i % (VR * shape.ft_size)]
+            } else { 0.0 }
+        }).collect();
+        let folded_host = SfnnForwardHostWeights { shape: SfnnForwardShape { input_size: BASE, ..shape },
+            l0w: &folded, ..weights };
+        sfnn_forward_device_with_factorizer_and_alpha(&ctx, &device_batch, &device_weights, &forward, active, a).unwrap();
+        assert_close_slice("CYF FT forward", &forward.download_output(&ctx).unwrap(), &tiny_sfnn_forward_cpu(batch, folded_host), 1e-6);
+        scalar_loss_device_from_buffers(&ctx, ScalarLossKind::SigmoidPow { pow_exp: 2.0 }, 1.0,
+            2, &forward.output, &target, &ew, &loss).unwrap();
+        for train in [false, true] {
+            backward.zero_parameter_gradients(&ctx).unwrap();
+            if train { sfnn_backward_train_device_with_factorizer_and_alpha(&ctx, &device_batch, &device_weights, &forward, &loss, &backward, active, a).unwrap(); }
+            else { sfnn_backward_device_with_factorizer_and_alpha(&ctx, &device_batch, &device_weights, &forward, &loss, &backward, active, a).unwrap(); }
+            let grad = backward.download(&ctx).unwrap().l0w_gradients;
+            let mut expected = vec![0.0; VR * shape.ft_size];
+            for (i, g) in grad[..PIECE_END * shape.ft_size].iter().enumerate() { expected[i % (VR * shape.ft_size)] += alpha * g; }
+            assert!(expected.iter().any(|v| v.abs() > 1e-10));
+            assert_close_slice("CYF FT virtual gradient", &grad[BASE * shape.ft_size..], &expected, 1e-6);
         }
     }
 

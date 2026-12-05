@@ -14000,8 +14000,8 @@ impl CudaCppSfnnFeatureKind {
 
     fn virtual_rows(self) -> usize {
         match self {
-            Self::Halfka2 | Self::Halfka2hm => bulletou_lib::game::inputs::PIECE_INPUTS,
-            Self::Halfka1hm | Self::Halfka2hmCyf | Self::Ka2 => 0,
+            Self::Halfka2 | Self::Halfka2hm | Self::Halfka2hmCyf => bulletou_lib::game::inputs::PIECE_INPUTS,
+            Self::Halfka1hm | Self::Ka2 => 0,
         }
     }
 
@@ -27094,6 +27094,11 @@ fn fold_sfnn_halfka2_piece_factorized_l0w(
     }
     let mut folded = vec![0.0_f32; base_input_size * ft_size];
     for row in 0..base_input_size {
+        if base_input_size == 291_321 && row >= 73_305 {
+            let start = row * ft_size;
+            folded[start..start + ft_size].copy_from_slice(&weights[start..start + ft_size]);
+            continue;
+        }
         let virtual_row = base_input_size + row % virtual_rows;
         let base_start = row * ft_size;
         let virtual_start = virtual_row * ft_size;
@@ -27102,6 +27107,25 @@ fn fold_sfnn_halfka2_piece_factorized_l0w(
         }
     }
     Ok(folded)
+}
+
+#[cfg(all(test, feature = "cuda-cpp-backend"))]
+#[test]
+fn cyf_factorizer_fold_preserves_threat_and_ek_rows() {
+    let base = 291_321;
+    let vr = 1_629;
+    let mut weights = vec![0.0; base + vr];
+    weights[0] = 1.0;
+    weights[73_304] = 2.0;
+    weights[73_305] = 3.0;
+    weights[base - 1] = 4.0;
+    weights[base] = 10.0;
+    weights[base + 73_304 % vr] = 6.0;
+    let folded = fold_sfnn_halfka2_piece_factorized_l0w(&weights, base, vr, 1, 0.5).unwrap();
+    assert_eq!(folded[0], 6.0);
+    assert_eq!(folded[73_304], 5.0);
+    assert_eq!(folded[73_305], 3.0);
+    assert_eq!(folded[base - 1], 4.0);
 }
 
 #[cfg(feature = "cuda-cpp-backend")]

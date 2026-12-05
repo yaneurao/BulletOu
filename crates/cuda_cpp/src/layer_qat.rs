@@ -40,8 +40,6 @@ pub(crate) mod tests {
             }
         }
         assert!(SfnnLayerLrMultipliers { qat_ft_i8: true, ..Default::default() }.validate().is_err());
-        assert!(SfnnLayerLrMultipliers { qat_ft: true, qat_ft_i8: true, qat_ft_virtual_rows: 1,
-            ..Default::default() }.validate().is_err());
     }
     #[test]
     #[ignore = "requires CUDA; compares FT8 i8 weights and i16 biases against scalar quantization"]
@@ -64,6 +62,32 @@ pub(crate) mod tests {
         assert!(check(unsafe { bulletou_layer_qat(ctx.as_ptr(), source.as_ptr(), out.as_ptr(),
             127.0, -128.0, 127.0, 1, 1, 1, 1.0) }).is_err());
     }
+    #[test]
+    #[ignore = "requires CUDA; checks CYF factorizer boundaries and FT8 quantization"]
+    fn cyf_ft8_factorizer_only_folds_piece_rows() {
+        const BASE: usize = 291_321;
+        const VR: usize = 1_629;
+        let ctx = Context::new(0).unwrap();
+        let mut weights = vec![0.0f32; BASE + VR];
+        weights[0] = 0.25;
+        weights[73_304] = 0.5;
+        weights[73_305] = 0.75;
+        weights[BASE - 1] = -0.5;
+        weights[BASE] = 2.0;
+        weights[BASE + 73_304 % VR] = -0.5;
+        let input = F32Buffer::from_host(&ctx, &weights).unwrap();
+        let out = F32Buffer::new(&ctx, weights.len()).unwrap();
+        check(unsafe { bulletou_layer_qat(ctx.as_ptr(), input.as_ptr(), out.as_ptr(),
+            127.0, -128.0, 127.0, BASE, VR, 1, 0.5) }).unwrap();
+        let actual = out.download(&ctx).unwrap();
+        for row in [0, 73_304, 73_305, BASE - 1] {
+            let value = weights[row] + if row < 73_305 { 0.5 * weights[BASE + row % VR] } else { 0.0 };
+            let expected = (f64::from(value) * 127.0).round().clamp(-128.0, 127.0) as f32 / 127.0;
+            assert!((actual[row] - expected).abs() < 1e-6, "row={row}: {} != {expected}", actual[row]);
+        }
+        assert!(actual[BASE..].iter().all(|&v| v == 0.0));
+    }
+
     #[test]
     #[ignore = "requires CUDA; exact integer FT must be used by dense QAT"]
     fn dense_qat_ft_forward_uses_integer_pair_product() {
@@ -1017,7 +1041,8 @@ pub(crate) fn step<T>(
     }
     let vr = lr.qat_ft_virtual_rows;
     let base = r.shape.input_size.checked_sub(vr).ok_or_else(|| CudaCppError::message("invalid QAT FT layout"))?;
-    if vr > 0 && (base == 0 || base % vr != 0) {
+    let cyf_layout = base == 291_321 && vr == 1_629;
+    if vr > 0 && (base == 0 || (base % vr != 0 && !cyf_layout) || (lr.qat_ft_i8 && !cyf_layout)) {
         return Err(CudaCppError::message("invalid QAT FT factorizer layout"));
     }
     let mut q = std::mem::take(&mut r.layer_qat);

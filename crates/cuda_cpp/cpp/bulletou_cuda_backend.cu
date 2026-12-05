@@ -1150,6 +1150,7 @@ __global__ void dense_add_bias_kernel(
 
 constexpr size_t SFNN_HALFKA2_BASE_INPUT_SIZE = 131949;
 constexpr size_t SFNN_HALFKA_HM2_BASE_INPUT_SIZE = 73305;
+constexpr size_t SFNN_CYF_BASE_INPUT_SIZE = 291321;
 constexpr size_t SFNN_KA2_INPUT_SIZE = 1791;
 constexpr size_t SFNN_HALFKA2_PIECE_INPUTS = 1629;
 constexpr size_t SFNN_HALFKA2_FACTORIZED_INPUT_SIZE = SFNN_HALFKA2_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS;
@@ -1189,12 +1190,13 @@ size_t sfnn_l1w_len_for_shape(
 __host__ __device__ __forceinline__ size_t sfnn_ft_factorized_base(size_t input_size) {
     if (input_size == SFNN_HALFKA2_FACTORIZED_INPUT_SIZE) return SFNN_HALFKA2_BASE_INPUT_SIZE;
     if (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS) return SFNN_HALFKA_HM2_BASE_INPUT_SIZE;
+    if (input_size == SFNN_CYF_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS) return SFNN_CYF_BASE_INPUT_SIZE;
     return 0;
 }
 
 __device__ bool sfnn_factorized_virtual_feature(size_t feature, size_t input_size, size_t* out_feature) {
     const size_t base = sfnn_ft_factorized_base(input_size);
-    if (base != 0 && feature < base) {
+    if (base != 0 && feature < (base == SFNN_CYF_BASE_INPUT_SIZE ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base)) {
         *out_feature = base + (feature % SFNN_HALFKA2_PIECE_INPUTS);
         return true;
     }
@@ -1464,7 +1466,8 @@ __global__ void sfnn_fold_halfka2_l0w_kernel(
     const size_t row = tid - feature * ft_size;
     const size_t piece = feature % SFNN_HALFKA2_PIECE_INPUTS;
     const size_t virtual_feature = base + piece;
-    folded_weights[tid] = weights[tid] + ft_factorizer_alpha * weights[virtual_feature * ft_size + row];
+    folded_weights[tid] = base == SFNN_CYF_BASE_INPUT_SIZE && feature >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
+        ? weights[tid] : weights[tid] + ft_factorizer_alpha * weights[virtual_feature * ft_size + row];
 }
 
 __global__ void sfnn_fold_ft_to_half(const float* weights, __half* folded,
@@ -1472,7 +1475,8 @@ __global__ void sfnn_fold_ft_to_half(const float* weights, __half* folded,
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= base * ft_size) return;
     const size_t feature = i / ft_size, row = i % ft_size;
-    float value = weights[i] + alpha * weights[(base + feature % SFNN_HALFKA2_PIECE_INPUTS) * ft_size + row];
+    float value = base == SFNN_CYF_BASE_INPUT_SIZE && feature >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
+        ? weights[i] : weights[i] + alpha * weights[(base + feature % SFNN_HALFKA2_PIECE_INPUTS) * ft_size + row];
     if (value > 65504.0f) value = 65504.0f;
     if (value < -65504.0f) value = -65504.0f;
     folded[i] = __float2half_rn(value);
@@ -4980,8 +4984,9 @@ __global__ void sfnn_reduce_halfka2_virtual_l0w_gradients_kernel(
     float sum3 = 0.0f;
     size_t feature = piece;
     const size_t stride = SFNN_HALFKA2_PIECE_INPUTS;
-    const size_t unroll_end = base >= piece + 3 * stride
-        ? base - 3 * stride
+    const size_t factorized_end = base == SFNN_CYF_BASE_INPUT_SIZE ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base;
+    const size_t unroll_end = factorized_end >= piece + 3 * stride
+        ? factorized_end - 3 * stride
         : piece;
     while (feature < unroll_end) {
         sum0 += l0w_gradients[feature * ft_size + row];
@@ -4990,7 +4995,7 @@ __global__ void sfnn_reduce_halfka2_virtual_l0w_gradients_kernel(
         sum3 += l0w_gradients[(feature + 3 * stride) * ft_size + row];
         feature += 4 * stride;
     }
-    while (feature < base) {
+    while (feature < factorized_end) {
         sum0 += l0w_gradients[feature * ft_size + row];
         feature += stride;
     }
@@ -9333,15 +9338,16 @@ template<int KIND> __global__ void layer_qat_vector_kernel(const float* src,floa
     constexpr float hi=KIND==0?32767.0f:KIND==1 || KIND==3?127.0f:2147483647.0f;
     dst[j]=sfnn_quantize_dequant_clamped(src[j],scale,lo,hi);
 }
-__global__ void layer_qat_ft_fold_kernel(const float* src,float* dst,size_t base,size_t vr,size_t width,float alpha) {
+__global__ void layer_qat_ft_fold_kernel(const float* src,float* dst,size_t base,size_t vr,size_t width,float alpha,bool ft8) {
     const size_t f=blockIdx.x;
     // One feature per block: no per-weight 64-bit division/modulo.
     const size_t vrow=base+f%vr;
     for(size_t u=threadIdx.x;u<width;u+=blockDim.x) {
         const size_t j=f*width+u;
         if(f>=base) {dst[j]=0.0f;continue;}
-        float v=__fadd_rn(src[j],__fmul_rn(alpha,src[vrow*width+u]));
-        dst[j]=sfnn_quantize_dequant_clamped(v,127.0f,-32768.0f,32767.0f);
+        float v = base == SFNN_CYF_BASE_INPUT_SIZE && f >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
+            ? src[j] : __fadd_rn(src[j],__fmul_rn(alpha,src[vrow*width+u]));
+        dst[j]=sfnn_quantize_dequant_clamped(v,127.0f,ft8 ? -128.0f : -32768.0f,ft8 ? 127.0f : 32767.0f);
     }
 }
 
@@ -9478,9 +9484,11 @@ extern "C" int bulletou_layer_qat(BulletOuCudaCppContext* ctx,
     const unsigned blocks=static_cast<unsigned>((src->len+255)/256);
     if(vr) {
         if(!width || src->len!=(base+vr)*width) return fail_message("invalid layer QAT FT layout");
-        if(scale!=127.0f || lo!=-32768.0f || hi!=32767.0f)
-            return fail_message("factorized FT QAT currently supports only i16 weights");
-        layer_qat_ft_fold_kernel<<<static_cast<unsigned>(base+vr),256,0,ctx->stream>>>(src->ptr,dst->ptr,base,vr,width,alpha);
+        const bool ft8 = scale==127.0f && lo==-128.0f && hi==127.0f;
+        const bool ft16 = scale==127.0f && lo==-32768.0f && hi==32767.0f;
+        if (!ft16 && !(ft8 && base==SFNN_CYF_BASE_INPUT_SIZE && vr==SFNN_HALFKA2_PIECE_INPUTS))
+            return fail_message("unsupported factorized FT QAT layout or range");
+        layer_qat_ft_fold_kernel<<<static_cast<unsigned>(base+vr),256,0,ctx->stream>>>(src->ptr,dst->ptr,base,vr,width,alpha,ft8);
     } else if(scale==127.0f && lo==-128.0f && hi==127.0f) layer_qat_vector_kernel<3><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
     else if(scale==127.0f && lo==-32768.0f && hi==32767.0f) layer_qat_vector_kernel<0><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
     else if(scale==64.0f) layer_qat_vector_kernel<1><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);
