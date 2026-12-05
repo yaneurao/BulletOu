@@ -83,7 +83,7 @@ const NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS: u32 = 0x633376A4;
 use bulletou_lib::{
     game::inputs::{
         ShogiHalfKP, ShogiHalfKPvm, ShogiHalfKa2, ShogiHalfKaHm1, ShogiHalfKaHm2, ShogiHalfKpe9, ShogiKa2, ShogiKk,
-        ShogiKkp, ShogiKp, ShogiKpp, SparseInputType,
+        ShogiKkp, ShogiKp, ShogiKpp, ShogiHalfKaHm2Cyf, SparseInputType,
     },
     game::outputs::{
         SHOGI_SFNN_PROGRESS_WEIGHT_COUNT, ShogiSfnnHandBucketKind, ShogiSfnnKingBucketKind,
@@ -13884,6 +13884,7 @@ fn validate_cuda_cpp_nnue_owned_weights(
 enum CudaCppSfnnFeatureKind {
     Halfka1hm,
     Halfka2hm,
+    Halfka2hmCyf,
     Halfka2,
     Ka2,
 }
@@ -13894,6 +13895,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => "SFNN_HALFKA1HM",
             Self::Halfka2hm => "SFNN_HALFKA2HM",
+            Self::Halfka2hmCyf => "SFNN_HALFKA2HM_CYF_FT8",
             Self::Halfka2 => "SFNN_HALFKA2",
             Self::Ka2 => "SFNN_KA2",
         }
@@ -13903,6 +13905,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => "HalfKA_hm1",
             Self::Halfka2hm => "HalfKA_hm2",
+            Self::Halfka2hmCyf => "HalfKA_hm2 CYF ThreatFull NEE EK",
             Self::Halfka2 => "HalfKA2",
             Self::Ka2 => "KA2",
         }
@@ -13912,6 +13915,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => "halfkahm1",
             Self::Halfka2hm => "halfkahm2",
+            Self::Halfka2hmCyf => "halfkahm2_cyf",
             Self::Halfka2 => "halfka2",
             Self::Ka2 => "ka2",
         }
@@ -13921,6 +13925,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => NnueFeatureSet::HalfKaHm1,
             Self::Halfka2hm => NnueFeatureSet::HalfKaHm2,
+            Self::Halfka2hmCyf => NnueFeatureSet::HalfKaHm2,
             Self::Halfka2 => NnueFeatureSet::HalfKa2,
             Self::Ka2 => NnueFeatureSet::Ka2,
         }
@@ -13930,6 +13935,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => ShogiHalfKaHm1.num_inputs(),
             Self::Halfka2hm => ShogiHalfKaHm2.num_inputs(),
+            Self::Halfka2hmCyf => ShogiHalfKaHm2Cyf.num_inputs(),
             Self::Halfka2 => ShogiHalfKa2.num_inputs(),
             Self::Ka2 => ShogiKa2.num_inputs(),
         }
@@ -13938,7 +13944,7 @@ impl CudaCppSfnnFeatureKind {
     fn virtual_rows(self) -> usize {
         match self {
             Self::Halfka2 | Self::Halfka2hm => bulletou_lib::game::inputs::PIECE_INPUTS,
-            Self::Halfka1hm | Self::Ka2 => 0,
+            Self::Halfka1hm | Self::Halfka2hmCyf | Self::Ka2 => 0,
         }
     }
 
@@ -13954,6 +13960,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => ShogiHalfKaHm1.max_active(),
             Self::Halfka2hm => ShogiHalfKaHm2.max_active(),
+            Self::Halfka2hmCyf => ShogiHalfKaHm2Cyf.max_active(),
             Self::Halfka2 => ShogiHalfKa2.max_active(),
             Self::Ka2 => ShogiKa2.max_active(),
         }
@@ -16108,6 +16115,9 @@ where
     use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_from_memory;
 
     match feature_kind {
+        CudaCppSfnnFeatureKind::Halfka2hmCyf => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, cache, batch_count, visitor,
+        ),
         CudaCppSfnnFeatureKind::Halfka1hm => for_each_sfnn_teacher_fast_batch_from_memory(
             ShogiHalfKaHm1,
             feature_kind.input_label(),
@@ -16159,6 +16169,10 @@ where
     use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_single_epoch;
 
     match (feature_kind, single_epoch) {
+        (CudaCppSfnnFeatureKind::Halfka2hmCyf, false) =>
+            for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::Halfka2hmCyf, true) =>
+            for_each_sfnn_teacher_fast_batch_single_epoch(ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, batch_count, visitor),
         (CudaCppSfnnFeatureKind::Halfka1hm, false) => {
             for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm1, feature_kind.input_label(), config, batch_count, visitor)
         }
@@ -22645,6 +22659,11 @@ fn build_sfnn_validation_fast_batch(
     for (sample, pos) in positions.iter().enumerate() {
         let sparse_offset = sample * max_active;
         let (stm_count, nstm_count) = match feature_kind {
+            CudaCppSfnnFeatureKind::Halfka2hmCyf => fill_sparse_validation_features(
+                ShogiHalfKaHm2Cyf, feature_kind.source_label(), pos,
+                &mut stm[sparse_offset..sparse_offset + max_active],
+                &mut nstm[sparse_offset..sparse_offset + max_active],
+            )?,
             CudaCppSfnnFeatureKind::Halfka1hm => fill_sparse_validation_features(
                 ShogiHalfKaHm1,
                 feature_kind.source_label(),
@@ -26720,6 +26739,36 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         ("l3w", &l3w_for_export), ("l3b", &l3b_for_export),
     ])?;
 
+    if feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyf {
+        use bulletou_lib::value::nnue_save_cyf_ft8::{write_ft8_model, Ft8Stacks, FT8_WIDTH};
+        if nn16_weight_scale.is_some() || shape.ft_size != FT8_WIDTH || shape.l1_hidden != 15
+            || !shape.l1_skip || shape.l2_size != 64 || shape.num_stacks != 8 {
+            return Err("CYF FT8 export requires FT=1024, H1=15 with shortcut, H2=64 and 8 stacks".into());
+        }
+        let ft_len = feature_kind.base_input_size().checked_mul(FT8_WIDTH)
+            .ok_or_else(|| "CYF FT8 weight length overflow".to_string())?;
+        if weights.l0b.len() != FT8_WIDTH || l0w_for_export.len() != ft_len
+            || l1w_for_export.len() != 8 * 16 * 1024 || l1b_for_export.len() != 8 * 16
+            || l2w_for_export.len() != 8 * 64 * 30 || l2b_for_export.len() != 8 * 64
+            || l3w_for_export.len() != 8 * 64 || l3b_for_export.len() != 8 {
+            return Err("CYF FT8 tensor length mismatch".into());
+        }
+        let stacks = Ft8Stacks {
+            l1_weights: &l1w_for_export, l1_biases: &l1b_for_export,
+            l2_weights: &l2w_for_export, l2_biases: &l2b_for_export,
+            l3_weights: &l3w_for_export, l3_biases: &l3b_for_export,
+        };
+        let file = std::fs::File::create(path).map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        write_ft8_model(&mut writer, &weights.l0b, l0w_for_export, &stacks)
+            .map_err(|e| format!("failed to write CYF FT8 nn.bin {}: {e}", path.display()))?;
+        writer.flush().map_err(|e| format!("failed to flush CYF FT8 nn.bin {}: {e}", path.display()))?;
+        if let Some(params) = progress_params {
+            write_sfnn_progress_params_bin(&path.with_file_name("progress.bin"), params)?;
+        }
+        return Ok(());
+    }
+
     if nn16_weight_scale.is_some() {
         // Never silently saturate the new high-precision FC representation.
         for (name, values, scale, min, max) in [
@@ -30232,6 +30281,61 @@ fn run_one_test_pass(cache: &TestPositionsCache, args: &Args, trainer_outputs: &
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn cyf_validation_batch_uses_cyf_feature_dimensions_and_progress() {
+        let mut pos = bulletou_lib::shogi::PackedSfenValue::default();
+        pos.as_bytes_mut()[0] = 8; pos.as_bytes_mut()[1] = 76;
+        for i in 0..54 { let bit = 94 + i * 3 + 1; pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
+        pos.as_bytes_mut()[38] = 1;
+        let mode = parse_sfnn_layerstack_spec("progress8", "test").unwrap();
+        let params = ShogiSfnnProgressQ16Params::zero();
+        let batch = build_sfnn_validation_fast_batch(CudaCppSfnnFeatureKind::Halfka2hmCyf, mode, &[pos], Some(&params)).unwrap();
+        assert_eq!(batch.layout.max_active, bulletou_lib::game::inputs::CYF_MAX_ACTIVE);
+        let mut stm = vec![0; batch.layout.max_active]; let mut nstm = stm.clone();
+        let (a,b) = bulletou_lib::game::inputs::fill_halfkahm2_cyf_indices(&pos.decode(), &mut stm, &mut nstm);
+        assert_eq!(&batch.stm[..a], &stm[..a]); assert_eq!(&batch.nstm[..b], &nstm[..b]);
+        assert!(batch.stm[a..].iter().all(|&i| i == -1));
+        assert!(batch.nstm[b..].iter().all(|&i| i == -1));
+        assert!((0..8).contains(&batch.buckets[0]));
+    }
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires BULLETOU_CYF_REFERENCE, 1.2 GiB RAM and temporary disk space"]
+    fn cyf_checkpoint_export_matches_engine_zero_model() {
+        use std::io::Read as _;
+        let reference = std::env::var_os("BULLETOU_CYF_REFERENCE").expect("BULLETOU_CYF_REFERENCE");
+        let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            input_size: bulletou_lib::game::inputs::CYF_INPUTS, ft_size: 1024, l1_hidden: 15,
+            l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
+            l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
+            factorizer_progress_axis: false, factorizer_king_hand_pair: false,
+            factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false,
+        };
+        let w = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
+            l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
+            l0w: vec![0.0; shape.input_size * shape.ft_size], l0b: vec![0.0; shape.ft_size],
+            l1w: vec![0.0; 8 * 16 * 1024], l1b: vec![0.0; 8 * 16],
+            l1fw: None, l1fb: None, l1axw: None, l1axb: None,
+            l2w: vec![0.0; 8 * 64 * 30], l2b: vec![0.0; 8 * 64],
+            l2fw: None, l2fb: None, l2axw: None, l2axb: None,
+            l3w: vec![0.0; 8 * 64], l3b: vec![0.0; 8],
+            l3fw: None, l3fb: None, l3axw: None, l3axb: None,
+        };
+        let path = std::env::temp_dir().join(format!("bulletou-cyf-export-{}.bin", std::process::id()));
+        write_cuda_cpp_sfnn_nn_bin(&path, CudaCppSfnnFeatureKind::Halfka2hmCyf, shape, &w,
+            SfnnFactorizerSpec::NONE, SfnnFactorizerAlphaSpec::ONE, None, None, None).unwrap();
+        let mut actual = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let mut expected = std::io::BufReader::new(std::fs::File::open(reference).unwrap());
+        let mut a = vec![0; 1024 * 1024]; let mut b = vec![0; 1024 * 1024];
+        loop {
+            let n = actual.read(&mut a).unwrap(); let m = expected.read(&mut b).unwrap();
+            assert_eq!(n, m); assert_eq!(&a[..n], &b[..m]);
+            if n == 0 { break; }
+        }
+        drop(actual); std::fs::remove_file(path).unwrap();
+    }
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn sfnn_leb128_length_rejects_u32_overflow() {
