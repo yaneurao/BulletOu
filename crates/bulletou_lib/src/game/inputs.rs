@@ -7,6 +7,7 @@ mod factorised;
 mod shogi_halfka;
 mod shogi_halfka_hm1;
 mod shogi_halfka_hm2;
+mod shogi_halfkahm2_cyf;
 mod shogi_halfka_hm_hand_count;
 mod shogi_halfka_hm_hand_threat;
 mod shogi_halfka_hm_hand_threat_defensive;
@@ -40,6 +41,7 @@ pub use shogi_halfka_hm_hand_threat_defensive::ShogiHalfKaHmHandThreatDefensive;
 pub use shogi_halfka_hm_threat::ShogiHalfKaHmThreat;
 pub use shogi_halfka_hm1::{FEATURE_HASH_HALFKA_HM1, HALFKA_HM1_DIMENSIONS, ShogiHalfKaHm1};
 pub use shogi_halfka_hm2::{FEATURE_HASH_HALFKA_HM2, HALFKA_HM2_DIMENSIONS, ShogiHalfKaHm2};
+pub use shogi_halfkahm2_cyf::{fill_halfkahm2_cyf_indices, ShogiHalfKaHm2Cyf, CYF_INPUTS, CYF_MAX_ACTIVE};
 pub(crate) use shogi_halfka_hm1::fill_halfka_hm1_feature_indices_from_board;
 pub(crate) use shogi_halfka_hm2::fill_halfka_hm2_feature_indices_from_board;
 pub use shogi_halfkp::{

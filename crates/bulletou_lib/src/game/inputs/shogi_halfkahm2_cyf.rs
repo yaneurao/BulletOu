@@ -1,0 +1,163 @@
+//! HalfKA_hm2 + CYF ThreatFull NEE + entering-king input enumeration.
+//!
+//! FT8 training and export must be implemented before using this architecture.
+use super::SparseInputType;
+use super::shogi_halfka::is_hm_mirror;
+use super::shogi_halfka_hm2::{fill_halfka_hm2_feature_indices_from_board, HALFKA_HM2_DIMENSIONS};
+use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_attack, normalize_sq, Occupied, ThreatClass, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
+use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
+
+const THREAT_WIDTHS: [usize; 9] = [72, 324, 112, 328, 416, 816, 1296, 1104, 1552];
+const THREAT_INPUTS: usize = 216_720;
+const EK_START: usize = HALFKA_HM2_DIMENSIONS + THREAT_INPUTS;
+pub const CYF_INPUTS: usize = EK_START + 16 * 81;
+/// Conservative bound for 40 pieces, at most 39 targets each, and two EK rows.
+pub const CYF_MAX_ACTIVE: usize = 40 + 40 * 39 + 2;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShogiHalfKaHm2Cyf;
+impl SparseInputType for ShogiHalfKaHm2Cyf {
+    type RequiredDataType = PackedSfenValue;
+    fn num_inputs(&self) -> usize { CYF_INPUTS }
+    fn max_active(&self) -> usize { CYF_MAX_ACTIVE }
+    fn map_features<F: FnMut(usize, usize)>(&self, _: &PackedSfenValue, _: F) {
+        panic!("CYF NEE needs asymmetric feature enumeration; use map_features_split")
+    }
+    fn map_features_split<F: FnMut(Option<usize>, Option<usize>)>(&self, pos: &PackedSfenValue, mut f: F) {
+        let mut stm = [0; CYF_MAX_ACTIVE];
+        let mut nstm = [0; CYF_MAX_ACTIVE];
+        let (a, b) = fill_halfkahm2_cyf_indices(&pos.decode(), &mut stm, &mut nstm);
+        assert!(a <= CYF_MAX_ACTIVE && b <= CYF_MAX_ACTIVE, "CYF active feature count exceeded its bound");
+        for i in 0..a.max(b) { f((i < a).then(|| stm[i] as usize), (i < b).then(|| nstm[i] as usize)); }
+    }
+    fn shorthand(&self) -> String { "halfkahm2-cyf-threatfull-nee-ek".into() }
+    fn description(&self) -> String { "HalfKA_hm2 + CYF ThreatFull NEE + entering-king".into() }
+}
+
+fn entering_king_points(board: &ShogiBoard, color: Color) -> usize {
+    let hand = board.hand(color);
+    let mut points: usize = hand.counts[..5].iter().map(|&n| n as usize).sum();
+    points += 5 * (usize::from(hand.counts[5]) + usize::from(hand.counts[6]));
+    for (sq, piece) in board.board.iter().enumerate() {
+        let rank = sq % 9;
+        let in_enemy_camp = match color { Color::Black => rank < 3, Color::White => rank >= 6 };
+        if !in_enemy_camp || piece.is_none() || piece.color != color || piece.piece_type == PieceType::King { continue; }
+        points += if matches!(piece.piece_type, PieceType::Bishop | PieceType::Rook | PieceType::Horse | PieceType::Dragon) { 5 } else { 1 };
+    }
+    points
+}
+
+/// Returns required lengths even when an output buffer is too small.
+pub fn fill_halfkahm2_cyf_indices(board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32]) -> (usize, usize) {
+    let views = [board.side_to_move, board.side_to_move.opponent()];
+    if views.iter().any(|&view| !board.king_square(view).is_valid()) { return (0, 0); }
+    let (mut a, mut b) = fill_halfka_hm2_feature_indices_from_board(board, stm, nstm);
+    let occ = Occupied::from_board(board);
+    let mut emit = |v: usize, index: usize| {
+        let (out, count) = if v == 0 { (&mut *stm, &mut a) } else { (&mut *nstm, &mut b) };
+        if *count < out.len() { out[*count] = index as i32; }
+        *count += 1;
+    };
+    // YaneuraOu emits one zero-BonaPiece feature for every absent piece.
+    let present = board.board.iter().filter(|p| p.is_some()).count()
+        + board.black_hand.counts.iter().map(|&n| n as usize).sum::<usize>()
+        + board.white_hand.counts.iter().map(|&n| n as usize).sum::<usize>();
+    for _ in present..40 {
+        for (v, &view) in views.iter().enumerate() {
+            let king = board.king_square(view);
+            emit(v, normalize_sq(king, view, is_hm_mirror(king, view)).index() * 1629);
+        }
+    }
+    for raw in 0..81 {
+        let from = Square(raw);
+        let attacker = board.piece_on(from);
+        let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
+        for_each_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
+            let target = board.piece_on(to);
+            let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
+            for (v, &view) in views.iter().enumerate() {
+                let a_side = usize::from(attacker.color != view);
+                let d_side = usize::from(target.color != view);
+                if a_side == 1 && d_side == 1 { continue; }
+                let mirror = is_hm_mirror(board.king_square(view), view);
+                let from_n = normalize_sq(from, view, mirror);
+                let to_n = normalize_sq(to, view, mirror);
+                let color_n = if view == Color::Black { attacker.color } else { attacker.color.opponent() };
+                let pattern = attack_pattern_id(ac, color_n);
+                let class = ac as usize;
+                let base = a_side * (THREAT_INPUTS / 2) + THREAT_WIDTHS[..class].iter().sum::<usize>() * 18
+                    + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
+                let order = ATTACK_ORDER_TABLE.get(pattern, from_n, to_n);
+                debug_assert_ne!(order, u8::MAX);
+                let index = base + FROM_OFFSET_TABLE.get(pattern, from_n) + order as usize;
+                debug_assert!(index < THREAT_INPUTS);
+                emit(v, HALFKA_HM2_DIMENSIONS + index);
+            }
+        });
+    }
+    for (v, &view) in views.iter().enumerate() {
+        let mirror = is_hm_mirror(board.king_square(view), view);
+        for owner in [view, view.opponent()] {
+            let bucket = (entering_king_points(board, owner) / 4).min(7);
+            let square = normalize_sq(board.king_square(owner), view, mirror).index();
+            emit(v, EK_START + (usize::from(owner != view) * 8 + bucket) * 81 + square);
+        }
+    }
+    (a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shogi::types::Piece;
+    #[test]
+    fn specification_golden_rows_and_nee() {
+        let mut board = ShogiBoard::default();
+        board.black_king_sq = Square(35); board.white_king_sq = Square(36);
+        for (sq, color, kind) in [(35, Color::Black, PieceType::King), (36, Color::White, PieceType::King),
+            (23, Color::Black, PieceType::Pawn), (22, Color::White, PieceType::Silver), (21, Color::White, PieceType::Pawn)] {
+            board.board[sq] = Piece::new(color, kind);
+        }
+        let mut stm = [0; CYF_MAX_ACTIVE]; let mut nstm = [0; CYF_MAX_ACTIVE];
+        let (a, b) = fill_halfkahm2_cyf_indices(&board, &mut stm, &mut nstm);
+        assert!(stm[..a].contains(&((HALFKA_HM2_DIMENSIONS + 884) as i32)));
+        assert!(!stm[..a].contains(&((HALFKA_HM2_DIMENSIONS + 108360 + 12 * 72 + 19) as i32)));
+        assert!(stm[..a].contains(&((EK_START + 35) as i32)));
+        assert_eq!(stm[..a].iter().filter(|&&i| i == 35 * 1629).count(), 35);
+        assert_ne!(a, b); assert_eq!(CYF_INPUTS, 291321);
+        let score = |indices: &[i32]| {
+            let sum: i32 = indices.iter().map(|&index| {
+                if index == (HALFKA_HM2_DIMENSIONS + 884) as i32 { 48 }
+                else if index == (EK_START + 35) as i32 { 16 }
+                else if index == (HALFKA_HM2_DIMENSIONS + 108360 + 12 * 72 + 19) as i32 { 63 }
+                else { 0 }
+            }).sum();
+            let clipped = (2 * sum).clamp(0, 254); clipped * clipped / 512
+        };
+        assert_eq!(score(&stm[..a]), 32);
+        board.board[23] = Piece::NONE;
+        let (removed, _) = fill_halfkahm2_cyf_indices(&board, &mut stm, &mut nstm);
+        assert_eq!(score(&stm[..removed]), 2);
+    }
+    #[test]
+    fn entering_king_and_mirrors() {
+        let mut b = ShogiBoard::default(); b.black_hand.counts = [1,2,0,0,0,1,1];
+        b.board[0] = Piece::new(Color::Black, PieceType::Horse);
+        b.board[1] = Piece::new(Color::Black, PieceType::ProPawn);
+        b.board[3] = Piece::new(Color::Black, PieceType::Dragon);
+        b.board[8] = Piece::new(Color::White, PieceType::Dragon);
+        assert_eq!(entering_king_points(&b, Color::Black), 19); assert_eq!(entering_king_points(&b, Color::White), 5);
+        let mut board = ShogiBoard::default(); board.black_king_sq = Square(35); board.white_king_sq = Square(27);
+        for (sq, color, kind) in [(35,Color::Black,PieceType::King),(27,Color::White,PieceType::King),
+            (23,Color::Black,PieceType::Pawn),(22,Color::White,PieceType::Silver)] { board.board[sq]=Piece::new(color,kind); }
+        let mut mirror = board.clone();
+        for i in 0..81 { mirror.board[Square(i as u8).mirror_file().index()] = board.board[i]; }
+        mirror.black_king_sq = board.black_king_sq.mirror_file(); mirror.white_king_sq = board.white_king_sq.mirror_file();
+        let mut a=[0;CYF_MAX_ACTIVE]; let mut b=[0;CYF_MAX_ACTIVE]; let mut ma=[0;CYF_MAX_ACTIVE]; let mut mb=[0;CYF_MAX_ACTIVE];
+        let (na,nb)=fill_halfkahm2_cyf_indices(&board,&mut a,&mut b);
+        let (nma,nmb)=fill_halfkahm2_cyf_indices(&mirror,&mut ma,&mut mb);
+        a[..na].sort_unstable(); b[..nb].sort_unstable(); ma[..nma].sort_unstable(); mb[..nmb].sort_unstable();
+        assert_eq!(&a[..na],&ma[..nma]); assert_eq!(&b[..nb],&mb[..nmb]);
+        assert_eq!(fill_halfkahm2_cyf_indices(&board,&mut [],&mut []),(na,nb));
+    }
+}
