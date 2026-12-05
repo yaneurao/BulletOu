@@ -1,6 +1,7 @@
 pub(crate) mod builder;
 mod dataloader;
 pub mod fast_batch;
+pub mod fast_cyf_ft8;
 pub mod fast_loss;
 pub mod fast_nnue;
 pub mod fast_sfnn;
