@@ -10502,7 +10502,7 @@ fn quantized_sfnn_weights_from_cuda_cpp_readback(
         l2_pad_in,
         l3_pad_in,
         l0b: weights.l0b.iter().map(|&value| sfnn_quantise_i16(value, f32::from(SFNN_QA))).collect(),
-        l0w: l0w_for_export.iter().map(|&value| sfnn_quantise_i16(value, f32::from(SFNN_QA))).collect(),
+        l0w: l0w_for_export.iter().map(|&value| quantize_sfnn_ft_weight(feature_kind, value)).collect(),
         progress_params: progress_params.cloned(),
         l1b,
         l1w,
@@ -10511,6 +10511,29 @@ fn quantized_sfnn_weights_from_cuda_cpp_readback(
         l3b,
         l3w,
     })
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn quantize_sfnn_ft_weight(feature_kind: CudaCppSfnnFeatureKind, value: f32) -> i16 {
+    let scale = f32::from(SFNN_QA);
+    if feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyf {
+        i16::from(sfnn_quantise_i8(value, scale))
+    } else {
+        sfnn_quantise_i16(value, scale)
+    }
+}
+
+#[cfg(all(test, feature = "cuda-cpp-backend"))]
+#[test]
+fn cyf_live_quantized_ft_weights_match_export_range() {
+    for value in [-1000.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 1000.0] {
+        assert_eq!(quantize_sfnn_ft_weight(CudaCppSfnnFeatureKind::Halfka2hmCyf, value),
+            i16::from(sfnn_quantise_i8(value, f32::from(SFNN_QA))));
+        assert_eq!(quantize_sfnn_ft_weight(CudaCppSfnnFeatureKind::Halfka2hm, value),
+            sfnn_quantise_i16(value, f32::from(SFNN_QA)));
+    }
+    assert_eq!(quantize_sfnn_ft_weight(CudaCppSfnnFeatureKind::Halfka2hmCyf, 2.0), 127);
+    assert_eq!(quantize_sfnn_ft_weight(CudaCppSfnnFeatureKind::Halfka2hmCyf, -2.0), -128);
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
