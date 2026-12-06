@@ -1,0 +1,90 @@
+//! Deterministic Stockfish-style initialization for the SFNN2 reference model.
+//! The distribution and bucket sharing follow nnue-pytorch; the RNG stream differs.
+
+#[derive(Debug)]
+pub struct InitialModel {
+    /// FT weight/bias, bucket L1 weight/bias, L2 weight/bias, output weight/bias,
+    /// followed by optional shared L1 weight/bias.
+    pub groups: Vec<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Shape {
+    pub physical_rows: usize,
+    pub virtual_rows: usize,
+    pub width: usize,
+    pub stacks: usize,
+    pub shared_l1: bool,
+}
+
+struct Random(u64);
+impl Random {
+    fn uniform(&mut self, limit: f32) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^= z >> 31;
+        let unit = (z >> 40) as f32 / 16_777_216.0;
+        (2.0 * unit - 1.0) * limit
+    }
+    fn vec(&mut self, n: usize, limit: f32) -> Vec<f32> {
+        (0..n).map(|_| self.uniform(limit)).collect()
+    }
+}
+
+impl InitialModel {
+    pub fn new(shape: Shape, seed: u64) -> Result<Self, &'static str> {
+        if shape.physical_rows == 0
+            || shape.physical_rows > 1_000_000
+            || shape.virtual_rows > 1_000_000 - shape.physical_rows
+            || shape.width == 0
+            || shape.width > 1024
+            || shape.width % 2 != 0
+            || shape.stacks == 0
+            || shape.stacks > 4096
+        {
+            return Err("invalid SFNN2 initialization shape");
+        }
+        let mut rng = Random(seed);
+        let ft_limit = 1.0 / (shape.physical_rows as f32).sqrt();
+        let mut ft = rng.vec(shape.physical_rows * shape.width, ft_limit);
+        ft.resize((shape.physical_rows + shape.virtual_rows) * shape.width, 0.0);
+        let ft_bias = rng.vec(shape.width, ft_limit);
+        let l1_limit = 1.0 / (shape.width as f32).sqrt();
+        let l2_limit = 1.0 / 32.0_f32.sqrt();
+        let out_limit = 1.0 / 96.0_f32.sqrt();
+        let l1 = rng.vec(16 * shape.width, l1_limit).repeat(shape.stacks);
+        let b1 = rng.vec(16, l1_limit).repeat(shape.stacks);
+        let l2 = rng.vec(32 * 32, l2_limit).repeat(shape.stacks);
+        let b2 = rng.vec(32, l2_limit).repeat(shape.stacks);
+        let output = rng.vec(96, out_limit).repeat(shape.stacks);
+        let mut groups = vec![ft, ft_bias, l1, b1, l2, b2, output, vec![0.0; shape.stacks]];
+        if shape.shared_l1 {
+            groups.push(vec![0.0; 16 * shape.width]);
+            groups.push(vec![0.0; 16]);
+        }
+        Ok(Self { groups })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn initialized_units_vary_but_buckets_and_shared_parameters_match() {
+        let shape = Shape { physical_rows: 5, virtual_rows: 2, width: 4, stacks: 3, shared_l1: true };
+        let a = InitialModel::new(shape, 42).unwrap();
+        let b = InitialModel::new(shape, 42).unwrap();
+        assert_eq!(a.groups, b.groups);
+        assert_ne!(a.groups, InitialModel::new(shape, 43).unwrap().groups);
+        assert!(a.groups[0][20..].iter().all(|&v| v == 0.0));
+        assert!(a.groups[8].iter().chain(&a.groups[9]).all(|&v| v == 0.0));
+        assert!(a.groups[7].iter().all(|&v| v == 0.0));
+        for (i, n) in [(2, 64), (3, 16), (4, 1024), (5, 32), (6, 96)] {
+            assert_eq!(&a.groups[i][..n], &a.groups[i][n..2 * n]);
+            assert_ne!(a.groups[i][0], a.groups[i][1]);
+        }
+        assert!(InitialModel::new(Shape { width: 3, ..shape }, 1).is_err());
+    }
+}

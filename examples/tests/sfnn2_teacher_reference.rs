@@ -4,19 +4,25 @@ use super::*;
 #[test]
 #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
 fn actual_halfkahm2_teacher_and_progress_train_reference() {
-    train_actual_teacher(false, false);
+    train_actual_teacher(false, false, false);
 }
 
 #[test]
 #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
 fn actual_halfkahm2_teacher_and_progress_train_qat_reference() {
-    train_actual_teacher(true, false);
+    train_actual_teacher(true, false, false);
 }
 
 #[test]
 #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
 fn actual_halfkahm2_teacher_train_factorized_qat_reference() {
-    train_actual_teacher(true, true);
+    train_actual_teacher(true, true, false);
+}
+
+#[test]
+#[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; writes ~1.25 GiB temporary checkpoint"]
+fn actual_teacher_stockfish_style_initialization_reference() {
+    train_actual_teacher(true, true, true);
 }
 
 #[test]
@@ -111,7 +117,7 @@ fn actual_teacher_cursor_resumes_same_next_batch() {
     eprintln!("SFNN2 teacher cursor {cursor:?}: resumed next batch matches");
 }
 
-fn train_actual_teacher(qat: bool, factorized: bool) {
+fn train_actual_teacher(qat: bool, factorized: bool, stockfish_init: bool) {
     use bulletou_cuda_cpp::{Context, RAdamUpdateParams, RangerUpdateParams, ScalarLossKind, sfnn2_ft, sfnn2_runner};
     use bulletou_lib::value::SfnnTeacherBatchConfig;
     let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").expect("BULLETOU_SFNN2_TEACHER");
@@ -155,18 +161,41 @@ fn train_actual_teacher(qat: bool, factorized: bool) {
     let width = 1024;
     let rows = 73_305 + if factorized { 1629 } else { 0 };
     let stacks = 72;
-    let ft = vec![if qat { 0.005 } else { 0.0005 }; rows * width];
-    let ft_bias = vec![0.1; width];
-    let l1 = vec![if qat { 0.008 } else { 0.001 }; stacks * 16 * width];
-    let mut l1_bias = vec![0.1; stacks * 16];
-    for b in 0..stacks {
-        l1_bias[b * 16 + 14] = 0.12;
-        l1_bias[b * 16 + 15] = 0.08;
-    }
-    let l2 = vec![0.01; stacks * 32 * 32];
-    let l2_bias = vec![0.1; stacks * 32];
-    let output = vec![0.01; stacks * 96];
-    let output_bias = vec![0.0; stacks];
+    let mut groups = if stockfish_init {
+        bulletou_lib::sfnn2_init::InitialModel::new(
+            bulletou_lib::sfnn2_init::Shape {
+                physical_rows: 73_305,
+                virtual_rows: if factorized { 1629 } else { 0 },
+                width,
+                stacks,
+                shared_l1: factorized,
+            },
+            1,
+        )
+        .unwrap()
+        .groups
+    } else {
+        let mut l1_bias = vec![0.1; stacks * 16];
+        for b in 0..stacks {
+            l1_bias[b * 16 + 14] = 0.12;
+            l1_bias[b * 16 + 15] = 0.08;
+        }
+        let mut groups = vec![
+            vec![if qat { 0.005 } else { 0.0005 }; rows * width],
+            vec![0.1; width],
+            vec![if qat { 0.008 } else { 0.001 }; stacks * 16 * width],
+            l1_bias,
+            vec![0.01; stacks * 32 * 32],
+            vec![0.1; stacks * 32],
+            vec![0.01; stacks * 96],
+            vec![0.0; stacks],
+        ];
+        if factorized {
+            groups.push(vec![0.001; 16 * width]);
+            groups.push(vec![0.01; 16]);
+        }
+        groups
+    };
     let ctx = Context::new(0).unwrap();
     let runner = sfnn2_runner::Runner::new_with_factorizer(
         &ctx,
@@ -176,23 +205,20 @@ fn train_actual_teacher(qat: bool, factorized: bool) {
         width,
         stacks,
         sfnn2_runner::InitialWeights {
-            ft: &ft,
-            ft_bias: &ft_bias,
-            l1: &l1,
-            l1_bias: &l1_bias,
-            l2: &l2,
-            l2_bias: &l2_bias,
-            output: &output,
-            output_bias: &output_bias,
+            ft: &groups[0],
+            ft_bias: &groups[1],
+            l1: &groups[2],
+            l1_bias: &groups[3],
+            l2: &groups[4],
+            l2_bias: &groups[5],
+            output: &groups[6],
+            output_bias: &groups[7],
         },
         factorized.then_some(sfnn2_ft::Factorizer { base: 73_305, virtual_rows: 1629, alpha: 1.0 }),
     )
     .unwrap();
-    let runner = if factorized {
-        runner.with_shared_l1(&ctx, &vec![0.001; 16 * width], &[0.01; 16]).unwrap()
-    } else {
-        runner
-    };
+    let runner = if factorized { runner.with_shared_l1(&ctx, &groups[8], &groups[9]).unwrap() } else { runner };
+    groups.clear();
     let mut losses = Vec::new();
     for step in 1..=16 {
         let p = RangerUpdateParams {

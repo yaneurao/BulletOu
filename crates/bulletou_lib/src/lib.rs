@@ -28,6 +28,8 @@ pub mod validate;
 pub mod sfnn2_reference;
 /// Teacher cursor encoding for the experimental SFNN2 checkpoint.
 pub mod sfnn2_cursor;
+/// Stockfish-style initialization for the experimental SFNN2 trainer.
+pub mod sfnn2_init;
 /// SFNN2 v1 inference file interchange.
 pub mod sfnn2_file;
 
