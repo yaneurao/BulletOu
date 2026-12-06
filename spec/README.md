@@ -1,0 +1,34 @@
+# 調査・実験記録
+
+このディレクトリには、実装調査、速度計測、学習実験の記録を保存する。各資料は作成時点のコード・設定に基づくため、過去の「未修正」「推奨」等を現在の状態とみなさず、本文の日付と後続の修正を確認する。仕様書本体は [docs/spec](../docs/spec/) にある。
+
+## 実験ルール
+
+- [学習実験のガイドライン](guidelines/experiment-guidelines.md) — 教師信号の混合比に関する指示。
+
+## FT8・CYFと量子化
+
+- [StockfishのFT8・QAT・重みclip調査](ft8/stockfish-ft8-quantization-clip-20261207.md) — StockfishとBulletOuの量子化、QAT、実効重みclipの比較。
+- [FT8の学習率倍率と飽和率](ft8/ft8-lr-saturation-20261206.md) — 精度を揃えたFT/L1/L2の倍率比較。
+- [CYF・FT8の学習](ft8/cyf-ft8-training.md) — 対応アーキテクチャと学習経路。
+- [CYF RAdamの学習・速度調査](ft8/cyf-radam-training-investigation.md) — RAdamでの学習と速度の確認。
+- [FT1024 k21k21 Progress8の速度計測](ft8/cyf-1024-k21k21-40m-benchmark.md) — 40M局面相当のsuperbatchのベンチマーク。
+
+## SGD・Momentum
+
+- [SGD + Momentum学習実験](sgd/sgd-momentum-experiments-20261119.md) — 実験条件と精度の記録。
+- [SGD学習の高速化・切り替え](sgd/sgd-speed-sb324-20261119.md) — 高速化とall_optim切り替えの調査。
+- [SGD/QATおよびsnapshotのコード調査](sgd/sgd-code-audit-20261120.md) — コードとsnapshotの調査。
+- [SGD学習中のacc/qacc乖離](sgd/sgd-qacc-acc-investigation-20261120.md) — 浮動小数点と量子化精度の差。
+- [SGDの16 sb条件比較](sgd/sgd-16sb-search-20261121.md) — 16 sbのqacc・学習条件比較。
+- [SGD/QATの追加調査](sgd/sgd-deep-audit-20261121.md) — 重み更新、勾配、量子化検証の調査。
+- [qacc停滞とQAT経路の調査](sgd/sgd-qacc-audit-20261121.md) — 修正前の調査記録。
+- [qacc停滞の追加調査とL1 QAT修正](sgd/sgd-qacc-experiments-20261121.md) — 後続の実験と修正。
+- [実行中学習の静的調査](sgd/sgd-static-audit-20261121.md) — 静的調査と後続の修正・検証記録。
+- [L1実効clipのSGD補償比較](sgd/sgd-l1-clip-experiment-20261122.md) — ゼロ開始の16 sb比較。
+- [minicon4 SGD再開時のlrスケジュール](sgd/sgd-resume-schedule-20261127.md) — 再開後の学習率と比較条件。
+
+## tatara調査
+
+- [checkpointと保存コスト](tatara/tatara-checkpoint-investigation-20261203.md) — tataraのcheckpointとBulletOuの保存時間。
+- [FT gather prefetch](tatara/tatara-prefetch-investigation-20261203.md) — tataraのprefetchと速度調査。
