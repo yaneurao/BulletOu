@@ -973,6 +973,9 @@ impl std::str::FromStr for NnueArch {
             let normalized = format!("SFNN_halfkahm2_{}", parts[i..].join("_"));
             let mut arch: NnueArch = normalized.parse()?;
             if arch.l1 % 64 != 0 { return Err("CYF FT width must be a multiple of 64".into()); }
+            if !matches!(arch.l2 % 8, 0 | 7) {
+                return Err("CYF SFNN H1 must be 8n without shortcut or 8n-1 with shortcut".into());
+            }
             arch.cyf_ft8 = ft8; arch.cyf_mixed = !ft8;
             arch.cyf_flags = flags; arch.cyf_marker = marker;
             return Ok(arch);
@@ -27088,8 +27091,9 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         arch = "SFNN_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_15_64_PROGRESS8".to_string();
     }
     if let CudaCppSfnnFeatureKind::CyfVariant(a) = feature_kind {
-        if nn16_weight_scale.is_some() || (shape.ft_size, shape.l1_hidden, shape.l2_size) != a.dims()
-            || !shape.l1_skip || shape.num_stacks != a.layerstack.unwrap_or(LayerStackMode::Kingrank3by3).num_stacks()
+        if nn16_weight_scale.is_some() || !matches!(a.l2 % 8, 0 | 7)
+            || (shape.ft_size, shape.l1_hidden, shape.l2_size) != a.dims()
+            || shape.l1_skip != a.sfnn_l1_skip() || shape.num_stacks != a.layerstack.unwrap_or(LayerStackMode::Kingrank3by3).num_stacks()
             || weights.l0b.len() != shape.ft_size
             || l0w_for_export.len() != feature_kind.base_input_size() * shape.ft_size {
             return Err("CYF variant export shape mismatch or unsupported nn16 format".into());
@@ -30997,6 +31001,168 @@ mod tests {
             std::fs::remove_file(path).unwrap();
         }
     }
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn cyf_variant_checkpoint_export_supports_shortcut_and_no_shortcut() {
+        for name in ["SFNN_FT8_halfkahm2_64_9_64_Progress8", "SFNN_halfkahm2_CYF_EK_64_17_64_Progress8"] {
+            assert!(name.parse::<NnueArch>().unwrap_err().contains("H1 must be 8n"), "{name}");
+        }
+        for name in ["SFNN_FT8_halfkahm2_64_15_64_Progress8",
+                     "SFNN_FT8_halfkahm2_64_16_64_Progress8",
+                     "SFNN_halfkahm2_CYF_EK_64_16_64_Progress8"] {
+            let arch: NnueArch = name.parse().unwrap();
+            let kind = cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap();
+            let shape = bulletou_cuda_cpp::SfnnForwardShape {
+                input_size: kind.base_input_size(), ft_size: 64, l1_hidden: arch.l2,
+                l1_skip: arch.sfnn_l1_skip(), l2_size: 64, num_stacks: 8,
+                l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
+                factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
+                factorizer_progress_axis: false, factorizer_king_hand_pair: false,
+                factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false,
+            };
+            let l1_out = shape.l1_out();
+            let mut weights = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+                l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
+                l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
+                l0w: vec![0.0; shape.input_size * shape.ft_size], l0b: vec![0.25; shape.ft_size],
+                l1w: vec![0.125; shape.num_stacks * l1_out * shape.ft_size],
+                l1b: vec![0.25; shape.num_stacks * l1_out],
+                l1fw: None, l1fb: None, l1axw: None, l1axb: None,
+                l2w: vec![-0.125; shape.num_stacks * shape.l2_size * shape.l2_in()],
+                l2b: vec![-0.25; shape.num_stacks * shape.l2_size],
+                l2fw: None, l2fb: None, l2axw: None, l2axb: None,
+                l3w: vec![0.125; shape.num_stacks * shape.l2_size], l3b: vec![0.25; shape.num_stacks],
+                l3fw: None, l3fb: None, l3axw: None, l3axb: None,
+            };
+            let dir = std::env::temp_dir().join(format!("bulletou-cyf-skip-{}-{}", std::process::id(), arch.l2));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("nn.bin");
+            let progress = ShogiSfnnProgressQ16Params::zero();
+            write_cuda_cpp_sfnn_nn_bin(&path, kind, shape, &weights,
+                SfnnFactorizerSpec::NONE, SfnnFactorizerAlphaSpec::ONE, None, None, Some(&progress)).unwrap();
+            let exported = parse_quantized_sfnn_nn_bin(&path, arch, arch.layerstack.unwrap()).unwrap();
+            assert_eq!(exported.l1_skip, arch.sfnn_l1_skip(), "{name}");
+            assert_eq!(exported.l1_hidden, arch.l2, "{name}");
+            assert_eq!(exported.l1w.len(), 8 * l1_out * nnue_pad32(shape.ft_size), "{name}");
+            assert_eq!(exported.l2w.len(), 8 * shape.l2_size * nnue_pad32(shape.l2_in()), "{name}");
+            assert!(exported.l1w.iter().all(|&v| v == 8), "{name}");
+            assert!(exported.l1b.iter().all(|&v| v == sfnn_quantise_i32(0.25, 8128.0)), "{name}");
+            for row in exported.l2w.chunks_exact(nnue_pad32(shape.l2_in())) {
+                assert!(row[..shape.l2_in()].iter().all(|&v| v == -8), "{name}");
+                assert!(row[shape.l2_in()..].iter().all(|&v| v == 0), "{name}");
+            }
+            drop(exported);
+            let mut invalid_shape = shape;
+            invalid_shape.l1_skip = !shape.l1_skip;
+            let invalid_path = dir.join("invalid.bin");
+            let err = write_cuda_cpp_sfnn_nn_bin(&invalid_path, kind, invalid_shape, &weights,
+                SfnnFactorizerSpec::NONE, SfnnFactorizerAlphaSpec::ONE, None, None, None).unwrap_err();
+            assert!(err.contains("mismatch"), "{name}: {err}");
+            assert!(!invalid_path.exists(), "{name}: invalid model was written");
+            if name == "SFNN_FT8_halfkahm2_64_16_64_Progress8" {
+                if let Some(reference) = std::env::var_os("BULLETOU_FT8_H16_ENGINE_ZERO") {
+                    for tensor in [&mut weights.l0w, &mut weights.l0b, &mut weights.l1w, &mut weights.l1b,
+                                   &mut weights.l2w, &mut weights.l2b, &mut weights.l3w, &mut weights.l3b] {
+                        tensor.fill(0.0);
+                    }
+                    let zero_path = dir.join("zero.bin");
+                    write_cuda_cpp_sfnn_nn_bin(&zero_path, kind, shape, &weights,
+                        SfnnFactorizerSpec::NONE, SfnnFactorizerAlphaSpec::ONE, None, None, Some(&progress)).unwrap();
+                    assert!(std::fs::read(&zero_path).unwrap() == std::fs::read(reference).unwrap(),
+                        "L1=16 zero model differs from YaneuraOu's generator");
+                    std::fs::remove_file(zero_path).unwrap();
+                }
+            }
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_file(dir.join("progress.bin")).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires BULLETOU_FT8_CHECKPOINT, BULLETOU_FT8_SETTINGS and BULLETOU_FT8_EXPORT_DIR"]
+    fn ft8_checkpoint_export_matches_live_quantization() {
+        let state_path = PathBuf::from(std::env::var_os("BULLETOU_FT8_CHECKPOINT").unwrap());
+        let settings = PathBuf::from(std::env::var_os("BULLETOU_FT8_SETTINGS").unwrap());
+        let output_dir = PathBuf::from(std::env::var_os("BULLETOU_FT8_EXPORT_DIR").unwrap());
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let path = output_dir.join("nn.bin");
+        assert!(!path.exists(), "refusing to overwrite {}", path.display());
+        let raw = vec![OsString::from("bulletou"), OsString::from("--settings-file"), settings.into_os_string()];
+        let args = Args::try_parse_from(expand_settings_file_args(raw).unwrap()).unwrap();
+        let args = args_at_epoch(&args, 1).unwrap();
+        let kind = cuda_cpp_sfnn_feature_kind_from_arch(args.arch()).unwrap();
+        let state = load_cuda_cpp_sfnn_initial_state(&state_path, &args, kind).unwrap();
+        let shape = state.weights.shape;
+        assert_eq!(shape.l1_skip, args.arch().sfnn_l1_skip());
+        assert!(state.optimizer_states.is_some(), "checkpoint optimizer state is missing");
+        assert!(state.completed_steps > 0, "checkpoint training step is missing");
+        let progress = cuda_cpp_sfnn_progress_params_for_state(state.progress.as_ref()).unwrap();
+        assert!(progress.is_some(), "checkpoint progress parameters are missing");
+        let weights = sfnn_initial_weights_into_readback(state.weights);
+        drop(state.optimizer_states);
+        let expected = quantized_sfnn_weights_from_cuda_cpp_readback(&args, kind, shape, &weights, progress.as_ref()).unwrap();
+        write_cuda_cpp_sfnn_nn_bin(&path, kind, shape, &weights,
+            effective_sfnn_factorizer_spec(&args), effective_sfnn_factorizer_alpha(&args),
+            None, None, progress.as_ref()).unwrap();
+        let exported = parse_quantized_sfnn_nn_bin(&path, args.arch(), args.effective_layerstack().unwrap()).unwrap();
+        assert!(exported.l0b == expected.l0b, "FT biases differ");
+        assert!(exported.l0w == expected.l0w, "FT weights differ");
+        assert!(exported.l1b == expected.l1b, "L1 biases differ");
+        assert!(exported.l1w == expected.l1w, "L1 weights differ");
+        assert!(exported.l2b == expected.l2b, "L2 biases differ");
+        assert!(exported.l2w == expected.l2w, "L2 weights differ");
+        assert!(exported.l3b == expected.l3b, "L3 biases differ");
+        assert!(exported.l3w == expected.l3w, "L3 weights differ");
+        let exported_progress = read_sfnn_progress_params_from_progress_bin(&output_dir.join("progress.bin")).unwrap();
+        assert!(Some(&exported_progress) == progress.as_ref(), "exported progress differs from checkpoint");
+        if let Some(source) = args.sfnn_progress_bin.as_deref() {
+            assert!(read_sfnn_progress_params_from_progress_bin(source).unwrap() == exported_progress,
+                "exported progress differs from original progress.bin");
+        }
+        eprintln!("validated checkpoint steps={} and all exported tensors: {}", state.completed_steps, path.display());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires BULLETOU_FT8_EXPORT_DIR and BULLETOU_FT8_SETTINGS; compares exported checkpoint inference"]
+    fn ft8_exported_checkpoint_gpu_matches_cpu() {
+        let output_dir = PathBuf::from(std::env::var_os("BULLETOU_FT8_EXPORT_DIR").unwrap());
+        let settings = PathBuf::from(std::env::var_os("BULLETOU_FT8_SETTINGS").unwrap());
+        let raw = vec![OsString::from("bulletou"), OsString::from("--settings-file"), settings.into_os_string()];
+        let args = args_at_epoch(&Args::try_parse_from(expand_settings_file_args(raw).unwrap()).unwrap(), 1).unwrap();
+        let arch = args.arch();
+        let kind = cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap();
+        let layerstack = args.effective_layerstack().unwrap();
+        let weights = parse_quantized_sfnn_nn_bin(&output_dir.join("nn.bin"), arch, layerstack).unwrap();
+        let positions = TestPositionsCache::try_load(&args).unwrap();
+        let batch = build_sfnn_validation_fast_batch(kind, layerstack, &positions.positions, weights.progress_params.as_ref()).unwrap();
+        let test_args = quantized_test_args_from_training_args(&args, output_dir.join("nn.bin")).unwrap().unwrap();
+        let expected = quantized_sfnn_forward_outputs(&weights, &batch, &test_args).unwrap();
+        let gpu = bulletou_cuda_cpp::SfnnFt8ExactWeights {
+            inputs: weights.input_size, ft: weights.ft_size, hidden: weights.l1_hidden, l2: weights.l2_size,
+            stacks: weights.num_stacks, l1pad: weights.l1_pad_in, l2pad: weights.l2_pad_in,
+            l3pad: weights.l3_pad_in, skip: weights.l1_skip, l0w: weights.l0w, l0b: weights.l0b,
+            l1w: weights.l1w, l1b: weights.l1b, l2w: weights.l2w, l2b: weights.l2b,
+            l3w: weights.l3w, l3b: weights.l3b,
+        };
+        let ctx = bulletou_cuda_cpp::Context::new(0).unwrap();
+        let (actual, counts) = bulletou_cuda_cpp::sfnn_ft8_exact_validation_with_saturation(&ctx, &gpu, &batch.stm, &batch.nstm,
+            &batch.buckets, batch.layout.max_active, 16_384).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        let mismatch = actual.iter().zip(&expected).position(|(&a, b)| a != b.raw);
+        assert!(mismatch.is_none(), "GPU and CPU integer outputs differ at {mismatch:?}");
+        let report = quantized_test_report_from_outputs(&positions.positions, &expected, &test_args, 0).unwrap();
+        let accuracy = report.engine_scale.accuracy();
+        let loss = report.engine_scale.test_loss.unwrap();
+        let rms = (actual.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / actual.len() as f64).sqrt();
+        let diagnostics = ft8_saturation_diagnostics(&counts, actual.len(), gpu.hidden, gpu.l2, rms, true, "gpu-exact").unwrap();
+        let result = serde_json::json!({"positions": actual.len(), "accuracy": accuracy, "loss": loss, "diagnostics": diagnostics});
+        std::fs::write(output_dir.join("qvalid-result.json"), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        eprintln!("full validation: {result}");
+    }
+
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     #[ignore = "requires BULLETOU_CYF_REFERENCE, 1.2 GiB RAM and temporary disk space"]
