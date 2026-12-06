@@ -372,4 +372,51 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
     }
+
+    #[test]
+    fn requested_1024_16_32_shape_uses_correct_bucket() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![0.1; 2 * 1024];
+        let ft_bias = vec![0.2; 1024];
+        let l1 = vec![0.001; 72 * 16 * 1024];
+        let l1_bias = vec![0.1; 72 * 16];
+        let l2 = vec![0.01; 72 * 32 * 32];
+        let l2_bias = vec![0.1; 72 * 32];
+        let output = vec![0.01; 72 * 96];
+        let output_bias = vec![0.0; 72];
+        let runner = Runner::new(
+            &ctx,
+            2,
+            2,
+            2,
+            1024,
+            72,
+            InitialWeights {
+                ft: &ft,
+                ft_bias: &ft_bias,
+                l1: &l1,
+                l1_bias: &l1_bias,
+                l2: &l2,
+                l2_bias: &l2_bias,
+                output: &output,
+                output_bias: &output_bias,
+            },
+        )
+        .unwrap();
+        let batch = Batch {
+            stm: &[0, 1, 1, -1],
+            nstm: &[1, -1, 0, -1],
+            buckets: &[0, 71],
+            targets: &[0.8, 0.2],
+            entry_weights: &[1.0, 1.0],
+        };
+        let metrics =
+            runner.step(&ctx, batch, RangerUpdateParams::default(), ScalarLossKind::BceWithLogits, 1.0).unwrap();
+        assert!(metrics.mean.is_finite());
+        let after = runner.download_weights(&ctx).unwrap();
+        assert!(after[2][..16 * 1024].iter().zip(&l1[..16 * 1024]).any(|(a, b)| a != b));
+        assert!(after[2][71 * 16 * 1024..].iter().zip(&l1[71 * 16 * 1024..]).any(|(a, b)| a != b));
+        assert_eq!(&after[2][16 * 1024..71 * 16 * 1024], &l1[16 * 1024..71 * 16 * 1024]);
+        assert!(after[0].iter().zip(&ft).any(|(a, b)| a != b));
+    }
 }
