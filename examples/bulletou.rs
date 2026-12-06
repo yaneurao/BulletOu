@@ -10002,14 +10002,18 @@ impl CudaCppSfnnQuantizedValidationCache {
                     let (raw, counts) = bulletou_cuda_cpp::sfnn_ft8_exact_validation_with_saturation(ctx, &gpu_weights, &batch.stm, &batch.nstm,
                         &batch.buckets, batch.layout.max_active, args.test_batch_size.clamp(1, 16_384))
                         .map_err(|e| format!("FT8 GPU exact validation: {e}"))?;
-                    *diagnostics = ft8_saturation_diagnostics(&counts, batch.layout.batch_size, args.verbose, "gpu-exact");
+                    let rms = (raw.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / raw.len().max(1) as f64).sqrt();
+                    *diagnostics = ft8_saturation_diagnostics(&counts, batch.layout.batch_size, shape.l1_hidden, shape.l2_size, rms, args.verbose, "gpu-exact");
                     raw.into_iter().map(|raw| QuantizedSfnnForwardOutput { raw }).collect()
                 } else {
+                    let outputs = quantized_sfnn_forward_outputs(&quantized, batch, test_args)?;
                     if args.arch().cyf_ft8 {
-                        let counts = ft8_cpu_saturation_counts(&quantized, batch);
-                        *diagnostics = ft8_saturation_diagnostics(&counts, batch.layout.batch_size, args.verbose, "cpu-exact");
+                        let counts = ft8_cpu_saturation_counts(&quantized, batch, test_args.sfnn_ft_shift,
+                            test_args.quant_ft_round, test_args.quant_crelu_round, test_args.quant_sqrcrelu_round)?;
+                        let rms = (outputs.iter().map(|x| (x.raw as f64).powi(2)).sum::<f64>() / outputs.len().max(1) as f64).sqrt();
+                        *diagnostics = ft8_saturation_diagnostics(&counts, batch.layout.batch_size, shape.l1_hidden, shape.l2_size, rms, args.verbose, "cpu-exact");
                     }
-                    quantized_sfnn_forward_outputs(&quantized, batch, test_args)?
+                    outputs
                 };
                 let report = quantized_test_report_from_outputs(&cache.positions, &outputs, test_args, 0)?;
                 let accuracy =
@@ -10022,22 +10026,60 @@ impl CudaCppSfnnQuantizedValidationCache {
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-fn ft8_saturation_diagnostics(counts: &[u64], positions: usize, verbose: bool, mode: &str) -> Option<[f64; 5]> {
+fn ft8_saturation_diagnostics(counts: &bulletou_cuda_cpp::SfnnFt8Saturation, positions: usize,
+    hidden: usize, l2: usize, output_raw_rms: f64, verbose: bool, mode: &str) -> Option<[f64; 5]> {
     let n = (positions as u64) * 2;
-    if n == 0 || counts.is_empty() { return None; }
-    let ratio = counts.iter().sum::<u64>() as f64 / (n as f64 * counts.len() as f64);
+    if n == 0 || counts.ft.is_empty() || hidden == 0 || l2 == 0 { return None; }
+    let ratio = counts.ft.iter().sum::<u64>() as f64 / (n as f64 * counts.ft.len() as f64);
+    let stride = 1 + 2 * hidden + l2;
+    let dense_ratio = |offset: usize, width: usize| -> f64 {
+        counts.dense.chunks_exact(stride).map(|row| row[1 + offset..1 + offset + width].iter().sum::<u64>()).sum::<u64>() as f64
+            / (positions as f64 * width as f64)
+    };
+    let l1_ratio = dense_ratio(0, hidden);
+    let square_ratio = dense_ratio(hidden, hidden);
+    let l2_ratio = dense_ratio(2 * hidden, l2);
     if verbose {
-        let (unit, hits) = counts.iter().copied().enumerate().max_by_key(|&(i, v)| (v, std::cmp::Reverse(i))).unwrap();
-        eprintln!("  [qstats] mode={mode} ft_upper={:.8}%", ratio * 100.0);
-        eprintln!("  [qstats-unit] mode={mode} ft_unit_upper_max={:.4}%(bucket=shared,unit={unit},hits={hits},n={n})", 100.0 * hits as f64 / n as f64);
+        let (unit, hits) = counts.ft.iter().copied().enumerate().max_by_key(|&(i, v)| (v, std::cmp::Reverse(i))).unwrap();
+        let dense_max = |offset: usize, width: usize| -> String {
+            let mut best: Option<(u64, u64, usize, usize)> = None;
+            for (bucket, row) in counts.dense.chunks_exact(stride).enumerate() {
+                if row[0] == 0 { continue; }
+                for u in 0..width {
+                    let hits = row[1 + offset + u];
+                    if best.is_none_or(|(h, d, _, _)| u128::from(hits) * u128::from(d) > u128::from(h) * u128::from(row[0])) {
+                        best = Some((hits, row[0], bucket, u));
+                    }
+                }
+            }
+            best.map_or_else(|| "n/a(no-samples)".to_owned(), |(hits, n, bucket, unit)|
+                format!("{:.4}%(bucket={bucket},unit={unit},hits={hits},n={n})", 100.0 * hits as f64 / n as f64))
+        };
+        let summary = format!("ft_unit_upper_max={:.4}%(bucket=shared,unit={unit},hits={hits},n={n}) l1_unit_upper_max={} l1_square_unit_upper_max={} l2_unit_upper_max={} l3_unit_upper_max=n/a(no-clamp)", 100.0 * hits as f64 / n as f64, dense_max(0, hidden), dense_max(hidden, hidden), dense_max(2 * hidden, l2));
+        eprintln!("{}", format_sfnn_quantized_stats(mode, [ratio, l1_ratio, square_ratio, l2_ratio, output_raw_rms], &summary));
     }
-    Some([ratio, f64::NAN, f64::NAN, f64::NAN, f64::NAN])
+    Some([ratio, l1_ratio, square_ratio, l2_ratio, output_raw_rms])
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-fn ft8_cpu_saturation_counts(weights: &QuantizedSfnnWeights, batch: &bulletou_lib::value::FastBatchHost) -> Vec<u64> {
+fn format_sfnn_quantized_stats(mode: &str, diagnostics: [f64; 5], unit_summary: &str) -> String {
+    let mut text = format!("  [qstats] mode={mode}\n    upper: ft={:.8}%  l1={:.4}%  l1_square={:.4}%  l2={:.4}%\n    output_raw_rms={:.3}\n  [qstats-unit] maximum upper saturation:",
+        diagnostics[0] * 100.0, diagnostics[1] * 100.0, diagnostics[2] * 100.0,
+        diagnostics[3] * 100.0, diagnostics[4]);
+    for field in unit_summary.split_whitespace() {
+        text.push_str("\n    ");
+        text.push_str(field);
+    }
+    text
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn ft8_cpu_saturation_counts(weights: &QuantizedSfnnWeights, batch: &bulletou_lib::value::FastBatchHost,
+    ft_shift: u32, ft_round: QuantizedRoundMode, crelu_round: QuantizedRoundMode,
+    sqrcrelu_round: QuantizedRoundMode) -> Result<bulletou_cuda_cpp::SfnnFt8Saturation, String> {
     let ft = weights.ft_size;
-    let mut counts = vec![0; ft];
+    let stride = 1 + 2 * weights.l1_hidden + weights.l2_size;
+    let mut counts = bulletou_cuda_cpp::SfnnFt8Saturation { ft: vec![0; ft], dense: vec![0; weights.num_stacks * stride] };
     for view in [&batch.stm, &batch.nstm] {
         for indices in view.chunks_exact(batch.layout.max_active) {
             for u in 0..ft {
@@ -10047,11 +10089,23 @@ fn ft8_cpu_saturation_counts(weights: &QuantizedSfnnWeights, batch: &bulletou_li
                         sum += i32::from(weights.l0w[row as usize * ft + u]) * 2;
                     }
                 }
-                counts[u] += u64::from(i32::from(sum as i16) >= 254);
+                counts.ft[u] += u64::from(i32::from(sum as i16) >= 254);
             }
         }
     }
-    counts
+    let mut state = QuantizedSfnnThreadState::new(weights);
+    for p in 0..batch.layout.batch_size {
+        quantized_sfnn_forward_sample(weights, batch, p, ft_shift, ft_round,
+            crelu_round, sqrcrelu_round, &mut state)?;
+        let row = &mut counts.dense[batch.buckets[p] as usize * stride..][..stride];
+        row[0] += 1;
+        for u in 0..weights.l1_hidden {
+            row[1 + u] += u64::from(state.l2_input[weights.l1_hidden + u] >= 127);
+            row[1 + weights.l1_hidden + u] += u64::from(state.l2_input[u] >= 127);
+        }
+        for u in 0..weights.l2_size { row[1 + 2 * weights.l1_hidden + u] += u64::from(state.l2[u] >= 127); }
+    }
+    Ok(counts)
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -21353,9 +21407,7 @@ impl CudaCppSfnnResidentValidationCache {
         ];
         self.quantized_diagnostics = Some(diagnostics);
         if args.verbose {
-            eprintln!("  [qstats] mode=gpu ft_upper={:.4}% l1_upper={:.4}% l1_square_upper={:.4}% l2_upper={:.4}% output_raw_rms={:.3}",
-                diagnostics[0]*100.0, diagnostics[1]*100.0, diagnostics[2]*100.0, diagnostics[3]*100.0, diagnostics[4]);
-            eprintln!("  [qstats-unit] mode=gpu {}", unit_stats.summary());
+            eprintln!("{}", format_sfnn_quantized_stats("gpu", diagnostics, &unit_stats.summary()));
         }
         Ok(run_one_test_pass(self.cache.as_ref(), args, &self.outputs))
     }
@@ -30766,10 +30818,18 @@ mod tests {
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn ft8_saturation_diagnostics_uses_both_views_and_preserves_missing_fields() {
-        let stats = ft8_saturation_diagnostics(&[0, 2, 4], 2, false, "test").unwrap();
+        let counts = bulletou_cuda_cpp::SfnnFt8Saturation { ft: vec![0, 2, 4], dense: vec![2, 1, 2, 0] };
+        let stats = ft8_saturation_diagnostics(&counts, 2, 1, 1, 123.0, false, "test").unwrap();
         assert_eq!(stats[0], 0.5);
-        assert!(stats[1..].iter().all(|v| v.is_nan()));
-        assert!(ft8_saturation_diagnostics(&[0], 0, false, "test").is_none());
+        assert_eq!(&stats[1..4], &[0.5, 1.0, 0.0]);
+        assert_eq!(stats[4], 123.0);
+        assert!(ft8_saturation_diagnostics(&counts, 0, 1, 1, 123.0, false, "test").is_none());
+        let display = format_sfnn_quantized_stats("gpu-exact", stats,
+            "ft_unit_upper_max=50%(bucket=shared,unit=1,hits=2,n=4) l1_unit_upper_max=100%(bucket=0,unit=0,hits=2,n=2)");
+        assert!(display.contains("upper: ft=50.00000000%  l1=50.0000%  l1_square=100.0000%  l2=0.0000%"));
+        assert!(display.contains("\n    output_raw_rms=123.000\n  [qstats-unit]"));
+        assert!(display.contains("\n    ft_unit_upper_max="));
+        assert!(display.contains("\n    l1_unit_upper_max="));
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
@@ -30777,17 +30837,17 @@ mod tests {
     #[ignore = "requires CUDA; compares FT8 exact integer outputs with CPU"]
     fn ft8_exact_gpu_matches_cpu_integer_forward() {
         let ctx = bulletou_cuda_cpp::Context::new(0).unwrap();
-        for (ft, skip) in [(64usize, true), (1024, true), (64, false), (1024, false)] {
-        let arch: NnueArch = format!("SFNN_FT8_halfkahm2_{ft}_15_64_progress8").parse().unwrap();
+        for (ft, hidden, skip) in [(64usize, 15usize, true), (1024, 16, true), (64, 16, false), (1024, 15, false)] {
+        let arch: NnueArch = format!("SFNN_FT8_halfkahm2_{ft}_{hidden}_64_progress8").parse().unwrap();
         let weights = QuantizedSfnnWeights {
             arch_desc: String::new(), feature_kind: CudaCppSfnnFeatureKind::CyfVariant(arch),
-            layerstack: arch.layerstack.unwrap(), input_size: 11, ft_size: ft, l1_hidden: 15,
+            layerstack: arch.layerstack.unwrap(), input_size: 11, ft_size: ft, l1_hidden: hidden,
             l1_skip: skip, l2_size: 64, num_stacks: 8, l1_pad_in: ft, l2_pad_in: 32, l3_pad_in: 64,
             l0w: (0..11*ft).map(|i| ((i*17%256) as i16)-128).collect(),
             l0b: (0..ft).map(|i| if i%3==0 { 32760 } else { (i as i16)*13-300 }).collect(),
             progress_params: None,
-            l1w: (0..8*(15+usize::from(skip))*ft).map(|i| ((i*7%255) as i16-127) as i8).collect(),
-            l1b: (0..8*(15+usize::from(skip))).map(|i| (i as i32-60)*131).collect(),
+            l1w: (0..8*(hidden+usize::from(skip))*ft).map(|i| ((i*7%255) as i16-127) as i8).collect(),
+            l1b: (0..8*(hidden+usize::from(skip))).map(|i| (i as i32-60)*131).collect(),
             l2w: (0..8*64*32).map(|i| ((i*11%255) as i16-127) as i8).collect(),
             l2b: (0..8*64).map(|i| (i as i32-200)*53).collect(),
             l3w: (0..8*64).map(|i| ((i*13%255) as i16-127) as i8).collect(),
@@ -30804,7 +30864,8 @@ mod tests {
         let mut state=QuantizedSfnnThreadState::new(&weights);
         let expected=(0..n).map(|i| quantized_sfnn_forward_sample(&weights,&batch,i,7,QuantizedRoundMode::Floor,
             QuantizedRoundMode::Floor,QuantizedRoundMode::Floor,&mut state).unwrap().raw).collect::<Vec<_>>();
-        let cpu_counts = ft8_cpu_saturation_counts(&weights, &batch);
+        let cpu_counts = ft8_cpu_saturation_counts(&weights, &batch, 7, QuantizedRoundMode::Floor,
+            QuantizedRoundMode::Floor, QuantizedRoundMode::Floor).unwrap();
         let gpu=bulletou_cuda_cpp::SfnnFt8ExactWeights {
             inputs:weights.input_size,ft:weights.ft_size,hidden:weights.l1_hidden,l2:weights.l2_size,
             stacks:weights.num_stacks,l1pad:weights.l1_pad_in,l2pad:weights.l2_pad_in,l3pad:weights.l3_pad_in,
@@ -30828,8 +30889,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts, expected_counts, "ft={ft}, skip={skip}");
-        assert_eq!(counts, cpu_counts, "CPU saturation counts: ft={ft}, skip={skip}");
+        assert_eq!(counts.ft, expected_counts, "ft={ft}, skip={skip}");
+        assert_eq!(counts.ft, cpu_counts.ft, "CPU FT saturation counts: ft={ft}, skip={skip}");
+        assert_eq!(counts.dense, cpu_counts.dense, "CPU dense saturation counts: ft={ft}, skip={skip}");
         }
     }
     #[cfg(feature = "cuda-cpp-backend")]

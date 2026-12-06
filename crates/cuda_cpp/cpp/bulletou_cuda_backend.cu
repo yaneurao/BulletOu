@@ -14442,6 +14442,23 @@ __global__ void sfnn_ft8_exact_validation_l3(const int* l1, const int* l2in, con
     if (skip) sum += static_cast<unsigned int>(l1[sample * (hidden + 1) + hidden]);
     output[sample] = static_cast<int>(sum);
 }
+// Per-bucket position counts and upper-clamp hits. Skip output is excluded.
+__global__ void sfnn_ft8_exact_validation_dense_saturation(const int* l1, const int* l2out,
+    const int* buckets, int* counts, size_t batch, size_t hidden, size_t l2, size_t stacks, int skip) {
+    const size_t p = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (p >= batch) return;
+    const int b = buckets[p];
+    if (b < 0 || static_cast<size_t>(b) >= stacks) return;
+    int* row = counts + static_cast<size_t>(b) * (1 + 2 * hidden + l2);
+    atomicAdd(row, 1);
+    for (size_t u = 0; u < hidden; ++u) {
+        const int x = l1[p * (hidden + static_cast<size_t>(skip)) + u];
+        if ((x >> 6) >= 127) atomicAdd(row + 1 + u, 1);
+        if ((static_cast<long long>(x) * x >> 19) >= 127) atomicAdd(row + 1 + hidden + u, 1);
+    }
+    for (size_t u = 0; u < l2; ++u)
+        if (l2out[p * l2 + u] >= 127) atomicAdd(row + 1 + 2 * hidden + u, 1);
+}
 extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* stm, BulletOuCudaCppI32Buffer* nstm, BulletOuCudaCppI32Buffer* buckets,
     BulletOuCudaCppI32Buffer* l0w, BulletOuCudaCppI32Buffer* l0b,
@@ -14451,14 +14468,17 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* ft_out, BulletOuCudaCppI32Buffer* l1_out,
     BulletOuCudaCppI32Buffer* l2_out, BulletOuCudaCppI32Buffer* raw_out,
     BulletOuCudaCppI32Buffer* saturation, BulletOuCudaCppI32Buffer* saturation_counts,
+    BulletOuCudaCppI32Buffer* dense_counts,
     size_t batch, size_t active, size_t inputs, size_t ft, size_t hidden, size_t l2,
     size_t stacks, size_t l1pad, size_t l2pad, size_t l3pad, int skip) {
     if (!ctx || !batch || !ft || ft % 2 || !hidden || !l2 || !stacks || (skip != 0 && skip != 1))
         return fail_message("invalid FT8 exact validation shape");
     const size_t out = hidden + static_cast<size_t>(skip);
-    if ((saturation == nullptr) != (saturation_counts == nullptr)) return fail_message("incomplete FT8 saturation buffers");
+    if ((saturation == nullptr) != (saturation_counts == nullptr) ||
+        (saturation == nullptr) != (dense_counts == nullptr)) return fail_message("incomplete FT8 saturation buffers");
     if ((saturation && (validate_i32_buffer(ctx,saturation,batch*ft,"FT8 saturation flags") ||
-                        validate_i32_buffer(ctx,saturation_counts,ft,"FT8 saturation counts"))) ||
+                        validate_i32_buffer(ctx,saturation_counts,ft,"FT8 saturation counts") ||
+                        validate_i32_buffer(ctx,dense_counts,stacks*(1+2*hidden+l2),"FT8 dense saturation counts"))) ||
         validate_i32_buffer(ctx,stm,batch*active,"FT8 validation stm") ||
         validate_i32_buffer(ctx,nstm,batch*active,"FT8 validation nstm") ||
         validate_i32_buffer(ctx,buckets,batch,"FT8 validation buckets") ||
@@ -14488,6 +14508,13 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
     if (block_count_1d(batch*l2,threads,&blocks,"FT8 validation L2")) return -1;
     sfnn_ft8_exact_validation_l2<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,buckets->ptr,l2w->ptr,l2b->ptr,l2_out->ptr,batch,hidden,l2,l2pad,stacks,skip);
     if (check_kernel_launch("FT8 validation L2")) return -1;
+    if (dense_counts) {
+        if (cudaMemsetAsync(dense_counts->ptr, 0, stacks*(1+2*hidden+l2)*sizeof(int), ctx->stream) != cudaSuccess)
+            return fail_message("FT8 dense saturation reset failed");
+        if (block_count_1d(batch,threads,&blocks,"FT8 dense saturation")) return -1;
+        sfnn_ft8_exact_validation_dense_saturation<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,l2_out->ptr,buckets->ptr,dense_counts->ptr,batch,hidden,l2,stacks,skip);
+        if (check_kernel_launch("FT8 dense saturation")) return -1;
+    }
     if (block_count_1d(batch,threads,&blocks,"FT8 validation L3")) return -1;
     sfnn_ft8_exact_validation_l3<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,l2_out->ptr,buckets->ptr,l3w->ptr,l3b->ptr,raw_out->ptr,batch,hidden,l2,l3pad,stacks,skip);
     return check_kernel_launch("FT8 validation L3");
