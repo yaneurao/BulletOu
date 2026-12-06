@@ -1831,10 +1831,6 @@ impl QuantizedTestArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
-        if (self.arch.cyf_ft8 || self.arch.cyf_mixed) && (self.arch.cyf_flags != 7 || self.arch.dims() != (1024,15,64)
-            || self.arch.layerstack != parse_sfnn_layerstack_spec("progress8", "CYF").ok()) {
-            return Err("CYF variant quantized-test is not yet integrated".into());
-        }
         if (self.arch.cyf_ft8 || self.arch.cyf_mixed) && self.mode != QuantizedTestMode::CpuExact {
             return Err("CYF quantized-test currently requires --mode cpu-exact".into());
         }
@@ -5865,10 +5861,6 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
-        if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| (arch.cyf_ft8 || arch.cyf_mixed)
-            && (arch.cyf_flags != 7 || arch.dims() != (1024,15,64) || arch.layerstack != parse_sfnn_layerstack_spec("progress8", "CYF").ok())) {
-            return Err("CYF variant training is not yet integrated".into());
-        }
         if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_mixed && self.sfnn_qat_ft) {
             return Err("CYF mixed FT QAT is not yet supported; omit --sfnn-qat-ft".into());
         }
@@ -8020,10 +8012,9 @@ fn parse_quantized_sfnn_nn_bin(
     })?;
     let arch_desc = String::from_utf8_lossy(desc_bytes).to_string();
     if arch.cyf_ft8 || arch.cyf_mixed {
-        let expected = if arch.cyf_ft8 { bulletou_lib::value::nnue_save_cyf_ft8::FT8_ARCH }
-            else { "SFNN_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_15_64_PROGRESS8" };
+        let expected = arch.cli_name().to_ascii_uppercase();
         let legacy = expected.replace("HALFKAHM2", "HALFKA_HM2");
-        if !arch_desc.eq_ignore_ascii_case(expected) && !arch_desc.eq_ignore_ascii_case(&legacy) {
+        if !arch_desc.eq_ignore_ascii_case(&expected) && !arch_desc.eq_ignore_ascii_case(&legacy) {
             return Err(format!("{}: CYF architecture description mismatch: {arch_desc}", path.display()));
         }
     }
@@ -8303,7 +8294,8 @@ fn quantized_sfnn_ft_forward_sample(
             }
         }
 
-        if weights.feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed {
+        if weights.feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed
+            || matches!(weights.feature_kind, CudaCppSfnnFeatureKind::CyfVariant(a) if a.cyf_mixed) {
             let pair = |a: i32, b: i32| {
                 let a = i32::from((a / 2) as i16).clamp(0, 127);
                 let b = i32::from((b / 2) as i16).clamp(0, 127);
@@ -10599,8 +10591,10 @@ fn quantized_sfnn_weights_from_cuda_cpp_readback(
 #[cfg(feature = "cuda-cpp-backend")]
 fn quantize_sfnn_ft_weight(feature_kind: CudaCppSfnnFeatureKind, row: usize, value: f32) -> i16 {
     let scale = f32::from(SFNN_QA);
-    if feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyf ||
-        (feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed && row >= 73_305) {
+    if feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyf
+        || matches!(feature_kind, CudaCppSfnnFeatureKind::CyfVariant(a) if a.cyf_ft8)
+        || (row >= 73_305 && (feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed
+            || matches!(feature_kind, CudaCppSfnnFeatureKind::CyfVariant(a) if a.cyf_mixed))) {
         i16::from(sfnn_quantise_i8(value, scale))
     } else {
         sfnn_quantise_i16(value, scale)
@@ -26981,6 +26975,15 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         }
         arch = "SFNN_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_15_64_PROGRESS8".to_string();
     }
+    if let CudaCppSfnnFeatureKind::CyfVariant(a) = feature_kind {
+        if nn16_weight_scale.is_some() || (shape.ft_size, shape.l1_hidden, shape.l2_size) != a.dims()
+            || !shape.l1_skip || shape.num_stacks != a.layerstack.unwrap_or(LayerStackMode::Kingrank3by3).num_stacks()
+            || weights.l0b.len() != shape.ft_size
+            || l0w_for_export.len() != feature_kind.base_input_size() * shape.ft_size {
+            return Err("CYF variant export shape mismatch or unsupported nn16 format".into());
+        }
+        arch = a.cli_name().to_ascii_uppercase();
+    }
     if let Some(qb) = nn16_weight_scale {
         arch.push_str(&format!(";FCWeightBits=16;QB={qb};H1={};Skip={};H2={}",
             shape.l1_hidden, u8::from(shape.l1_skip), shape.l2_size));
@@ -26989,7 +26992,10 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
     // an existing export.
     let file = std::fs::File::create(path).map_err(|err| format!("failed to create {}: {err}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    let version = if feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed { 0x3654_4659 }
+    let ft8_variant = matches!(feature_kind, CudaCppSfnnFeatureKind::CyfVariant(a) if a.cyf_ft8);
+    let mixed = feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed
+        || matches!(feature_kind, CudaCppSfnnFeatureKind::CyfVariant(a) if a.cyf_mixed);
+    let version = if ft8_variant { 0x3854_4659 } else if mixed { 0x3654_4659 }
         else if nn16_weight_scale.is_some() { export_nn16::VERSION } else { SFNN_NNUE_VERSION };
     writer.write_all(&version.to_le_bytes())
         .and_then(|_| writer.write_all(&KHASH_SFNN.to_le_bytes()))
@@ -26998,8 +27004,19 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
         .map_err(|err| format!("failed to write SFNN nn.bin header {}: {err}", path.display()))?;
     if let Some(qb) = nn16_weight_scale { write_nnue_bin_chunk(&mut writer, path, "nn16 QB", &qb.to_le_bytes())?; }
     write_nnue_bin_chunk(&mut writer, path, "FT hash", &FT_HASH_SFNN.to_le_bytes())?;
-    write_sfnn_leb128_i16_chunk(&mut writer, path, "l0b", &weights.l0b, f32::from(SFNN_QA))?;
-    if feature_kind == CudaCppSfnnFeatureKind::Halfka2hmCyfMixed {
+    if ft8_variant {
+        for &value in &weights.l0b {
+            write_nnue_bin_chunk(&mut writer, path, "l0b", &sfnn_quantise_i16(value, f32::from(SFNN_QA)).to_le_bytes())?;
+        }
+        let mut bytes = vec![0u8; 65_536];
+        for chunk in l0w_for_export.chunks(bytes.len()) {
+            for (dst, &value) in bytes.iter_mut().zip(chunk) { *dst = sfnn_quantise_i8(value, f32::from(SFNN_QA)) as u8; }
+            write_nnue_bin_chunk(&mut writer, path, "FT8 weights", &bytes[..chunk.len()])?;
+        }
+    } else {
+        write_sfnn_leb128_i16_chunk(&mut writer, path, "l0b", &weights.l0b, f32::from(SFNN_QA))?;
+    }
+    if mixed {
         let piece_len = 73_305usize * shape.ft_size;
         if l0w_for_export.len() != feature_kind.base_input_size() * shape.ft_size || weights.l0b.len() != shape.ft_size {
             return Err("CYF mixed FT tensor length mismatch".into());
@@ -27011,7 +27028,7 @@ fn write_cuda_cpp_sfnn_nn_bin_format(
             for (dst, &value) in bytes.iter_mut().zip(chunk) { *dst = sfnn_quantise_i8(value, f32::from(SFNN_QA)) as u8; }
             write_nnue_bin_chunk(&mut writer, path, "CYF threat/EK", &bytes[..chunk.len()])?;
         }
-    } else {
+    } else if !ft8_variant {
         write_sfnn_leb128_i16_chunk(&mut writer, path, "l0w", l0w_for_export, f32::from(SFNN_QA))?;
     }
     for stack in 0..shape.num_stacks {
@@ -30702,6 +30719,53 @@ mod tests {
         assert!(batch.stm[a..].iter().all(|&i| i == -1));
         assert!(batch.nstm[b..].iter().all(|&i| i == -1));
         assert!((0..8).contains(&batch.buckets[0]));
+    }
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires BULLETOU_CYF_VARIANT_DIR with engine-generated zero models"]
+    fn cyf_variants_match_engine_zero_models() {
+        let dir = std::path::PathBuf::from(std::env::var_os("BULLETOU_CYF_VARIANT_DIR").unwrap());
+        for (name, filename, random) in [
+            ("SFNN_FT8_halfkahm2_64_15_64_Progress8", "cyf-base-ft8-64.bin", false),
+            ("SFNN_FT8_halfkahm2_CYF_EK_64_15_64_Progress8", "cyf-ek-ft8-64.bin", false),
+            ("SFNN_halfkahm2_CYF_EK_64_15_64_Progress8", "cyf-ek-mixed-64.bin", false),
+            ("SFNN_FT8_halfkahm2_CYF_EK_64_15_64_Progress8", "cyf-ek-ft8-random-64.bin", true),
+            ("SFNN_halfkahm2_CYF_EK_64_15_64_Progress8", "cyf-ek-mixed-random-64.bin", true),
+        ] {
+            let arch: NnueArch = name.parse().unwrap();
+            let kind = cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap();
+            let shape = bulletou_cuda_cpp::SfnnForwardShape {
+                input_size: kind.base_input_size(), ft_size: 64, l1_hidden: 15,
+                l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
+                l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
+                factorizer_progress_axis: false, factorizer_king_hand_pair: false,
+                factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false,
+            };
+            let reference = dir.join(filename);
+            let parsed = parse_quantized_sfnn_nn_bin(&reference, arch, arch.layerstack.unwrap()).unwrap();
+            assert_eq!(parsed.input_size, shape.input_size);
+            let w = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+                l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
+                l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
+                l0w: parsed.l0w.iter().map(|&v| f32::from(v) / 127.0).collect(),
+                l0b: parsed.l0b.iter().map(|&v| f32::from(v) / 127.0).collect(),
+                l1w: vec![0.0; 8 * 16 * 64], l1b: vec![0.0; 8 * 16],
+                l1fw: None, l1fb: None, l1axw: None, l1axb: None,
+                l2w: vec![0.0; 8 * 64 * 30], l2b: vec![0.0; 8 * 64],
+                l2fw: None, l2fb: None, l2axw: None, l2axb: None,
+                l3w: vec![0.0; 8 * 64], l3b: vec![0.0; 8],
+                l3fw: None, l3fb: None, l3axw: None, l3axb: None,
+            };
+            let path = dir.join(format!("bulletou-variant-{}.bin", std::process::id()));
+            write_cuda_cpp_sfnn_nn_bin(&path, kind, shape, &w,
+                SfnnFactorizerSpec::NONE, SfnnFactorizerAlphaSpec::ONE, None, None, None).unwrap();
+            let actual = std::fs::read(&path).unwrap();
+            let expected = std::fs::read(&reference).unwrap();
+            assert_eq!(actual.len(), expected.len(), "{name}");
+            let prefix = if random { expected.len() - 8 * (4 + 16 * 4 + 16 * 64 + 64 * 4 + 64 * 32 + 4 + 64) } else { expected.len() };
+            assert_eq!(&actual[..prefix], &expected[..prefix], "{name}");
+            std::fs::remove_file(path).unwrap();
+        }
     }
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
