@@ -6581,7 +6581,7 @@ int launch_sfnn_forward_kernels(
     const int* ft_sample_order = nullptr;
     const bool sort_hm2_ft = !ctx->bn[0].params &&
         (sfnn_hm2_or_cyf_base(input_size) || ((folded_l0w || fused_factorized_half) && sfnn_hm2_or_cyf_base(effective_input_size)))
-        && (ft_size == 2304 || (ft_size == 1536 && ctx->sfnn_ft_fp16) || (ft_size == 1024 && ctx->sfnn_ft_fp16 && sfnn_hm2_or_cyf_base(effective_input_size))) && batch >= 1024 && batch <= static_cast<size_t>(INT_MAX)
+        && (ft_size == 2304 || (ft_size == 1536 && ctx->sfnn_ft_fp16) || (ft_size == 1024 && sfnn_hm2_or_cyf_base(effective_input_size))) && batch >= 1024 && batch <= static_cast<size_t>(INT_MAX)
         && std::getenv("BULLETOU_HM2_FT_SORT_REFERENCE") == nullptr;
     const bool qat_packed_candidate = ctx->dense_qat &&
         (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE ||
@@ -7937,7 +7937,7 @@ int launch_sfnn_inverse_index_for_perspective(
     // summation order. Empty rows can be skipped when accumulating: their
     // contribution is zero and the previous minibatch gradient must remain.
     const bool hm2_gather = sfnn_hm2_or_cyf_base(n_features) &&
-        (ft_size == 2304 || (ft_size == 1536 && half_gradients) || (ft_size == 1024 && half_gradients)) && batch >= 1024
+        (ft_size == 2304 || (ft_size == 1536 && half_gradients) || (ft_size == 1024 && (half_gradients || !ctx->bn[0].params))) && batch >= 1024
         && std::getenv("BULLETOU_HM2_FT_GATHER_REFERENCE") == nullptr;
     if (hm2_gather) {
         dim3 block(64, 4);

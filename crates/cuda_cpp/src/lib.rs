@@ -12126,7 +12126,7 @@ mod tests {
     fn hm2_ft_sorted_forward_matches_original_order() {
         use super::*;
         let ctx = Context::new(0).unwrap();
-        for ft in [32usize, 1536, 2304] {
+        for ft in [32usize, 1024, 1536, 2304] {
             let (batch, active, input) = (13usize, 3usize, 5000usize);
             let mut stm = vec![-1; batch * active];
             let mut nstm = vec![-1; batch * active];
@@ -12580,20 +12580,21 @@ mod tests {
         use super::*;
         let ctx = Context::new(0).unwrap();
         let features = 7usize;
-        let ft = 2304usize;
-        let pre: Vec<f32> = (0..8 * ft).map(|i| ((i % 37) as f32 - 18.0) * 0.003).collect();
-        let positions = I32Buffer::from_host(&ctx, &[0, 3, 7, 1, 4, 1, 2, 6]).unwrap();
-        let offsets = I32Buffer::from_host(&ctx, &[0, 3, 3, 5, 6, 6, 8, 8]).unwrap();
-        let pre = F32Buffer::from_host(&ctx, &pre).unwrap();
-        let initial: Vec<f32> = (0..features * ft).map(|i| (i % 13) as f32 * 0.1).collect();
-        let reference = F32Buffer::from_host(&ctx, &initial).unwrap();
-        let tiled = F32Buffer::from_host(&ctx, &initial).unwrap();
-        for add in [0, 1, 1] {
-            for (output, flag) in [(&reference, 0), (&tiled, 1)] {
-                check(unsafe { ffi::bulletou_test_sfnn_ft_gather(ctx.as_ptr(), pre.as_ptr(),
-                    positions.as_ptr(), offsets.as_ptr(), output.as_ptr(), features, ft, flag, add) }).unwrap();
+        for ft in [1024usize, 2304] {
+            let pre: Vec<f32> = (0..8 * ft).map(|i| ((i % 37) as f32 - 18.0) * 0.003).collect();
+            let positions = I32Buffer::from_host(&ctx, &[0, 3, 7, 1, 4, 1, 2, 6]).unwrap();
+            let offsets = I32Buffer::from_host(&ctx, &[0, 3, 3, 5, 6, 6, 8, 8]).unwrap();
+            let pre = F32Buffer::from_host(&ctx, &pre).unwrap();
+            let initial: Vec<f32> = (0..features * ft).map(|i| (i % 13) as f32 * 0.1).collect();
+            let reference = F32Buffer::from_host(&ctx, &initial).unwrap();
+            let tiled = F32Buffer::from_host(&ctx, &initial).unwrap();
+            for add in [0, 1, 1] {
+                for (output, flag) in [(&reference, 0), (&tiled, 1)] {
+                    check(unsafe { ffi::bulletou_test_sfnn_ft_gather(ctx.as_ptr(), pre.as_ptr(),
+                        positions.as_ptr(), offsets.as_ptr(), output.as_ptr(), features, ft, flag, add) }).unwrap();
+                }
+                assert_eq!(reference.download(&ctx).unwrap(), tiled.download(&ctx).unwrap());
             }
-            assert_eq!(reference.download(&ctx).unwrap(), tiled.download(&ctx).unwrap());
         }
     }
     #[test]
