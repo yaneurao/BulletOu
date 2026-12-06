@@ -24,6 +24,9 @@ pub mod teacher_path;
 /// value networks.
 pub mod validate;
 
+/// Scalar reference for the SFNN2 dense network and its gradients.
+pub mod sfnn2_reference;
+
 // TODO: Remove these re-exports as they are exported in the `trainer` module
 pub use trainer::{
     schedule::{TrainingSchedule, TrainingSteps, lr, wdl},

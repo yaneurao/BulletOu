@@ -8,6 +8,7 @@
 
 ## FT8・CYFと量子化
 
+- [SFNN2 HalfKA_hm2 1024-16-32 仕様案](ft8/sfnn2-halfkahm2-1024-16-32.md) — 合意済み構造、量子化目標、未確定事項と検証方針。
 - [StockfishとSFNN_FT8の構造比較・SFNN2検討](ft8/stockfish-sfnn2-architecture-comparison-20261207.md) — 入力、後段の接続、整数スケール、bucketの違いと導入候補。
 - [StockfishのFT8・QAT・重みclip調査](ft8/stockfish-ft8-quantization-clip-20261207.md) — StockfishとBulletOuの量子化、QAT、実効重みclipの比較。
 - [FT8の学習率倍率と飽和率](ft8/ft8-lr-saturation-20261206.md) — 精度を揃えたFT/L1/L2の倍率比較。
