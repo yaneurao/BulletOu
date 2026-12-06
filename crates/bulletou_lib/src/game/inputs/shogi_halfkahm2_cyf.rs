@@ -1,6 +1,5 @@
 //! HalfKA_hm2 + CYF ThreatFull NEE + entering-king input enumeration.
-//!
-//! FT8 training and export must be implemented before using this architecture.
+//! Shared input mapping for CYF FT8 and mixed FT networks.
 use super::SparseInputType;
 use super::shogi_halfka::is_hm_mirror;
 use super::shogi_halfka_hm2::{fill_halfka_hm2_feature_indices_from_board, HALFKA_HM2_DIMENSIONS};

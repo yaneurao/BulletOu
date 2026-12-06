@@ -3137,13 +3137,21 @@ mod tests {
         pos.as_bytes_mut()[1] = 76;
         for i in 0..54 { let bit = 94 + i * 3 + 1; pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
         pos.as_bytes_mut()[38] = 1;
-        let data = [pos, pos];
+        let mut other = pos;
+        other.as_bytes_mut()[32..34].copy_from_slice(&(-600i16).to_le_bytes());
+        let data = [pos, other];
         let mut config = sfnn_config();
         config.lambda = 1.0;
+        config.win_rate_model = true;
+        config.wrm_target = WinRateModelTargetParams::new(0.0, 380.0).unwrap();
         let batch = prepare_sfnn_fast_batch_from_board_features(
             "halfkahm2_cyf", &data, &config, None, fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE,
         );
         batch.validate().unwrap();
+        for (sample, position) in data.iter().enumerate() {
+            let expected = config.wrm_target.probability(f32::from(position.score()));
+            assert!((batch.targets[sample] - expected).abs() < 1e-7, "teacher/validation target mismatch");
+        }
         let mut stm = [0; CYF_MAX_ACTIVE];
         let mut nstm = [0; CYF_MAX_ACTIVE];
         let (a, b) = fill_halfkahm2_cyf_indices(&pos.decode(), &mut stm, &mut nstm);
