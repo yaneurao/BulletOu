@@ -27,6 +27,18 @@ pub struct Network {
     pub buckets: Vec<Bucket>,
 }
 
+/// Unfactorized floating-point weights in the reference runner's group order.
+pub struct FloatWeights<'a> {
+    pub ft: &'a [f32],
+    pub ft_bias: &'a [f32],
+    pub l1: &'a [f32],
+    pub l1_bias: &'a [f32],
+    pub l2: &'a [f32],
+    pub l2_bias: &'a [f32],
+    pub output: &'a [f32],
+    pub output_bias: &'a [f32],
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -81,6 +93,41 @@ fn get_i8s(r: &mut impl Read, n: usize) -> io::Result<Vec<i8>> {
 }
 
 impl Network {
+    /// Convert unfactorized reference weights; out-of-range values are errors.
+    pub fn from_float(w: &FloatWeights<'_>) -> io::Result<Self> {
+        if w.ft.len() != FT_ROWS * FT_WIDTH
+            || w.ft_bias.len() != FT_WIDTH
+            || w.l1.len() != STACKS * 16 * FT_WIDTH
+            || w.l1_bias.len() != STACKS * 16
+            || w.l2.len() != STACKS * 32 * 32
+            || w.l2_bias.len() != STACKS * 32
+            || w.output.len() != STACKS * 96
+            || w.output_bias.len() != STACKS
+        {
+            return Err(invalid("invalid SFNN2 float weight shape"));
+        }
+        let q8 = |v: &[f32], scale| -> io::Result<Vec<i8>> {
+            v.iter().map(|&x| quantize(x, scale, 127).map(|q| q as i8)).collect()
+        };
+        let q32 =
+            |v: &[f32], scale| -> io::Result<Vec<i32>> { v.iter().map(|&x| quantize(x, scale, i32::MAX)).collect() };
+        let ft_bias =
+            w.ft_bias.iter().map(|&x| quantize(x, 256.0, 32767).map(|q| q as i16)).collect::<io::Result<Vec<_>>>()?;
+        let ft_weights = q8(w.ft, 256.0)?;
+        let mut buckets = Vec::with_capacity(STACKS);
+        for k in 0..STACKS {
+            buckets.push(Bucket {
+                b1: q32(&w.l1_bias[k * 16..(k + 1) * 16], 16384.0)?,
+                w1: q8(&w.l1[k * 16 * FT_WIDTH..(k + 1) * 16 * FT_WIDTH], 128.0)?,
+                b2: q32(&w.l2_bias[k * 32..(k + 1) * 32], 8192.0)?,
+                w2: q8(&w.l2[k * 1024..(k + 1) * 1024], 64.0)?,
+                b3: quantize(w.output_bias[k], 16384.0, i32::MAX)?,
+                w3: q8(&w.output[k * 96..(k + 1) * 96], 128.0)?,
+            });
+        }
+        Ok(Self { ft_bias, ft_weights, buckets })
+    }
+
     fn validate(&self) -> io::Result<()> {
         if self.ft_bias.len() != FT_WIDTH || self.ft_weights.len() != FT_ROWS * FT_WIDTH || self.buckets.len() != STACKS
         {
@@ -178,6 +225,59 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn float_weights_convert_in_runner_order_and_validate() {
+        let mut ft = vec![0.0; FT_ROWS * FT_WIDTH];
+        ft[FT_WIDTH + 2] = -1.5 / 256.0;
+        let ft_bias = vec![1.0; FT_WIDTH];
+        let mut l1 = vec![0.0; STACKS * 16 * FT_WIDTH];
+        l1[71 * 16 * FT_WIDTH + 5] = 3.0 / 128.0;
+        let mut l1_bias = vec![0.0; STACKS * 16];
+        l1_bias[71 * 16 + 14] = 1.0;
+        l1_bias[71 * 16 + 15] = 0.5;
+        let l2 = vec![0.0; STACKS * 1024];
+        let l2_bias = vec![0.0; STACKS * 32];
+        let mut output = vec![0.0; STACKS * 96];
+        for (i, value) in [(14, 1.0), (15, 2.0), (30, 3.0), (31, 4.0)] {
+            output[71 * 96 + i] = value / 128.0;
+        }
+        let mut output_bias = vec![0.0; STACKS];
+        output_bias[71] = 5.0 / 16384.0;
+        let w = FloatWeights {
+            ft: &ft,
+            ft_bias: &ft_bias,
+            l1: &l1,
+            l1_bias: &l1_bias,
+            l2: &l2,
+            l2_bias: &l2_bias,
+            output: &output,
+            output_bias: &output_bias,
+        };
+        let net = Network::from_float(&w).unwrap();
+        assert_eq!(net.ft_weights[FT_WIDTH + 2], -2);
+        assert_eq!(net.buckets[71].w1[5], 3);
+        let b = &net.buckets[71];
+        assert_eq!(
+            crate::sfnn2_reference::integer_forward(
+                &vec![0; FT_WIDTH],
+                16,
+                32,
+                &b.w1,
+                &b.b1,
+                &b.w2,
+                &b.b2,
+                &b.w3,
+                b.b3
+            ),
+            Some(9025)
+        );
+        let invalid_shape = FloatWeights { ft: &ft[..1], ..w };
+        assert!(Network::from_float(&invalid_shape).is_err());
+        let mut invalid_output = output.clone();
+        invalid_output[0] = 1.0;
+        let invalid_range = FloatWeights { output: &invalid_output, ..w };
+        assert!(Network::from_float(&invalid_range).is_err());
+    }
     #[test]
     fn quantization_rounds_ties_even_and_rejects_overflow() {
         assert_eq!(quantize(0.5 / 256.0, 256.0, 127).unwrap(), 0);
