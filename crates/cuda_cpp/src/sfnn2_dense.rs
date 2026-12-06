@@ -1,0 +1,242 @@
+//! Correctness-first SFNN2 dense CUDA path. Not yet used by the trainer.
+use super::*;
+
+unsafe extern "C" {
+    fn bulletou_sfnn2_dense_reference(
+        ctx: *mut ffi::BulletOuCudaCppContext,
+        x: *mut ffi::BulletOuCudaCppF32Buffer,
+        buckets: *mut ffi::BulletOuCudaCppI32Buffer,
+        w1: *mut ffi::BulletOuCudaCppF32Buffer,
+        b1: *mut ffi::BulletOuCudaCppF32Buffer,
+        w2: *mut ffi::BulletOuCudaCppF32Buffer,
+        b2: *mut ffi::BulletOuCudaCppF32Buffer,
+        w3: *mut ffi::BulletOuCudaCppF32Buffer,
+        b3: *mut ffi::BulletOuCudaCppF32Buffer,
+        upstream: *mut ffi::BulletOuCudaCppF32Buffer,
+        output: *mut ffi::BulletOuCudaCppF32Buffer,
+        gx: *mut ffi::BulletOuCudaCppF32Buffer,
+        gw1: *mut ffi::BulletOuCudaCppF32Buffer,
+        gb1: *mut ffi::BulletOuCudaCppF32Buffer,
+        gw2: *mut ffi::BulletOuCudaCppF32Buffer,
+        gb2: *mut ffi::BulletOuCudaCppF32Buffer,
+        gw3: *mut ffi::BulletOuCudaCppF32Buffer,
+        gb3: *mut ffi::BulletOuCudaCppF32Buffer,
+        batch: usize,
+        inputs: usize,
+        stacks: usize,
+    ) -> i32;
+}
+
+pub struct Weights<'a> {
+    pub w1: &'a F32Buffer,
+    pub b1: &'a F32Buffer,
+    pub w2: &'a F32Buffer,
+    pub b2: &'a F32Buffer,
+    pub w3: &'a F32Buffer,
+    pub b3: &'a F32Buffer,
+}
+pub struct Gradients<'a> {
+    pub upstream: &'a F32Buffer,
+    pub input: &'a F32Buffer,
+    pub w1: &'a F32Buffer,
+    pub b1: &'a F32Buffer,
+    pub w2: &'a F32Buffer,
+    pub b2: &'a F32Buffer,
+    pub w3: &'a F32Buffer,
+    pub b3: &'a F32Buffer,
+}
+
+/// Computes the floating-point dense path. Gradients are overwritten, not accumulated.
+/// Invalid bucket indexes produce NaN output and no gradients for that sample.
+pub fn forward_backward(
+    ctx: &Context,
+    input: &F32Buffer,
+    buckets: &I32Buffer,
+    weights: Weights<'_>,
+    output: &F32Buffer,
+    gradients: Option<Gradients<'_>>,
+    batch: usize,
+    inputs: usize,
+    stacks: usize,
+) -> Result<()> {
+    let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
+    // The CUDA entry point validates device ownership, lengths, and shape.
+    check(unsafe {
+        bulletou_sfnn2_dense_reference(
+            ctx.as_ptr(),
+            input.as_ptr(),
+            buckets.as_ptr(),
+            weights.w1.as_ptr(),
+            weights.b1.as_ptr(),
+            weights.w2.as_ptr(),
+            weights.b2.as_ptr(),
+            weights.w3.as_ptr(),
+            weights.b3.as_ptr(),
+            ptr(gradients.as_ref().map(|g| g.upstream)),
+            output.as_ptr(),
+            ptr(gradients.as_ref().map(|g| g.input)),
+            ptr(gradients.as_ref().map(|g| g.w1)),
+            ptr(gradients.as_ref().map(|g| g.b1)),
+            ptr(gradients.as_ref().map(|g| g.w2)),
+            ptr(gradients.as_ref().map(|g| g.b2)),
+            ptr(gradients.as_ref().map(|g| g.w3)),
+            ptr(gradients.as_ref().map(|g| g.b3)),
+            batch,
+            inputs,
+            stacks,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shortcut_and_bucket_gradients() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let x = f(&[0.25, 0.5, 0.5, 0.25]);
+        let buckets = I32Buffer::from_host(&ctx, &[0, 1]).unwrap();
+        let w1 = f(&[0.0; 64]);
+        let mut bias = [0.0; 32];
+        bias[14] = 0.2;
+        bias[15] = 0.3;
+        bias[30] = 0.5;
+        bias[31] = 0.1;
+        let b1 = f(&bias);
+        let w2 = f(&[0.0; 2048]);
+        let b2 = f(&[0.0; 64]);
+        let w3 = f(&[0.0; 192]);
+        let b3 = f(&[0.0; 2]);
+        let upstream = f(&[1.0, 2.0]);
+        let out = F32Buffer::new(&ctx, 2).unwrap();
+        let gx = F32Buffer::new(&ctx, 4).unwrap();
+        let gw1 = F32Buffer::new(&ctx, 64).unwrap();
+        let gb1 = F32Buffer::new(&ctx, 32).unwrap();
+        let gw2 = F32Buffer::new(&ctx, 2048).unwrap();
+        let gb2 = F32Buffer::new(&ctx, 64).unwrap();
+        let gw3 = F32Buffer::new(&ctx, 192).unwrap();
+        let gb3 = F32Buffer::new(&ctx, 2).unwrap();
+        forward_backward(
+            &ctx,
+            &x,
+            &buckets,
+            Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
+            &out,
+            Some(Gradients {
+                upstream: &upstream,
+                input: &gx,
+                w1: &gw1,
+                b1: &gb1,
+                w2: &gw2,
+                b2: &gb2,
+                w3: &gw3,
+                b3: &gb3,
+            }),
+            2,
+            2,
+            2,
+        )
+        .unwrap();
+        let y = out.download(&ctx).unwrap();
+        assert!((y[0] + 0.1).abs() < 1e-6 && (y[1] - 0.4).abs() < 1e-6);
+        let g = gb1.download(&ctx).unwrap();
+        assert_eq!([g[14], g[15], g[30], g[31]], [1.0, -1.0, 2.0, -2.0]);
+        assert_eq!(gb3.download(&ctx).unwrap(), vec![1.0, 2.0]);
+        let g = gw3.download(&ctx).unwrap();
+        assert!((g[14] - 0.04).abs() < 1e-6 && (g[96 + 14] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn all_dense_paths_match_finite_differences() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let mut hx = vec![0.3, -0.2];
+        let mut hw1 = vec![0.02; 32];
+        let mut hb1 = vec![0.15; 16];
+        hb1[14] = 0.23;
+        hb1[15] = -0.17;
+        let mut hw2 = vec![0.025; 1024];
+        let mut hb2 = vec![0.12; 32];
+        let mut hw3 = vec![0.01; 96];
+        let mut hb3 = vec![0.05];
+        let x = f(&hx);
+        let w1 = f(&hw1);
+        let b1 = f(&hb1);
+        let w2 = f(&hw2);
+        let b2 = f(&hb2);
+        let w3 = f(&hw3);
+        let b3 = f(&hb3);
+        let buckets = I32Buffer::from_host(&ctx, &[0]).unwrap();
+        let out = F32Buffer::new(&ctx, 1).unwrap();
+        let upstream = f(&[1.0]);
+        let gx = F32Buffer::new(&ctx, 2).unwrap();
+        let gw1 = F32Buffer::new(&ctx, 32).unwrap();
+        let gb1 = F32Buffer::new(&ctx, 16).unwrap();
+        let gw2 = F32Buffer::new(&ctx, 1024).unwrap();
+        let gb2 = F32Buffer::new(&ctx, 32).unwrap();
+        let gw3 = F32Buffer::new(&ctx, 96).unwrap();
+        let gb3 = F32Buffer::new(&ctx, 1).unwrap();
+        let weights = || Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 };
+        forward_backward(
+            &ctx,
+            &x,
+            &buckets,
+            weights(),
+            &out,
+            Some(Gradients {
+                upstream: &upstream,
+                input: &gx,
+                w1: &gw1,
+                b1: &gb1,
+                w2: &gw2,
+                b2: &gb2,
+                w3: &gw3,
+                b3: &gb3,
+            }),
+            1,
+            2,
+            1,
+        )
+        .unwrap();
+        let eval = || {
+            forward_backward(&ctx, &x, &buckets, weights(), &out, None, 1, 2, 1).unwrap();
+            out.download(&ctx).unwrap()[0]
+        };
+        macro_rules! check {
+            ($host:ident,$dev:ident,$grad:ident,$i:expr) => {{
+                let index = $i;
+                let expected = $grad.download(&ctx).unwrap()[index];
+                $host[index] += 0.01;
+                $dev.upload(&ctx, &$host).unwrap();
+                let plus = eval();
+                $host[index] -= 0.02;
+                $dev.upload(&ctx, &$host).unwrap();
+                let minus = eval();
+                $host[index] += 0.01;
+                $dev.upload(&ctx, &$host).unwrap();
+                let actual = (plus - minus) / 0.02;
+                assert!(
+                    (actual - expected).abs() < 0.0002,
+                    "{}[{}]: {} vs {}",
+                    stringify!($host),
+                    index,
+                    actual,
+                    expected
+                );
+            }};
+        }
+        check!(hx, x, gx, 0);
+        check!(hw1, w1, gw1, 0);
+        check!(hw1, w1, gw1, 28);
+        check!(hb1, b1, gb1, 0);
+        check!(hb1, b1, gb1, 14);
+        check!(hb1, b1, gb1, 15);
+        check!(hw2, w2, gw2, 0);
+        check!(hb2, b2, gb2, 0);
+        check!(hw3, w3, gw3, 0);
+        check!(hw3, w3, gw3, 32);
+        check!(hw3, w3, gw3, 64);
+        check!(hb3, b3, gb3, 0);
+    }
+}

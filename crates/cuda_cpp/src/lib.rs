@@ -10,6 +10,7 @@ mod revive_common;
 pub mod revival_rng;
 pub mod ft_factorizer_switch;
 pub mod l1_factorizer_switch;
+pub mod sfnn2_dense;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CudaCppError {

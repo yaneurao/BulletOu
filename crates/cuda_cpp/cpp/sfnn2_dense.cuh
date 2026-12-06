@@ -1,0 +1,98 @@
+// Correctness-first SFNN2 dense forward/backward for one input batch.
+// This is not connected to the trainer and does not implement QAT.
+#pragma once
+
+__device__ __forceinline__ float sfnn2_c(float x) { return fminf(1.0f, fmaxf(0.0f, x)); }
+__device__ __forceinline__ float sfnn2_s(float x) { return fminf(1.0f, x*x); }
+
+__global__ void sfnn2_dense_reference_kernel(
+    const float* x, const int* buckets, const float* w1, const float* b1,
+    const float* w2, const float* b2, const float* w3, const float* b3,
+    const float* upstream, float* output, float* gx, float* gw1, float* gb1,
+    float* gw2, float* gb2, float* gw3, float* gb3,
+    size_t batch, size_t inputs, size_t stacks) {
+    const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (sample >= batch) return;
+    const int bucket = buckets[sample];
+    if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) {
+        output[sample] = NAN;
+        if (gx) for (size_t j = 0; j < inputs; ++j) gx[sample*inputs+j] = 0.0f;
+        return;
+    }
+    const size_t b = static_cast<size_t>(bucket);
+    float h1[16], a1[32], h2[32], a2[64], d1[16], da1[32], d2[32];
+    for (size_t i = 0; i < 16; ++i) {
+        float v = b1[b*16+i];
+        for (size_t j = 0; j < inputs; ++j) v += w1[(b*16+i)*inputs+j] * x[sample*inputs+j];
+        h1[i] = v; a1[i] = sfnn2_s(v); a1[16+i] = sfnn2_c(v);
+    }
+    for (size_t i = 0; i < 32; ++i) {
+        float v = b2[b*32+i];
+        for (size_t j = 0; j < 32; ++j) v += w2[(b*32+i)*32+j] * a1[j];
+        h2[i] = v; a2[i] = sfnn2_s(v); a2[32+i] = sfnn2_c(v);
+    }
+    float y = b3[b] + h1[14] - h1[15];
+    for (size_t j = 0; j < 32; ++j) y += w3[b*96+j] * a1[j];
+    for (size_t j = 0; j < 64; ++j) y += w3[b*96+32+j] * a2[j];
+    output[sample] = y;
+    if (!upstream) return;
+    const float g = upstream[sample];
+    atomicAdd(gb3+b, g);
+    for (size_t j = 0; j < 32; ++j) { atomicAdd(gw3+b*96+j, g*a1[j]); da1[j] = g*w3[b*96+j]; }
+    for (size_t j = 0; j < 64; ++j) atomicAdd(gw3+b*96+32+j, g*a2[j]);
+    for (size_t i = 0; i < 32; ++i) {
+        const float v = h2[i];
+        d2[i] = g * ((fabsf(v)<1.0f ? 2.0f*v*w3[b*96+32+i] : 0.0f)
+                    + (v>0.0f && v<1.0f ? w3[b*96+64+i] : 0.0f));
+        atomicAdd(gb2+b*32+i, d2[i]);
+        for (size_t j = 0; j < 32; ++j) {
+            atomicAdd(gw2+(b*32+i)*32+j, d2[i]*a1[j]);
+            da1[j] += d2[i]*w2[(b*32+i)*32+j];
+        }
+    }
+    for (size_t i = 0; i < 16; ++i) {
+        const float v = h1[i];
+        d1[i] = (fabsf(v)<1.0f ? 2.0f*v*da1[i] : 0.0f)
+              + (v>0.0f && v<1.0f ? da1[16+i] : 0.0f)
+              + (i==14 ? g : i==15 ? -g : 0.0f);
+        atomicAdd(gb1+b*16+i, d1[i]);
+        for (size_t j = 0; j < inputs; ++j) atomicAdd(gw1+(b*16+i)*inputs+j, d1[i]*x[sample*inputs+j]);
+    }
+    for (size_t j = 0; j < inputs; ++j) {
+        float v = 0.0f;
+        for (size_t i = 0; i < 16; ++i) v += d1[i]*w1[(b*16+i)*inputs+j];
+        gx[sample*inputs+j] = v;
+    }
+}
+
+extern "C" int bulletou_sfnn2_dense_reference(
+    BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* x, BulletOuCudaCppI32Buffer* buckets,
+    BulletOuCudaCppF32Buffer* w1, BulletOuCudaCppF32Buffer* b1, BulletOuCudaCppF32Buffer* w2,
+    BulletOuCudaCppF32Buffer* b2, BulletOuCudaCppF32Buffer* w3, BulletOuCudaCppF32Buffer* b3,
+    BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gx,
+    BulletOuCudaCppF32Buffer* gw1, BulletOuCudaCppF32Buffer* gb1, BulletOuCudaCppF32Buffer* gw2,
+    BulletOuCudaCppF32Buffer* gb2, BulletOuCudaCppF32Buffer* gw3, BulletOuCudaCppF32Buffer* gb3,
+    size_t batch, size_t inputs, size_t stacks) {
+    if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 1024 || !stacks || stacks > 4096)
+        return fail_message("invalid SFNN2 reference shape");
+    if (validate_buffer(ctx,x,batch*inputs,"SFNN2 x") || validate_i32_buffer(ctx,buckets,batch,"SFNN2 buckets") ||
+        validate_buffer(ctx,w1,stacks*16*inputs,"SFNN2 w1") || validate_buffer(ctx,b1,stacks*16,"SFNN2 b1") ||
+        validate_buffer(ctx,w2,stacks*32*32,"SFNN2 w2") || validate_buffer(ctx,b2,stacks*32,"SFNN2 b2") ||
+        validate_buffer(ctx,w3,stacks*96,"SFNN2 w3") || validate_buffer(ctx,b3,stacks,"SFNN2 b3") ||
+        validate_buffer(ctx,output,batch,"SFNN2 output") || set_context_device(ctx)) return -1;
+    if (upstream) {
+        if (validate_buffer(ctx,upstream,batch,"SFNN2 upstream") || validate_buffer(ctx,gx,batch*inputs,"SFNN2 gx") ||
+            validate_buffer(ctx,gw1,stacks*16*inputs,"SFNN2 gw1") || validate_buffer(ctx,gb1,stacks*16,"SFNN2 gb1") ||
+            validate_buffer(ctx,gw2,stacks*32*32,"SFNN2 gw2") || validate_buffer(ctx,gb2,stacks*32,"SFNN2 gb2") ||
+            validate_buffer(ctx,gw3,stacks*96,"SFNN2 gw3") || validate_buffer(ctx,gb3,stacks,"SFNN2 gb3")) return -1;
+        for (auto* p : {gw1,gb1,gw2,gb2,gw3,gb3})
+            if (cudaMemsetAsync(p->ptr,0,p->len*sizeof(float),ctx->stream)!=cudaSuccess) return fail_message("SFNN2 gradient reset failed");
+    }
+    int blocks=0;
+    if (block_count_1d(batch,128,&blocks,"SFNN2 dense reference")) return -1;
+    sfnn2_dense_reference_kernel<<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr,
+        w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr,
+        gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr,
+        batch,inputs,stacks);
+    return check_kernel_launch("SFNN2 dense reference");
+}

@@ -14519,3 +14519,5 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
     sfnn_ft8_exact_validation_l3<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,l2_out->ptr,buckets->ptr,l3w->ptr,l3b->ptr,raw_out->ptr,batch,hidden,l2,l3pad,stacks,skip);
     return check_kernel_launch("FT8 validation L3");
 }
+
+#include "sfnn2_dense.cuh"
