@@ -1,5 +1,5 @@
 //! Correctness-first floating-point SFNN2 training step; not wired to BulletOu CLI.
-//! No QAT, factorizer folding, mixed precision, checkpoint or acceleration yet.
+//! No QAT, factorizer folding, mixed precision, production resume or acceleration yet.
 use super::*;
 
 pub struct InitialWeights<'a> {
@@ -367,7 +367,27 @@ mod tests {
         };
         let first = runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap();
         let expected = runner.snapshot(&ctx).unwrap();
-        runner.restore(&ctx, &saved).unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-sfnn2-checkpoint-{}-{nonce}.bin", std::process::id()));
+        let state = crate::sfnn2_checkpoint::Checkpoint {
+            shape: crate::sfnn2_checkpoint::Shape { batch: 1, active: 2, rows: 2, width: 4, stacks: 1 },
+            epoch: 1,
+            superbatch: 64,
+            optimizer_step: 64,
+            teacher_cursor: b"teacher-offset-test".to_vec(),
+            snapshot: saved.clone(),
+        };
+        state.save_new(&path).unwrap();
+        assert!(state.save_new(&path).is_err(), "must not overwrite an existing checkpoint");
+        let loaded = crate::sfnn2_checkpoint::Checkpoint::load(&path).unwrap();
+        assert_eq!(loaded, state);
+        let mut corrupt = std::fs::read(&path).unwrap();
+        let i = corrupt.len() - 9;
+        corrupt[i] ^= 1;
+        assert!(crate::sfnn2_checkpoint::Checkpoint::read_from(corrupt.as_slice()).is_err());
+        assert!(crate::sfnn2_checkpoint::Checkpoint::read_from(&corrupt[..corrupt.len() - 1]).is_err());
+        std::fs::remove_file(&path).unwrap();
+        runner.restore(&ctx, &loaded.snapshot).unwrap();
         let second = runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap();
         assert_eq!(first, second);
         assert_eq!(runner.snapshot(&ctx).unwrap(), expected);

@@ -13,6 +13,7 @@ pub mod l1_factorizer_switch;
 pub mod sfnn2_dense;
 pub mod sfnn2_ft;
 pub mod sfnn2_runner;
+pub mod sfnn2_checkpoint;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CudaCppError {

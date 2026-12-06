@@ -2,7 +2,7 @@
 
 状態: **実装中・未検証**。この文書の整数演算とファイル形式を両実装の共通仕様とする。既存SFNN_FT8とは互換ではない。実装済み・利用可能を意味しない。
 
-BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)と[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)がある。実学習・checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。
+BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、浮動小数点の[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・ディスク保存・復元テストは成功したが、QAT・既存CLI・実教師・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。
 
 ## 対象
 

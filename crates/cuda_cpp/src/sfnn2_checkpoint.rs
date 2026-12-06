@@ -1,0 +1,253 @@
+//! Disk interchange for the isolated SFNN2 reference runner, not production resume.
+use super::{RangerParamStateReadback, sfnn2_runner::Snapshot};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::Path,
+};
+
+const MAGIC: &[u8; 8] = b"BOSF2S01";
+const MAX_CURSOR: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub batch: usize,
+    pub active: usize,
+    pub rows: usize,
+    pub width: usize,
+    pub stacks: usize,
+}
+
+impl Shape {
+    fn lengths(self) -> io::Result<[usize; 8]> {
+        if self.batch == 0
+            || self.batch > 16_777_216
+            || self.active == 0
+            || self.active > 1024
+            || self.rows == 0
+            || self.rows > 1_000_000
+            || self.width == 0
+            || self.width > 1024
+            || self.width % 2 != 0
+            || self.stacks == 0
+            || self.stacks > 4096
+        {
+            return Err(invalid("invalid SFNN2 checkpoint shape"));
+        }
+        Ok([
+            self.rows * self.width,
+            self.width,
+            self.stacks * 16 * self.width,
+            self.stacks * 16,
+            self.stacks * 32 * 32,
+            self.stacks * 32,
+            self.stacks * 96,
+            self.stacks,
+        ])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint {
+    pub shape: Shape,
+    pub epoch: u64,
+    pub superbatch: u64,
+    pub optimizer_step: u64,
+    /// Exact opaque cursor bytes; its interpretation belongs to the teacher loader.
+    pub teacher_cursor: Vec<u8>,
+    pub snapshot: Snapshot,
+}
+
+fn invalid(s: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, s)
+}
+fn put_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn get_u64(r: &mut impl Read) -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+fn put_floats(w: &mut impl Write, values: &[f32]) -> io::Result<()> {
+    let mut bytes = [0u8; 16384];
+    for chunk in values.chunks(bytes.len() / 4) {
+        for (i, v) in chunk.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&bytes[..chunk.len() * 4])?;
+    }
+    Ok(())
+}
+fn get_floats(r: &mut impl Read, n: usize) -> io::Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(n);
+    let mut bytes = [0u8; 16384];
+    while out.len() < n {
+        let count = (n - out.len()).min(bytes.len() / 4);
+        r.read_exact(&mut bytes[..count * 4])?;
+        for v in bytes[..count * 4].chunks_exact(4) {
+            out.push(f32::from_le_bytes([v[0], v[1], v[2], v[3]]));
+        }
+    }
+    Ok(out)
+}
+
+impl Checkpoint {
+    // Stable FNV-style checksum over metadata and the exact f32 bit patterns.
+    // Detects accidental corruption; this is not an authentication mechanism.
+    fn checksum(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h = (h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for v in [
+            self.shape.batch as u64,
+            self.shape.active as u64,
+            self.shape.rows as u64,
+            self.shape.width as u64,
+            self.shape.stacks as u64,
+            self.epoch,
+            self.superbatch,
+            self.optimizer_step,
+            self.teacher_cursor.len() as u64,
+        ] {
+            mix(v);
+        }
+        for &v in &self.teacher_cursor {
+            mix(u64::from(v));
+        }
+        for i in 0..self.snapshot.weights.len() {
+            let o = &self.snapshot.optimizer[i];
+            for values in [&self.snapshot.weights[i], &o.momentum, &o.velocity, &o.slow_params] {
+                for v in values {
+                    mix(u64::from(v.to_bits()));
+                }
+            }
+        }
+        h
+    }
+    fn validate(&self) -> io::Result<()> {
+        let lengths = self.shape.lengths()?;
+        if self.epoch == 0
+            || self.superbatch == 0
+            || self.optimizer_step == 0
+            || self.teacher_cursor.len() > MAX_CURSOR
+            || self.snapshot.weights.len() != 8
+            || self.snapshot.optimizer.len() != 8
+        {
+            return Err(invalid("invalid SFNN2 checkpoint metadata"));
+        }
+        for (i, &n) in lengths.iter().enumerate() {
+            let o = &self.snapshot.optimizer[i];
+            let w = &self.snapshot.weights[i];
+            if w.len() != n
+                || o.momentum.len() != n
+                || o.velocity.len() != n
+                || o.slow_params.len() != n
+                || w.iter().chain(&o.momentum).chain(&o.velocity).chain(&o.slow_params).any(|v| !v.is_finite())
+            {
+                return Err(invalid("invalid SFNN2 checkpoint tensor"));
+            }
+        }
+        Ok(())
+    }
+
+    fn write_to(&self, mut w: impl Write) -> io::Result<()> {
+        self.validate()?;
+        w.write_all(MAGIC)?;
+        for v in [self.shape.batch, self.shape.active, self.shape.rows, self.shape.width, self.shape.stacks] {
+            put_u64(&mut w, v as u64)?;
+        }
+        for v in [self.epoch, self.superbatch, self.optimizer_step, self.teacher_cursor.len() as u64] {
+            put_u64(&mut w, v)?;
+        }
+        w.write_all(&self.teacher_cursor)?;
+        for i in 0..8 {
+            let o = &self.snapshot.optimizer[i];
+            for values in [&self.snapshot.weights[i], &o.momentum, &o.velocity, &o.slow_params] {
+                put_floats(&mut w, values)?;
+            }
+        }
+        put_u64(&mut w, self.checksum())?;
+        Ok(())
+    }
+
+    pub fn read_from(mut r: impl Read) -> io::Result<Self> {
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != MAGIC {
+            return Err(invalid("invalid SFNN2 checkpoint magic"));
+        }
+        let mut dim = || -> io::Result<usize> {
+            usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("checkpoint dimension overflow"))
+        };
+        let shape = Shape { batch: dim()?, active: dim()?, rows: dim()?, width: dim()?, stacks: dim()? };
+        let lengths = shape.lengths()?;
+        let epoch = get_u64(&mut r)?;
+        let superbatch = get_u64(&mut r)?;
+        let optimizer_step = get_u64(&mut r)?;
+        let cursor_len = usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("checkpoint cursor length overflow"))?;
+        if cursor_len > MAX_CURSOR {
+            return Err(invalid("checkpoint cursor too large"));
+        }
+        let mut teacher_cursor = vec![0; cursor_len];
+        r.read_exact(&mut teacher_cursor)?;
+        let mut weights = Vec::with_capacity(8);
+        let mut optimizer = Vec::with_capacity(8);
+        for n in lengths {
+            weights.push(get_floats(&mut r, n)?);
+            optimizer.push(RangerParamStateReadback {
+                momentum: get_floats(&mut r, n)?,
+                velocity: get_floats(&mut r, n)?,
+                slow_params: get_floats(&mut r, n)?,
+            });
+        }
+        let saved_checksum = get_u64(&mut r)?;
+        let mut trailing = [0];
+        if r.read(&mut trailing)? != 0 {
+            return Err(invalid("trailing SFNN2 checkpoint bytes"));
+        }
+        let state = Self {
+            shape,
+            epoch,
+            superbatch,
+            optimizer_step,
+            teacher_cursor,
+            snapshot: Snapshot { weights, optimizer },
+        };
+        state.validate()?;
+        if state.checksum() != saved_checksum {
+            return Err(invalid("SFNN2 checkpoint checksum mismatch"));
+        }
+        Ok(state)
+    }
+
+    /// Writes a fresh checkpoint transactionally. Never replaces an existing file.
+    pub fn save_new(&self, path: &Path) -> io::Result<()> {
+        self.validate()?;
+        let filename = path.file_name().ok_or_else(|| invalid("invalid checkpoint filename"))?;
+        let mut partial = filename.to_os_string();
+        partial.push(".partial");
+        let temp = path.with_file_name(partial);
+        let file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let result = (|| {
+            let mut writer = BufWriter::new(file);
+            self.write_to(&mut writer)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            drop(writer);
+            // hard_link fails if path exists, even on platforms where rename replaces it.
+            fs::hard_link(&temp, path)
+        })();
+        let cleanup = fs::remove_file(&temp);
+        match (result, cleanup) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Err(e)) => Err(e),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        Self::read_from(BufReader::new(fs::File::open(path)?))
+    }
+}
