@@ -1,0 +1,375 @@
+//! Correctness-first floating-point SFNN2 training step; not wired to BulletOu CLI.
+//! No QAT, factorizer folding, mixed precision, checkpoint or acceleration yet.
+use super::*;
+
+pub struct InitialWeights<'a> {
+    pub ft: &'a [f32],
+    pub ft_bias: &'a [f32],
+    pub l1: &'a [f32],
+    pub l1_bias: &'a [f32],
+    pub l2: &'a [f32],
+    pub l2_bias: &'a [f32],
+    pub output: &'a [f32],
+    pub output_bias: &'a [f32],
+}
+
+pub struct Batch<'a> {
+    pub stm: &'a [i32],
+    pub nstm: &'a [i32],
+    pub buckets: &'a [i32],
+    pub targets: &'a [f32],
+    pub entry_weights: &'a [f32],
+}
+
+/// In-memory reference snapshot. Checkpoint persistence and data-loader state
+/// are deliberately not implied by this type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub weights: Vec<Vec<f32>>,
+    pub optimizer: Vec<RangerParamStateReadback>,
+}
+
+/// Fixed 16-32 dense shape. Uses separate full-precision FT rows; callers must
+/// explicitly supply active indexes, including any virtual rows they require.
+pub struct Runner {
+    batch: usize,
+    active: usize,
+    rows: usize,
+    width: usize,
+    stacks: usize,
+    stm: I32Buffer,
+    nstm: I32Buffer,
+    buckets: I32Buffer,
+    targets: F32Buffer,
+    entry: F32Buffer,
+    weights: Vec<F32Buffer>,
+    optimizer: Vec<RangerParamState>,
+    gradients: Vec<F32Buffer>,
+    ft_out: F32Buffer,
+    dense_out: F32Buffer,
+    ft_upstream: F32Buffer,
+    loss: ScalarLossWorkspace,
+}
+
+impl Runner {
+    pub fn new(
+        ctx: &Context,
+        batch: usize,
+        active: usize,
+        rows: usize,
+        width: usize,
+        stacks: usize,
+        init: InitialWeights<'_>,
+    ) -> Result<Self> {
+        if batch == 0
+            || active == 0
+            || rows == 0
+            || width == 0
+            || width % 2 != 0
+            || stacks == 0
+            || batch > 16_777_216
+            || active > 1024
+            || rows > 1_000_000
+            || width > 1024
+            || stacks > 4096
+        {
+            return Err(CudaCppError::message("unsupported SFNN2 reference runner shape"));
+        }
+        let sizes =
+            [rows * width, width, stacks * 16 * width, stacks * 16, stacks * 32 * 32, stacks * 32, stacks * 96, stacks];
+        let initial =
+            [init.ft, init.ft_bias, init.l1, init.l1_bias, init.l2, init.l2_bias, init.output, init.output_bias];
+        for (index, (&size, values)) in sizes.iter().zip(initial.iter()).enumerate() {
+            if values.len() != size || values.iter().any(|x| !x.is_finite()) {
+                return Err(CudaCppError::message(format!("invalid SFNN2 initial weight group {index}")));
+            }
+        }
+        let weights = initial.iter().map(|v| F32Buffer::from_host(ctx, v)).collect::<Result<Vec<_>>>()?;
+        let optimizer =
+            initial.iter().map(|v| RangerParamState::from_host_weights(ctx, v)).collect::<Result<Vec<_>>>()?;
+        let gradients = sizes.iter().map(|&n| F32Buffer::new(ctx, n)).collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            batch,
+            active,
+            rows,
+            width,
+            stacks,
+            stm: I32Buffer::new(ctx, batch * active)?,
+            nstm: I32Buffer::new(ctx, batch * active)?,
+            buckets: I32Buffer::new(ctx, batch)?,
+            targets: F32Buffer::new(ctx, batch)?,
+            entry: F32Buffer::new(ctx, batch)?,
+            weights,
+            optimizer,
+            gradients,
+            ft_out: F32Buffer::new(ctx, batch * width)?,
+            dense_out: F32Buffer::new(ctx, batch)?,
+            ft_upstream: F32Buffer::new(ctx, batch * width)?,
+            loss: ScalarLossWorkspace::new(ctx, ScalarLossWorkspaceLayout::new(batch))?,
+        })
+    }
+
+    fn validate_batch(&self, b: &Batch<'_>) -> Result<()> {
+        if b.stm.len() != self.batch * self.active
+            || b.nstm.len() != self.batch * self.active
+            || b.buckets.len() != self.batch
+            || b.targets.len() != self.batch
+            || b.entry_weights.len() != self.batch
+        {
+            return Err(CudaCppError::message("invalid SFNN2 training batch shape"));
+        }
+        if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= self.rows as i32)
+            || b.buckets.iter().any(|&i| i < 0 || i >= self.stacks as i32)
+            || b.targets.iter().any(|v| !v.is_finite())
+            || b.entry_weights.iter().any(|v| !v.is_finite() || *v < 0.0)
+        {
+            return Err(CudaCppError::message("invalid SFNN2 training batch value"));
+        }
+        Ok(())
+    }
+
+    fn dense_weights(&self) -> sfnn2_dense::Weights<'_> {
+        sfnn2_dense::Weights {
+            w1: &self.weights[2],
+            b1: &self.weights[3],
+            w2: &self.weights[4],
+            b2: &self.weights[5],
+            w3: &self.weights[6],
+            b3: &self.weights[7],
+        }
+    }
+
+    /// Runs one non-QAT batch and updates all weights. This deliberately favors
+    /// correctness over speed; do not use it for production-scale training.
+    pub fn step(
+        &self,
+        ctx: &Context,
+        batch: Batch<'_>,
+        params: RangerUpdateParams,
+        kind: ScalarLossKind,
+        output_inv_scale: f32,
+    ) -> Result<ScalarLossReadback> {
+        self.validate_batch(&batch)?;
+        params.validate()?;
+        if !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
+            return Err(CudaCppError::message("invalid SFNN2 output scale"));
+        }
+        self.stm.upload(ctx, batch.stm)?;
+        self.nstm.upload(ctx, batch.nstm)?;
+        self.buckets.upload(ctx, batch.buckets)?;
+        self.targets.upload(ctx, batch.targets)?;
+        self.entry.upload(ctx, batch.entry_weights)?;
+        sfnn2_ft::forward_backward(
+            ctx,
+            &self.stm,
+            &self.nstm,
+            &self.weights[0],
+            &self.weights[1],
+            &self.ft_out,
+            None,
+            self.batch,
+            self.active,
+            self.rows,
+            self.width,
+        )?;
+        sfnn2_dense::forward_backward(
+            ctx,
+            &self.ft_out,
+            &self.buckets,
+            self.dense_weights(),
+            &self.dense_out,
+            None,
+            self.batch,
+            self.width,
+            self.stacks,
+        )?;
+        scalar_loss_device_from_buffers(
+            ctx,
+            kind,
+            output_inv_scale,
+            self.batch,
+            &self.dense_out,
+            &self.targets,
+            &self.entry,
+            &self.loss,
+        )?;
+        sfnn2_dense::forward_backward(
+            ctx,
+            &self.ft_out,
+            &self.buckets,
+            self.dense_weights(),
+            &self.dense_out,
+            Some(sfnn2_dense::Gradients {
+                upstream: &self.loss.mean_output_gradients,
+                input: &self.ft_upstream,
+                w1: &self.gradients[2],
+                b1: &self.gradients[3],
+                w2: &self.gradients[4],
+                b2: &self.gradients[5],
+                w3: &self.gradients[6],
+                b3: &self.gradients[7],
+            }),
+            self.batch,
+            self.width,
+            self.stacks,
+        )?;
+        sfnn2_ft::forward_backward(
+            ctx,
+            &self.stm,
+            &self.nstm,
+            &self.weights[0],
+            &self.weights[1],
+            &self.ft_out,
+            Some(sfnn2_ft::Gradients {
+                upstream: &self.ft_upstream,
+                weights: &self.gradients[0],
+                bias: &self.gradients[1],
+            }),
+            self.batch,
+            self.active,
+            self.rows,
+            self.width,
+        )?;
+        for i in 0..self.weights.len() {
+            let s = &self.optimizer[i];
+            ranger_update_device(
+                ctx,
+                params,
+                RangerDeviceStateMut {
+                    gradients: &self.gradients[i],
+                    weights: &self.weights[i],
+                    momentum: &s.momentum,
+                    velocity: &s.velocity,
+                    slow_params: &s.slow_params,
+                },
+            )?;
+        }
+        self.loss.download(ctx)
+    }
+
+    /// Groups are FT weight/bias, L1 weight/bias, L2 weight/bias, output weight/bias.
+    pub fn download_weights(&self, ctx: &Context) -> Result<Vec<Vec<f32>>> {
+        self.weights.iter().map(|w| w.download(ctx)).collect()
+    }
+
+    pub fn snapshot(&self, ctx: &Context) -> Result<Snapshot> {
+        Ok(Snapshot {
+            weights: self.download_weights(ctx)?,
+            optimizer: self.optimizer.iter().map(|s| s.download(ctx)).collect::<Result<Vec<_>>>()?,
+        })
+    }
+
+    /// Checks all lengths and values before touching device state.
+    pub fn restore(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
+        if snapshot.weights.len() != self.weights.len() || snapshot.optimizer.len() != self.optimizer.len() {
+            return Err(CudaCppError::message("invalid SFNN2 reference snapshot group count"));
+        }
+        for i in 0..self.weights.len() {
+            let n = self.weights[i].len();
+            let o = &snapshot.optimizer[i];
+            if snapshot.weights[i].len() != n
+                || o.momentum.len() != n
+                || o.velocity.len() != n
+                || o.slow_params.len() != n
+                || snapshot.weights[i]
+                    .iter()
+                    .chain(&o.momentum)
+                    .chain(&o.velocity)
+                    .chain(&o.slow_params)
+                    .any(|v| !v.is_finite())
+            {
+                return Err(CudaCppError::message(format!("invalid SFNN2 reference snapshot group {i}")));
+            }
+        }
+        for i in 0..self.weights.len() {
+            self.weights[i].upload(ctx, &snapshot.weights[i])?;
+            let o = &snapshot.optimizer[i];
+            self.optimizer[i].upload(
+                ctx,
+                self.weights[i].len(),
+                RangerParamHostState { momentum: &o.momentum, velocity: &o.velocity, slow_params: &o.slow_params },
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runner_trains_and_rejects_invalid_batch_without_updating() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![0.1, 0.05, 0.15, 0.05, 0.2, 0.1, 0.05, 0.1];
+        let ft_bias = vec![0.2, 0.3, 0.25, 0.2];
+        let l1 = vec![0.01; 64];
+        let mut l1_bias = vec![0.15; 16];
+        l1_bias[14] = 0.2;
+        l1_bias[15] = 0.1;
+        let l2 = vec![0.02; 1024];
+        let l2_bias = vec![0.1; 32];
+        let output = vec![0.01; 96];
+        let output_bias = vec![0.0];
+        let runner = Runner::new(
+            &ctx,
+            1,
+            2,
+            2,
+            4,
+            1,
+            InitialWeights {
+                ft: &ft,
+                ft_bias: &ft_bias,
+                l1: &l1,
+                l1_bias: &l1_bias,
+                l2: &l2,
+                l2_bias: &l2_bias,
+                output: &output,
+                output_bias: &output_bias,
+            },
+        )
+        .unwrap();
+        let mkbatch = |bucket: &'static [i32]| Batch {
+            stm: &[0, 1],
+            nstm: &[1, -1],
+            buckets: bucket,
+            targets: &[0.8],
+            entry_weights: &[1.0],
+        };
+        let before = runner.download_weights(&ctx).unwrap();
+        assert!(
+            runner
+                .step(&ctx, mkbatch(&[1]), RangerUpdateParams::default(), ScalarLossKind::BceWithLogits, 1.0)
+                .is_err()
+        );
+        assert_eq!(runner.download_weights(&ctx).unwrap(), before);
+        let mut losses = Vec::new();
+        for step in 1..=64 {
+            let params = RangerUpdateParams {
+                radam: RAdamUpdateParams { step, learning_rate: 0.005, ..Default::default() },
+                ..Default::default()
+            };
+            losses.push(runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap().mean);
+        }
+        assert!(losses[63] < losses[0], "loss {} -> {}", losses[0], losses[63]);
+        let after = runner.download_weights(&ctx).unwrap();
+        for i in [0, 2, 4, 6] {
+            assert!(after[i].iter().zip(&before[i]).any(|(a, b)| (a - b).abs() > 1e-7), "weight group {i}");
+        }
+        let saved = runner.snapshot(&ctx).unwrap();
+        let mut invalid = saved.clone();
+        invalid.optimizer[7].momentum[0] = f32::NAN;
+        assert!(runner.restore(&ctx, &invalid).is_err());
+        assert_eq!(runner.snapshot(&ctx).unwrap(), saved);
+        let params = RangerUpdateParams {
+            radam: RAdamUpdateParams { step: 65, learning_rate: 0.005, ..Default::default() },
+            ..Default::default()
+        };
+        let first = runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap();
+        let expected = runner.snapshot(&ctx).unwrap();
+        runner.restore(&ctx, &saved).unwrap();
+        let second = runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
+    }
+}
