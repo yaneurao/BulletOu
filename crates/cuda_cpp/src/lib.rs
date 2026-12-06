@@ -566,6 +566,67 @@ impl Drop for I32Buffer {
     }
 }
 
+/// Quantized integer tensors for FT8 validation, in engine row order.
+pub struct SfnnFt8ExactWeights {
+    pub inputs: usize, pub ft: usize, pub hidden: usize, pub l2: usize, pub stacks: usize,
+    pub l1pad: usize, pub l2pad: usize, pub l3pad: usize, pub skip: bool,
+    pub l0w: Vec<i16>, pub l0b: Vec<i16>, pub l1w: Vec<i8>, pub l1b: Vec<i32>,
+    pub l2w: Vec<i8>, pub l2b: Vec<i32>, pub l3w: Vec<i8>, pub l3b: Vec<i32>,
+}
+
+/// Execute exact FT8 integer inference; outputs are engine raw integer scores.
+pub fn sfnn_ft8_exact_validation(ctx: &Context, weights: &SfnnFt8ExactWeights,
+    stm: &[i32], nstm: &[i32], buckets: &[i32], active: usize, chunk_size: usize) -> Result<Vec<i32>> {
+    let w = weights;
+    let batch = buckets.len();
+    let expected = w.hidden.checked_add(usize::from(w.skip)).and_then(|l1out| Some((
+        w.inputs.checked_mul(w.ft)?, w.stacks.checked_mul(l1out)?.checked_mul(w.l1pad)?,
+        w.stacks.checked_mul(l1out)?, w.stacks.checked_mul(w.l2)?.checked_mul(w.l2pad)?,
+        w.stacks.checked_mul(w.l2)?, w.stacks.checked_mul(w.l3pad)?,
+        batch.min(chunk_size).checked_mul(active)?, batch.min(chunk_size).checked_mul(w.ft)?,
+        batch.min(chunk_size).checked_mul(l1out)?, batch.min(chunk_size).checked_mul(w.l2)?,
+    )));
+    let Some((l0_len,l1_len,l1b_len,l2_len,l2b_len,l3_len,_,_,_,_)) = expected else {
+        return Err(CudaCppError::message("FT8 exact validation shape overflow"));
+    };
+    if active == 0 || chunk_size == 0 || stm.len() != batch.saturating_mul(active) || nstm.len() != stm.len()
+        || w.inputs == 0 || w.ft == 0 || w.ft % 2 != 0 || w.hidden == 0 || w.l2 == 0 || w.stacks == 0
+        || w.l1pad < w.ft || w.l2pad < w.hidden.saturating_mul(2) || w.l3pad < w.l2
+        || w.l0w.len() != l0_len || w.l0b.len() != w.ft || w.l1w.len() != l1_len || w.l1b.len() != l1b_len
+        || w.l2w.len() != l2_len || w.l2b.len() != l2b_len || w.l3w.len() != l3_len || w.l3b.len() != w.stacks
+        || buckets.iter().any(|&x| x < 0 || x as usize >= w.stacks)
+        || stm.iter().chain(nstm).any(|&x| x >= 0 && x as usize >= w.inputs) {
+        return Err(CudaCppError::message("invalid FT8 exact validation batch or shape"));
+    }
+    let checked = |values: &[i32]| I32Buffer::from_host(ctx, values);
+    let to_i16 = |v: &[i16]| v.iter().map(|&x| i32::from(x)).collect::<Vec<_>>();
+    let to_i8 = |v: &[i8]| v.iter().map(|&x| i32::from(x)).collect::<Vec<_>>();
+    let l0w = checked(&to_i16(&w.l0w))?; let l0b = checked(&to_i16(&w.l0b))?;
+    let l1w = checked(&to_i8(&w.l1w))?; let l1b = checked(&w.l1b)?;
+    let l2w = checked(&to_i8(&w.l2w))?; let l2b = checked(&w.l2b)?;
+    let l3w = checked(&to_i8(&w.l3w))?; let l3b = checked(&w.l3b)?;
+    let cap = batch.min(chunk_size);
+    if cap == 0 { return Ok(Vec::new()); }
+    let stm_d = I32Buffer::new(ctx, cap * active)?; let nstm_d = I32Buffer::new(ctx, cap * active)?;
+    let buckets_d = I32Buffer::new(ctx, cap)?;
+    let ft_d = I32Buffer::new(ctx, cap * w.ft)?;
+    let l1_d = I32Buffer::new(ctx, cap * (w.hidden + usize::from(w.skip)))?;
+    let l2_d = I32Buffer::new(ctx, cap * w.l2)?; let out_d = I32Buffer::new(ctx, cap)?;
+    let mut out = vec![0; batch];
+    for start in (0..batch).step_by(cap) {
+        let n = cap.min(batch - start);
+        stm_d.upload(ctx, &stm[start * active..(start + n) * active])?;
+        nstm_d.upload(ctx, &nstm[start * active..(start + n) * active])?;
+        buckets_d.upload(ctx, &buckets[start..start + n])?;
+        check(unsafe { ffi::bulletou_sfnn_ft8_exact_validation(ctx.as_ptr(), stm_d.as_ptr(), nstm_d.as_ptr(),
+            buckets_d.as_ptr(), l0w.as_ptr(), l0b.as_ptr(), l1w.as_ptr(), l1b.as_ptr(), l2w.as_ptr(), l2b.as_ptr(),
+            l3w.as_ptr(), l3b.as_ptr(), ft_d.as_ptr(), l1_d.as_ptr(), l2_d.as_ptr(), out_d.as_ptr(),
+            n, active, w.inputs, w.ft, w.hidden, w.l2, w.stacks, w.l1pad, w.l2pad, w.l3pad, i32::from(w.skip)) })?;
+        out_d.download_prefix(ctx, &mut out[start..start + n])?;
+    }
+    Ok(out)
+}
+
 pub fn device_name(device: i32) -> Result<String> {
     let mut bytes = vec![0i8; 256];
     // SAFETY: `bytes` is a valid writable C buffer.
@@ -9816,6 +9877,16 @@ mod ffi {
     }
 
     unsafe extern "C" {
+        pub fn bulletou_sfnn_ft8_exact_validation(ctx: *mut BulletOuCudaCppContext,
+            stm: *mut BulletOuCudaCppI32Buffer, nstm: *mut BulletOuCudaCppI32Buffer, buckets: *mut BulletOuCudaCppI32Buffer,
+            l0w: *mut BulletOuCudaCppI32Buffer, l0b: *mut BulletOuCudaCppI32Buffer,
+            l1w: *mut BulletOuCudaCppI32Buffer, l1b: *mut BulletOuCudaCppI32Buffer,
+            l2w: *mut BulletOuCudaCppI32Buffer, l2b: *mut BulletOuCudaCppI32Buffer,
+            l3w: *mut BulletOuCudaCppI32Buffer, l3b: *mut BulletOuCudaCppI32Buffer,
+            ft_out: *mut BulletOuCudaCppI32Buffer, l1_out: *mut BulletOuCudaCppI32Buffer,
+            l2_out: *mut BulletOuCudaCppI32Buffer, raw_out: *mut BulletOuCudaCppI32Buffer,
+            batch: usize, active: usize, inputs: usize, ft: usize, hidden: usize, l2: usize,
+            stacks: usize, l1pad: usize, l2pad: usize, l3pad: usize, skip: i32) -> i32;
         pub fn bulletou_cuda_cpp_sgd_momentum_update_device(ctx: *mut BulletOuCudaCppContext,
             len: usize, gradient_factor: f32, learning_rate: f32, decay: f32, beta: f32,
             min_weight: f32, max_weight: f32, gradients: *mut BulletOuCudaCppF32Buffer,

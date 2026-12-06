@@ -3690,7 +3690,9 @@ fn quantized_validation_rate_label(args: &Args) -> String {
 }
 
 fn quantized_validation_mode_label(args: &Args) -> &'static str {
-    if args.quantized_validation_exact { "cpu-exact" } else { "gpu" }
+    if args.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|a| a.cyf_ft8) {
+        if std::env::var_os("BULLETOU_FT8_CPU_EXACT").is_none() { "gpu-exact" } else { "cpu-exact" }
+    } else if args.quantized_validation_exact { "cpu-exact" } else { "gpu" }
 }
 
 fn effective_save_epoch_end(args: &Args) -> bool {
@@ -5875,7 +5877,7 @@ impl Args {
                 return Err("CYF training does not yet support GPTQ export".into());
             }
             if self.test_teacher.is_some() && !self.quantized_validation_exact
-                && !self.quantized_validation_rate.is_some_and(|rate| rate < 0) {
+                && !self.arch().cyf_ft8 && !self.quantized_validation_rate.is_some_and(|rate| rate < 0) {
                 return Err("CYF quantized validation requires --quantized-validation-exact; the GPU proxy does not implement CYF integer arithmetic".into());
             }
         }
@@ -9635,7 +9637,7 @@ fn quantized_test_args_from_training_args(args: &Args, nn_bin: PathBuf) -> Resul
         wrm_target_offset: effective_wrm_target_params(args).offset,
         wrm_target_scaling: effective_wrm_target_params(args).scaling,
         wrm_target_epsilon: effective_wrm_target_params(args).epsilon,
-        mode: if args.quantized_validation_exact { QuantizedTestMode::CpuExact } else { QuantizedTestMode::Gpu },
+        mode: if args.quantized_validation_exact || args.arch().cyf_ft8 { QuantizedTestMode::CpuExact } else { QuantizedTestMode::Gpu },
         cuda_cpp_device: args.cuda_cpp_device,
         quant_ft_round: QuantizedRoundMode::Floor,
         quant_crelu_round: QuantizedRoundMode::Floor,
@@ -9866,7 +9868,7 @@ impl CudaCppSfnnQuantizedValidationCache {
             return Ok(None);
         }
 
-        if args.quantized_validation_exact {
+        if args.quantized_validation_exact || args.arch().cyf_ft8 {
             let Some(cache) = TestPositionsCache::try_load(args) else {
                 return Ok(None);
             };
@@ -9878,15 +9880,16 @@ impl CudaCppSfnnQuantizedValidationCache {
             let started = std::time::Instant::now();
             let batch = build_sfnn_validation_fast_batch(feature_kind, layerstack, &cache.positions, progress_params)?;
             let elapsed = started.elapsed();
+            let exact_mode = if args.arch().cyf_ft8 && std::env::var_os("BULLETOU_FT8_CPU_EXACT").is_none() { "gpu-exact-integer" } else { "cpu-exact-integer" };
             print_cuda_cpp_validation_forward_config_once(
                 &format!("cuda-cpp {}", feature_kind.source_label()),
-                "cpu-exact-integer",
+                exact_mode,
                 cache.positions.len(),
                 batch.layout.batch_size,
             );
             eprintln!(
-                "  quantized validation cache = cpu-exact-integer: positions={}, max_active={}, engine_max_eval={}, prepared={}",
-                format_count(cache.positions.len()),
+                "  quantized validation cache = {}: positions={}, max_active={}, engine_max_eval={}, prepared={}",
+                exact_mode, format_count(cache.positions.len()),
                 format_count(batch.layout.max_active),
                 args.quantized_engine_max_eval,
                 format_duration_secs(elapsed)
@@ -9985,7 +9988,22 @@ impl CudaCppSfnnQuantizedValidationCache {
                     &weights,
                     progress_params,
                 )?;
-                let outputs = quantized_sfnn_forward_outputs(&quantized, batch, test_args)?;
+                let outputs = if args.arch().cyf_ft8 && std::env::var_os("BULLETOU_FT8_CPU_EXACT").is_none() {
+                    let gpu_weights = bulletou_cuda_cpp::SfnnFt8ExactWeights {
+                        inputs: quantized.input_size, ft: quantized.ft_size, hidden: quantized.l1_hidden,
+                        l2: quantized.l2_size, stacks: quantized.num_stacks,
+                        l1pad: quantized.l1_pad_in, l2pad: quantized.l2_pad_in, l3pad: quantized.l3_pad_in,
+                        skip: quantized.l1_skip, l0w: quantized.l0w, l0b: quantized.l0b,
+                        l1w: quantized.l1w, l1b: quantized.l1b, l2w: quantized.l2w, l2b: quantized.l2b,
+                        l3w: quantized.l3w, l3b: quantized.l3b,
+                    };
+                    bulletou_cuda_cpp::sfnn_ft8_exact_validation(ctx, &gpu_weights, &batch.stm, &batch.nstm,
+                        &batch.buckets, batch.layout.max_active, args.test_batch_size.clamp(1, 16_384))
+                        .map_err(|e| format!("FT8 GPU exact validation: {e}"))?
+                        .into_iter().map(|raw| QuantizedSfnnForwardOutput { raw }).collect()
+                } else {
+                    quantized_sfnn_forward_outputs(&quantized, batch, test_args)?
+                };
                 let report = quantized_test_report_from_outputs(&cache.positions, &outputs, test_args, 0)?;
                 let accuracy =
                     if report.engine_scale.compared == 0 { f32::NAN } else { report.engine_scale.accuracy() };
@@ -30636,7 +30654,10 @@ mod tests {
         assert!(args.validate_arch_flags().is_ok());
         let mut invalid = args.clone();
         invalid.test_teacher = Some("test.psv".into());
-        assert!(invalid.validate_arch_flags().unwrap_err().contains("--quantized-validation-exact"));
+        assert!(invalid.validate_arch_flags().is_ok());
+        if std::env::var_os("BULLETOU_FT8_CPU_EXACT").is_none() {
+            assert_eq!(quantized_validation_mode_label(&invalid), "gpu-exact");
+        }
         invalid.quantized_validation_exact = true;
         assert!(invalid.validate_arch_flags().is_ok());
         invalid.sfnn_bn_ft = true;
@@ -30702,6 +30723,84 @@ mod tests {
         assert_eq!(out[0], 0); // 16384 + 16384 wraps to -32768 before clamping.
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires CUDA; compares FT8 exact integer outputs with CPU"]
+    fn ft8_exact_gpu_matches_cpu_integer_forward() {
+        let ctx = bulletou_cuda_cpp::Context::new(0).unwrap();
+        for (ft, skip) in [(64usize, true), (1024, true), (64, false), (1024, false)] {
+        let arch: NnueArch = format!("SFNN_FT8_halfkahm2_{ft}_15_64_progress8").parse().unwrap();
+        let weights = QuantizedSfnnWeights {
+            arch_desc: String::new(), feature_kind: CudaCppSfnnFeatureKind::CyfVariant(arch),
+            layerstack: arch.layerstack.unwrap(), input_size: 11, ft_size: ft, l1_hidden: 15,
+            l1_skip: skip, l2_size: 64, num_stacks: 8, l1_pad_in: ft, l2_pad_in: 32, l3_pad_in: 64,
+            l0w: (0..11*ft).map(|i| ((i*17%256) as i16)-128).collect(),
+            l0b: (0..ft).map(|i| if i%3==0 { 32760 } else { (i as i16)*13-300 }).collect(),
+            progress_params: None,
+            l1w: (0..8*(15+usize::from(skip))*ft).map(|i| ((i*7%255) as i16-127) as i8).collect(),
+            l1b: (0..8*(15+usize::from(skip))).map(|i| (i as i32-60)*131).collect(),
+            l2w: (0..8*64*32).map(|i| ((i*11%255) as i16-127) as i8).collect(),
+            l2b: (0..8*64).map(|i| (i as i32-200)*53).collect(),
+            l3w: (0..8*64).map(|i| ((i*13%255) as i16-127) as i8).collect(),
+            l3b: (0..8).map(|i| (i-4)*777).collect(),
+        };
+        let n=37; let active=4;
+        let stm=(0..n*active).map(|i| if i%7==0 {-1} else {(i*3%11) as i32}).collect::<Vec<_>>();
+        let nstm=(0..n*active).map(|i| if i%9==0 {-1} else {(i*5%11) as i32}).collect::<Vec<_>>();
+        let buckets=(0..n).map(|i| (i%8) as i32).collect::<Vec<_>>();
+        let batch=bulletou_lib::value::FastBatchHost {
+            layout: bulletou_lib::value::FastBatchLayout {batch_size:n,max_active:active,output_size:1,hand_count_dim:0},
+            stm, nstm, buckets, targets:vec![0.0;n], weights:vec![1.0;n],hand_count:None,progress:None,
+        };
+        let mut state=QuantizedSfnnThreadState::new(&weights);
+        let expected=(0..n).map(|i| quantized_sfnn_forward_sample(&weights,&batch,i,7,QuantizedRoundMode::Floor,
+            QuantizedRoundMode::Floor,QuantizedRoundMode::Floor,&mut state).unwrap().raw).collect::<Vec<_>>();
+        let gpu=bulletou_cuda_cpp::SfnnFt8ExactWeights {
+            inputs:weights.input_size,ft:weights.ft_size,hidden:weights.l1_hidden,l2:weights.l2_size,
+            stacks:weights.num_stacks,l1pad:weights.l1_pad_in,l2pad:weights.l2_pad_in,l3pad:weights.l3_pad_in,
+            skip:weights.l1_skip,l0w:weights.l0w,l0b:weights.l0b,l1w:weights.l1w,l1b:weights.l1b,
+            l2w:weights.l2w,l2b:weights.l2b,l3w:weights.l3w,l3b:weights.l3b,
+        };
+        let actual=bulletou_cuda_cpp::sfnn_ft8_exact_validation(&ctx,&gpu,&batch.stm,&batch.nstm,&batch.buckets,active,7).unwrap();
+        assert_eq!(actual,expected, "ft={ft}, skip={skip}");
+        }
+    }
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    #[ignore = "requires CUDA and BULLETOU_FT8_REAL_TEST; compares real validation positions"]
+    fn ft8_exact_gpu_matches_cpu_real_positions() {
+        let path = std::env::var("BULLETOU_FT8_REAL_TEST").unwrap();
+        let args = Args::try_parse_from(["bulletou", "--teacher", "unused.psv", "--arch",
+            "SFNN_FT8_halfkahm2_1024_15_64_k21k21_progress8", "--test-teacher", &path,
+            "--test-positions", "1024", "--test-seed", "12345"]).unwrap();
+        let arch=args.arch(); let kind=cuda_cpp_sfnn_feature_kind_from_arch(arch).unwrap();
+        let positions=TestPositionsCache::try_load(&args).unwrap();
+        let params=ShogiSfnnProgressQ16Params::zero();
+        let batch=build_sfnn_validation_fast_batch(kind,arch.layerstack.unwrap(),&positions.positions,Some(&params)).unwrap();
+        let inputs=kind.base_input_size(); let ft=1024; let hidden=15; let l2=64; let stacks=arch.layerstack.unwrap().num_stacks();
+        let weights=QuantizedSfnnWeights {
+            arch_desc:String::new(),feature_kind:kind,layerstack:arch.layerstack.unwrap(),input_size:inputs,
+            ft_size:ft,l1_hidden:hidden,l1_skip:true,l2_size:l2,num_stacks:stacks,l1_pad_in:ft,l2_pad_in:32,l3_pad_in:64,
+            l0w:(0..inputs*ft).map(|i| ((i*7%9) as i16)-4).collect(),
+            l0b:(0..ft).map(|i| ((i*11%255) as i16)-127).collect(),progress_params:Some(params),
+            l1w:(0..stacks*16*ft).map(|i| ((i*7%17) as i8)-8).collect(),
+            l1b:(0..stacks*16).map(|i| (i%1000) as i32-500).collect(),
+            l2w:(0..stacks*l2*32).map(|i| ((i*3%17) as i8)-8).collect(),
+            l2b:(0..stacks*l2).map(|i| (i%1000) as i32-500).collect(),
+            l3w:(0..stacks*64).map(|i| ((i*5%17) as i8)-8).collect(),
+            l3b:(0..stacks).map(|i| (i%1000) as i32-500).collect(),
+        };
+        let mut state=QuantizedSfnnThreadState::new(&weights);
+        let expected=(0..batch.layout.batch_size).map(|i| quantized_sfnn_forward_sample(&weights,&batch,i,7,
+            QuantizedRoundMode::Floor,QuantizedRoundMode::Floor,QuantizedRoundMode::Floor,&mut state).unwrap().raw).collect::<Vec<_>>();
+        let gpu=bulletou_cuda_cpp::SfnnFt8ExactWeights {inputs,ft,hidden,l2,stacks,l1pad:ft,l2pad:32,l3pad:64,skip:true,
+            l0w:weights.l0w,l0b:weights.l0b,l1w:weights.l1w,l1b:weights.l1b,l2w:weights.l2w,l2b:weights.l2b,
+            l3w:weights.l3w,l3b:weights.l3b};
+        let ctx=bulletou_cuda_cpp::Context::new(0).unwrap();
+        let actual=bulletou_cuda_cpp::sfnn_ft8_exact_validation(&ctx,&gpu,&batch.stm,&batch.nstm,&batch.buckets,
+            batch.layout.max_active,31).unwrap();
+        assert_eq!(actual,expected);
+    }
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn cyf_validation_batch_uses_cyf_feature_dimensions_and_progress() {

@@ -14347,3 +14347,118 @@ extern "C" int bulletou_cuda_cpp_ranger_update_host(
 
     return ok();
 }
+
+// Exact FT8 inference for validation. Weights are already rounded/clamped on
+// the host by the same export code used by CPU integer validation.
+__global__ void sfnn_ft8_exact_validation_ft(const int* stm, const int* nstm,
+    const int* weights, const int* bias, int* output, size_t batch, size_t active,
+    size_t inputs, size_t ft) {
+    const size_t id = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id >= batch * ft) return;
+    const size_t sample = id / ft, channel = id % ft, pairwise = ft / 2;
+    const size_t view = channel / pairwise, pair = channel % pairwise;
+    const int* indices = view ? nstm : stm;
+    int a = bias[pair] * 2, b = bias[pair + pairwise] * 2;
+    for (size_t j = 0; j < active; ++j) {
+        const int row = indices[sample * active + j];
+        if (row >= 0 && static_cast<size_t>(row) < inputs) {
+            const size_t at = static_cast<size_t>(row) * ft + pair;
+            a += weights[at] * 2; b += weights[at + pairwise] * 2;
+        }
+    }
+    a = max(0, min(254, static_cast<int>(static_cast<short>(a))));
+    b = max(0, min(254, static_cast<int>(static_cast<short>(b))));
+    output[id] = (a * b) >> 9;
+}
+__global__ void sfnn_ft8_exact_validation_l1(const int* ft_in, const int* buckets,
+    const int* weights, const int* bias, int* output, size_t batch, size_t ft,
+    size_t hidden, size_t pad, size_t stacks, int skip) {
+    const size_t nout = hidden + static_cast<size_t>(skip);
+    const unsigned lane = threadIdx.x & 31u;
+    const size_t id = static_cast<size_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+    if (id >= batch * nout) return;
+    const size_t sample = id / nout, unit = id % nout;
+    const int b = buckets[sample];
+    if (b < 0 || static_cast<size_t>(b) >= stacks) { if (lane == 0) output[id] = 0; return; }
+    const size_t row = (static_cast<size_t>(b) * nout + unit) * pad;
+    unsigned int sum = 0;
+    for (size_t j = lane; j < ft; j += 32)
+        sum += static_cast<unsigned int>(ft_in[sample * ft + j] * weights[row + j]);
+    for (unsigned offset = 16; offset; offset >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (lane == 0) output[id] = static_cast<int>(sum + static_cast<unsigned int>(bias[static_cast<size_t>(b) * nout + unit]));
+}
+__global__ void sfnn_ft8_exact_validation_l2(const int* l1, const int* buckets,
+    const int* weights, const int* bias, int* output, size_t batch,
+    size_t hidden, size_t l2, size_t pad, size_t stacks, int skip) {
+    const size_t id = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (id >= batch * l2) return;
+    const size_t sample = id / l2, unit = id % l2, nout = hidden + static_cast<size_t>(skip);
+    const int b = buckets[sample];
+    if (b < 0 || static_cast<size_t>(b) >= stacks) { output[id] = 0; return; }
+    const size_t row = (static_cast<size_t>(b) * l2 + unit) * pad;
+    unsigned int sum = static_cast<unsigned int>(bias[static_cast<size_t>(b) * l2 + unit]);
+    for (size_t j = 0; j < hidden; ++j) {
+        const int x = l1[sample * nout + j];
+        const long long square = (static_cast<long long>(x) * x) >> 19;
+        const int sq = static_cast<int>(min(127LL, square));
+        const int relu = max(0, min(127, x >> 6));
+        sum += static_cast<unsigned int>(sq * weights[row + j]);
+        sum += static_cast<unsigned int>(relu * weights[row + hidden + j]);
+    }
+    output[id] = max(0, min(127, static_cast<int>(sum) >> 6));
+}
+__global__ void sfnn_ft8_exact_validation_l3(const int* l1, const int* l2in, const int* buckets,
+    const int* weights, const int* bias, int* output, size_t batch, size_t hidden,
+    size_t l2, size_t pad, size_t stacks, int skip) {
+    const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (sample >= batch) return;
+    const int b = buckets[sample];
+    if (b < 0 || static_cast<size_t>(b) >= stacks) { output[sample] = 0; return; }
+    unsigned int sum = static_cast<unsigned int>(bias[b]);
+    for (size_t j = 0; j < l2; ++j)
+        sum += static_cast<unsigned int>(l2in[sample * l2 + j] * weights[static_cast<size_t>(b) * pad + j]);
+    if (skip) sum += static_cast<unsigned int>(l1[sample * (hidden + 1) + hidden]);
+    output[sample] = static_cast<int>(sum);
+}
+extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppI32Buffer* stm, BulletOuCudaCppI32Buffer* nstm, BulletOuCudaCppI32Buffer* buckets,
+    BulletOuCudaCppI32Buffer* l0w, BulletOuCudaCppI32Buffer* l0b,
+    BulletOuCudaCppI32Buffer* l1w, BulletOuCudaCppI32Buffer* l1b,
+    BulletOuCudaCppI32Buffer* l2w, BulletOuCudaCppI32Buffer* l2b,
+    BulletOuCudaCppI32Buffer* l3w, BulletOuCudaCppI32Buffer* l3b,
+    BulletOuCudaCppI32Buffer* ft_out, BulletOuCudaCppI32Buffer* l1_out,
+    BulletOuCudaCppI32Buffer* l2_out, BulletOuCudaCppI32Buffer* raw_out,
+    size_t batch, size_t active, size_t inputs, size_t ft, size_t hidden, size_t l2,
+    size_t stacks, size_t l1pad, size_t l2pad, size_t l3pad, int skip) {
+    if (!ctx || !batch || !ft || ft % 2 || !hidden || !l2 || !stacks || (skip != 0 && skip != 1))
+        return fail_message("invalid FT8 exact validation shape");
+    const size_t out = hidden + static_cast<size_t>(skip);
+    if (validate_i32_buffer(ctx,stm,batch*active,"FT8 validation stm") ||
+        validate_i32_buffer(ctx,nstm,batch*active,"FT8 validation nstm") ||
+        validate_i32_buffer(ctx,buckets,batch,"FT8 validation buckets") ||
+        validate_i32_buffer(ctx,l0w,inputs*ft,"FT8 validation l0w") ||
+        validate_i32_buffer(ctx,l0b,ft,"FT8 validation l0b") ||
+        validate_i32_buffer(ctx,l1w,stacks*out*l1pad,"FT8 validation l1w") ||
+        validate_i32_buffer(ctx,l1b,stacks*out,"FT8 validation l1b") ||
+        validate_i32_buffer(ctx,l2w,stacks*l2*l2pad,"FT8 validation l2w") ||
+        validate_i32_buffer(ctx,l2b,stacks*l2,"FT8 validation l2b") ||
+        validate_i32_buffer(ctx,l3w,stacks*l3pad,"FT8 validation l3w") ||
+        validate_i32_buffer(ctx,l3b,stacks,"FT8 validation l3b") ||
+        validate_i32_buffer(ctx,ft_out,batch*ft,"FT8 validation FT output") ||
+        validate_i32_buffer(ctx,l1_out,batch*out,"FT8 validation L1 output") ||
+        validate_i32_buffer(ctx,l2_out,batch*l2,"FT8 validation L2 output") ||
+        validate_i32_buffer(ctx,raw_out,batch,"FT8 validation output") || set_context_device(ctx)) return -1;
+    int blocks = 0; constexpr int threads = 256;
+    if (block_count_1d(batch*ft,threads,&blocks,"FT8 validation FT")) return -1;
+    sfnn_ft8_exact_validation_ft<<<blocks,threads,0,ctx->stream>>>(stm->ptr,nstm->ptr,l0w->ptr,l0b->ptr,ft_out->ptr,batch,active,inputs,ft);
+    if (check_kernel_launch("FT8 validation FT")) return -1;
+    if (block_count_1d(batch*out*32,threads,&blocks,"FT8 validation L1")) return -1;
+    sfnn_ft8_exact_validation_l1<<<blocks,threads,0,ctx->stream>>>(ft_out->ptr,buckets->ptr,l1w->ptr,l1b->ptr,l1_out->ptr,batch,ft,hidden,l1pad,stacks,skip);
+    if (check_kernel_launch("FT8 validation L1")) return -1;
+    if (block_count_1d(batch*l2,threads,&blocks,"FT8 validation L2")) return -1;
+    sfnn_ft8_exact_validation_l2<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,buckets->ptr,l2w->ptr,l2b->ptr,l2_out->ptr,batch,hidden,l2,l2pad,stacks,skip);
+    if (check_kernel_launch("FT8 validation L2")) return -1;
+    if (block_count_1d(batch,threads,&blocks,"FT8 validation L3")) return -1;
+    sfnn_ft8_exact_validation_l3<<<blocks,threads,0,ctx->stream>>>(l1_out->ptr,l2_out->ptr,buckets->ptr,l3w->ptr,l3b->ptr,raw_out->ptr,batch,hidden,l2,l3pad,stacks,skip);
+    return check_kernel_launch("FT8 validation L3");
+}
