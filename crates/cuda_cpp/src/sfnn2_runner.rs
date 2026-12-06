@@ -1,5 +1,5 @@
-//! Correctness-first floating-point SFNN2 training step; not wired to BulletOu CLI.
-//! No QAT, factorizer folding, mixed precision, production resume or acceleration yet.
+//! Correctness-first SFNN2 reference runner; not wired to BulletOu CLI.
+//! Factorizer folding, mixed precision, production resume and acceleration are not implemented.
 use super::*;
 
 pub struct InitialWeights<'a> {
@@ -139,6 +139,41 @@ impl Runner {
         }
     }
 
+    /// Evaluate the same forward path as training, without updating weights.
+    pub fn forward(&self, ctx: &Context, batch: Batch<'_>, qat: bool) -> Result<Vec<f32>> {
+        self.validate_batch(&batch)?;
+        self.stm.upload(ctx, batch.stm)?;
+        self.nstm.upload(ctx, batch.nstm)?;
+        self.buckets.upload(ctx, batch.buckets)?;
+        sfnn2_ft::forward_backward_mode(
+            ctx,
+            &self.stm,
+            &self.nstm,
+            &self.weights[0],
+            &self.weights[1],
+            &self.ft_out,
+            None,
+            self.batch,
+            self.active,
+            self.rows,
+            self.width,
+            qat,
+        )?;
+        sfnn2_dense::forward_backward_mode(
+            ctx,
+            &self.ft_out,
+            &self.buckets,
+            self.dense_weights(),
+            &self.dense_out,
+            None,
+            self.batch,
+            self.width,
+            self.stacks,
+            qat,
+        )?;
+        self.dense_out.download(ctx)
+    }
+
     /// Runs one non-QAT batch and updates all weights. This deliberately favors
     /// correctness over speed; do not use it for production-scale training.
     pub fn step(
@@ -153,6 +188,7 @@ impl Runner {
     }
 
     /// Reference QAT uses already-folded FT rows; virtual factorizer rows are not supported.
+    /// QAT clips each weight group to the symmetric integer export range after each update.
     pub fn step_with_qat(
         &self,
         ctx: &Context,
@@ -164,6 +200,27 @@ impl Runner {
     ) -> Result<ScalarLossReadback> {
         self.validate_batch(&batch)?;
         params.validate()?;
+        let mut group_params = [params; 8];
+        if qat {
+            // Largest f32 below 2^31: i32::MAX itself rounds up to 2^31 as f32.
+            let max_i32_f32 = 2_147_483_520.0_f32;
+            for (i, limit) in [
+                (0, 127.0 / 256.0),
+                (1, 32767.0 / 256.0),
+                (2, 127.0 / 128.0),
+                (3, max_i32_f32 / 16384.0),
+                (4, 127.0 / 64.0),
+                (5, max_i32_f32 / 8192.0),
+                (6, 127.0 / 128.0),
+                (7, max_i32_f32 / 16384.0),
+            ] {
+                let p = &mut group_params[i];
+                p.radam.min_weight = p.radam.min_weight.max(-limit);
+                p.radam.max_weight = p.radam.max_weight.min(limit);
+                p.clip_after_lookahead = true;
+                p.validate()?;
+            }
+        }
         if !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
             return Err(CudaCppError::message("invalid SFNN2 output scale"));
         }
@@ -251,7 +308,7 @@ impl Runner {
             let s = &self.optimizer[i];
             ranger_update_device(
                 ctx,
-                params,
+                group_params[i],
                 RangerDeviceStateMut {
                     gradients: &self.gradients[i],
                     weights: &self.weights[i],
@@ -324,6 +381,55 @@ mod tests {
         train_and_resume(true);
     }
 
+    #[test]
+    fn qat_clips_weights_to_exportable_layer_ranges() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![2.0; 4];
+        let ft_bias = vec![0.0; 4];
+        let l1 = vec![2.0; 64];
+        let l1_bias = vec![0.0; 16];
+        let l2 = vec![3.0; 1024];
+        let l2_bias = vec![0.0; 32];
+        let output = vec![2.0; 96];
+        let output_bias = vec![0.0];
+        let runner = Runner::new(
+            &ctx,
+            1,
+            1,
+            1,
+            4,
+            1,
+            InitialWeights {
+                ft: &ft,
+                ft_bias: &ft_bias,
+                l1: &l1,
+                l1_bias: &l1_bias,
+                l2: &l2,
+                l2_bias: &l2_bias,
+                output: &output,
+                output_bias: &output_bias,
+            },
+        )
+        .unwrap();
+        let batch = || Batch { stm: &[0], nstm: &[0], buckets: &[0], targets: &[0.5], entry_weights: &[1.0] };
+        let mut p = RangerUpdateParams::default();
+        p.radam.learning_rate = 0.0;
+        p.radam.min_weight = 1.5;
+        p.radam.max_weight = 2.0;
+        let before = runner.snapshot(&ctx).unwrap();
+        assert!(runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).is_err());
+        assert_eq!(runner.snapshot(&ctx).unwrap(), before);
+        p.radam.min_weight = f32::MIN;
+        p.radam.max_weight = f32::MAX;
+        p.clip_after_lookahead = false;
+        p.radam.step = 6;
+        runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        let w = runner.download_weights(&ctx).unwrap();
+        for (i, limit) in [(0, 127.0 / 256.0), (2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
+            assert!(w[i].iter().all(|x| x.abs() <= limit), "group {i}");
+        }
+    }
+
     fn train_and_resume(qat: bool) {
         let ctx = Context::new(0).unwrap();
         let ft = vec![0.1, 0.05, 0.15, 0.05, 0.2, 0.1, 0.05, 0.1];
@@ -363,6 +469,9 @@ mod tests {
             entry_weights: &[1.0],
         };
         let before = runner.download_weights(&ctx).unwrap();
+        let prediction = runner.forward(&ctx, mkbatch(&[0]), qat).unwrap();
+        assert!(prediction[0].is_finite());
+        assert_eq!(runner.download_weights(&ctx).unwrap(), before);
         assert!(
             runner
                 .step(&ctx, mkbatch(&[1]), RangerUpdateParams::default(), ScalarLossKind::BceWithLogits, 1.0)

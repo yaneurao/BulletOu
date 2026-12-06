@@ -107,6 +107,55 @@ fn train_actual_teacher(qat: bool) {
     );
     assert!(losses.iter().all(|v| v.is_finite()));
     assert!(losses[15] < losses[0], "repeated batch loss {} -> {}", losses[0], losses[15]);
+    if qat {
+        use bulletou_lib::{sfnn2_file, sfnn2_reference};
+        let b = sfnn2_runner::Batch {
+            stm: &batch.stm,
+            nstm: &batch.nstm,
+            buckets: &batch.buckets,
+            targets: &batch.targets,
+            entry_weights: &batch.weights,
+        };
+        let gpu = runner.forward(&ctx, b, true).unwrap();
+        let w = runner.download_weights(&ctx).unwrap();
+        let net = sfnn2_file::Network::from_float(&sfnn2_file::FloatWeights {
+            ft: &w[0],
+            ft_bias: &w[1],
+            l1: &w[2],
+            l1_bias: &w[3],
+            l2: &w[4],
+            l2_bias: &w[5],
+            output: &w[6],
+            output_bias: &w[7],
+        })
+        .unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-sfnn2-export-{}-{nonce}.bin", std::process::id()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let mut output = std::io::BufWriter::new(file);
+        net.write(&mut output).unwrap();
+        use std::io::Write;
+        output.flush().unwrap();
+        drop(output);
+        drop(net);
+        let net = sfnn2_file::Network::read(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for (i, &gpu_output) in gpu.iter().enumerate() {
+            let start = i * batch.layout.max_active;
+            let end = start + batch.layout.max_active;
+            let active =
+                |x: &[i32]| x[start..end].iter().copied().filter(|&v| v >= 0).map(|v| v as usize).collect::<Vec<_>>();
+            let stm = sfnn2_reference::integer_ft(width, &net.ft_weights, &net.ft_bias, &active(&batch.stm)).unwrap();
+            let nstm = sfnn2_reference::integer_ft(width, &net.ft_weights, &net.ft_bias, &active(&batch.nstm)).unwrap();
+            let input = [stm, nstm].concat();
+            let bucket = &net.buckets[batch.buckets[i] as usize];
+            let raw = sfnn2_reference::integer_forward(
+                &input, 16, 32, &bucket.w1, &bucket.b1, &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3,
+            )
+            .unwrap();
+            assert_eq!(gpu_output, raw as f32 / 16384.0, "teacher sample {i}");
+        }
+    }
 }
 
 #[test]
