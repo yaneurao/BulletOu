@@ -32,6 +32,12 @@ impl SfnnUnitSaturationStats {
         (&self.totals[..self.shape.ft_size], 2 * self.positions)
     }
 
+    pub fn distribution(&self, min_bucket_positions: u64) -> String {
+        let s = self.shape;
+        sfnn_unit_saturation_distribution(&self.totals[..s.ft_size], 2 * self.positions,
+            &self.totals[s.ft_size..], s.l1_hidden, s.l2_size, min_bucket_positions)
+    }
+
     pub fn accumulate(&mut self, ctx: &Context, w: &SfnnForwardWorkspace, buckets: &I32Buffer) -> Result<()> {
         w.validate()?;
         if w.layout.shape != self.shape {
@@ -81,6 +87,33 @@ impl SfnnUnitSaturationStats {
     }
 }
 
+/// Unweighted distribution across FT units or eligible (bucket, unit) pairs.
+/// The threshold is diagnostic only and never affects training or maxima.
+pub fn sfnn_unit_saturation_distribution(ft: &[u64], ft_n: u64, dense: &[u64],
+    hidden: usize, l2: usize, min_bucket_positions: u64) -> String {
+    fn describe(values: &mut Vec<(u64, u64)>) -> String {
+        if values.is_empty() { return "n/a(no-eligible-units)".to_owned(); }
+        values.sort_unstable_by(|a,b| (u128::from(a.0)*u128::from(b.1)).cmp(&(u128::from(b.0)*u128::from(a.1))));
+        let n = values.len();
+        let quantile = |pct: usize| { let v = values[(n * pct).div_ceil(100).saturating_sub(1)]; 100.0 * v.0 as f64 / v.1 as f64 };
+        let ge = |pct: u64| values.iter().filter(|&&(h,d)| u128::from(h)*100 >= u128::from(d)*u128::from(pct)).count();
+        format!("units={n} p50={:.2}% p90={:.2}% p99={:.2}% >=90%={}/{} >=99%={}/{} 100%={}/{}",
+            quantile(50), quantile(90), quantile(99), ge(90), n, ge(99), n, ge(100), n)
+    }
+    let stride = 1 + 2 * hidden + l2;
+    let rows: Vec<&[u64]> = dense.chunks_exact(stride).filter(|row| row[0] >= min_bucket_positions.max(1)).collect();
+    let seen = dense.chunks_exact(stride).filter(|row| row[0] > 0).count();
+    let total_positions: u64 = dense.chunks_exact(stride).map(|row| row[0]).sum();
+    let eligible_positions: u64 = rows.iter().map(|row| row[0]).sum();
+    let mut ft_values: Vec<_> = if ft_n > 0 { ft.iter().map(|&h| (h,ft_n)).collect() } else { Vec::new() };
+    let collect = |offset: usize, width: usize| -> Vec<(u64,u64)> {
+        rows.iter().flat_map(|row| row[1+offset..1+offset+width].iter().map(move |&h| (h,row[0]))).collect()
+    };
+    let mut a=collect(0,hidden); let mut b=collect(hidden,hidden); let mut c=collect(2*hidden,l2);
+    format!("[qstats-distribution] dense buckets n>={min_bucket_positions}: eligible={}/{} seen, positions={}/{}; pairs unweighted\n    ft: {}\n    l1: {}\n    l1_square: {}\n    l2: {}",
+        rows.len(),seen,eligible_positions,total_positions,describe(&mut ft_values),describe(&mut a),describe(&mut b),describe(&mut c))
+}
+
 fn maximum(values: impl Iterator<Item = (u64, u64, Option<usize>, usize)>) -> String {
     // Stable tie: first bucket/unit. Unseen buckets have no defined rate.
     let mut best: Option<(u64, u64, Option<usize>, usize)> = None;
@@ -102,6 +135,19 @@ fn maximum(values: impl Iterator<Item = (u64, u64, Option<usize>, usize)>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distribution_filters_small_buckets_and_uses_unweighted_pairs() {
+        // Two L1 units, two square units and one L2 unit per bucket.
+        let dense = [1000, 1000, 990, 900, 0, 500, 10, 10, 10, 10, 10, 10,
+                     2000, 0, 2000, 1980, 0, 2000];
+        let text = sfnn_unit_saturation_distribution(&[0, 100], 100, &dense, 2, 1, 1000);
+        assert!(text.contains("eligible=2/3 seen, positions=3000/3010"));
+        assert!(text.contains("ft: units=2 p50=0.00% p90=100.00%"));
+        assert!(text.contains("l1: units=4 p50=99.00% p90=100.00% p99=100.00% >=90%=3/4 >=99%=3/4 100%=2/4"));
+        let none = sfnn_unit_saturation_distribution(&[], 0, &dense, 2, 1, 3000);
+        assert!(none.contains("eligible=0/3 seen"));
+        assert!(none.contains("l2: n/a(no-eligible-units)"));
+    }
     #[test]
     fn maxima_keep_rare_buckets_and_ignore_unseen() {
         assert_eq!(

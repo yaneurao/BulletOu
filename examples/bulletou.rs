@@ -10057,6 +10057,7 @@ fn ft8_saturation_diagnostics(counts: &bulletou_cuda_cpp::SfnnFt8Saturation, pos
         };
         let summary = format!("ft_unit_upper_max={:.4}%(bucket=shared,unit={unit},hits={hits},n={n}) l1_unit_upper_max={} l1_square_unit_upper_max={} l2_unit_upper_max={} l3_unit_upper_max=n/a(no-clamp)", 100.0 * hits as f64 / n as f64, dense_max(0, hidden), dense_max(hidden, hidden), dense_max(2 * hidden, l2));
         eprintln!("{}", format_sfnn_quantized_stats(mode, [ratio, l1_ratio, square_ratio, l2_ratio, output_raw_rms], &summary));
+        eprintln!("  {}", bulletou_cuda_cpp::sfnn_unit_saturation_distribution(&counts.ft, n, &counts.dense, hidden, l2, 1024));
     }
     Some([ratio, l1_ratio, square_ratio, l2_ratio, output_raw_rms])
 }
@@ -21408,6 +21409,7 @@ impl CudaCppSfnnResidentValidationCache {
         self.quantized_diagnostics = Some(diagnostics);
         if args.verbose {
             eprintln!("{}", format_sfnn_quantized_stats("gpu", diagnostics, &unit_stats.summary()));
+            eprintln!("  {}", unit_stats.distribution(1024));
         }
         Ok(run_one_test_pass(self.cache.as_ref(), args, &self.outputs))
     }

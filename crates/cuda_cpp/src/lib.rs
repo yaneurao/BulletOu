@@ -2060,7 +2060,7 @@ pub struct SfnnForwardWorkspace {
 }
 
 mod unit_saturation_stats;
-pub use unit_saturation_stats::SfnnUnitSaturationStats;
+pub use unit_saturation_stats::{SfnnUnitSaturationStats, sfnn_unit_saturation_distribution};
 
 impl SfnnForwardWorkspace {
     /// Sum of FT/L1-normal/L1-square/L2 upper counts and normalized output squares.
