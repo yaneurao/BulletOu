@@ -50,7 +50,7 @@ pub struct Gradients<'a> {
 }
 
 /// Virtual row for physical row r is `base + r % virtual_rows`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Factorizer {
     pub base: usize,
     pub virtual_rows: usize,

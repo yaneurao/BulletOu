@@ -27,6 +27,7 @@ pub struct Batch<'a> {
 pub struct Snapshot {
     pub weights: Vec<Vec<f32>>,
     pub optimizer: Vec<RangerParamStateReadback>,
+    pub ft_factorizer: Option<sfnn2_ft::Factorizer>,
 }
 
 /// Fixed 16-32 dense shape. Inputs contain physical FT row indexes; an optional
@@ -387,11 +388,15 @@ impl Runner {
         Ok(Snapshot {
             weights: self.download_weights(ctx)?,
             optimizer: self.optimizer.iter().map(|s| s.download(ctx)).collect::<Result<Vec<_>>>()?,
+            ft_factorizer: self.factorizer,
         })
     }
 
     /// Checks all lengths and values before touching device state.
     pub fn restore(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
+        if snapshot.ft_factorizer != self.factorizer {
+            return Err(CudaCppError::message("SFNN2 FT factorizer differs from checkpoint"));
+        }
         if snapshot.weights.len() != self.weights.len() || snapshot.optimizer.len() != self.optimizer.len() {
             return Err(CudaCppError::message("invalid SFNN2 reference snapshot group count"));
         }
@@ -450,6 +455,15 @@ mod tests {
 
     #[test]
     fn factorized_runner_updates_both_rows_and_clips_only_effective_ft() {
+        train_factorized_and_resume(false);
+    }
+
+    #[test]
+    fn both_factorizers_update_and_resume() {
+        train_factorized_and_resume(true);
+    }
+
+    fn train_factorized_and_resume(shared: bool) {
         let ctx = Context::new(0).unwrap();
         let ft = vec![0.6, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.2, 0.05, 0.04, 0.03];
         let ft_bias = vec![0.1; 4];
@@ -482,6 +496,7 @@ mod tests {
             Some(f),
         )
         .unwrap();
+        let runner = if shared { runner.with_shared_l1(&ctx, &[0.01; 64], &[0.01; 16]).unwrap() } else { runner };
         let batch = || Batch { stm: &[0, 1], nstm: &[1, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
         let before = runner.snapshot(&ctx).unwrap();
         runner
@@ -502,6 +517,37 @@ mod tests {
         }
         let invalid = Batch { stm: &[2, -1], ..batch() };
         assert!(runner.forward(&ctx, invalid, true).is_err());
+        let mut wrong = clipped.clone();
+        wrong.ft_factorizer.as_mut().unwrap().alpha = 0.25;
+        assert!(runner.restore(&ctx, &wrong).is_err());
+        assert_eq!(runner.snapshot(&ctx).unwrap(), clipped);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("bulletou-sfnn2-factor-checkpoint-{}-{nonce}.bin", std::process::id()));
+        let state = crate::sfnn2_checkpoint::Checkpoint {
+            shape: crate::sfnn2_checkpoint::Shape { batch: 1, active: 2, rows: 3, width: 4, stacks: 1 },
+            epoch: 1,
+            superbatch: 1,
+            optimizer_step: 1,
+            teacher_cursor: vec![1, 2, 3],
+            snapshot: clipped,
+        };
+        state.save_new(&path).unwrap();
+        let loaded = crate::sfnn2_checkpoint::Checkpoint::load(&path).unwrap();
+        let mut corrupt = std::fs::read(&path).unwrap();
+        let alpha_offset = 8 + 9 * 8 + state.teacher_cursor.len() + 2 * 8;
+        corrupt[alpha_offset] ^= 1;
+        assert!(crate::sfnn2_checkpoint::Checkpoint::read_from(corrupt.as_slice()).is_err());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(loaded, state);
+        let mut p = RangerUpdateParams::default();
+        p.radam.step = 2;
+        let a = runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        let expected = runner.snapshot(&ctx).unwrap();
+        runner.restore(&ctx, &loaded.snapshot).unwrap();
+        let b = runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
     }
 
     #[test]

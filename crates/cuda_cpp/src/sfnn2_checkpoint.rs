@@ -1,5 +1,5 @@
 //! Disk interchange for the isolated SFNN2 reference runner, not production resume.
-use super::{RangerParamStateReadback, sfnn2_runner::Snapshot};
+use super::{RangerParamStateReadback, sfnn2_ft::Factorizer, sfnn2_runner::Snapshot};
 use std::{
     fs::{self, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
@@ -8,6 +8,8 @@ use std::{
 
 const MAGIC: &[u8; 8] = b"BOSF2S01";
 const MAGIC_SHARED_L1: &[u8; 8] = b"BOSF2S02";
+const MAGIC_FT: &[u8; 8] = b"BOSF2S03";
+const MAGIC_FT_SHARED_L1: &[u8; 8] = b"BOSF2S04";
 const MAX_CURSOR: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +119,11 @@ impl Checkpoint {
         for &v in &self.teacher_cursor {
             mix(u64::from(v));
         }
+        if let Some(f) = self.snapshot.ft_factorizer {
+            mix(f.base as u64);
+            mix(f.virtual_rows as u64);
+            mix(u64::from(f.alpha.to_bits()));
+        }
         for i in 0..self.snapshot.weights.len() {
             let o = &self.snapshot.optimizer[i];
             for values in [&self.snapshot.weights[i], &o.momentum, &o.velocity, &o.slow_params] {
@@ -141,6 +148,15 @@ impl Checkpoint {
         {
             return Err(invalid("invalid SFNN2 checkpoint metadata"));
         }
+        if self.snapshot.ft_factorizer.is_some_and(|f| {
+            f.base == 0
+                || f.virtual_rows == 0
+                || f.base.checked_add(f.virtual_rows) != Some(self.shape.rows)
+                || !f.alpha.is_finite()
+                || f.alpha < 0.0
+        }) {
+            return Err(invalid("invalid SFNN2 checkpoint FT factorizer"));
+        }
         for (i, &n) in lengths.iter().enumerate() {
             let o = &self.snapshot.optimizer[i];
             let w = &self.snapshot.weights[i];
@@ -158,7 +174,13 @@ impl Checkpoint {
 
     fn write_to(&self, mut w: impl Write) -> io::Result<()> {
         self.validate()?;
-        w.write_all(if self.snapshot.weights.len() == 10 { MAGIC_SHARED_L1 } else { MAGIC })?;
+        let magic = match (self.snapshot.ft_factorizer.is_some(), self.snapshot.weights.len() == 10) {
+            (false, false) => MAGIC,
+            (false, true) => MAGIC_SHARED_L1,
+            (true, false) => MAGIC_FT,
+            (true, true) => MAGIC_FT_SHARED_L1,
+        };
+        w.write_all(magic)?;
         for v in [self.shape.batch, self.shape.active, self.shape.rows, self.shape.width, self.shape.stacks] {
             put_u64(&mut w, v as u64)?;
         }
@@ -166,6 +188,11 @@ impl Checkpoint {
             put_u64(&mut w, v)?;
         }
         w.write_all(&self.teacher_cursor)?;
+        if let Some(f) = self.snapshot.ft_factorizer {
+            put_u64(&mut w, f.base as u64)?;
+            put_u64(&mut w, f.virtual_rows as u64)?;
+            put_u64(&mut w, u64::from(f.alpha.to_bits()))?;
+        }
         for i in 0..self.snapshot.weights.len() {
             let o = &self.snapshot.optimizer[i];
             for values in [&self.snapshot.weights[i], &o.momentum, &o.velocity, &o.slow_params] {
@@ -179,7 +206,7 @@ impl Checkpoint {
     pub fn read_from(mut r: impl Read) -> io::Result<Self> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != MAGIC && &magic != MAGIC_SHARED_L1 {
+        if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1].contains(&&magic) {
             return Err(invalid("invalid SFNN2 checkpoint magic"));
         }
         let mut dim = || -> io::Result<usize> {
@@ -187,7 +214,7 @@ impl Checkpoint {
         };
         let shape = Shape { batch: dim()?, active: dim()?, rows: dim()?, width: dim()?, stacks: dim()? };
         let mut lengths = shape.lengths()?.to_vec();
-        if &magic == MAGIC_SHARED_L1 {
+        if &magic == MAGIC_SHARED_L1 || &magic == MAGIC_FT_SHARED_L1 {
             lengths.extend([16 * shape.width, 16]);
         }
         let epoch = get_u64(&mut r)?;
@@ -199,6 +226,14 @@ impl Checkpoint {
         }
         let mut teacher_cursor = vec![0; cursor_len];
         r.read_exact(&mut teacher_cursor)?;
+        let ft_factorizer = if &magic == MAGIC_FT || &magic == MAGIC_FT_SHARED_L1 {
+            let base = usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("FT factorizer base overflow"))?;
+            let virtual_rows = usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("FT factorizer rows overflow"))?;
+            let bits = u32::try_from(get_u64(&mut r)?).map_err(|_| invalid("FT factorizer coefficient overflow"))?;
+            Some(Factorizer { base, virtual_rows, alpha: f32::from_bits(bits) })
+        } else {
+            None
+        };
         let mut weights = Vec::with_capacity(lengths.len());
         let mut optimizer = Vec::with_capacity(lengths.len());
         for n in lengths {
@@ -220,7 +255,7 @@ impl Checkpoint {
             superbatch,
             optimizer_step,
             teacher_cursor,
-            snapshot: Snapshot { weights, optimizer },
+            snapshot: Snapshot { weights, optimizer, ft_factorizer },
         };
         state.validate()?;
         if state.checksum() != saved_checksum {
