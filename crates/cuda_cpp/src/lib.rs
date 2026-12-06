@@ -12805,6 +12805,31 @@ mod tests {
             for (i, g) in grad[..PIECE_END * shape.ft_size].iter().enumerate() { expected[i % (VR * shape.ft_size)] += alpha * g; }
             assert!(expected.iter().any(|v| v.abs() > 1e-10));
             assert_close_slice("CYF FT virtual gradient", &grad[BASE * shape.ft_size..], &expected, 1e-6);
+            if train {
+                let width = shape.ft_size;
+                for rows in [&[0usize, 1, 73_304][..], &[73_305usize, 73_306, 291_320][..], &[BASE, BASE + 1][..]] {
+                    let index = rows.iter().flat_map(|&row| row * width..(row + 1) * width)
+                        .max_by(|&i, &j| grad[i].abs().total_cmp(&grad[j].abs())).unwrap();
+                    let analytic = grad[index] as f64;
+                    assert!(analytic.abs() > 1e-10, "finite-difference gradient is zero for {rows:?}");
+                    let cpu_loss = |delta: f32| {
+                        let mut changed = folded.clone();
+                        if index < BASE * width { changed[index] += delta; }
+                        else {
+                            let offset = index - BASE * width;
+                            for i in (offset..PIECE_END * width).step_by(VR * width) { changed[i] += alpha * delta; }
+                        }
+                        let values = tiny_sfnn_forward_cpu(batch, SfnnForwardHostWeights { l0w: &changed, ..folded_host });
+                        values.iter().zip([0.25f64, 0.75]).map(|(&x, t)| {
+                            let q = 1.0 / (1.0 + (-(x as f64)).exp()); (q - t).powi(2)
+                        }).sum::<f64>() / 2.0
+                    };
+                    let eps = 0.002f32;
+                    let numerical = (cpu_loss(eps) - cpu_loss(-eps)) / (2.0 * eps as f64);
+                    assert!((analytic - numerical).abs() <= 1e-7 + analytic.abs() * 0.001,
+                        "CYF gradient index={index}: analytic={analytic}, numerical={numerical}");
+                }
+            }
         }
     }
 
