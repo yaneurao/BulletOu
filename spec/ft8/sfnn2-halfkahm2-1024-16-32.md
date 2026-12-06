@@ -4,6 +4,8 @@
 
 BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、浮動小数点の[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・ディスク保存・復元テストは成功したが、QAT・既存CLI・実教師・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。
 
+2026-12-07追記: 実教師データを既存のHalfKA_hm2バッチ作成器で読み、実際のprogress.binでk3k3×progress8のbucketを生成して、参照ランナーへ渡す独立試験を実施した。16局面の同一バッチをRAdamで16回繰り返したlossは0.713171→0.7099596。これは単一バッチを使った経路確認であり、16 sbの学習・汎化・QAT・実用速度の確認ではない。試験は[参照テスト](../../examples/tests/sfnn2_teacher_reference.rs)で環境変数の教師・progress指定が必要。本番学習フォルダの書き換えはしていない。
+
 ## 対象
 
 - HalfKA_hm2、FT幅1024、L1出力16、L2出力32、出力1。

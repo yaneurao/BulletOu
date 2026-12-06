@@ -944,6 +944,9 @@ impl std::fmt::Display for NnueArch {
 }
 
 const SFNN_LAYERSTACK_EXPECTED: &str = "[hand4|hand16|hand64|hand64z|hand256|hand1024] [k3k3|k9k9|k9k9z|k13k13z|k21k21|k21k21z|k29k29] [progress2|progress3|progress4|progress8|progress16|progress32]";
+#[cfg(all(test, feature = "cuda-cpp-backend"))]
+#[path = "tests/sfnn2_teacher_reference.rs"]
+mod sfnn2_teacher_reference;
 const SFNN_ARCH_EXPECTED: &str = "SFNN_<feature>_<FT>_<H1>_<H2>[_cN_sMxG][_<hand*>][_<k*>][_<progress*>]";
 
 impl std::str::FromStr for NnueArch {
