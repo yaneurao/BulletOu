@@ -944,6 +944,9 @@ impl std::fmt::Display for NnueArch {
 }
 
 const SFNN_LAYERSTACK_EXPECTED: &str = "[hand4|hand16|hand64|hand64z|hand256|hand1024] [k3k3|k9k9|k9k9z|k13k13z|k21k21|k21k21z|k29k29] [progress2|progress3|progress4|progress8|progress16|progress32]";
+#[cfg(feature = "cuda-cpp-backend")]
+#[path = "sfnn2_reference_train.rs"]
+mod sfnn2_reference_train;
 #[cfg(all(test, feature = "cuda-cpp-backend"))]
 #[path = "tests/sfnn2_teacher_reference.rs"]
 mod sfnn2_teacher_reference;
@@ -13049,6 +13052,21 @@ fn run_worker(args: &WorkerArgs) -> Result<(), String> {
 
 fn main() {
     let mut raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("sfnn2-reference")) {
+        raw_args.remove(1);
+        #[cfg(feature = "cuda-cpp-backend")]
+        {
+            let args = sfnn2_reference_train::ReferenceArgs::parse_from(raw_args);
+            eprintln!("SFNN2 reference only: no checkpoints, validation, or production training");
+            match sfnn2_reference_train::run(&args) {
+                Ok(report) => println!("[sfnn2-reference] complete: steps={} first_loss={:.8} last_loss={:.8}", report.steps, report.first_loss, report.last_loss),
+                Err(e) => { eprintln!("error: sfnn2-reference: {e}"); std::process::exit(2); }
+            }
+        }
+        #[cfg(not(feature = "cuda-cpp-backend"))]
+        { eprintln!("error: sfnn2-reference requires --features cuda-cpp-backend"); std::process::exit(2); }
+        return;
+    }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("worker")) {
         raw_args.remove(1);
         if let Some(program) = raw_args.get_mut(0) {
