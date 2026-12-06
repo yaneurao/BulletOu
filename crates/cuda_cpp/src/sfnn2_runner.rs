@@ -53,6 +53,23 @@ pub struct Runner {
 }
 
 impl Runner {
+    /// Adds bucket-independent L1 weight and bias with independent optimizer state.
+    pub fn with_shared_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
+        if self.weights.len() != 8
+            || weights.len() != 16 * self.width
+            || bias.len() != 16
+            || weights.iter().chain(bias).any(|v| !v.is_finite())
+        {
+            return Err(CudaCppError::message("invalid SFNN2 shared L1 initial values"));
+        }
+        for values in [weights, bias] {
+            self.weights.push(F32Buffer::from_host(ctx, values)?);
+            self.optimizer.push(RangerParamState::from_host_weights(ctx, values)?);
+            self.gradients.push(F32Buffer::new(ctx, values.len())?);
+        }
+        Ok(self)
+    }
+
     pub fn new(
         ctx: &Context,
         batch: usize,
@@ -164,6 +181,15 @@ impl Runner {
         }
     }
 
+    fn shared_l1(&self, backward: bool) -> Option<sfnn2_dense::SharedL1<'_>> {
+        (self.weights.len() == 10).then(|| sfnn2_dense::SharedL1 {
+            weights: &self.weights[8],
+            bias: &self.weights[9],
+            gradients: backward
+                .then(|| sfnn2_dense::SharedL1Gradients { weights: &self.gradients[8], bias: &self.gradients[9] }),
+        })
+    }
+
     /// Evaluate the same forward path as training, without updating weights.
     pub fn forward(&self, ctx: &Context, batch: Batch<'_>, qat: bool) -> Result<Vec<f32>> {
         self.validate_batch(&batch)?;
@@ -185,7 +211,7 @@ impl Runner {
             qat,
             self.factorizer,
         )?;
-        sfnn2_dense::forward_backward_mode(
+        sfnn2_dense::forward_backward_shared(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -196,6 +222,7 @@ impl Runner {
             self.width,
             self.stacks,
             qat,
+            self.shared_l1(false),
         )?;
         self.dense_out.download(ctx)
     }
@@ -226,8 +253,11 @@ impl Runner {
     ) -> Result<ScalarLossReadback> {
         self.validate_batch(&batch)?;
         params.validate()?;
-        let mut group_params = [params; 8];
+        let mut group_params = vec![params; self.weights.len()];
         for (i, limit) in [(2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
+            if i == 2 && self.weights.len() == 10 {
+                continue;
+            }
             let p = &mut group_params[i];
             p.radam.min_weight = p.radam.min_weight.max(-limit);
             p.radam.max_weight = p.radam.max_weight.min(limit);
@@ -257,7 +287,7 @@ impl Runner {
             qat,
             self.factorizer,
         )?;
-        sfnn2_dense::forward_backward_mode(
+        sfnn2_dense::forward_backward_shared(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -268,6 +298,7 @@ impl Runner {
             self.width,
             self.stacks,
             qat,
+            self.shared_l1(false),
         )?;
         scalar_loss_device_from_buffers(
             ctx,
@@ -279,7 +310,7 @@ impl Runner {
             &self.entry,
             &self.loss,
         )?;
-        sfnn2_dense::forward_backward_mode(
+        sfnn2_dense::forward_backward_shared(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -299,6 +330,7 @@ impl Runner {
             self.width,
             self.stacks,
             qat,
+            self.shared_l1(true),
         )?;
         sfnn2_ft::forward_backward_factorized(
             ctx,
@@ -332,6 +364,9 @@ impl Runner {
                     slow_params: &s.slow_params,
                 },
             )?;
+        }
+        if self.weights.len() == 10 {
+            sfnn2_dense::clip_l1_shared(ctx, &self.weights[2], &self.weights[8], self.width, self.stacks)?;
         }
         self.loss.download(ctx)
     }
@@ -395,12 +430,22 @@ mod tests {
     use super::*;
     #[test]
     fn runner_trains_and_rejects_invalid_batch_without_updating() {
-        train_and_resume(false);
+        train_and_resume(false, false);
     }
 
     #[test]
     fn qat_runner_trains_and_resumes() {
-        train_and_resume(true);
+        train_and_resume(true, false);
+    }
+
+    #[test]
+    fn shared_l1_qat_trains_and_resumes() {
+        train_and_resume(true, true);
+    }
+
+    #[test]
+    fn shared_l1_float_trains_and_resumes() {
+        train_and_resume(false, true);
     }
 
     #[test]
@@ -518,7 +563,7 @@ mod tests {
         }
     }
 
-    fn train_and_resume(qat: bool) {
+    fn train_and_resume(qat: bool, shared: bool) {
         let ctx = Context::new(0).unwrap();
         let ft = vec![0.1, 0.05, 0.15, 0.05, 0.2, 0.1, 0.05, 0.1];
         let ft_bias = vec![0.2, 0.3, 0.25, 0.2];
@@ -549,6 +594,7 @@ mod tests {
             },
         )
         .unwrap();
+        let runner = if shared { runner.with_shared_l1(&ctx, &[0.02; 64], &[0.01; 16]).unwrap() } else { runner };
         let mkbatch = |bucket: &'static [i32]| Batch {
             stm: &[0, 1],
             nstm: &[1, -1],
@@ -583,6 +629,12 @@ mod tests {
         let after = runner.download_weights(&ctx).unwrap();
         for i in [0, 2, 4, 6] {
             assert!(after[i].iter().zip(&before[i]).any(|(a, b)| (a - b).abs() > 1e-7), "weight group {i}");
+        }
+        if shared {
+            assert!(after[8].iter().zip(&before[8]).any(|(a, b)| (a - b).abs() > 1e-7));
+            for i in 0..64 {
+                assert!((after[2][i] + after[8][i]).abs() <= 127.0 / 128.0 + 1e-7);
+            }
         }
         let saved = runner.snapshot(&ctx).unwrap();
         let mut invalid = saved.clone();

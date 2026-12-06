@@ -93,6 +93,11 @@ fn train_actual_teacher(qat: bool, factorized: bool) {
         factorized.then_some(sfnn2_ft::Factorizer { base: 73_305, virtual_rows: 1629, alpha: 1.0 }),
     )
     .unwrap();
+    let runner = if factorized {
+        runner.with_shared_l1(&ctx, &vec![0.001; 16 * width], &[0.01; 16]).unwrap()
+    } else {
+        runner
+    };
     let mut losses = Vec::new();
     for step in 1..=16 {
         let p = RangerUpdateParams {
@@ -137,7 +142,8 @@ fn train_actual_teacher(qat: bool, factorized: bool) {
             output_bias: &w[7],
         };
         let net = if factorized {
-            sfnn2_file::Network::from_factorized_float(&float_weights, 1.0)
+            let shared = sfnn2_file::SharedL1 { weights: &w[8], bias: &w[9] };
+            sfnn2_file::Network::from_float_with_factorizers(&float_weights, Some(1.0), Some(&shared))
         } else {
             sfnn2_file::Network::from_float(&float_weights)
         }

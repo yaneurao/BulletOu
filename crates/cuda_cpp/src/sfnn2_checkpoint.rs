@@ -7,6 +7,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"BOSF2S01";
+const MAGIC_SHARED_L1: &[u8; 8] = b"BOSF2S02";
 const MAX_CURSOR: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,13 +128,16 @@ impl Checkpoint {
         h
     }
     fn validate(&self) -> io::Result<()> {
-        let lengths = self.shape.lengths()?;
+        let mut lengths = self.shape.lengths()?.to_vec();
+        if self.snapshot.weights.len() == 10 && self.snapshot.optimizer.len() == 10 {
+            lengths.extend([16 * self.shape.width, 16]);
+        }
         if self.epoch == 0
             || self.superbatch == 0
             || self.optimizer_step == 0
             || self.teacher_cursor.len() > MAX_CURSOR
-            || self.snapshot.weights.len() != 8
-            || self.snapshot.optimizer.len() != 8
+            || !matches!(self.snapshot.weights.len(), 8 | 10)
+            || self.snapshot.optimizer.len() != self.snapshot.weights.len()
         {
             return Err(invalid("invalid SFNN2 checkpoint metadata"));
         }
@@ -154,7 +158,7 @@ impl Checkpoint {
 
     fn write_to(&self, mut w: impl Write) -> io::Result<()> {
         self.validate()?;
-        w.write_all(MAGIC)?;
+        w.write_all(if self.snapshot.weights.len() == 10 { MAGIC_SHARED_L1 } else { MAGIC })?;
         for v in [self.shape.batch, self.shape.active, self.shape.rows, self.shape.width, self.shape.stacks] {
             put_u64(&mut w, v as u64)?;
         }
@@ -162,7 +166,7 @@ impl Checkpoint {
             put_u64(&mut w, v)?;
         }
         w.write_all(&self.teacher_cursor)?;
-        for i in 0..8 {
+        for i in 0..self.snapshot.weights.len() {
             let o = &self.snapshot.optimizer[i];
             for values in [&self.snapshot.weights[i], &o.momentum, &o.velocity, &o.slow_params] {
                 put_floats(&mut w, values)?;
@@ -175,14 +179,17 @@ impl Checkpoint {
     pub fn read_from(mut r: impl Read) -> io::Result<Self> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != MAGIC {
+        if &magic != MAGIC && &magic != MAGIC_SHARED_L1 {
             return Err(invalid("invalid SFNN2 checkpoint magic"));
         }
         let mut dim = || -> io::Result<usize> {
             usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("checkpoint dimension overflow"))
         };
         let shape = Shape { batch: dim()?, active: dim()?, rows: dim()?, width: dim()?, stacks: dim()? };
-        let lengths = shape.lengths()?;
+        let mut lengths = shape.lengths()?.to_vec();
+        if &magic == MAGIC_SHARED_L1 {
+            lengths.extend([16 * shape.width, 16]);
+        }
         let epoch = get_u64(&mut r)?;
         let superbatch = get_u64(&mut r)?;
         let optimizer_step = get_u64(&mut r)?;
@@ -192,8 +199,8 @@ impl Checkpoint {
         }
         let mut teacher_cursor = vec![0; cursor_len];
         r.read_exact(&mut teacher_cursor)?;
-        let mut weights = Vec::with_capacity(8);
-        let mut optimizer = Vec::with_capacity(8);
+        let mut weights = Vec::with_capacity(lengths.len());
+        let mut optimizer = Vec::with_capacity(lengths.len());
         for n in lengths {
             weights.push(get_floats(&mut r, n)?);
             optimizer.push(RangerParamStateReadback {
