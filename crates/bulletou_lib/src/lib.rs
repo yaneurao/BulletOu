@@ -26,6 +26,8 @@ pub mod validate;
 
 /// Scalar reference for the SFNN2 dense network and its gradients.
 pub mod sfnn2_reference;
+/// Teacher cursor encoding for the experimental SFNN2 checkpoint.
+pub mod sfnn2_cursor;
 /// SFNN2 v1 inference file interchange.
 pub mod sfnn2_file;
 

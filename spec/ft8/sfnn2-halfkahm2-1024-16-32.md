@@ -8,6 +8,8 @@ BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfn
 
 同じ16局面についてQATを有効にした参照ランナーでも16回更新し、lossは0.7510132→0.7506888。FTとL1のfactorizerを有効にした試験では、異なる初期値で0.8216203→0.82052714。各試験で更新後の重みを一時的なファイルに書き出して読み戻し、16局面すべてについて整数参照出力とGPU出力の一致を確認した。これは同一局面の反復試験であり、学習の収束や精度を保証するものではない。
 
+教師の再開位置について、シャッフル無効・同一教師の実データ16局面を読み、位置情報を小型の参照checkpointに保存して復元した後、次の16局面の特徴・bucket・教師値が連続読み込みと一致することを確認した。モデル部分は小型のダミーであり、実モデルの本番checkpoint/resumeを確認したものではない。位置情報だけでは教師の同一性やシャッフルバッファを保証できず、本番接続前に対応が必要。
+
 ### Stockfishに寄せた学習中のclip
 
 [nnue-pytorch 4582ecc6](https://github.com/official-stockfish/nnue-pytorch/tree/4582ecc6542b10e603db24b5c930abc2018e6271)の[clip設定](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/model/quantize.py)、[実行タイミング](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/trainer/callbacks.py)、[FT factorizerの処理](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/model/modules/features/k32h3.py)を参照する。SFNN2参照ランナーではQATの有無によらず後段重みを各更新後にL1=±127/128、L2=±127/64、出力層=±127/128へclipし、biasはこのclipの対象にしない。L1 factorizer有効時は共通重みを含む実効重みをclipし、共通重みは変更しない。FTは呼び出し元が `clip_ft` を明示実行し、実効重み `physical + alpha * virtual` を±127/256へclipしてphysicalへ戻す。virtual行とoptimizer状態は変更しない。Stockfishの既定はFTをepoch終了時にclipし、設定で一定step間隔に変更可能だが、SFNN2ではこのスケジュールの本番経路への接続は未実装。FT・L1 factorizerの参照checkpointへの保存・復元は小規模試験済みで、FTの構成・係数が一致しなければ復元を拒否する。本番学習・resumeへの接続は未実装。参照QATは整数推論を模擬するものであり、範囲外重みのfake quantizationなどStockfish学習器と完全に同じではない。

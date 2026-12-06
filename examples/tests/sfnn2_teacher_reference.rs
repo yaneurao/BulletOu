@@ -19,6 +19,98 @@ fn actual_halfkahm2_teacher_train_factorized_qat_reference() {
     train_actual_teacher(true, true);
 }
 
+#[test]
+#[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS"]
+fn actual_teacher_cursor_resumes_same_next_batch() {
+    use bulletou_lib::{sfnn2_cursor, value::SfnnTeacherBatchConfig};
+    let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+    let progress = std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap();
+    let arch: NnueArch = "SFNN_FT8_halfkahm2_1024_16_32_k3k3_progress8".parse().unwrap();
+    let params = read_sfnn_progress_params_from_progress_bin(Path::new(&progress)).unwrap();
+    let config = SfnnTeacherBatchConfig {
+        teacher: &teacher,
+        batch_size: 16,
+        batch_index: 0,
+        dataloader_resume_pos: None,
+        layerstack_bucket: arch.layerstack.unwrap().bucket_kind(),
+        buffer_mb: 16,
+        loader_threads: 1,
+        threads: 1,
+        queue_depth: 1,
+        lambda: 1.0,
+        scale: 400.0,
+        win_rate_model: false,
+        wrm_target: Default::default(),
+        hard_progress_params: Some(params),
+        score_drop_abs: None,
+        teacher_shuffle_buffer_batches: 0,
+        teacher_shuffle_seed: 1,
+        profile_prepare: false,
+    };
+    let mut sequential = Vec::new();
+    for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, 2, |b| {
+        sequential.push(b);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sequential.len(), 2);
+    let cursor = sequential[0].dataloader_pos.expect("teacher must provide a resumable position");
+    let bytes = sfnn2_cursor::encode(cursor).unwrap();
+    use bulletou_cuda_cpp::{Context, sfnn2_checkpoint, sfnn2_runner};
+    let ctx = Context::new(0).unwrap();
+    let runner = sfnn2_runner::Runner::new(
+        &ctx,
+        1,
+        1,
+        1,
+        2,
+        1,
+        sfnn2_runner::InitialWeights {
+            ft: &[0.0; 2],
+            ft_bias: &[0.0; 2],
+            l1: &[0.0; 32],
+            l1_bias: &[0.0; 16],
+            l2: &[0.0; 1024],
+            l2_bias: &[0.0; 32],
+            output: &[0.0; 96],
+            output_bias: &[0.0],
+        },
+    )
+    .unwrap();
+    let checkpoint = sfnn2_checkpoint::Checkpoint {
+        shape: sfnn2_checkpoint::Shape { batch: 1, active: 1, rows: 1, width: 2, stacks: 1 },
+        epoch: 1,
+        superbatch: 1,
+        optimizer_step: 1,
+        teacher_cursor: bytes.to_vec(),
+        snapshot: runner.snapshot(&ctx).unwrap(),
+    };
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("bulletou-sfnn2-cursor-{}-{nonce}.bin", std::process::id()));
+    checkpoint.save_new(&path).unwrap();
+    let restored = sfnn2_checkpoint::Checkpoint::load(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(restored, checkpoint);
+    let mut resumed_config = config.clone();
+    resumed_config.batch_index = 1;
+    resumed_config.dataloader_resume_pos = Some(sfnn2_cursor::decode(&restored.teacher_cursor).unwrap());
+    let mut resumed = None;
+    for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &resumed_config, 1, |b| {
+        resumed = Some(b);
+        Ok(())
+    })
+    .unwrap();
+    let resumed = resumed.unwrap();
+    let expected = &sequential[1];
+    assert_eq!(resumed.dataloader_pos, expected.dataloader_pos);
+    assert_eq!(resumed.batch.stm, expected.batch.stm);
+    assert_eq!(resumed.batch.nstm, expected.batch.nstm);
+    assert_eq!(resumed.batch.buckets, expected.batch.buckets);
+    assert_eq!(resumed.batch.targets, expected.batch.targets);
+    assert_eq!(resumed.batch.weights, expected.batch.weights);
+    eprintln!("SFNN2 teacher cursor {cursor:?}: resumed next batch matches");
+}
+
 fn train_actual_teacher(qat: bool, factorized: bool) {
     use bulletou_cuda_cpp::{Context, RAdamUpdateParams, RangerUpdateParams, ScalarLossKind, sfnn2_ft, sfnn2_runner};
     use bulletou_lib::value::SfnnTeacherBatchConfig;
