@@ -82,3 +82,26 @@ extern "C" int bulletou_sfnn2_ft_reference(
         upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha);
     return check_kernel_launch("SFNN2 FT reference");
 }
+
+__global__ void sfnn2_ft_clip_effective_kernel(float* weights, size_t base, size_t virtual_rows, size_t width, float alpha) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= base * width) return;
+    const size_t row = i / width;
+    const size_t col = i % width;
+    const float shared = virtual_rows ? __fmul_rn(alpha,weights[(base + row % virtual_rows) * width + col]) : 0.0f;
+    const float effective = __fadd_rn(weights[i],shared);
+    const float limit = 127.0f / 256.0f;
+    weights[i] = __fsub_rn(fminf(limit,fmaxf(-limit,effective)),shared);
+}
+
+extern "C" int bulletou_sfnn2_ft_clip_effective(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* weights, size_t base, size_t virtual_rows, size_t width, float alpha) {
+    if (!ctx || !base || base > 1000000 || virtual_rows > 1000000 - base ||
+        !width || width > 4096 || !isfinite(alpha) || alpha < 0.0f ||
+        validate_buffer(ctx,weights,(base+virtual_rows)*width,"SFNN2 FT clip") || set_context_device(ctx))
+        return fail_message("invalid SFNN2 FT clip arguments");
+    int blocks=0;
+    if (block_count_1d(base*width,256,&blocks,"SFNN2 FT clip")) return -1;
+    sfnn2_ft_clip_effective_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,base,virtual_rows,width,alpha);
+    return check_kernel_launch("SFNN2 FT clip");
+}

@@ -4,17 +4,23 @@ use super::*;
 #[test]
 #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
 fn actual_halfkahm2_teacher_and_progress_train_reference() {
-    train_actual_teacher(false);
+    train_actual_teacher(false, false);
 }
 
 #[test]
 #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
 fn actual_halfkahm2_teacher_and_progress_train_qat_reference() {
-    train_actual_teacher(true);
+    train_actual_teacher(true, false);
 }
 
-fn train_actual_teacher(qat: bool) {
-    use bulletou_cuda_cpp::{Context, RAdamUpdateParams, RangerUpdateParams, ScalarLossKind, sfnn2_runner};
+#[test]
+#[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
+fn actual_halfkahm2_teacher_train_factorized_qat_reference() {
+    train_actual_teacher(true, true);
+}
+
+fn train_actual_teacher(qat: bool, factorized: bool) {
+    use bulletou_cuda_cpp::{Context, RAdamUpdateParams, RangerUpdateParams, ScalarLossKind, sfnn2_ft, sfnn2_runner};
     use bulletou_lib::value::SfnnTeacherBatchConfig;
     let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").expect("BULLETOU_SFNN2_TEACHER");
     let progress = std::env::var("BULLETOU_SFNN2_PROGRESS").expect("BULLETOU_SFNN2_PROGRESS");
@@ -52,7 +58,7 @@ fn train_actual_teacher(qat: bool) {
     assert!(batch.buckets.iter().all(|&b| (0..72).contains(&b)));
     assert!(batch.stm.iter().any(|&i| i >= 0) && batch.nstm.iter().any(|&i| i >= 0));
     let width = 1024;
-    let rows = 73_305;
+    let rows = 73_305 + if factorized { 1629 } else { 0 };
     let stacks = 72;
     let ft = vec![if qat { 0.005 } else { 0.0005 }; rows * width];
     let ft_bias = vec![0.1; width];
@@ -67,7 +73,7 @@ fn train_actual_teacher(qat: bool) {
     let output = vec![0.01; stacks * 96];
     let output_bias = vec![0.0; stacks];
     let ctx = Context::new(0).unwrap();
-    let runner = sfnn2_runner::Runner::new(
+    let runner = sfnn2_runner::Runner::new_with_factorizer(
         &ctx,
         batch.layout.batch_size,
         batch.layout.max_active,
@@ -84,6 +90,7 @@ fn train_actual_teacher(qat: bool) {
             output: &output,
             output_bias: &output_bias,
         },
+        factorized.then_some(sfnn2_ft::Factorizer { base: 73_305, virtual_rows: 1629, alpha: 1.0 }),
     )
     .unwrap();
     let mut losses = Vec::new();
@@ -102,13 +109,14 @@ fn train_actual_teacher(qat: bool) {
         losses.push(runner.step_with_qat(&ctx, b, p, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap().mean);
     }
     eprintln!(
-        "SFNN2 real teacher reference: qat={} positions={} buckets={:?} loss={:?}",
-        qat, batch.layout.batch_size, batch.buckets, losses
+        "SFNN2 real teacher reference: qat={} factorized={} positions={} buckets={:?} loss={:?}",
+        qat, factorized, batch.layout.batch_size, batch.buckets, losses
     );
     assert!(losses.iter().all(|v| v.is_finite()));
     assert!(losses[15] < losses[0], "repeated batch loss {} -> {}", losses[0], losses[15]);
     if qat {
         use bulletou_lib::{sfnn2_file, sfnn2_reference};
+        runner.clip_ft(&ctx).unwrap();
         let b = sfnn2_runner::Batch {
             stm: &batch.stm,
             nstm: &batch.nstm,
@@ -118,7 +126,7 @@ fn train_actual_teacher(qat: bool) {
         };
         let gpu = runner.forward(&ctx, b, true).unwrap();
         let w = runner.download_weights(&ctx).unwrap();
-        let net = sfnn2_file::Network::from_float(&sfnn2_file::FloatWeights {
+        let float_weights = sfnn2_file::FloatWeights {
             ft: &w[0],
             ft_bias: &w[1],
             l1: &w[2],
@@ -127,7 +135,12 @@ fn train_actual_teacher(qat: bool) {
             l2_bias: &w[5],
             output: &w[6],
             output_bias: &w[7],
-        })
+        };
+        let net = if factorized {
+            sfnn2_file::Network::from_factorized_float(&float_weights, 1.0)
+        } else {
+            sfnn2_file::Network::from_float(&float_weights)
+        }
         .unwrap();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-sfnn2-export-{}-{nonce}.bin", std::process::id()));

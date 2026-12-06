@@ -2,11 +2,15 @@
 
 状態: **実装中・未検証**。この文書の整数演算とファイル形式を両実装の共通仕様とする。既存SFNN_FT8とは互換ではない。実装済み・利用可能を意味しない。
 
-BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・QAT・ディスク保存・復元テストは成功したが、既存CLI・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。独立したFTカーネルと書き出し変換はfactorizerの畳み込みに対応しているが、参照ランナーへの接続と実効重みのclipは未完了であり、factorizer有効の学習にはまだ使えない。
+BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・QAT・ディスク保存・復元テストは成功したが、既存CLI・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。FT factorizer付き参照ランナーの更新・clip・書き出しを小規模に確認したが、本番の学習経路やcheckpointへの接続は未完了。
 
 2026-12-07追記: 実教師データを既存のHalfKA_hm2バッチ作成器で読み、実際のprogress.binでk3k3×progress8のbucketを生成して、参照ランナーへ渡す独立試験を実施した。16局面の同一バッチをRAdamで16回繰り返したlossは0.713171→0.7099596。これは単一バッチを使った経路確認であり、16 sbの学習・汎化・実用速度の確認ではない。試験は[参照テスト](../../examples/tests/sfnn2_teacher_reference.rs)で環境変数の教師・progress指定が必要。本番学習フォルダの書き換えはしていない。
 
-同じ16局面についてQATを有効にした参照ランナーでも16回更新し、lossは0.7510132→0.7506888。更新後の重みを一時的なファイルに書き出して読み戻し、16局面すべてについて整数参照出力とGPU出力の一致を確認した。これは同一局面の反復試験であり、学習の収束や精度を保証するものではない。参照ランナーのQATは更新後、Lookahead後も各重み・biasを対応する整数表現の範囲へclipする。factorizer付きの実効重みに対する制約は未実装。
+同じ16局面についてQATを有効にした参照ランナーでも16回更新し、lossは0.7510132→0.7506888。FT factorizerも有効にした試験では、異なる初期値で0.8216203→0.8212187。各試験で更新後の重みを一時的なファイルに書き出して読み戻し、16局面すべてについて整数参照出力とGPU出力の一致を確認した。これは同一局面の反復試験であり、学習の収束や精度を保証するものではない。
+
+### Stockfishに寄せた学習中のclip
+
+[nnue-pytorch 4582ecc6](https://github.com/official-stockfish/nnue-pytorch/tree/4582ecc6542b10e603db24b5c930abc2018e6271)の[clip設定](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/model/quantize.py)、[実行タイミング](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/trainer/callbacks.py)、[FT factorizerの処理](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/model/modules/features/k32h3.py)を参照する。SFNN2参照ランナーではQATの有無によらず後段重みを各更新後にL1=±127/128、L2=±127/64、出力層=±127/128へclipし、biasはこのclipの対象にしない。FTは呼び出し元が `clip_ft` を明示実行し、実効重み `physical + alpha * virtual` を±127/256へclipしてphysicalへ戻す。virtual行とoptimizer状態は変更しない。Stockfishの既定はFTをepoch終了時にclipし、設定で一定step間隔に変更可能だが、SFNN2ではこのスケジュールの本番経路への接続は未実装。L1 factorizerを含む後段実効clipも未実装。参照QATは整数推論を模擬するものであり、範囲外重みのfake quantizationなどStockfish学習器と完全に同じではない。
 
 ## 対象
 

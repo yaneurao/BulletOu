@@ -2,6 +2,14 @@
 use super::*;
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_ft_clip_effective(
+        ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *mut ffi::BulletOuCudaCppF32Buffer,
+        base: usize,
+        virtual_rows: usize,
+        width: usize,
+        alpha: f32,
+    ) -> i32;
     fn bulletou_sfnn2_ft_reference(
         ctx: *mut ffi::BulletOuCudaCppContext,
         stm: *mut ffi::BulletOuCudaCppI32Buffer,
@@ -21,6 +29,18 @@ unsafe extern "C" {
         virtual_rows: usize,
         alpha: f32,
     ) -> i32;
+}
+
+/// Stockfish-style projection: clip the folded FT weight, change physical rows only.
+pub fn clip_effective(
+    ctx: &Context,
+    weights: &F32Buffer,
+    base: usize,
+    virtual_rows: usize,
+    width: usize,
+    alpha: f32,
+) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_ft_clip_effective(ctx.as_ptr(), weights.as_ptr(), base, virtual_rows, width, alpha) })
 }
 
 pub struct Gradients<'a> {
@@ -122,6 +142,27 @@ pub fn forward_backward_factorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clip_effective_changes_only_physical_rows() {
+        let ctx = Context::new(0).unwrap();
+        let initial = [1.0, -1.0, 0.1, -0.1, 0.25, -0.25, 0.3, -0.3, 0.8, -0.8, -0.4, 0.4];
+        let weights = F32Buffer::from_host(&ctx, &initial).unwrap();
+        clip_effective(&ctx, &weights, 4, 2, 2, 0.5).unwrap();
+        let got = weights.download(&ctx).unwrap();
+        assert_eq!(&got[8..], &initial[8..]);
+        let limit = 127.0 / 256.0;
+        for row in 0..4 {
+            for u in 0..2 {
+                let shared = 0.5 * initial[8 + (row % 2) * 2 + u];
+                let expected = (initial[row * 2 + u] + shared).clamp(-limit, limit) - shared;
+                assert_eq!(got[row * 2 + u], expected);
+            }
+        }
+        let plain = F32Buffer::from_host(&ctx, &[1.0, -1.0]).unwrap();
+        clip_effective(&ctx, &plain, 1, 0, 2, 1.0).unwrap();
+        assert_eq!(plain.download(&ctx).unwrap(), vec![limit, -limit]);
+        assert!(clip_effective(&ctx, &plain, 1, 0, 2, f32::NAN).is_err());
+    }
     #[test]
     fn factorized_ft_folds_before_quantizing_and_accumulates_shared_gradients() {
         let ctx = Context::new(0).unwrap();

@@ -1,5 +1,5 @@
 //! Correctness-first SFNN2 reference runner; not wired to BulletOu CLI.
-//! Factorizer folding, mixed precision, production resume and acceleration are not implemented.
+//! Mixed precision, production resume and acceleration are not implemented.
 use super::*;
 
 pub struct InitialWeights<'a> {
@@ -29,14 +29,15 @@ pub struct Snapshot {
     pub optimizer: Vec<RangerParamStateReadback>,
 }
 
-/// Fixed 16-32 dense shape. Uses separate full-precision FT rows; callers must
-/// explicitly supply active indexes, including any virtual rows they require.
+/// Fixed 16-32 dense shape. Inputs contain physical FT row indexes; an optional
+/// factorizer supplies the corresponding virtual rows.
 pub struct Runner {
     batch: usize,
     active: usize,
     rows: usize,
     width: usize,
     stacks: usize,
+    factorizer: Option<sfnn2_ft::Factorizer>,
     stm: I32Buffer,
     nstm: I32Buffer,
     buckets: I32Buffer,
@@ -61,6 +62,19 @@ impl Runner {
         stacks: usize,
         init: InitialWeights<'_>,
     ) -> Result<Self> {
+        Self::new_with_factorizer(ctx, batch, active, rows, width, stacks, init, None)
+    }
+
+    pub fn new_with_factorizer(
+        ctx: &Context,
+        batch: usize,
+        active: usize,
+        rows: usize,
+        width: usize,
+        stacks: usize,
+        init: InitialWeights<'_>,
+        factorizer: Option<sfnn2_ft::Factorizer>,
+    ) -> Result<Self> {
         if batch == 0
             || active == 0
             || rows == 0
@@ -74,6 +88,15 @@ impl Runner {
             || stacks > 4096
         {
             return Err(CudaCppError::message("unsupported SFNN2 reference runner shape"));
+        }
+        if factorizer.is_some_and(|f| {
+            f.base == 0
+                || f.virtual_rows == 0
+                || f.base.checked_add(f.virtual_rows) != Some(rows)
+                || !f.alpha.is_finite()
+                || f.alpha < 0.0
+        }) {
+            return Err(CudaCppError::message("invalid SFNN2 FT factorizer"));
         }
         let sizes =
             [rows * width, width, stacks * 16 * width, stacks * 16, stacks * 32 * 32, stacks * 32, stacks * 96, stacks];
@@ -94,6 +117,7 @@ impl Runner {
             rows,
             width,
             stacks,
+            factorizer,
             stm: I32Buffer::new(ctx, batch * active)?,
             nstm: I32Buffer::new(ctx, batch * active)?,
             buckets: I32Buffer::new(ctx, batch)?,
@@ -118,7 +142,8 @@ impl Runner {
         {
             return Err(CudaCppError::message("invalid SFNN2 training batch shape"));
         }
-        if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= self.rows as i32)
+        let physical_rows = self.factorizer.map_or(self.rows, |f| f.base);
+        if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= physical_rows as i32)
             || b.buckets.iter().any(|&i| i < 0 || i >= self.stacks as i32)
             || b.targets.iter().any(|v| !v.is_finite())
             || b.entry_weights.iter().any(|v| !v.is_finite() || *v < 0.0)
@@ -145,7 +170,7 @@ impl Runner {
         self.stm.upload(ctx, batch.stm)?;
         self.nstm.upload(ctx, batch.nstm)?;
         self.buckets.upload(ctx, batch.buckets)?;
-        sfnn2_ft::forward_backward_mode(
+        sfnn2_ft::forward_backward_factorized(
             ctx,
             &self.stm,
             &self.nstm,
@@ -158,6 +183,7 @@ impl Runner {
             self.rows,
             self.width,
             qat,
+            self.factorizer,
         )?;
         sfnn2_dense::forward_backward_mode(
             ctx,
@@ -187,8 +213,8 @@ impl Runner {
         self.step_with_qat(ctx, batch, params, kind, output_inv_scale, false)
     }
 
-    /// Reference QAT uses already-folded FT rows; virtual factorizer rows are not supported.
-    /// QAT clips each weight group to the symmetric integer export range after each update.
+    /// Dense weights are clipped after each update, regardless of QAT.
+    /// FT clipping is explicit via `clip_ft`, normally at the epoch boundary.
     pub fn step_with_qat(
         &self,
         ctx: &Context,
@@ -201,25 +227,12 @@ impl Runner {
         self.validate_batch(&batch)?;
         params.validate()?;
         let mut group_params = [params; 8];
-        if qat {
-            // Largest f32 below 2^31: i32::MAX itself rounds up to 2^31 as f32.
-            let max_i32_f32 = 2_147_483_520.0_f32;
-            for (i, limit) in [
-                (0, 127.0 / 256.0),
-                (1, 32767.0 / 256.0),
-                (2, 127.0 / 128.0),
-                (3, max_i32_f32 / 16384.0),
-                (4, 127.0 / 64.0),
-                (5, max_i32_f32 / 8192.0),
-                (6, 127.0 / 128.0),
-                (7, max_i32_f32 / 16384.0),
-            ] {
-                let p = &mut group_params[i];
-                p.radam.min_weight = p.radam.min_weight.max(-limit);
-                p.radam.max_weight = p.radam.max_weight.min(limit);
-                p.clip_after_lookahead = true;
-                p.validate()?;
-            }
+        for (i, limit) in [(2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
+            let p = &mut group_params[i];
+            p.radam.min_weight = p.radam.min_weight.max(-limit);
+            p.radam.max_weight = p.radam.max_weight.min(limit);
+            p.clip_after_lookahead = true;
+            p.validate()?;
         }
         if !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
             return Err(CudaCppError::message("invalid SFNN2 output scale"));
@@ -229,7 +242,7 @@ impl Runner {
         self.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
-        sfnn2_ft::forward_backward_mode(
+        sfnn2_ft::forward_backward_factorized(
             ctx,
             &self.stm,
             &self.nstm,
@@ -242,6 +255,7 @@ impl Runner {
             self.rows,
             self.width,
             qat,
+            self.factorizer,
         )?;
         sfnn2_dense::forward_backward_mode(
             ctx,
@@ -286,7 +300,7 @@ impl Runner {
             self.stacks,
             qat,
         )?;
-        sfnn2_ft::forward_backward_mode(
+        sfnn2_ft::forward_backward_factorized(
             ctx,
             &self.stm,
             &self.nstm,
@@ -303,6 +317,7 @@ impl Runner {
             self.rows,
             self.width,
             qat,
+            self.factorizer,
         )?;
         for i in 0..self.weights.len() {
             let s = &self.optimizer[i];
@@ -319,6 +334,13 @@ impl Runner {
             )?;
         }
         self.loss.download(ctx)
+    }
+
+    /// Clip FT physical + virtual weights, leaving virtual rows and optimizer state intact.
+    pub fn clip_ft(&self, ctx: &Context) -> Result<()> {
+        let (base, virtual_rows, alpha) =
+            self.factorizer.map_or((self.rows, 0, 0.0), |f| (f.base, f.virtual_rows, f.alpha));
+        sfnn2_ft::clip_effective(ctx, &self.weights[0], base, virtual_rows, self.width, alpha)
     }
 
     /// Groups are FT weight/bias, L1 weight/bias, L2 weight/bias, output weight/bias.
@@ -382,6 +404,62 @@ mod tests {
     }
 
     #[test]
+    fn factorized_runner_updates_both_rows_and_clips_only_effective_ft() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![0.6, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.2, 0.05, 0.04, 0.03];
+        let ft_bias = vec![0.1; 4];
+        let l1 = vec![0.01; 64];
+        let mut l1_bias = vec![0.15; 16];
+        l1_bias[14] = 0.2;
+        l1_bias[15] = 0.1;
+        let l2 = vec![0.02; 1024];
+        let l2_bias = vec![0.1; 32];
+        let output = vec![0.01; 96];
+        let output_bias = vec![0.0];
+        let f = sfnn2_ft::Factorizer { base: 2, virtual_rows: 1, alpha: 0.5 };
+        let runner = Runner::new_with_factorizer(
+            &ctx,
+            1,
+            2,
+            3,
+            4,
+            1,
+            InitialWeights {
+                ft: &ft,
+                ft_bias: &ft_bias,
+                l1: &l1,
+                l1_bias: &l1_bias,
+                l2: &l2,
+                l2_bias: &l2_bias,
+                output: &output,
+                output_bias: &output_bias,
+            },
+            Some(f),
+        )
+        .unwrap();
+        let batch = || Batch { stm: &[0, 1], nstm: &[1, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+        let before = runner.snapshot(&ctx).unwrap();
+        runner
+            .step_with_qat(&ctx, batch(), RangerUpdateParams::default(), ScalarLossKind::BceWithLogits, 1.0, true)
+            .unwrap();
+        let after = runner.snapshot(&ctx).unwrap();
+        assert!(after.weights[0][..8].iter().zip(&before.weights[0][..8]).any(|(a, b)| a != b));
+        assert!(after.weights[0][8..].iter().zip(&before.weights[0][8..]).any(|(a, b)| a != b));
+        runner.clip_ft(&ctx).unwrap();
+        let clipped = runner.snapshot(&ctx).unwrap();
+        assert_eq!(clipped.optimizer, after.optimizer);
+        assert_eq!(&clipped.weights[0][8..], &after.weights[0][8..]);
+        for row in 0..2 {
+            for u in 0..4 {
+                let effective = clipped.weights[0][row * 4 + u] + f.alpha * clipped.weights[0][8 + u];
+                assert!(effective.abs() <= 127.0 / 256.0 + 1e-7);
+            }
+        }
+        let invalid = Batch { stm: &[2, -1], ..batch() };
+        assert!(runner.forward(&ctx, invalid, true).is_err());
+    }
+
+    #[test]
     fn qat_clips_weights_to_exportable_layer_ranges() {
         let ctx = Context::new(0).unwrap();
         let ft = vec![2.0; 4];
@@ -425,8 +503,18 @@ mod tests {
         p.radam.step = 6;
         runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
         let w = runner.download_weights(&ctx).unwrap();
-        for (i, limit) in [(0, 127.0 / 256.0), (2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
+        assert_eq!(w[0], ft, "FT is not clipped on every update");
+        for (i, limit) in [(2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
             assert!(w[i].iter().all(|x| x.abs() <= limit), "group {i}");
+        }
+        runner.clip_ft(&ctx).unwrap();
+        assert!(runner.download_weights(&ctx).unwrap()[0].iter().all(|x| x.abs() <= 127.0 / 256.0));
+        runner.restore(&ctx, &before).unwrap();
+        runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, false).unwrap();
+        let w = runner.download_weights(&ctx).unwrap();
+        assert_eq!(w[0], ft);
+        for (i, limit) in [(2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
+            assert!(w[i].iter().all(|x| x.abs() <= limit), "non-QAT group {i}");
         }
     }
 
