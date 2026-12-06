@@ -70,6 +70,67 @@ pub trait DataLoader<T>: Clone + Send + Sync + 'static {
     fn map_chunks<F: FnMut(&[T]) -> bool>(&self, start_position: usize, f: F);
 }
 
+/// Read raw chunks ahead of the thread that prepares training batches.
+/// Two reusable buffers allow disk reads to overlap processing without changing
+/// the source order or the position supplied to the underlying loader.
+#[derive(Clone)]
+pub(crate) struct RawPrefetchDataLoader<D> {
+    loader: D,
+    enabled: bool,
+}
+
+impl<D> RawPrefetchDataLoader<D> {
+    pub(crate) fn new(loader: D, enabled: bool) -> Self {
+        Self { loader, enabled }
+    }
+}
+
+impl<T: Copy + Send, D: DataLoader<T>> DataLoader<T> for RawPrefetchDataLoader<D> {
+    fn data_file_paths(&self) -> &[String] {
+        self.loader.data_file_paths()
+    }
+
+    fn count_positions(&self) -> Option<u64> {
+        self.loader.count_positions()
+    }
+
+    fn map_chunks<F: FnMut(&[T]) -> bool>(&self, start_position: usize, mut f: F) {
+        if !self.enabled {
+            self.loader.map_chunks(start_position, f);
+            return;
+        }
+        thread::scope(|scope| {
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Vec<T>>(1);
+            let (empty_tx, empty_rx) = mpsc::sync_channel::<Vec<T>>(2);
+            empty_tx.send(Vec::new()).unwrap();
+            empty_tx.send(Vec::new()).unwrap();
+            let loader = &self.loader;
+            let producer = scope.spawn(move || {
+                loader.map_chunks(start_position, |chunk| {
+                    let Ok(mut buffer) = empty_rx.recv() else { return true };
+                    buffer.clear();
+                    buffer.extend_from_slice(chunk);
+                    ready_tx.send(buffer).is_err()
+                });
+            });
+            while let Ok(mut buffer) = ready_rx.recv() {
+                if f(&buffer) {
+                    break;
+                }
+                buffer.clear();
+                // The producer may already have finished while its last chunk
+                // is still queued. Drain that chunk even if recycling fails.
+                let _ = empty_tx.send(buffer);
+            }
+            drop(ready_rx);
+            drop(empty_tx);
+            if let Err(payload) = producer.join() {
+                std::panic::resume_unwind(payload);
+            }
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct MemoryDataLoader<T> {
     data: Arc<[T]>,
@@ -930,6 +991,45 @@ fn splitmix64(mut x: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_prefetch_preserves_resume_order_and_early_stop() {
+        use super::{DataLoader, MemoryDataLoader, RawPrefetchDataLoader};
+        use std::sync::Arc;
+
+        let data: Arc<[u32]> = (0..29).collect::<Vec<_>>().into();
+        for enabled in [false, true] {
+            let loader = RawPrefetchDataLoader::new(MemoryDataLoader::new(data.clone(), 4, "test"), enabled);
+            let mut chunks = Vec::new();
+            loader.map_chunks(3, |chunk| {
+                chunks.push(chunk.to_vec());
+                chunks.len() == 3
+            });
+            assert_eq!(chunks, vec![vec![3, 4, 5, 6], vec![7, 8, 9, 10], vec![11, 12, 13, 14]]);
+            let mut rest = Vec::new();
+            loader.map_chunks(15, |chunk| {
+                rest.extend_from_slice(chunk);
+                false
+            });
+            assert_eq!(rest, (15..29).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn raw_prefetch_drains_last_chunk_after_producer_finishes() {
+        use super::{DataLoader, MemoryDataLoader, RawPrefetchDataLoader};
+        use std::{sync::Arc, time::Duration};
+
+        let data: Arc<[u32]> = (0..8).collect::<Vec<_>>().into();
+        let loader = RawPrefetchDataLoader::new(MemoryDataLoader::new(data, 4, "test"), true);
+        let mut actual = Vec::new();
+        loader.map_chunks(0, |chunk| {
+            actual.extend_from_slice(chunk);
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        });
+        assert_eq!(actual, (0..8).collect::<Vec<_>>());
+    }
+
     #[test]
     fn wrm_target_epsilon_compresses_and_separates_cache() {
         use super::{win_rate_model_score_table, WinRateModelTargetParams};

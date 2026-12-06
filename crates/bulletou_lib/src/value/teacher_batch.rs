@@ -31,8 +31,9 @@ use crate::{
         FastBatchHost, FastBatchLayout, FastBatchProgressHost, NoOutputBuckets,
         loader::{
             DataLoader, DefaultDataLoader, DirectSequentialDataLoader, Hcpe3DataLoader, HcpeDataLoader,
-            MemoryDataLoader, ShogiPackLoader, WinRateModelTargetParams, load_and_map_shuffled_batches_with_prefetch,
-            teacher_shuffle_window_records, win_rate_model_score_from_table, win_rate_model_score_table,
+            MemoryDataLoader, RawPrefetchDataLoader, ShogiPackLoader, WinRateModelTargetParams,
+            load_and_map_shuffled_batches_with_prefetch, teacher_shuffle_window_records, win_rate_model_score_from_table,
+            win_rate_model_score_table,
         },
     },
 };
@@ -1426,6 +1427,7 @@ where
         }
         DataFormat::Psv => {
             let loader = DirectSequentialDataLoader::new(&data_files_ref).with_single_epoch(single_epoch);
+            let loader = RawPrefetchDataLoader::new(loader, config.teacher_shuffle_buffer_batches == 0);
             let record_size = std::mem::size_of::<PackedSfenValue>();
             let total_records = total_fixed_record_teacher_records("PSV", &data_files_owned, record_size)?;
             let (loader_start_position, base_record_index) = match config.dataloader_resume_pos {
