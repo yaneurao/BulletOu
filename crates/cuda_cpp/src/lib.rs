@@ -11626,6 +11626,26 @@ mod tests {
 
     #[test]
     #[ignore = "requires a CUDA-capable NVIDIA GPU"]
+    fn ft_half_moment_counter_shards_preserve_counts_and_reset() {
+        let ctx = Context::new(0).unwrap();
+        let n = 80_000;
+        let mut m = vec![0.0; n];
+        let mut v = vec![0.0; n];
+        for i in 0..n {
+            if i % 3 == 0 { m[i] = f32::INFINITY; }
+            if i % 7 == 0 { v[i] = f32::NAN; }
+        }
+        let zeros = vec![0.0; n];
+        let state = RangerParamState::from_host_state(&ctx, n, RangerParamHostState {
+            momentum: &m, velocity: &v, slow_params: &zeros }).unwrap();
+        let half = FtHalfMoments::new(&ctx, &state, false).unwrap();
+        assert_eq!(half.take_counts(&ctx).unwrap(), [m.iter().filter(|x| x.is_infinite()).count() as u64,
+            v.iter().filter(|x| x.is_nan()).count() as u64]);
+        assert_eq!(half.take_counts(&ctx).unwrap(), [0, 0]);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA-capable NVIDIA GPU"]
     fn sgd_ft_half_moments_matches_fp32_step_and_checkpoint_roundtrip() {
         use super::*;
         let ctx = Context::new(0).unwrap();

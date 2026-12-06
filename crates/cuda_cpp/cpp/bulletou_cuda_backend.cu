@@ -544,7 +544,11 @@ constexpr float FT_MOMENTUM_SCALE = 268435456.0f;       // 2^28
 constexpr float FT_SGD_MOMENTUM_SCALE = 262144.0f;      // 2^18; SGD momentum is not EMA-normalized
 constexpr float FT_VELOCITY_SCALE = 1099511627776.0f;  // 2^40
 
+// Distribute exceptional-value counters across blocks. A single global atomic
+// can become contended as training increases the number of saturated moments.
+constexpr size_t FT_MOMENT_COUNTER_SHARDS = 256;
 __device__ __forceinline__ float ft_half_moment_scaled(float x, float scale, unsigned long long* clipped) {
+    if (clipped) clipped += 2 * (blockIdx.x % FT_MOMENT_COUNTER_SHARDS);
     const float value = x * scale;
     if (isnan(value)) {
         if (clipped) atomicAdd(clipped + 1, 1ULL);
@@ -10433,10 +10437,10 @@ extern "C" int bulletou_cuda_cpp_ft_half_moments_create(BulletOuCudaCppContext* 
     state->momentum_scale = sgd ? FT_SGD_MOMENTUM_SCALE : FT_MOMENTUM_SCALE;
     if (checked_malloc(&state->momentum, len, "FT FP16 momentum") ||
         checked_malloc(&state->velocity, len, "FT FP16 velocity") ||
-        checked_malloc(&state->clipped, 2, "FT FP16 moment counter")) {
+        checked_malloc(&state->clipped, 2 * FT_MOMENT_COUNTER_SHARDS, "FT FP16 moment counter")) {
         cudaFree(state->momentum); cudaFree(state->velocity); cudaFree(state->clipped); delete state; return -1;
     }
-    cudaError_t status = cudaMemsetAsync(state->clipped, 0, 2 * sizeof(unsigned long long), ctx->stream);
+    cudaError_t status = cudaMemsetAsync(state->clipped, 0, 2 * FT_MOMENT_COUNTER_SHARDS * sizeof(unsigned long long), ctx->stream);
     if (status != cudaSuccess) { cudaFree(state->momentum); cudaFree(state->velocity); cudaFree(state->clipped); delete state; return fail("FT FP16 moment counter initialization", status); }
     int blocks = 0;
     if (block_count_1d(len, 256, &blocks, "FT FP16 moments encode")) {
@@ -10465,11 +10469,17 @@ extern "C" int bulletou_cuda_cpp_ft_half_moments_take_counts(BulletOuCudaCppCont
     BulletOuCudaCppHalfMoments* state, unsigned long long* out) {
     if (!ctx || !state || !out || state->device != ctx->device) return fail_message("invalid FT FP16 moment counter request");
     if (set_context_device(ctx)) return -1;
-    cudaError_t status = cudaMemcpyAsync(out, state->clipped, 2 * sizeof(*out), cudaMemcpyDeviceToHost, ctx->stream);
+    unsigned long long counts[2 * FT_MOMENT_COUNTER_SHARDS];
+    cudaError_t status = cudaMemcpyAsync(counts, state->clipped, sizeof(counts), cudaMemcpyDeviceToHost, ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 moment counter copy", status);
     status = cudaStreamSynchronize(ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 moment counter synchronize", status);
-    status = cudaMemsetAsync(state->clipped, 0, 2 * sizeof(*out), ctx->stream);
+    out[0] = out[1] = 0;
+    for (size_t shard = 0; shard < FT_MOMENT_COUNTER_SHARDS; ++shard) {
+        out[0] += counts[2 * shard];
+        out[1] += counts[2 * shard + 1];
+    }
+    status = cudaMemsetAsync(state->clipped, 0, sizeof(counts), ctx->stream);
     if (status != cudaSuccess) return fail("FT FP16 moment counter reset", status);
     return ok();
 }
