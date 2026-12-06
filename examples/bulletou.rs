@@ -83,7 +83,7 @@ const NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS: u32 = 0x633376A4;
 use bulletou_lib::{
     game::inputs::{
         ShogiHalfKP, ShogiHalfKPvm, ShogiHalfKa2, ShogiHalfKaHm1, ShogiHalfKaHm2, ShogiHalfKpe9, ShogiKa2, ShogiKk,
-        ShogiKkp, ShogiKp, ShogiKpp, ShogiHalfKaHm2Cyf, SparseInputType,
+        ShogiKkp, ShogiKp, ShogiKpp, ShogiHalfKaHm2Cyf, ShogiHalfKaHm2CyfOptions, SparseInputType,
     },
     game::outputs::{
         SHOGI_SFNN_PROGRESS_WEIGHT_COUNT, ShogiSfnnHandBucketKind, ShogiSfnnKingBucketKind,
@@ -7888,8 +7888,13 @@ fn read_sfnn_leb128_i16_chunk(
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn cuda_cpp_sfnn_feature_kind_from_arch(arch: NnueArch) -> Result<CudaCppSfnnFeatureKind, String> {
-    if arch.cyf_ft8 { return Ok(CudaCppSfnnFeatureKind::Halfka2hmCyf); }
-    if arch.cyf_mixed { return Ok(CudaCppSfnnFeatureKind::Halfka2hmCyfMixed); }
+    if arch.cyf_ft8 || arch.cyf_mixed {
+        if arch.cyf_flags == 7 && arch.dims() == (1024,15,64)
+            && arch.layerstack == parse_sfnn_layerstack_spec("progress8", "CYF").ok() && arch.cyf_marker {
+            return Ok(if arch.cyf_ft8 { CudaCppSfnnFeatureKind::Halfka2hmCyf } else { CudaCppSfnnFeatureKind::Halfka2hmCyfMixed });
+        }
+        return Ok(CudaCppSfnnFeatureKind::CyfVariant(arch));
+    }
     match (arch.family, arch.feature) {
         (NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm1) => Ok(CudaCppSfnnFeatureKind::Halfka1hm),
         (NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm2) => Ok(CudaCppSfnnFeatureKind::Halfka2hm),
@@ -11280,8 +11285,7 @@ fn worker_args_from_json(request: &serde_json::Value, program: &str) -> Result<A
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn worker_require_sfnn_feature(args: &Args) -> Result<CudaCppSfnnFeatureKind, String> {
-    if args.arch().cyf_ft8 { return Ok(CudaCppSfnnFeatureKind::Halfka2hmCyf); }
-    if args.arch().cyf_mixed { return Ok(CudaCppSfnnFeatureKind::Halfka2hmCyfMixed); }
+    if args.arch().cyf_ft8 || args.arch().cyf_mixed { return cuda_cpp_sfnn_feature_kind_from_arch(args.arch()); }
     match args.eval_type() {
         EvalType::SfnnHalfka1hm => Ok(CudaCppSfnnFeatureKind::Halfka1hm),
         EvalType::SfnnHalfka2hm => Ok(CudaCppSfnnFeatureKind::Halfka2hm),
@@ -14044,18 +14048,23 @@ enum CudaCppSfnnFeatureKind {
     Halfka2hm,
     Halfka2hmCyf,
     Halfka2hmCyfMixed,
+    CyfVariant(NnueArch),
     Halfka2,
     Ka2,
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
 impl CudaCppSfnnFeatureKind {
+    fn options(a: NnueArch) -> ShogiHalfKaHm2CyfOptions {
+        ShogiHalfKaHm2CyfOptions::new(a.cyf_flags & 1 != 0, a.cyf_flags & 2 != 0, a.cyf_flags & 4 != 0)
+    }
     fn train_label(self) -> &'static str {
         match self {
             Self::Halfka1hm => "SFNN_HALFKA1HM",
             Self::Halfka2hm => "SFNN_HALFKA2HM",
             Self::Halfka2hmCyf => "SFNN_HALFKA2HM_CYF_FT8",
             Self::Halfka2hmCyfMixed => "SFNN_HALFKA2HM_CYF_MIXED",
+            Self::CyfVariant(_) => "SFNN_HALFKA2HM_CYF",
             Self::Halfka2 => "SFNN_HALFKA2",
             Self::Ka2 => "SFNN_KA2",
         }
@@ -14066,6 +14075,7 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => "HalfKA_hm1",
             Self::Halfka2hm => "HalfKA_hm2",
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => "HalfKA_hm2 CYF ThreatFull NEE EK",
+            Self::CyfVariant(_) => "HalfKA_hm2 CYF",
             Self::Halfka2 => "HalfKA2",
             Self::Ka2 => "KA2",
         }
@@ -14076,6 +14086,11 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => "halfkahm1",
             Self::Halfka2hm => "halfkahm2",
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => "halfkahm2_cyf",
+            Self::CyfVariant(a) => match a.cyf_flags {
+                0 => "halfkahm2_cyf_base", 1 => "halfkahm2_cyf_threat", 3 => "halfkahm2_cyf_threat_nee",
+                4 => "halfkahm2_cyf_ek", 5 => "halfkahm2_cyf_threat_ek", 7 => "halfkahm2_cyf",
+                _ => unreachable!("invalid CYF flags"),
+            },
             Self::Halfka2 => "halfka2",
             Self::Ka2 => "ka2",
         }
@@ -14085,7 +14100,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => NnueFeatureSet::HalfKaHm1,
             Self::Halfka2hm => NnueFeatureSet::HalfKaHm2,
-            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => NnueFeatureSet::HalfKaHm2,
+            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) => NnueFeatureSet::HalfKaHm2,
             Self::Halfka2 => NnueFeatureSet::HalfKa2,
             Self::Ka2 => NnueFeatureSet::Ka2,
         }
@@ -14096,6 +14111,7 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => ShogiHalfKaHm1.num_inputs(),
             Self::Halfka2hm => ShogiHalfKaHm2.num_inputs(),
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => ShogiHalfKaHm2Cyf.num_inputs(),
+            Self::CyfVariant(a) => Self::options(a).input_size(),
             Self::Halfka2 => ShogiHalfKa2.num_inputs(),
             Self::Ka2 => ShogiKa2.num_inputs(),
         }
@@ -14103,7 +14119,7 @@ impl CudaCppSfnnFeatureKind {
 
     fn virtual_rows(self) -> usize {
         match self {
-            Self::Halfka2 | Self::Halfka2hm | Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => bulletou_lib::game::inputs::PIECE_INPUTS,
+            Self::Halfka2 | Self::Halfka2hm | Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) => bulletou_lib::game::inputs::PIECE_INPUTS,
             Self::Halfka1hm | Self::Ka2 => 0,
         }
     }
@@ -14121,6 +14137,7 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => ShogiHalfKaHm1.max_active(),
             Self::Halfka2hm => ShogiHalfKaHm2.max_active(),
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => ShogiHalfKaHm2Cyf.max_active(),
+            Self::CyfVariant(a) => Self::options(a).active_bound(),
             Self::Halfka2 => ShogiHalfKa2.max_active(),
             Self::Ka2 => ShogiKa2.max_active(),
         }
@@ -16275,6 +16292,8 @@ where
     use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_from_memory;
 
     match feature_kind {
+        CudaCppSfnnFeatureKind::CyfVariant(a) => for_each_sfnn_teacher_fast_batch_from_memory(
+            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, cache, batch_count, visitor),
         CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => for_each_sfnn_teacher_fast_batch_from_memory(
             ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, cache, batch_count, visitor,
         ),
@@ -16329,6 +16348,10 @@ where
     use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_single_epoch;
 
     match (feature_kind, single_epoch) {
+        (CudaCppSfnnFeatureKind::CyfVariant(a), false) => for_each_sfnn_teacher_fast_batch(
+            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::CyfVariant(a), true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
         (CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, false) =>
             for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, batch_count, visitor),
         (CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, true) =>
@@ -18142,8 +18165,7 @@ fn run_cuda_cpp_sfnn_teacher_prepare_benchmark(args: &Args) -> Result<(), String
     }
     let feature_kind = match args.eval_type() {
         EvalType::SfnnHalfka1hm => CudaCppSfnnFeatureKind::Halfka1hm,
-        EvalType::SfnnHalfka2hm if args.arch().cyf_ft8 => CudaCppSfnnFeatureKind::Halfka2hmCyf,
-        EvalType::SfnnHalfka2hm if args.arch().cyf_mixed => CudaCppSfnnFeatureKind::Halfka2hmCyfMixed,
+        EvalType::SfnnHalfka2hm if args.arch().cyf_ft8 || args.arch().cyf_mixed => cuda_cpp_sfnn_feature_kind_from_arch(args.arch())?,
         EvalType::SfnnHalfka2hm => CudaCppSfnnFeatureKind::Halfka2hm,
         EvalType::SfnnHalfka2 => CudaCppSfnnFeatureKind::Halfka2,
         EvalType::SfnnKa2 => CudaCppSfnnFeatureKind::Ka2,
@@ -18264,7 +18286,7 @@ fn run_cuda_cpp_sfnn_halfka1hm_direct_steps(args: &Args) -> Result<(), String> {
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn run_cuda_cpp_sfnn_halfka2hm_direct_steps(args: &Args) -> Result<(), String> {
-    let kind = if args.arch().cyf_ft8 { CudaCppSfnnFeatureKind::Halfka2hmCyf } else if args.arch().cyf_mixed { CudaCppSfnnFeatureKind::Halfka2hmCyfMixed }
+    let kind = if args.arch().cyf_ft8 || args.arch().cyf_mixed { cuda_cpp_sfnn_feature_kind_from_arch(args.arch())? }
         else { CudaCppSfnnFeatureKind::Halfka2hm };
     run_cuda_cpp_sfnn_direct_steps(args, kind)
 }
@@ -22823,6 +22845,9 @@ fn build_sfnn_validation_fast_batch(
     for (sample, pos) in positions.iter().enumerate() {
         let sparse_offset = sample * max_active;
         let (stm_count, nstm_count) = match feature_kind {
+            CudaCppSfnnFeatureKind::CyfVariant(a) => fill_sparse_validation_features(
+                CudaCppSfnnFeatureKind::options(a), feature_kind.source_label(), pos,
+                &mut stm[sparse_offset..sparse_offset + max_active], &mut nstm[sparse_offset..sparse_offset + max_active])?,
             CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => fill_sparse_validation_features(
                 ShogiHalfKaHm2Cyf, feature_kind.source_label(), pos,
                 &mut stm[sparse_offset..sparse_offset + max_active],

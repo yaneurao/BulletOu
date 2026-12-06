@@ -17,7 +17,7 @@ use crate::{
             ShogiHalfKa2, SparseInputType, fill_halfka2_feature_indices_from_board, fill_halfkp_feature_indices,
             fill_ka2_feature_indices_from_board, fill_kp_feature_indices,
             fill_halfka_hm1_feature_indices_from_board, fill_halfka_hm2_feature_indices_from_board,
-            fill_halfkahm2_cyf_indices,
+            fill_halfkahm2_cyf_options,
         },
         outputs::{
             SHOGI_SFNN_PROGRESS_MAX_ACTIVE, ShogiProgressKPAbs, ShogiSfnnLayerStackBucket,
@@ -2689,9 +2689,9 @@ where
                             if input_label == "halfkahm1" { fill_halfka_hm1_feature_indices_from_board }
                             else { fill_halfka_hm2_feature_indices_from_board }, input_size, max_active,
                         ),
-                        "halfkahm2_cyf" => prepare_sfnn_fast_batch_from_board_features(
+                        "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
                             input_label, batch, config, rayon_pool.as_ref(),
-                            fill_halfkahm2_cyf_indices, input_size, max_active,
+                            cyf_variant_filler(input_label), input_size, max_active,
                         ),
                         "ka2" => prepare_sfnn_fast_batch_from_board_features(
                             input_label,
@@ -2814,9 +2814,9 @@ where
                 if input_label == "halfkahm1" { fill_halfka_hm1_feature_indices_from_board }
                 else { fill_halfka_hm2_feature_indices_from_board }, input_size, max_active,
             ),
-            "halfkahm2_cyf" => prepare_sfnn_fast_batch_from_board_features(
+            "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
                 input_label, batch, config, rayon_pool.as_ref(),
-                fill_halfkahm2_cyf_indices, input_size, max_active,
+                cyf_variant_filler(input_label), input_size, max_active,
             ),
             "ka2" => prepare_sfnn_fast_batch_from_board_features(
                 input_label,
@@ -2873,6 +2873,21 @@ where
     }
 
     Ok(visited_batches)
+}
+
+fn fill_cyf_variant<const T: bool, const N: bool, const E: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32]) -> (usize, usize) {
+    fill_halfkahm2_cyf_options(board, stm, nstm, T, N, E)
+}
+fn cyf_variant_filler(label: &str) -> fn(&ShogiBoard, &mut [i32], &mut [i32]) -> (usize, usize) {
+    match label {
+        "halfkahm2_cyf_base" => fill_cyf_variant::<false,false,false>,
+        "halfkahm2_cyf_ek" => fill_cyf_variant::<false,false,true>,
+        "halfkahm2_cyf_threat" => fill_cyf_variant::<true,false,false>,
+        "halfkahm2_cyf_threat_ek" => fill_cyf_variant::<true,false,true>,
+        "halfkahm2_cyf_threat_nee" => fill_cyf_variant::<true,true,false>,
+        "halfkahm2_cyf" => fill_cyf_variant::<true,true,true>,
+        _ => unreachable!("invalid CYF input label"),
+    }
 }
 
 fn prepare_sfnn_fast_batch_from_board_features(
@@ -3131,7 +3146,7 @@ mod tests {
 
     #[test]
     fn cyf_fast_batch_matches_feature_enumerator() {
-        use crate::game::inputs::{CYF_INPUTS, CYF_MAX_ACTIVE};
+        use crate::game::inputs::{CYF_INPUTS, CYF_MAX_ACTIVE, fill_halfkahm2_cyf_indices};
         let mut pos = PackedSfenValue::default();
         pos.as_bytes_mut()[0] = 8;
         pos.as_bytes_mut()[1] = 76;
@@ -3162,6 +3177,24 @@ mod tests {
         assert_eq!(&batch.nstm[CYF_MAX_ACTIVE..CYF_MAX_ACTIVE + b], &nstm[..b]);
         assert!(batch.stm[a..CYF_MAX_ACTIVE].iter().all(|&i| i == -1));
         assert!(batch.nstm[b..CYF_MAX_ACTIVE].iter().all(|&i| i == -1));
+    }
+
+    #[test]
+    fn cyf_variant_fast_batch_uses_selected_features() {
+        use crate::game::inputs::ShogiHalfKaHm2CyfOptions;
+        let mut pos = PackedSfenValue::default(); pos.as_bytes_mut()[0] = 8; pos.as_bytes_mut()[1] = 76;
+        for i in 0..54 { let bit = 94 + i * 3 + 1; pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
+        for (label, t, n, e) in [("halfkahm2_cyf_base",false,false,false), ("halfkahm2_cyf_ek",false,false,true),
+            ("halfkahm2_cyf_threat",true,false,false), ("halfkahm2_cyf_threat_ek",true,false,true),
+            ("halfkahm2_cyf_threat_nee",true,true,false), ("halfkahm2_cyf",true,true,true)] {
+            let opt = ShogiHalfKaHm2CyfOptions::new(t,n,e);
+            let batch = prepare_sfnn_fast_batch_from_board_features(label, &[pos], &sfnn_config(), None,
+                cyf_variant_filler(label), opt.input_size(), opt.active_bound());
+            let mut stm=vec![-1;opt.active_bound()]; let mut nstm=stm.clone();
+            let (a,b)=opt.fill(&pos.decode(), &mut stm, &mut nstm);
+            assert_eq!(&batch.stm[..a], &stm[..a], "{label}");
+            assert_eq!(&batch.nstm[..b], &nstm[..b], "{label}");
+        }
     }
 
     fn tmp_teacher_path(name: &str, ext: &str) -> std::path::PathBuf {
