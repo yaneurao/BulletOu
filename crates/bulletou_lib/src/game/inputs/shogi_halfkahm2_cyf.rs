@@ -90,7 +90,6 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
     let views = [board.side_to_move, board.side_to_move.opponent()];
     if views.iter().any(|&view| !board.king_square(view).is_valid()) { return (0, 0); }
     let (mut a, mut b) = fill_halfka_hm2_feature_indices_from_board(board, stm, nstm);
-    let occ = Occupied::from_board(board);
     let mut emit = |v: usize, index: usize| {
         let (out, count) = if v == 0 { (&mut *stm, &mut a) } else { (&mut *nstm, &mut b) };
         if *count < out.len() { out[*count] = index as i32; }
@@ -106,43 +105,47 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
             emit(v, normalize_sq(king, view, is_hm_mirror(king, view)).index() * 1629);
         }
     }
-    if threat { for raw in 0..81 {
-        let from = Square(raw);
-        let attacker = board.piece_on(from);
-        let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
-        for_each_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
-            let target = board.piece_on(to);
-            let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
-            for (v, &view) in views.iter().enumerate() {
-                let a_side = usize::from(attacker.color != view);
-                let d_side = usize::from(target.color != view);
-                if nee && a_side == 1 && d_side == 1 { continue; }
-                let mirror = is_hm_mirror(board.king_square(view), view);
-                let from_n = normalize_sq(from, view, mirror);
-                let to_n = normalize_sq(to, view, mirror);
-                let color_n = if view == Color::Black { attacker.color } else { attacker.color.opponent() };
-                let pattern = attack_pattern_id(ac, color_n);
-                let class = ac as usize;
-                let base = a_side * (THREAT_INPUTS / 2) + THREAT_WIDTHS[..class].iter().sum::<usize>() * 18
-                    + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
-                let order = ATTACK_ORDER_TABLE.get(pattern, from_n, to_n);
-                debug_assert_ne!(order, u8::MAX);
-                let index = base + FROM_OFFSET_TABLE.get(pattern, from_n) + order as usize;
-                debug_assert!(index < THREAT_INPUTS);
-                emit(v, HALFKA_HM2_DIMENSIONS + index);
-            }
-        });
-    }
-    }
-    if ek { for (v, &view) in views.iter().enumerate() {
-        let mirror = is_hm_mirror(board.king_square(view), view);
-        for owner in [view, view.opponent()] {
-            let bucket = (entering_king_points(board, owner) / 4).min(7);
-            let square = normalize_sq(board.king_square(owner), view, mirror).index();
-            let ek_start = HALFKA_HM2_DIMENSIONS + if threat { THREAT_INPUTS } else { 0 };
-            emit(v, ek_start + (usize::from(owner != view) * 8 + bucket) * 81 + square);
+    if threat {
+        let occ = Occupied::from_board(board);
+        for raw in 0..81 {
+            let from = Square(raw);
+            let attacker = board.piece_on(from);
+            let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
+            for_each_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
+                let target = board.piece_on(to);
+                let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
+                for (v, &view) in views.iter().enumerate() {
+                    let a_side = usize::from(attacker.color != view);
+                    let d_side = usize::from(target.color != view);
+                    if nee && a_side == 1 && d_side == 1 { continue; }
+                    let mirror = is_hm_mirror(board.king_square(view), view);
+                    let from_n = normalize_sq(from, view, mirror);
+                    let to_n = normalize_sq(to, view, mirror);
+                    let color_n = if view == Color::Black { attacker.color } else { attacker.color.opponent() };
+                    let pattern = attack_pattern_id(ac, color_n);
+                    let class = ac as usize;
+                    let base = a_side * (THREAT_INPUTS / 2) + THREAT_WIDTHS[..class].iter().sum::<usize>() * 18
+                        + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
+                    let order = ATTACK_ORDER_TABLE.get(pattern, from_n, to_n);
+                    debug_assert_ne!(order, u8::MAX);
+                    let index = base + FROM_OFFSET_TABLE.get(pattern, from_n) + order as usize;
+                    debug_assert!(index < THREAT_INPUTS);
+                    emit(v, HALFKA_HM2_DIMENSIONS + index);
+                }
+            });
         }
     }
+    if ek {
+        let points = [entering_king_points(board, views[0]), entering_king_points(board, views[1])];
+        for (v, &view) in views.iter().enumerate() {
+            let mirror = is_hm_mirror(board.king_square(view), view);
+            for (owner_index, owner) in [view, view.opponent()].into_iter().enumerate() {
+                let bucket = (points[(v + owner_index) % 2] / 4).min(7);
+                let square = normalize_sq(board.king_square(owner), view, mirror).index();
+                let ek_start = HALFKA_HM2_DIMENSIONS + if threat { THREAT_INPUTS } else { 0 };
+                emit(v, ek_start + (usize::from(owner != view) * 8 + bucket) * 81 + square);
+            }
+        }
     }
     (a, b)
 }
@@ -201,6 +204,31 @@ mod tests {
                 assert!(stm[..a].contains(&((ek_start + 35) as i32)));
             }
             if !threat && !ek { assert_eq!((a,b), (40,40)); }
+        }
+    }
+    #[test]
+    fn ek_indices_use_each_owners_points_in_both_perspectives() {
+        let mut board = ShogiBoard::default();
+        board.black_king_sq = Square(35); board.white_king_sq = Square(36);
+        board.board[35] = Piece::new(Color::Black, PieceType::King);
+        board.board[36] = Piece::new(Color::White, PieceType::King);
+        board.board[0] = Piece::new(Color::Black, PieceType::Rook);
+        board.board[8] = Piece::new(Color::White, PieceType::Pawn);
+        board.black_hand.counts[0] = 5;
+        board.white_hand.counts[5] = 1;
+        for side in [Color::Black, Color::White] {
+            board.side_to_move = side;
+            let mut stm = [0; 42]; let mut nstm = [0; 42];
+            let (a,b) = fill_halfkahm2_cyf_options(&board, &mut stm, &mut nstm, false, false, true);
+            for (view, rows, n) in [(side, &stm[..], a), (side.opponent(), &nstm[..], b)] {
+                let mirror = is_hm_mirror(board.king_square(view), view);
+                for owner in [view, view.opponent()] {
+                    let bucket = (entering_king_points(&board, owner) / 4).min(7);
+                    let square = normalize_sq(board.king_square(owner), view, mirror).index();
+                    let expected = HALFKA_HM2_DIMENSIONS + (usize::from(owner != view) * 8 + bucket) * 81 + square;
+                    assert!(rows[..n].contains(&(expected as i32)));
+                }
+            }
         }
     }
     #[test]
