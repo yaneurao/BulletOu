@@ -39,6 +39,12 @@ pub struct FloatWeights<'a> {
     pub output_bias: &'a [f32],
 }
 
+/// L1 parameters shared by every bucket, in output-major order.
+pub struct SharedL1<'a> {
+    pub weights: &'a [f32],
+    pub bias: &'a [f32],
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -95,18 +101,26 @@ fn get_i8s(r: &mut impl Read, n: usize) -> io::Result<Vec<i8>> {
 impl Network {
     /// Convert unfactorized reference weights; out-of-range values are errors.
     pub fn from_float(w: &FloatWeights<'_>) -> io::Result<Self> {
-        Self::from_float_inner(w, None)
+        Self::from_float_with_factorizers(w, None, None)
     }
 
     /// Fold the HalfKA_hm2 FT factorizer before quantization, without modifying the input.
     pub fn from_factorized_float(w: &FloatWeights<'_>, alpha: f32) -> io::Result<Self> {
-        if !alpha.is_finite() || alpha < 0.0 {
-            return Err(invalid("invalid SFNN2 FT factorizer coefficient"));
-        }
-        Self::from_float_inner(w, Some(alpha))
+        Self::from_float_with_factorizers(w, Some(alpha), None)
     }
 
-    fn from_float_inner(w: &FloatWeights<'_>, factorizer: Option<f32>) -> io::Result<Self> {
+    /// Fold optional FT and L1 shared parameters before quantizing each bucket.
+    pub fn from_float_with_factorizers(
+        w: &FloatWeights<'_>,
+        factorizer: Option<f32>,
+        shared_l1: Option<&SharedL1<'_>>,
+    ) -> io::Result<Self> {
+        if factorizer.is_some_and(|alpha| !alpha.is_finite() || alpha < 0.0) {
+            return Err(invalid("invalid SFNN2 FT factorizer coefficient"));
+        }
+        if shared_l1.is_some_and(|s| s.weights.len() != 16 * FT_WIDTH || s.bias.len() != 16) {
+            return Err(invalid("invalid SFNN2 L1 factorizer shape"));
+        }
         const VIRTUAL_ROWS: usize = 1629;
         let expected_ft_rows = FT_ROWS + if factorizer.is_some() { VIRTUAL_ROWS } else { 0 };
         if w.ft.len() != expected_ft_rows * FT_WIDTH
@@ -143,9 +157,26 @@ impl Network {
         };
         let mut buckets = Vec::with_capacity(STACKS);
         for k in 0..STACKS {
+            let l1_weights = &w.l1[k * 16 * FT_WIDTH..(k + 1) * 16 * FT_WIDTH];
+            let l1_bias = &w.l1_bias[k * 16..(k + 1) * 16];
+            let (w1, b1) = if let Some(shared) = shared_l1 {
+                let w1 = l1_weights
+                    .iter()
+                    .zip(shared.weights)
+                    .map(|(&a, &b)| quantize(a + b, 128.0, 127).map(|x| x as i8))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let b1 = l1_bias
+                    .iter()
+                    .zip(shared.bias)
+                    .map(|(&a, &b)| quantize(a + b, 16384.0, i32::MAX))
+                    .collect::<io::Result<Vec<_>>>()?;
+                (w1, b1)
+            } else {
+                (q8(l1_weights, 128.0)?, q32(l1_bias, 16384.0)?)
+            };
             buckets.push(Bucket {
-                b1: q32(&w.l1_bias[k * 16..(k + 1) * 16], 16384.0)?,
-                w1: q8(&w.l1[k * 16 * FT_WIDTH..(k + 1) * 16 * FT_WIDTH], 128.0)?,
+                b1,
+                w1,
                 b2: q32(&w.l2_bias[k * 32..(k + 1) * 32], 8192.0)?,
                 w2: q8(&w.l2[k * 1024..(k + 1) * 1024], 64.0)?,
                 b3: quantize(w.output_bias[k], 16384.0, i32::MAX)?,
@@ -310,9 +341,19 @@ mod tests {
         let factorized = FloatWeights { ft: &factorized_ft, ..w };
         assert!(Network::from_factorized_float(&factorized, f32::NAN).is_err());
         assert!(Network::from_factorized_float(&factorized, -1.0).is_err());
-        let folded = Network::from_factorized_float(&factorized, 0.5).unwrap();
+        let mut shared_w = vec![0.0; 16 * FT_WIDTH];
+        let mut shared_b = vec![0.0; 16];
+        shared_w[5] = 1.0 / 128.0;
+        shared_b[14] = 0.25;
+        let shared = SharedL1 { weights: &shared_w, bias: &shared_b };
+        let invalid_shared = SharedL1 { weights: &shared_w[..1], bias: &shared_b };
+        assert!(Network::from_float_with_factorizers(&factorized, Some(0.5), Some(&invalid_shared)).is_err());
+        let folded = Network::from_float_with_factorizers(&factorized, Some(0.5), Some(&shared)).unwrap();
         assert_eq!(folded.ft_weights[FT_WIDTH + 2], -1);
         assert_eq!(folded.ft_weights[1630 * FT_WIDTH + 2], 0); // 0.5 ties to even
+        assert_eq!(folded.buckets[71].w1[5], 4);
+        assert_eq!(folded.buckets[0].w1[5], 1);
+        assert_eq!(folded.buckets[71].b1[14], 20480);
     }
     #[test]
     fn quantization_rounds_ties_even_and_rejects_overflow() {

@@ -2,6 +2,13 @@
 use super::*;
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_l1_clip_shared(
+        ctx: *mut ffi::BulletOuCudaCppContext,
+        residual: *mut ffi::BulletOuCudaCppF32Buffer,
+        shared: *mut ffi::BulletOuCudaCppF32Buffer,
+        inputs: usize,
+        stacks: usize,
+    ) -> i32;
     fn bulletou_sfnn2_dense_reference(
         ctx: *mut ffi::BulletOuCudaCppContext,
         x: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -25,7 +32,33 @@ unsafe extern "C" {
         inputs: usize,
         stacks: usize,
         qat: i32,
+        shared_w: *mut ffi::BulletOuCudaCppF32Buffer,
+        shared_b: *mut ffi::BulletOuCudaCppF32Buffer,
+        gshared_w: *mut ffi::BulletOuCudaCppF32Buffer,
+        gshared_b: *mut ffi::BulletOuCudaCppF32Buffer,
     ) -> i32;
+}
+
+pub struct SharedL1<'a> {
+    pub weights: &'a F32Buffer,
+    pub bias: &'a F32Buffer,
+    /// Both gradient buffers are required when computing gradients.
+    pub gradients: Option<SharedL1Gradients<'a>>,
+}
+pub struct SharedL1Gradients<'a> {
+    pub weights: &'a F32Buffer,
+    pub bias: &'a F32Buffer,
+}
+
+/// Clip residual L1 weights against bounds offset by the shared weights.
+pub fn clip_l1_shared(
+    ctx: &Context,
+    residual: &F32Buffer,
+    shared: &F32Buffer,
+    inputs: usize,
+    stacks: usize,
+) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_l1_clip_shared(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), inputs, stacks) })
 }
 
 pub struct Weights<'a> {
@@ -76,6 +109,25 @@ pub fn forward_backward_mode(
     stacks: usize,
     qat: bool,
 ) -> Result<()> {
+    forward_backward_shared(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks, qat, None)
+}
+
+pub fn forward_backward_shared(
+    ctx: &Context,
+    input: &F32Buffer,
+    buckets: &I32Buffer,
+    weights: Weights<'_>,
+    output: &F32Buffer,
+    gradients: Option<Gradients<'_>>,
+    batch: usize,
+    inputs: usize,
+    stacks: usize,
+    qat: bool,
+    shared: Option<SharedL1<'_>>,
+) -> Result<()> {
+    if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
+        return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
+    }
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     // The CUDA entry point validates device ownership, lengths, and shape.
     check(unsafe {
@@ -102,6 +154,10 @@ pub fn forward_backward_mode(
             inputs,
             stacks,
             i32::from(qat),
+            ptr(shared.as_ref().map(|s| s.weights)),
+            ptr(shared.as_ref().map(|s| s.bias)),
+            ptr(shared.as_ref().and_then(|s| s.gradients.as_ref()).map(|g| g.weights)),
+            ptr(shared.as_ref().and_then(|s| s.gradients.as_ref()).map(|g| g.bias)),
         )
     })
 }
@@ -109,6 +165,130 @@ pub fn forward_backward_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_l1_matches_folded_forward_gradients_and_clip() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let x = f(&[0.25, 0.5, 0.5, 0.25]);
+        let buckets = I32Buffer::from_host(&ctx, &[0, 1]).unwrap();
+        let residual = vec![0.1; 64];
+        let shared = vec![0.125; 32];
+        let folded = vec![0.225; 64];
+        let bias = vec![0.1; 32];
+        let shared_bias = vec![0.05; 16];
+        let folded_bias = vec![0.15; 32];
+        let w1 = f(&residual);
+        let fw1 = f(&folded);
+        let sw = f(&shared);
+        let b1 = f(&bias);
+        let fb1 = f(&folded_bias);
+        let sb = f(&shared_bias);
+        let w2 = f(&[0.01; 2048]);
+        let b2 = f(&[0.1; 64]);
+        let w3 = f(&[0.05; 192]);
+        let b3 = f(&[0.0; 2]);
+        let up = f(&[1.0, -0.5]);
+        let out = F32Buffer::new(&ctx, 2).unwrap();
+        let fout = F32Buffer::new(&ctx, 2).unwrap();
+        let gx = F32Buffer::new(&ctx, 4).unwrap();
+        let fgx = F32Buffer::new(&ctx, 4).unwrap();
+        let gw1 = F32Buffer::new(&ctx, 64).unwrap();
+        let fgw1 = F32Buffer::new(&ctx, 64).unwrap();
+        let gb1 = F32Buffer::new(&ctx, 32).unwrap();
+        let fgb1 = F32Buffer::new(&ctx, 32).unwrap();
+        let gw2 = F32Buffer::new(&ctx, 2048).unwrap();
+        let gb2 = F32Buffer::new(&ctx, 64).unwrap();
+        let gw3 = F32Buffer::new(&ctx, 192).unwrap();
+        let gb3 = F32Buffer::new(&ctx, 2).unwrap();
+        let sgw = F32Buffer::new(&ctx, 32).unwrap();
+        let sgb = F32Buffer::new(&ctx, 16).unwrap();
+        for qat in [false, true] {
+            forward_backward_shared(
+                &ctx,
+                &x,
+                &buckets,
+                Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
+                &out,
+                Some(Gradients {
+                    upstream: &up,
+                    input: &gx,
+                    w1: &gw1,
+                    b1: &gb1,
+                    w2: &gw2,
+                    b2: &gb2,
+                    w3: &gw3,
+                    b3: &gb3,
+                }),
+                2,
+                2,
+                2,
+                qat,
+                Some(SharedL1 {
+                    weights: &sw,
+                    bias: &sb,
+                    gradients: Some(SharedL1Gradients { weights: &sgw, bias: &sgb }),
+                }),
+            )
+            .unwrap();
+            forward_backward_mode(
+                &ctx,
+                &x,
+                &buckets,
+                Weights { w1: &fw1, b1: &fb1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
+                &fout,
+                Some(Gradients {
+                    upstream: &up,
+                    input: &fgx,
+                    w1: &fgw1,
+                    b1: &fgb1,
+                    w2: &gw2,
+                    b2: &gb2,
+                    w3: &gw3,
+                    b3: &gb3,
+                }),
+                2,
+                2,
+                2,
+                qat,
+            )
+            .unwrap();
+            for (a, b) in out.download(&ctx).unwrap().iter().zip(fout.download(&ctx).unwrap()) {
+                assert!((a - b).abs() < 1e-6);
+            }
+            for (a, b) in gx.download(&ctx).unwrap().iter().zip(fgx.download(&ctx).unwrap()) {
+                assert!((a - b).abs() < 1e-6);
+            }
+            let g = gw1.download(&ctx).unwrap();
+            let fg = fgw1.download(&ctx).unwrap();
+            let sg = sgw.download(&ctx).unwrap();
+            for i in 0..64 {
+                assert!((g[i] - fg[i]).abs() < 1e-6);
+            }
+            for i in 0..32 {
+                assert!((sg[i] - g[i] - g[32 + i]).abs() < 1e-6);
+            }
+            let bg = gb1.download(&ctx).unwrap();
+            let bs = sgb.download(&ctx).unwrap();
+            for i in 0..16 {
+                assert!((bs[i] - bg[i] - bg[16 + i]).abs() < 1e-6);
+            }
+        }
+        let input_residual: Vec<f32> = (0..64)
+            .map(|i| match i % 3 {
+                0 => 2.0,
+                1 => -2.0,
+                _ => 0.1,
+            })
+            .collect();
+        let high = f(&input_residual);
+        let shared_before = sw.download(&ctx).unwrap();
+        clip_l1_shared(&ctx, &high, &sw, 2, 2).unwrap();
+        let clipped = high.download(&ctx).unwrap();
+        assert_eq!(sw.download(&ctx).unwrap(), shared_before);
+        for (v, initial) in clipped.iter().zip(input_residual) {
+            assert_eq!(*v, initial.clamp(-127.0 / 128.0 - 0.125, 127.0 / 128.0 - 0.125));
+        }
+    }
     #[test]
     fn qat_dense_matches_integer_fixture() {
         let ctx = Context::new(0).unwrap();
