@@ -203,17 +203,29 @@ mod tests {
             });
         }
         let mut net = Network { ft_bias: vec![256; FT_WIDTH], ft_weights: vec![0; FT_ROWS * FT_WIDTH], buckets };
-        net.buckets[71].b1[14] = 16384;
-        net.buckets[71].b1[15] = 8192;
-        net.buckets[71].b3 = 5;
-        for (i, v) in [(14, 1), (15, 2), (30, 3), (31, 4)] {
-            net.buckets[71].w3[i] = v;
+        for b in &mut net.buckets {
+            b.b1[14] = 16384;
+            b.b1[15] = 8192;
+            b.b3 = 5;
+            for (i, v) in [(14, 1), (15, 2), (30, 3), (31, 4)] {
+                b.w3[i] = v;
+            }
         }
         let mut bytes = Vec::new();
         net.write(&mut bytes).unwrap();
         assert_eq!(bytes.len(), FILE_BYTES);
         let restored = Network::read(bytes.as_slice()).unwrap();
         assert_eq!(restored, net);
+        let ft = crate::sfnn2_reference::integer_ft(FT_WIDTH, &restored.ft_weights, &restored.ft_bias, &[]).unwrap();
+        let input = [ft.as_slice(), ft.as_slice()].concat();
+        for bucket in &restored.buckets {
+            assert_eq!(
+                crate::sfnn2_reference::integer_forward(
+                    &input, 16, 32, &bucket.w1, &bucket.b1, &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3
+                ),
+                Some(9025)
+            );
+        }
         bytes.push(0);
         assert!(Network::read(bytes.as_slice()).is_err());
         bytes.pop();
