@@ -4,6 +4,16 @@ use super::*;
 #[test]
 #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
 fn actual_halfkahm2_teacher_and_progress_train_reference() {
+    train_actual_teacher(false);
+}
+
+#[test]
+#[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; allocates ~1.3 GiB GPU memory"]
+fn actual_halfkahm2_teacher_and_progress_train_qat_reference() {
+    train_actual_teacher(true);
+}
+
+fn train_actual_teacher(qat: bool) {
     use bulletou_cuda_cpp::{Context, RAdamUpdateParams, RangerUpdateParams, ScalarLossKind, sfnn2_runner};
     use bulletou_lib::value::SfnnTeacherBatchConfig;
     let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").expect("BULLETOU_SFNN2_TEACHER");
@@ -44,9 +54,9 @@ fn actual_halfkahm2_teacher_and_progress_train_reference() {
     let width = 1024;
     let rows = 73_305;
     let stacks = 72;
-    let ft = vec![0.0005; rows * width];
+    let ft = vec![if qat { 0.005 } else { 0.0005 }; rows * width];
     let ft_bias = vec![0.1; width];
-    let l1 = vec![0.001; stacks * 16 * width];
+    let l1 = vec![if qat { 0.008 } else { 0.001 }; stacks * 16 * width];
     let mut l1_bias = vec![0.1; stacks * 16];
     for b in 0..stacks {
         l1_bias[b * 16 + 14] = 0.12;
@@ -89,11 +99,11 @@ fn actual_halfkahm2_teacher_and_progress_train_reference() {
             targets: &batch.targets,
             entry_weights: &batch.weights,
         };
-        losses.push(runner.step(&ctx, b, p, ScalarLossKind::BceWithLogits, 1.0).unwrap().mean);
+        losses.push(runner.step_with_qat(&ctx, b, p, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap().mean);
     }
     eprintln!(
-        "SFNN2 real teacher reference: positions={} buckets={:?} loss={:?}",
-        batch.layout.batch_size, batch.buckets, losses
+        "SFNN2 real teacher reference: qat={} positions={} buckets={:?} loss={:?}",
+        qat, batch.layout.batch_size, batch.buckets, losses
     );
     assert!(losses.iter().all(|v| v.is_finite()));
     assert!(losses[15] < losses[0], "repeated batch loss {} -> {}", losses[0], losses[15]);
