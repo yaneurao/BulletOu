@@ -30708,6 +30708,49 @@ mod tests {
     }
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
+    #[ignore = "requires BULLETOU_CYF_MIXED_RANDOM_REFERENCE and approximately 2 GiB RAM"]
+    fn cyf_mixed_nonzero_transformer_matches_engine_format() {
+        use std::io::Read as _;
+        let reference = std::env::var_os("BULLETOU_CYF_MIXED_RANDOM_REFERENCE").unwrap();
+        let arch: NnueArch = "SFNN_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8".parse().unwrap();
+        let parsed = parse_quantized_sfnn_nn_bin(Path::new(&reference), arch, arch.layerstack.unwrap()).unwrap();
+        assert!(parsed.l0w.iter().any(|&v| v != 0));
+        let l0w = parsed.l0w.iter().map(|&v| f32::from(v) / 127.0).collect();
+        let l0b = parsed.l0b.iter().map(|&v| f32::from(v) / 127.0).collect();
+        drop(parsed);
+        let shape = bulletou_cuda_cpp::SfnnForwardShape {
+            input_size: 291_321, ft_size: 1024, l1_hidden: 15, l1_skip: true, l2_size: 64,
+            num_stacks: 8, l1_group_count: 1, l1_common_size: 0, l1_shard_size: 0,
+            factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0, factorizer_progress_axis: false,
+            factorizer_king_hand_pair: false, factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false,
+        };
+        let w = bulletou_cuda_cpp::SfnnTrainWeightsReadback {
+            l1_revival_flags: 0, l1_last_reset_epoch: None, l1_suppress_until: None,
+            l2_revival_flags: 0, revival_rng: Default::default(), batch_norm: Default::default(),
+            l0w, l0b, l1w: vec![0.0; 8 * 16 * 1024], l1b: vec![0.0; 8 * 16],
+            l1fw: None, l1fb: None, l1axw: None, l1axb: None,
+            l2w: vec![0.0; 8 * 64 * 30], l2b: vec![0.0; 8 * 64],
+            l2fw: None, l2fb: None, l2axw: None, l2axb: None,
+            l3w: vec![0.0; 8 * 64], l3b: vec![0.0; 8],
+            l3fw: None, l3fb: None, l3axw: None, l3axb: None,
+        };
+        let path = std::env::temp_dir().join(format!("bulletou-cyf-mixed-random-{}.bin", std::process::id()));
+        write_cuda_cpp_sfnn_nn_bin(&path, CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, shape, &w,
+            SfnnFactorizerSpec::NONE, SfnnFactorizerAlphaSpec::ONE, None, None, None).unwrap();
+        let mut actual = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+        let mut expected = std::io::BufReader::new(std::fs::File::open(&reference).unwrap());
+        // The generated FC padding contains random bytes; compare the complete FT prefix only.
+        let mut left = std::fs::metadata(&reference).unwrap().len() as usize - 8 * 18_824;
+        let mut a = vec![0; 1024 * 1024]; let mut b = vec![0; 1024 * 1024];
+        while left != 0 {
+            let n = left.min(a.len()); actual.read_exact(&mut a[..n]).unwrap(); expected.read_exact(&mut b[..n]).unwrap();
+            assert_eq!(&a[..n], &b[..n], "mismatch with {left} prefix bytes remaining"); left -= n;
+        }
+        drop(actual); std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
     fn sfnn_leb128_length_rejects_u32_overflow() {
         assert_eq!(sfnn_leb128_payload_size(0).unwrap(), 0);
         assert_eq!(sfnn_leb128_payload_size(u32::MAX as usize).unwrap(), u32::MAX);
