@@ -26,6 +26,8 @@ pub mod validate;
 
 /// Scalar reference for the SFNN2 dense network and its gradients.
 pub mod sfnn2_reference;
+/// SFNN2 v1 inference file interchange.
+pub mod sfnn2_file;
 
 // TODO: Remove these re-exports as they are exported in the `trainer` module
 pub use trainer::{
