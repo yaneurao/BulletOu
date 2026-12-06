@@ -140,13 +140,16 @@ fn train_actual_teacher(qat: bool, factorized: bool) {
         teacher_shuffle_seed: 1,
         profile_prepare: false,
     };
-    let mut data = None;
-    for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, 1, |b| {
-        data = Some(b.batch);
+    let mut data = Vec::new();
+    for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, 2, |b| {
+        data.push(b);
         Ok(())
     })
     .unwrap();
-    let batch = data.expect("teacher batch");
+    assert_eq!(data.len(), 2);
+    let next = data.pop().unwrap();
+    let first = data.pop().unwrap();
+    let batch = first.batch;
     assert!(batch.buckets.iter().all(|&b| (0..72).contains(&b)));
     assert!(batch.stm.iter().any(|&i| i >= 0) && batch.nstm.iter().any(|&i| i >= 0));
     let width = 1024;
@@ -211,6 +214,63 @@ fn train_actual_teacher(qat: bool, factorized: bool) {
     );
     assert!(losses.iter().all(|v| v.is_finite()));
     assert!(losses[15] < losses[0], "repeated batch loss {} -> {}", losses[0], losses[15]);
+    if factorized {
+        use bulletou_cuda_cpp::sfnn2_checkpoint::{Checkpoint, Shape};
+        let cursor = first.dataloader_pos.expect("teacher cursor");
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-sfnn2-full-resume-{}-{nonce}.bin", std::process::id()));
+        let checkpoint = Checkpoint {
+            shape: Shape { batch: batch.layout.batch_size, active: batch.layout.max_active, rows, width, stacks },
+            epoch: 1,
+            superbatch: 1,
+            optimizer_step: 16,
+            teacher_cursor: bulletou_lib::sfnn2_cursor::encode(cursor).unwrap().to_vec(),
+            snapshot: runner.snapshot(&ctx).unwrap(),
+        };
+        checkpoint.save_new(&path).unwrap();
+        drop(checkpoint);
+        let p = RangerUpdateParams {
+            radam: RAdamUpdateParams { step: 17, learning_rate: 0.001, ..Default::default() },
+            ..Default::default()
+        };
+        fn as_batch(b: &bulletou_lib::value::FastBatchHost) -> sfnn2_runner::Batch<'_> {
+            sfnn2_runner::Batch {
+                stm: &b.stm,
+                nstm: &b.nstm,
+                buckets: &b.buckets,
+                targets: &b.targets,
+                entry_weights: &b.weights,
+            }
+        }
+        let uninterrupted =
+            runner.step_with_qat(&ctx, as_batch(&next.batch), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        let expected = runner.forward(&ctx, as_batch(&next.batch), true).unwrap();
+        let restored = Checkpoint::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        runner.restore(&ctx, &restored.snapshot).unwrap();
+        let mut resume_config = config.clone();
+        resume_config.batch_index = 1;
+        resume_config.dataloader_resume_pos =
+            Some(bulletou_lib::sfnn2_cursor::decode(&restored.teacher_cursor).unwrap());
+        drop(restored);
+        let mut resumed_batch = None;
+        for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &resume_config, 1, |b| {
+            resumed_batch = Some(b.batch);
+            Ok(())
+        })
+        .unwrap();
+        let resumed_batch = resumed_batch.unwrap();
+        assert_eq!(resumed_batch.stm, next.batch.stm);
+        assert_eq!(resumed_batch.nstm, next.batch.nstm);
+        assert_eq!(resumed_batch.buckets, next.batch.buckets);
+        assert_eq!(resumed_batch.targets, next.batch.targets);
+        let resumed =
+            runner.step_with_qat(&ctx, as_batch(&resumed_batch), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        assert!((uninterrupted.mean - resumed.mean).abs() < 1e-7);
+        let got = runner.forward(&ctx, as_batch(&resumed_batch), true).unwrap();
+        assert_eq!(got, expected);
+        eprintln!("SFNN2 full reference checkpoint: next teacher batch and output match after resume");
+    }
     if qat {
         use bulletou_lib::{sfnn2_file, sfnn2_reference};
         runner.clip_ft(&ctx).unwrap();
