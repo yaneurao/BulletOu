@@ -2085,8 +2085,8 @@ fn sfnn_forward_train_device_with_factorizer(
     )?;
     // The first batch of an accumulation group may reuse the empty gradient buffer.
     // Backward adds to FT gradients, so discard the temporary weights first.
-    if matches!(weights.shape.input_size, 133_578 | 74_934 | 292_950)
-        && !(matches!(weights.shape.input_size, 74_934 | 292_950) && ctx.sfnn_ft_fp16.get()
+    if matches!(weights.shape.input_size, 133_578 | 74_934 | 76_230 | 291_654 | 292_950)
+        && !(matches!(weights.shape.input_size, 74_934 | 76_230 | 291_654 | 292_950) && ctx.sfnn_ft_fp16.get()
             && std::env::var_os("BULLETOU_FT_FP16_FOLD_REFERENCE").is_none()) {
         if let Some(scratch) = folded_l0w_scratch { scratch.fill(ctx, 0.0)?; }
     }
@@ -12830,6 +12830,47 @@ mod tests {
                         "CYF gradient index={index}: analytic={analytic}, numerical={numerical}");
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; checks EK-only and Threat-only factorizer gradients"]
+    fn cyf_variant_piece_factorizer_forward_and_gradients() {
+        const VR: usize = 1629; const PIECE_END: usize = 73305;
+        let ctx = Context::new(0).unwrap();
+        for base in [74_601usize, 290_025] {
+            let mut weights = tiny_sfnn_weights(tiny_sfnn_shape());
+            weights.l2fw=None; weights.l2fb=None; weights.l3fw=None; weights.l3fb=None;
+            weights.shape.input_size=base+VR;
+            let shape=weights.shape;
+            let values: Vec<f32>=(0..shape.input_size*shape.ft_size).map(|i|0.01*((i%11) as f32-4.0)).collect();
+            weights.l0w=&values;
+            let stm=[0i32,73_305, (base-1) as i32, 1,73_304,-1];
+            let nstm=[1i32,(base-1) as i32,-1,0,73_305,-1];
+            let batch=SfnnForwardHostBatch { stm_indices:&stm,nstm_indices:&nstm,buckets:&[0,1],batch_size:2,max_active:3 };
+            let device_batch=SfnnForwardDeviceBatch::from_host(&ctx,batch).unwrap();
+            let device_weights=SfnnForwardDeviceWeights::from_host(&ctx,weights).unwrap();
+            let active=SfnnFactorizerActive::from_available(&device_weights);
+            let forward=SfnnForwardWorkspace::new(&ctx,SfnnForwardWorkspaceLayout::new(shape,2)).unwrap();
+            let backward=SfnnBackwardWorkspace::new(&ctx,SfnnBackwardWorkspaceLayout::new(shape,2,3)).unwrap();
+            let loss=ScalarLossWorkspace::new(&ctx,ScalarLossWorkspaceLayout::new(2)).unwrap();
+            let target=F32Buffer::from_host(&ctx,&[0.25,0.75]).unwrap(); let ew=F32Buffer::from_host(&ctx,&[1.0,1.0]).unwrap();
+            let alpha=0.5; let a=SfnnFactorizerAlpha {ft:alpha,..SfnnFactorizerAlpha::ONE};
+            let folded:Vec<_>=(0..base*shape.ft_size).map(|i| values[i] + if i/shape.ft_size<PIECE_END {
+                alpha*values[base*shape.ft_size+i%(VR*shape.ft_size)] } else {0.0}).collect();
+            let host=SfnnForwardHostWeights {shape:SfnnForwardShape {input_size:base,..shape},l0w:&folded,..weights};
+            sfnn_forward_train_device_with_factorizer(&ctx,&device_batch,&device_weights,&forward,active,a,
+                Some(&backward.l0w_gradients),None,None).unwrap();
+            assert_close_slice("CYF variant forward",&forward.download_output(&ctx).unwrap(),&tiny_sfnn_forward_cpu(batch,host),1e-6);
+            assert!(backward.l0w_gradients.download(&ctx).unwrap().iter().all(|&v| v==0.0));
+            scalar_loss_device_from_buffers(&ctx,ScalarLossKind::SigmoidPow {pow_exp:2.0},1.0,2,
+                &forward.output,&target,&ew,&loss).unwrap();
+            sfnn_backward_train_device_with_factorizer_and_alpha(&ctx,&device_batch,&device_weights,&forward,&loss,&backward,active,a).unwrap();
+            let g=backward.l0w_gradients.download(&ctx).unwrap();
+            let mut expected=vec![0.0;VR*shape.ft_size];
+            for (i,x) in g[..PIECE_END*shape.ft_size].iter().enumerate() {expected[i%(VR*shape.ft_size)]+=alpha*x;}
+            assert!(expected.iter().any(|v|v.abs()>1e-10));
+            assert_close_slice("CYF variant virtual gradients",&g[base*shape.ft_size..],&expected,1e-6);
         }
     }
 

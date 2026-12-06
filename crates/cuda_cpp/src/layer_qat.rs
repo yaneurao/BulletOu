@@ -89,6 +89,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA; checks FT8 QAT folding across all CYF input sizes"]
+    fn cyf_variant_ft8_qat_fold_preserves_extra_rows() {
+        const VR:usize=1629;
+        let ctx=Context::new(0).unwrap();
+        for base in [73_305usize,74_601,290_025,291_321] {
+            let mut w=vec![0.0; base+VR]; w[0]=0.25; w[base]=0.5;
+            if base>73_305 {w[73_305]=0.75;}
+            let src=F32Buffer::from_host(&ctx,&w).unwrap(); let out=F32Buffer::new(&ctx,w.len()).unwrap();
+            check(unsafe {bulletou_layer_qat(ctx.as_ptr(),src.as_ptr(),out.as_ptr(),127.0,-128.0,127.0,base,VR,1,0.5)}).unwrap();
+            let actual=out.download(&ctx).unwrap();
+            assert!((actual[0]-64.0/127.0).abs()<1e-6, "base={base}");
+            if base>73_305 {assert!((actual[73_305]-95.0/127.0).abs()<1e-6,"base={base}");}
+            assert!(actual[base..].iter().all(|&v|v==0.0));
+        }
+    }
+
+    #[test]
     #[ignore = "requires CUDA and full CYF FT allocation; compares exact QAT with all_optim"]
     fn cyf_ft8_dense_qat_with_fp16_matches_integer_reference() {
         const BASE: usize = 291_321;
@@ -1083,7 +1100,7 @@ pub(crate) fn step<T>(
     }
     let vr = lr.qat_ft_virtual_rows;
     let base = r.shape.input_size.checked_sub(vr).ok_or_else(|| CudaCppError::message("invalid QAT FT layout"))?;
-    let cyf_layout = base == 291_321 && vr == 1_629;
+    let cyf_layout = matches!(base, 73_305 | 74_601 | 290_025 | 291_321) && vr == 1_629;
     if vr > 0 && (base == 0 || (base % vr != 0 && !cyf_layout) || (lr.qat_ft_i8 && !cyf_layout)) {
         return Err(CudaCppError::message("invalid QAT FT factorizer layout"));
     }

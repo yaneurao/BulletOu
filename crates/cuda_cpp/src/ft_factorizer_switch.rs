@@ -7,7 +7,7 @@ pub fn fold_rows(values: &mut Vec<f32>, base: usize, virtual_rows: usize, width:
     }
     let rows = base.checked_add(virtual_rows).ok_or_else(|| CudaCppError::message("FT fold overflow"))?;
     expect_len("FT fold weights", checked_product("FT fold", &[rows, width])?, values.len())?;
-    let folded_rows = if base == 291_321 && virtual_rows == 1_629 { 73_305 } else { base };
+    let folded_rows = if matches!(base, 74_601 | 290_025 | 291_321) && virtual_rows == 1_629 { 73_305 } else { base };
     for row in 0..folded_rows {
         for u in 0..width {
             let value = values[row*width+u] + alpha*values[(base+row%virtual_rows)*width+u];

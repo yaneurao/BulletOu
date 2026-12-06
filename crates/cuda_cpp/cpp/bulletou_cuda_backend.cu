@@ -1187,16 +1187,23 @@ size_t sfnn_l1w_len_for_shape(
     return num_stacks * l1_out * ft_size;
 }
 
+// CYF layouts share the first 73,305 piece rows; extra rows never use the piece factorizer.
+__host__ __device__ __forceinline__ bool sfnn_cyf_extra_base(size_t n) {
+    return n == 74601 || n == 290025 || n == SFNN_CYF_BASE_INPUT_SIZE;
+}
+__host__ __device__ __forceinline__ bool sfnn_hm2_or_cyf_base(size_t n) {
+    return n == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || sfnn_cyf_extra_base(n);
+}
 __host__ __device__ __forceinline__ size_t sfnn_ft_factorized_base(size_t input_size) {
     if (input_size == SFNN_HALFKA2_FACTORIZED_INPUT_SIZE) return SFNN_HALFKA2_BASE_INPUT_SIZE;
     if (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS) return SFNN_HALFKA_HM2_BASE_INPUT_SIZE;
-    if (input_size == SFNN_CYF_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS) return SFNN_CYF_BASE_INPUT_SIZE;
+    if (input_size >= SFNN_HALFKA2_PIECE_INPUTS && sfnn_cyf_extra_base(input_size - SFNN_HALFKA2_PIECE_INPUTS)) return input_size - SFNN_HALFKA2_PIECE_INPUTS;
     return 0;
 }
 
 __device__ bool sfnn_factorized_virtual_feature(size_t feature, size_t input_size, size_t* out_feature) {
     const size_t base = sfnn_ft_factorized_base(input_size);
-    if (base != 0 && feature < (base == SFNN_CYF_BASE_INPUT_SIZE ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base)) {
+    if (base != 0 && feature < (sfnn_cyf_extra_base(base) ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base)) {
         *out_feature = base + (feature % SFNN_HALFKA2_PIECE_INPUTS);
         return true;
     }
@@ -1466,7 +1473,7 @@ __global__ void sfnn_fold_halfka2_l0w_kernel(
     const size_t row = tid - feature * ft_size;
     const size_t piece = feature % SFNN_HALFKA2_PIECE_INPUTS;
     const size_t virtual_feature = base + piece;
-    folded_weights[tid] = base == SFNN_CYF_BASE_INPUT_SIZE && feature >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
+    folded_weights[tid] = sfnn_cyf_extra_base(base) && feature >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
         ? weights[tid] : weights[tid] + ft_factorizer_alpha * weights[virtual_feature * ft_size + row];
 }
 
@@ -1475,7 +1482,7 @@ __global__ void sfnn_fold_ft_to_half(const float* weights, __half* folded,
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= base * ft_size) return;
     const size_t feature = i / ft_size, row = i % ft_size;
-    float value = base == SFNN_CYF_BASE_INPUT_SIZE && feature >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
+    float value = sfnn_cyf_extra_base(base) && feature >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
         ? weights[i] : weights[i] + alpha * weights[(base + feature % SFNN_HALFKA2_PIECE_INPUTS) * ft_size + row];
     if (value > 65504.0f) value = 65504.0f;
     if (value < -65504.0f) value = -65504.0f;
@@ -4984,7 +4991,7 @@ __global__ void sfnn_reduce_halfka2_virtual_l0w_gradients_kernel(
     float sum3 = 0.0f;
     size_t feature = piece;
     const size_t stride = SFNN_HALFKA2_PIECE_INPUTS;
-    const size_t factorized_end = base == SFNN_CYF_BASE_INPUT_SIZE ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base;
+    const size_t factorized_end = sfnn_cyf_extra_base(base) ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base;
     const size_t unroll_end = factorized_end >= piece + 3 * stride
         ? factorized_end - 3 * stride
         : piece;
@@ -6533,7 +6540,7 @@ int launch_sfnn_forward_kernels(
     const float* effective_l0w = l0w;
     size_t effective_input_size = input_size;
     const size_t factorized_ft_base = sfnn_ft_factorized_base(input_size);
-    const bool fused_factorized_half = (factorized_ft_base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || factorized_ft_base == SFNN_CYF_BASE_INPUT_SIZE) &&
+    const bool fused_factorized_half = sfnn_hm2_or_cyf_base(factorized_ft_base) &&
         ctx->sfnn_ft_fp16 && std::getenv("BULLETOU_FT_FP16_FOLD_REFERENCE") == nullptr;
     if (fused_factorized_half) {
         const size_t len = factorized_ft_base * ft_size;
@@ -6549,7 +6556,7 @@ int launch_sfnn_forward_kernels(
         if (check_kernel_launch("FT fold to FP16")) return -1;
         effective_input_size = factorized_ft_base;
     }
-    if (!fused_factorized_half && !folded_l0w && (factorized_ft_base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || factorized_ft_base == SFNN_CYF_BASE_INPUT_SIZE) && ctx->sfnn_ft_fp16) {
+    if (!fused_factorized_half && !folded_l0w && sfnn_hm2_or_cyf_base(factorized_ft_base) && ctx->sfnn_ft_fp16) {
         if (ensure_f32_scratch(&ctx->sfnn_fp16_folded_ft, &ctx->sfnn_fp16_folded_ft_len,
                 factorized_ft_base * ft_size, "FP16 folded FT")) return -1;
         folded_l0w = ctx->sfnn_fp16_folded_ft;
@@ -6569,9 +6576,8 @@ int launch_sfnn_forward_kernels(
 
     const int* ft_sample_order = nullptr;
     const bool sort_hm2_ft = !ctx->bn[0].params &&
-        (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || input_size == SFNN_CYF_BASE_INPUT_SIZE ||
-         ((folded_l0w || fused_factorized_half) && (effective_input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || effective_input_size == SFNN_CYF_BASE_INPUT_SIZE)))
-        && (ft_size == 2304 || (ft_size == 1536 && ctx->sfnn_ft_fp16) || (ft_size == 1024 && ctx->sfnn_ft_fp16 && effective_input_size == SFNN_CYF_BASE_INPUT_SIZE)) && batch >= 1024 && batch <= static_cast<size_t>(INT_MAX)
+        (sfnn_hm2_or_cyf_base(input_size) || ((folded_l0w || fused_factorized_half) && sfnn_hm2_or_cyf_base(effective_input_size)))
+        && (ft_size == 2304 || (ft_size == 1536 && ctx->sfnn_ft_fp16) || (ft_size == 1024 && ctx->sfnn_ft_fp16 && sfnn_hm2_or_cyf_base(effective_input_size))) && batch >= 1024 && batch <= static_cast<size_t>(INT_MAX)
         && std::getenv("BULLETOU_HM2_FT_SORT_REFERENCE") == nullptr;
     const bool qat_packed_candidate = ctx->dense_qat &&
         (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE ||
@@ -7926,8 +7932,8 @@ int launch_sfnn_inverse_index_for_perspective(
     // tiny blocks in the large HalfKA_hm2 FT while retaining each element's
     // summation order. Empty rows can be skipped when accumulating: their
     // contribution is zero and the previous minibatch gradient must remain.
-    const bool hm2_gather = (n_features == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || n_features == SFNN_CYF_BASE_INPUT_SIZE) &&
-        (ft_size == 2304 || (ft_size == 1536 && half_gradients) || (ft_size == 1024 && n_features == SFNN_CYF_BASE_INPUT_SIZE && half_gradients)) && batch >= 1024
+    const bool hm2_gather = sfnn_hm2_or_cyf_base(n_features) &&
+        (ft_size == 2304 || (ft_size == 1536 && half_gradients) || (ft_size == 1024 && half_gradients)) && batch >= 1024
         && std::getenv("BULLETOU_HM2_FT_GATHER_REFERENCE") == nullptr;
     if (hm2_gather) {
         dim3 block(64, 4);
@@ -8037,10 +8043,8 @@ int launch_sfnn_inverse_index_l0_backward(
     int blocks = 0;
     if(launch_ft_guard_fused_prepare(ctx,stm_l0,nstm_l0,l0b_gradients,batch,ft_size)) return -1;
     const bool half_grad = ctx->sfnn_ft_fp16 && !ctx->bn[0].params && !ctx->ft_guard.weights &&
-        (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE ||
-         input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS ||
-         input_size == SFNN_CYF_BASE_INPUT_SIZE || input_size == SFNN_CYF_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS) &&
-        (ft_size == 2304 || ft_size == 1536 || (ft_size == 1024 && (input_size == SFNN_CYF_BASE_INPUT_SIZE || input_size == SFNN_CYF_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS))) && batch >= 1024 &&
+        (sfnn_hm2_or_cyf_base(input_size) || sfnn_hm2_or_cyf_base(sfnn_ft_factorized_base(input_size))) &&
+        (ft_size == 2304 || ft_size == 1536 || ft_size == 1024) && batch >= 1024 &&
         std::getenv("BULLETOU_HM2_FT_GATHER_REFERENCE") == nullptr && ctx->sfnn_ft_fp16_grad;
     if (ctx->sfnn_ft_fp16_grad && !half_grad) return fail_message("FT FP16 gradients requested for an unsupported training path");
     const size_t half_len = batch * ft_size;
@@ -9346,7 +9350,7 @@ __global__ void layer_qat_ft_fold_kernel(const float* src,float* dst,size_t base
     for(size_t u=threadIdx.x;u<width;u+=blockDim.x) {
         const size_t j=f*width+u;
         if(f>=base) {dst[j]=0.0f;continue;}
-        float v = base == SFNN_CYF_BASE_INPUT_SIZE && f >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
+        float v = sfnn_cyf_extra_base(base) && f >= SFNN_HALFKA_HM2_BASE_INPUT_SIZE
             ? src[j] : __fadd_rn(src[j],__fmul_rn(alpha,src[vrow*width+u]));
         dst[j]=sfnn_quantize_dequant_clamped(v,127.0f,ft8 ? -128.0f : -32768.0f,ft8 ? 127.0f : 32767.0f);
     }
@@ -9487,7 +9491,7 @@ extern "C" int bulletou_layer_qat(BulletOuCudaCppContext* ctx,
         if(!width || src->len!=(base+vr)*width) return fail_message("invalid layer QAT FT layout");
         const bool ft8 = scale==127.0f && lo==-128.0f && hi==127.0f;
         const bool ft16 = scale==127.0f && lo==-32768.0f && hi==32767.0f;
-        if (!ft16 && !(ft8 && base==SFNN_CYF_BASE_INPUT_SIZE && vr==SFNN_HALFKA2_PIECE_INPUTS))
+        if (!ft16 && !(ft8 && sfnn_hm2_or_cyf_base(base) && vr==SFNN_HALFKA2_PIECE_INPUTS))
             return fail_message("unsupported factorized FT QAT layout or range");
         layer_qat_ft_fold_kernel<<<static_cast<unsigned>(base+vr),256,0,ctx->stream>>>(src->ptr,dst->ptr,base,vr,width,alpha,ft8);
     } else if(scale==127.0f && lo==-128.0f && hi==127.0f) layer_qat_vector_kernel<3><<<blocks,256,0,ctx->stream>>>(src->ptr,dst->ptr,src->len);

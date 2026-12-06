@@ -27244,7 +27244,7 @@ fn fold_sfnn_halfka2_piece_factorized_l0w(
     }
     let mut folded = vec![0.0_f32; base_input_size * ft_size];
     for row in 0..base_input_size {
-        if base_input_size == 291_321 && row >= 73_305 {
+        if matches!(base_input_size, 74_601 | 290_025 | 291_321) && row >= 73_305 {
             let start = row * ft_size;
             folded[start..start + ft_size].copy_from_slice(&weights[start..start + ft_size]);
             continue;
