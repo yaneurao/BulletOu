@@ -6533,7 +6533,7 @@ int launch_sfnn_forward_kernels(
     const float* effective_l0w = l0w;
     size_t effective_input_size = input_size;
     const size_t factorized_ft_base = sfnn_ft_factorized_base(input_size);
-    const bool fused_factorized_half = factorized_ft_base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE &&
+    const bool fused_factorized_half = (factorized_ft_base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || factorized_ft_base == SFNN_CYF_BASE_INPUT_SIZE) &&
         ctx->sfnn_ft_fp16 && std::getenv("BULLETOU_FT_FP16_FOLD_REFERENCE") == nullptr;
     if (fused_factorized_half) {
         const size_t len = factorized_ft_base * ft_size;
@@ -6549,7 +6549,7 @@ int launch_sfnn_forward_kernels(
         if (check_kernel_launch("FT fold to FP16")) return -1;
         effective_input_size = factorized_ft_base;
     }
-    if (!fused_factorized_half && !folded_l0w && factorized_ft_base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE && ctx->sfnn_ft_fp16) {
+    if (!fused_factorized_half && !folded_l0w && (factorized_ft_base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || factorized_ft_base == SFNN_CYF_BASE_INPUT_SIZE) && ctx->sfnn_ft_fp16) {
         if (ensure_f32_scratch(&ctx->sfnn_fp16_folded_ft, &ctx->sfnn_fp16_folded_ft_len,
                 factorized_ft_base * ft_size, "FP16 folded FT")) return -1;
         folded_l0w = ctx->sfnn_fp16_folded_ft;
@@ -6569,9 +6569,9 @@ int launch_sfnn_forward_kernels(
 
     const int* ft_sample_order = nullptr;
     const bool sort_hm2_ft = !ctx->bn[0].params &&
-        (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE ||
-         ((folded_l0w || fused_factorized_half) && effective_input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE))
-        && (ft_size == 2304 || (ft_size == 1536 && ctx->sfnn_ft_fp16)) && batch >= 1024 && batch <= static_cast<size_t>(INT_MAX)
+        (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || input_size == SFNN_CYF_BASE_INPUT_SIZE ||
+         ((folded_l0w || fused_factorized_half) && (effective_input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || effective_input_size == SFNN_CYF_BASE_INPUT_SIZE)))
+        && (ft_size == 2304 || (ft_size == 1536 && ctx->sfnn_ft_fp16) || (ft_size == 1024 && ctx->sfnn_ft_fp16 && effective_input_size == SFNN_CYF_BASE_INPUT_SIZE)) && batch >= 1024 && batch <= static_cast<size_t>(INT_MAX)
         && std::getenv("BULLETOU_HM2_FT_SORT_REFERENCE") == nullptr;
     const bool qat_packed_candidate = ctx->dense_qat &&
         (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE ||
@@ -7926,8 +7926,8 @@ int launch_sfnn_inverse_index_for_perspective(
     // tiny blocks in the large HalfKA_hm2 FT while retaining each element's
     // summation order. Empty rows can be skipped when accumulating: their
     // contribution is zero and the previous minibatch gradient must remain.
-    const bool hm2_gather = n_features == SFNN_HALFKA_HM2_BASE_INPUT_SIZE &&
-        (ft_size == 2304 || (ft_size == 1536 && half_gradients)) && batch >= 1024
+    const bool hm2_gather = (n_features == SFNN_HALFKA_HM2_BASE_INPUT_SIZE || n_features == SFNN_CYF_BASE_INPUT_SIZE) &&
+        (ft_size == 2304 || (ft_size == 1536 && half_gradients) || (ft_size == 1024 && n_features == SFNN_CYF_BASE_INPUT_SIZE && half_gradients)) && batch >= 1024
         && std::getenv("BULLETOU_HM2_FT_GATHER_REFERENCE") == nullptr;
     if (hm2_gather) {
         dim3 block(64, 4);
@@ -8038,8 +8038,9 @@ int launch_sfnn_inverse_index_l0_backward(
     if(launch_ft_guard_fused_prepare(ctx,stm_l0,nstm_l0,l0b_gradients,batch,ft_size)) return -1;
     const bool half_grad = ctx->sfnn_ft_fp16 && !ctx->bn[0].params && !ctx->ft_guard.weights &&
         (input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE ||
-         input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS) &&
-        (ft_size == 2304 || ft_size == 1536) && batch >= 1024 &&
+         input_size == SFNN_HALFKA_HM2_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS ||
+         input_size == SFNN_CYF_BASE_INPUT_SIZE || input_size == SFNN_CYF_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS) &&
+        (ft_size == 2304 || ft_size == 1536 || (ft_size == 1024 && (input_size == SFNN_CYF_BASE_INPUT_SIZE || input_size == SFNN_CYF_BASE_INPUT_SIZE + SFNN_HALFKA2_PIECE_INPUTS))) && batch >= 1024 &&
         std::getenv("BULLETOU_HM2_FT_GATHER_REFERENCE") == nullptr && ctx->sfnn_ft_fp16_grad;
     if (ctx->sfnn_ft_fp16_grad && !half_grad) return fail_message("FT FP16 gradients requested for an unsupported training path");
     const size_t half_len = batch * ft_size;

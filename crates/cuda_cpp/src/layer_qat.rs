@@ -89,6 +89,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA and full CYF FT allocation; compares exact QAT with all_optim"]
+    fn cyf_ft8_dense_qat_with_fp16_matches_integer_reference() {
+        const BASE: usize = 291_321;
+        const VR: usize = 1_629;
+        const WIDTH: usize = 1024;
+        const BATCH: usize = 1024;
+        let ctx = Context::new(0).unwrap();
+        let shape = SfnnForwardShape { input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
+            l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
+            l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
+            factorizer_progress_axis: false, factorizer_king_hand_pair: false,
+            factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false };
+        let ft = vec![0.01; shape.input_size * WIDTH];
+        let ft_bias = vec![0.1; WIDTH];
+        let l1w = vec![0.02; 8 * 16 * WIDTH]; let l1b = vec![0.01; 8 * 16];
+        let l2w = vec![0.02; 8 * 64 * 30]; let l2b = vec![0.01; 8 * 64];
+        let l3w = vec![0.02; 8 * 64]; let l3b = vec![0.01; 8];
+        let w = SfnnForwardHostWeights { shape, l0w: &ft, l0b: &ft_bias, l1w: &l1w, l1b: &l1b,
+            l1fw: None, l1fb: None, l1axw: None, l1axb: None, l2w: &l2w, l2b: &l2b,
+            l2fw: None, l2fb: None, l2axw: None, l2axb: None, l3w: &l3w, l3b: &l3b,
+            l3fw: None, l3fb: None, l3axw: None, l3axb: None };
+        let mut r = SfnnTrainStepRunner::new(&ctx, w, BATCH, 3).unwrap();
+        drop(ft);
+        let indices = [1, 73_305, 291_320].repeat(BATCH);
+        let buckets = vec![0; BATCH]; let targets = vec![0.25; BATCH]; let entry_weights = vec![1.0; BATCH];
+        let batch = SfnnTrainStepHostBatch { stm_indices: &indices, nstm_indices: &indices,
+            buckets: &buckets, targets: &targets, entry_weights: &entry_weights, batch_size: BATCH, max_active: 3 };
+        let lr = SfnnLayerLrMultipliers { qat_ft: true, qat_ft_i8: true, qat_ft_virtual_rows: VR,
+            qat_l1: true, qat_l2: true, qat_l3: true, ..Default::default() };
+        let mut reference = Vec::new();
+        for half in [false, true] {
+            ctx.set_sfnn_ft_fp16(half).unwrap(); ctx.set_sfnn_ft_fp16_grad(half).unwrap();
+            ctx.set_sfnn_ft_fp16_act(half).unwrap();
+            r.step_no_readback_with_loss_finalize_update_and_lr_multipliers(&ctx, RangerUpdateParams::default(),
+                ScalarLossKind::BceWithLogits, 1.0, batch, true, false, lr).unwrap();
+            let actual = r.forward_workspace.combined.download(&ctx).unwrap();
+            assert!(actual.iter().all(|v| (*v - 2.0 / 127.0).abs() < 1e-7), "unexpected FT QAT output: {}", actual[0]);
+            if half { assert_eq!(actual, reference); } else { reference = actual; }
+        }
+    }
+
+    #[test]
     #[ignore = "requires CUDA; exact integer FT must be used by dense QAT"]
     fn dense_qat_ft_forward_uses_integer_pair_product() {
         let ctx=Context::new(0).unwrap();

@@ -2085,8 +2085,8 @@ fn sfnn_forward_train_device_with_factorizer(
     )?;
     // The first batch of an accumulation group may reuse the empty gradient buffer.
     // Backward adds to FT gradients, so discard the temporary weights first.
-    if matches!(weights.shape.input_size, 133_578 | 74_934)
-        && !(weights.shape.input_size == 74_934 && ctx.sfnn_ft_fp16.get()
+    if matches!(weights.shape.input_size, 133_578 | 74_934 | 292_950)
+        && !(matches!(weights.shape.input_size, 74_934 | 292_950) && ctx.sfnn_ft_fp16.get()
             && std::env::var_os("BULLETOU_FT_FP16_FOLD_REFERENCE").is_none()) {
         if let Some(scratch) = folded_l0w_scratch { scratch.fill(ctx, 0.0)?; }
     }
@@ -12789,6 +12789,11 @@ mod tests {
             l0w: &folded, ..weights };
         sfnn_forward_device_with_factorizer_and_alpha(&ctx, &device_batch, &device_weights, &forward, active, a).unwrap();
         assert_close_slice("CYF FT forward", &forward.download_output(&ctx).unwrap(), &tiny_sfnn_forward_cpu(batch, folded_host), 1e-6);
+        sfnn_forward_train_device_with_factorizer(&ctx, &device_batch, &device_weights, &forward,
+            active, a, Some(&backward.l0w_gradients), None, None).unwrap();
+        assert_close_slice("CYF folded FT forward", &forward.download_output(&ctx).unwrap(), &tiny_sfnn_forward_cpu(batch, folded_host), 1e-6);
+        assert!(backward.l0w_gradients.download(&ctx).unwrap().iter().all(|&v| v == 0.0),
+            "temporary folded weights must not remain in the gradient buffer");
         scalar_loss_device_from_buffers(&ctx, ScalarLossKind::SigmoidPow { pow_exp: 2.0 }, 1.0,
             2, &forward.output, &target, &ew, &loss).unwrap();
         for train in [false, true] {
@@ -12800,6 +12805,58 @@ mod tests {
             for (i, g) in grad[..PIECE_END * shape.ft_size].iter().enumerate() { expected[i % (VR * shape.ft_size)] += alpha * g; }
             assert!(expected.iter().any(|v| v.abs() > 1e-10));
             assert_close_slice("CYF FT virtual gradient", &grad[BASE * shape.ft_size..], &expected, 1e-6);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and approximately 5 GiB GPU memory; tests actual CYF FT dimensions"]
+    fn cyf_fp16_forward_and_backward_match_fp32() {
+        const BASE: usize = 291_321;
+        const VR: usize = 1_629;
+        const WIDTH: usize = 1024;
+        const BATCH: usize = 1024;
+        let ctx = Context::new(0).unwrap();
+        let shape = SfnnForwardShape { input_size: BASE + VR, ft_size: WIDTH, l1_hidden: 15,
+            l1_skip: true, l2_size: 64, num_stacks: 8, l1_group_count: 1, l1_common_size: 0,
+            l1_shard_size: 0, factorizer_king_axis_dim: 0, factorizer_hand_axis_dim: 0,
+            factorizer_progress_axis: false, factorizer_king_hand_pair: false,
+            factorizer_king_progress_pair: false, factorizer_hand_progress_pair: false };
+        let weights = SfnnForwardDeviceWeights::new_dense(&ctx, shape).unwrap();
+        weights.l0w.fill(&ctx, 0.001).unwrap(); weights.l0b.fill(&ctx, 0.2).unwrap();
+        weights.l1w.fill(&ctx, 0.001).unwrap(); weights.l1b.fill(&ctx, 0.1).unwrap();
+        weights.l2w.fill(&ctx, 0.001).unwrap(); weights.l2b.fill(&ctx, 0.1).unwrap();
+        weights.l3w.fill(&ctx, 0.001).unwrap(); weights.l3b.fill(&ctx, 0.0).unwrap();
+        let stm: Vec<i32> = [1, 73_305, 291_320].repeat(BATCH);
+        let nstm: Vec<i32> = [1630, 73_305, 291_320].repeat(BATCH);
+        let buckets = vec![0; BATCH];
+        let batch = SfnnForwardDeviceBatch::from_host(&ctx, SfnnForwardHostBatch {
+            stm_indices: &stm, nstm_indices: &nstm, buckets: &buckets, batch_size: BATCH, max_active: 3,
+        }).unwrap();
+        let forward = SfnnForwardWorkspace::new(&ctx, SfnnForwardWorkspaceLayout::new(shape, BATCH)).unwrap();
+        let backward = SfnnBackwardWorkspace::new(&ctx, SfnnBackwardWorkspaceLayout::new(shape, BATCH, 3)).unwrap();
+        let loss = ScalarLossWorkspace::new(&ctx, ScalarLossWorkspaceLayout::new(BATCH)).unwrap();
+        loss.mean_output_gradients.fill(&ctx, 1.0 / BATCH as f32).unwrap();
+        let active = SfnnFactorizerActive::NONE;
+        let alpha = SfnnFactorizerAlpha { ft: 0.5, ..SfnnFactorizerAlpha::ONE };
+        let mut expected_out = Vec::new();
+        let mut expected_grad = Vec::new();
+        for half in [false, true] {
+            ctx.set_sfnn_ft_fp16(half).unwrap(); ctx.set_sfnn_ft_fp16_grad(half).unwrap();
+            ctx.set_sfnn_ft_fp16_act(half).unwrap();
+            sfnn_forward_device_with_factorizer_and_alpha(&ctx, &batch, &weights, &forward, active, alpha).unwrap();
+            let out = forward.download_output(&ctx).unwrap();
+            backward.zero_parameter_gradients(&ctx).unwrap();
+            sfnn_backward_train_device_with_factorizer_and_alpha(&ctx, &batch, &weights, &forward, &loss,
+                &backward, active, alpha).unwrap();
+            let grad = backward.l0w_gradients.download(&ctx).unwrap();
+            let selected: Vec<_> = [1, 1630, 73_305, 291_320, BASE + 1].into_iter().map(|row| grad[row * WIDTH]).collect();
+            assert!(selected.iter().all(|v| v.abs() > 1e-10), "missing active gradient: {selected:?}");
+            if !half { expected_out = out; expected_grad = selected; }
+            else {
+                assert_close_slice("CYF FP16 output", &out, &expected_out, 1e-4);
+                assert_close_slice("CYF FP16 gradients", &selected, &expected_grad, 1e-5);
+                assert!((selected[4] - 0.5 * (selected[0] + selected[1])).abs() < 1e-5);
+            }
         }
     }
 

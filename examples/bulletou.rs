@@ -5863,10 +5863,11 @@ impl Args {
             return Err("--sfnn-ft-fp16-grad requires --sfnn-ft-fp16 and FT saturation penalty off".into());
         }
         if self.sfnn_ft_fp16 && (self.backend != BackendKind::CudaCpp || self.arch().feature != NnueArchFeature::Halfkahm2
-            || !matches!(self.arch().l1, 1536 | 2304)
+            || !(matches!(self.arch().l1, 1536 | 2304) || (self.arch().cyf_ft8 && self.arch().l1 == 1024))
             || effective_batch_size(self) < 1024 || self.lr_schedule == LrScheduleKind::Plateau
-            || self.sfnn_bn_ft || self.sfnn_qat_ft) {
-            return Err("--sfnn-ft-fp16 requires 1536- or 2304-wide HalfKA_hm2, batch >= 1024, FT BN and FT QAT off".into());
+            || self.sfnn_bn_ft || (self.sfnn_qat_ft && !(self.arch().cyf_ft8
+                && self.effective_sfnn_qat_l1() && self.sfnn_qat_l2 && self.sfnn_qat_l3))) {
+            return Err("--sfnn-ft-fp16 requires 1536/2304-wide HalfKA_hm2 or 1024-wide CYF FT8, batch >= 1024, FT BN off, and FT QAT off (except CYF with all dense QAT layers enabled)".into());
         }
         if !self.sfnn_bn_affine_lr_multiplier.is_finite() || self.sfnn_bn_affine_lr_multiplier < 0.0 {
             return Err("--sfnn-bn-affine-lr-multiplier must be finite and non-negative".into());
@@ -30460,6 +30461,19 @@ mod tests {
         let mut actual = vec![0u8; weights.ft_size];
         quantized_sfnn_ft_forward_sample(&weights, &batch, 0, 7, QuantizedRoundMode::Floor, &mut actual).unwrap();
         assert_eq!(actual, expected);
+    }
+    #[test]
+    fn cyf_ft8_all_optim_requires_valid_batch_and_qat_combination() {
+        let mut args = Args::try_parse_from(["bulletou", "--teacher", "unused.psv", "--arch",
+            "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8", "--batch-size", "1024", "--all-optim"]).unwrap();
+        args.apply_all_optim();
+        assert!(args.validate_arch_flags().is_ok());
+        args.sfnn_qat_ft = true;
+        assert!(args.validate_arch_flags().is_err());
+        args.sfnn_qat_l1 = true; args.sfnn_qat_l2 = true; args.sfnn_qat_l3 = true;
+        assert!(args.validate_arch_flags().is_ok());
+        args.batch_size = Some(512);
+        assert!(args.validate_arch_flags().is_err());
     }
     #[test]
     fn cyf_ft8_arch_and_training_options_are_checked() {

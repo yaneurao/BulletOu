@@ -1,4 +1,4 @@
-﻿# CYF FT8 の学習
+# CYF FT8 の学習
 
 対応アーキテクチャ: `SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8`。やねうら王との入出力仕様は `YaneuraOuWork/docs/spec/NNUE/sfnn-ft8-cyf-progress8.md` を参照する。
 
