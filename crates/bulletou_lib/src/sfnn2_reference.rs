@@ -218,4 +218,21 @@ mod tests {
         assert_eq!(integer_ft(2, &[1, 0], &[i16::MAX, 255], &[0]), Some(vec![0]));
         assert_eq!(integer_ft(2, &[1, 0], &[0, 0], &[1]), None);
     }
+
+    #[test]
+    fn sfnn2_spec_fixture_has_expected_integer_output() {
+        let ft = integer_ft(1024, &[], &vec![256; 1024], &[]).unwrap();
+        let input = [ft.as_slice(), ft.as_slice()].concat();
+        let mut b1 = vec![0; 16];
+        b1[14] = 16384;
+        b1[15] = 8192;
+        let mut w3 = vec![0; 96];
+        for (index, weight) in [(14, 1), (15, 2), (30, 3), (31, 4)] {
+            w3[index] = weight;
+        }
+        let raw =
+            integer_forward(&input, 16, 32, &vec![0; 16 * 1024], &b1, &vec![0; 32 * 32], &vec![0; 32], &w3, 5).unwrap();
+        assert_eq!(raw, 9025);
+        assert_eq!(i64::from(raw) * 600 / 16384, 330);
+    }
 }
