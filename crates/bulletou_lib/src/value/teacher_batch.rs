@@ -2890,6 +2890,15 @@ fn cyf_variant_filler(label: &str) -> fn(&ShogiBoard, &mut [i32], &mut [i32]) ->
     }
 }
 
+#[inline]
+fn sfnn_feature_indices_valid(indices: &[i32], input_size: usize) -> bool {
+    if input_size > i32::MAX as usize {
+        indices.iter().all(|&idx| idx >= 0 && (idx as usize) < input_size)
+    } else {
+        indices.is_empty() || (indices.iter().fold(0u32, |max, &idx| max.max(idx as u32)) as usize) < input_size
+    }
+}
+
 fn prepare_sfnn_fast_batch_from_board_features(
     input_label: &'static str,
     data: &[PackedSfenValue],
@@ -2952,18 +2961,10 @@ fn prepare_sfnn_fast_batch_from_board_features(
                 stm_count <= max_active && nstm_count <= max_active,
                 "SFNN/{input_label} active feature count exceeded max_active {max_active}"
             );
-            for &idx in &stm_chunk[sparse_offset..sparse_offset + stm_count] {
-                assert!(
-                    idx >= 0 && (idx as usize) < input_size,
-                    "SFNN/{input_label} STM feature index exceeded input size"
-                );
-            }
-            for &idx in &nstm_chunk[sparse_offset..sparse_offset + nstm_count] {
-                assert!(
-                    idx >= 0 && (idx as usize) < input_size,
-                    "SFNN/{input_label} NSTM feature index exceeded input size"
-                );
-            }
+            assert!(sfnn_feature_indices_valid(&stm_chunk[sparse_offset..sparse_offset + stm_count], input_size),
+                "SFNN/{input_label} STM feature index exceeded input size");
+            assert!(sfnn_feature_indices_valid(&nstm_chunk[sparse_offset..sparse_offset + nstm_count], input_size),
+                "SFNN/{input_label} NSTM feature index exceeded input size");
 
             if progress_enabled {
                 let base_bucket = layerstack_bucket.hand_king_bucket_from_board(&board);
@@ -3143,6 +3144,16 @@ fn prepare_sfnn_fast_batch_from_board_features(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn sfnn_feature_validation_preserves_range_checks() {
+        for input_size in [0, 1, 73_305, i32::MAX as usize, i32::MAX as usize + 1, usize::MAX] {
+            for values in [&[][..], &[0][..], &[-1][..], &[0, 42, i32::MAX][..], &[i32::MIN, 1][..]] {
+                assert_eq!(sfnn_feature_indices_valid(values, input_size),
+                    values.iter().all(|&idx| idx >= 0 && (idx as usize) < input_size));
+            }
+        }
+    }
 
     #[test]
     fn cyf_fast_batch_matches_feature_enumerator() {
