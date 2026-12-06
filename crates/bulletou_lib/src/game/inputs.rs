@@ -41,7 +41,7 @@ pub use shogi_halfka_hm_hand_threat_defensive::ShogiHalfKaHmHandThreatDefensive;
 pub use shogi_halfka_hm_threat::ShogiHalfKaHmThreat;
 pub use shogi_halfka_hm1::{FEATURE_HASH_HALFKA_HM1, HALFKA_HM1_DIMENSIONS, ShogiHalfKaHm1};
 pub use shogi_halfka_hm2::{FEATURE_HASH_HALFKA_HM2, HALFKA_HM2_DIMENSIONS, ShogiHalfKaHm2};
-pub use shogi_halfkahm2_cyf::{fill_halfkahm2_cyf_indices, ShogiHalfKaHm2Cyf, CYF_INPUTS, CYF_MAX_ACTIVE};
+pub use shogi_halfkahm2_cyf::{fill_halfkahm2_cyf_indices, fill_halfkahm2_cyf_options, ShogiHalfKaHm2Cyf, ShogiHalfKaHm2CyfOptions, CYF_INPUTS, CYF_MAX_ACTIVE, CYF_THREAT_INPUTS};
 pub(crate) use shogi_halfka_hm1::fill_halfka_hm1_feature_indices_from_board;
 pub(crate) use shogi_halfka_hm2::fill_halfka_hm2_feature_indices_from_board;
 pub use shogi_halfkp::{
