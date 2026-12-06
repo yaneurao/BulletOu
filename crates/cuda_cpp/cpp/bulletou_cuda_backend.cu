@@ -14351,7 +14351,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_host(
 // Exact FT8 inference for validation. Weights are already rounded/clamped on
 // the host by the same export code used by CPU integer validation.
 __global__ void sfnn_ft8_exact_validation_ft(const int* stm, const int* nstm,
-    const int* weights, const int* bias, int* output, size_t batch, size_t active,
+    const int* weights, const int* bias, int* output, int* saturation, size_t batch, size_t active,
     size_t inputs, size_t ft) {
     const size_t id = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (id >= batch * ft) return;
@@ -14366,9 +14366,31 @@ __global__ void sfnn_ft8_exact_validation_ft(const int* stm, const int* nstm,
             a += weights[at] * 2; b += weights[at + pairwise] * 2;
         }
     }
-    a = max(0, min(254, static_cast<int>(static_cast<short>(a))));
-    b = max(0, min(254, static_cast<int>(static_cast<short>(b))));
+    a = static_cast<int>(static_cast<short>(a));
+    b = static_cast<int>(static_cast<short>(b));
+    if (saturation) saturation[id] = (a >= 254 ? 1 : 0) | (b >= 254 ? 2 : 0);
+    a = max(0, min(254, a));
+    b = max(0, min(254, b));
     output[id] = (a * b) >> 9;
+}
+__global__ void sfnn_ft8_exact_validation_ft_saturation(const int* flags, int* counts,
+    size_t batch, size_t ft) {
+    const size_t pair = blockIdx.x, half = ft / 2;
+    __shared__ int first[256], second[256];
+    int a = 0, b = 0;
+    for (size_t sample = threadIdx.x; sample < batch; sample += blockDim.x) {
+        const int x = flags[sample * ft + pair];
+        const int y = flags[sample * ft + half + pair];
+        a += (x & 1) + (y & 1);
+        b += ((x >> 1) & 1) + ((y >> 1) & 1);
+    }
+    first[threadIdx.x] = a; second[threadIdx.x] = b;
+    __syncthreads();
+    for (unsigned stride = blockDim.x / 2; stride; stride >>= 1) {
+        if (threadIdx.x < stride) { first[threadIdx.x] += first[threadIdx.x + stride]; second[threadIdx.x] += second[threadIdx.x + stride]; }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) { counts[pair] = first[0]; counts[pair + half] = second[0]; }
 }
 __global__ void sfnn_ft8_exact_validation_l1(const int* ft_in, const int* buckets,
     const int* weights, const int* bias, int* output, size_t batch, size_t ft,
@@ -14428,12 +14450,16 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* l3w, BulletOuCudaCppI32Buffer* l3b,
     BulletOuCudaCppI32Buffer* ft_out, BulletOuCudaCppI32Buffer* l1_out,
     BulletOuCudaCppI32Buffer* l2_out, BulletOuCudaCppI32Buffer* raw_out,
+    BulletOuCudaCppI32Buffer* saturation, BulletOuCudaCppI32Buffer* saturation_counts,
     size_t batch, size_t active, size_t inputs, size_t ft, size_t hidden, size_t l2,
     size_t stacks, size_t l1pad, size_t l2pad, size_t l3pad, int skip) {
     if (!ctx || !batch || !ft || ft % 2 || !hidden || !l2 || !stacks || (skip != 0 && skip != 1))
         return fail_message("invalid FT8 exact validation shape");
     const size_t out = hidden + static_cast<size_t>(skip);
-    if (validate_i32_buffer(ctx,stm,batch*active,"FT8 validation stm") ||
+    if ((saturation == nullptr) != (saturation_counts == nullptr)) return fail_message("incomplete FT8 saturation buffers");
+    if ((saturation && (validate_i32_buffer(ctx,saturation,batch*ft,"FT8 saturation flags") ||
+                        validate_i32_buffer(ctx,saturation_counts,ft,"FT8 saturation counts"))) ||
+        validate_i32_buffer(ctx,stm,batch*active,"FT8 validation stm") ||
         validate_i32_buffer(ctx,nstm,batch*active,"FT8 validation nstm") ||
         validate_i32_buffer(ctx,buckets,batch,"FT8 validation buckets") ||
         validate_i32_buffer(ctx,l0w,inputs*ft,"FT8 validation l0w") ||
@@ -14450,8 +14476,12 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
         validate_i32_buffer(ctx,raw_out,batch,"FT8 validation output") || set_context_device(ctx)) return -1;
     int blocks = 0; constexpr int threads = 256;
     if (block_count_1d(batch*ft,threads,&blocks,"FT8 validation FT")) return -1;
-    sfnn_ft8_exact_validation_ft<<<blocks,threads,0,ctx->stream>>>(stm->ptr,nstm->ptr,l0w->ptr,l0b->ptr,ft_out->ptr,batch,active,inputs,ft);
+    sfnn_ft8_exact_validation_ft<<<blocks,threads,0,ctx->stream>>>(stm->ptr,nstm->ptr,l0w->ptr,l0b->ptr,ft_out->ptr,saturation ? saturation->ptr : nullptr,batch,active,inputs,ft);
     if (check_kernel_launch("FT8 validation FT")) return -1;
+    if (saturation) {
+        sfnn_ft8_exact_validation_ft_saturation<<<ft / 2,threads,0,ctx->stream>>>(saturation->ptr,saturation_counts->ptr,batch,ft);
+        if (check_kernel_launch("FT8 validation saturation")) return -1;
+    }
     if (block_count_1d(batch*out*32,threads,&blocks,"FT8 validation L1")) return -1;
     sfnn_ft8_exact_validation_l1<<<blocks,threads,0,ctx->stream>>>(ft_out->ptr,buckets->ptr,l1w->ptr,l1b->ptr,l1_out->ptr,batch,ft,hidden,l1pad,stacks,skip);
     if (check_kernel_launch("FT8 validation L1")) return -1;

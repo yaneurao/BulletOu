@@ -577,6 +577,18 @@ pub struct SfnnFt8ExactWeights {
 /// Execute exact FT8 integer inference; outputs are engine raw integer scores.
 pub fn sfnn_ft8_exact_validation(ctx: &Context, weights: &SfnnFt8ExactWeights,
     stm: &[i32], nstm: &[i32], buckets: &[i32], active: usize, chunk_size: usize) -> Result<Vec<i32>> {
+    Ok(sfnn_ft8_exact_validation_inner(ctx, weights, stm, nstm, buckets, active, chunk_size, false)?.0)
+}
+
+/// Exact scores and FT upper-clamp hits per original FT unit, across both perspectives.
+pub fn sfnn_ft8_exact_validation_with_saturation(ctx: &Context, weights: &SfnnFt8ExactWeights,
+    stm: &[i32], nstm: &[i32], buckets: &[i32], active: usize, chunk_size: usize) -> Result<(Vec<i32>, Vec<u64>)> {
+    sfnn_ft8_exact_validation_inner(ctx, weights, stm, nstm, buckets, active, chunk_size, true)
+}
+
+fn sfnn_ft8_exact_validation_inner(ctx: &Context, weights: &SfnnFt8ExactWeights,
+    stm: &[i32], nstm: &[i32], buckets: &[i32], active: usize, chunk_size: usize,
+    collect_saturation: bool) -> Result<(Vec<i32>, Vec<u64>)> {
     let w = weights;
     let batch = buckets.len();
     let expected = w.hidden.checked_add(usize::from(w.skip)).and_then(|l1out| Some((
@@ -606,12 +618,16 @@ pub fn sfnn_ft8_exact_validation(ctx: &Context, weights: &SfnnFt8ExactWeights,
     let l2w = checked(&to_i8(&w.l2w))?; let l2b = checked(&w.l2b)?;
     let l3w = checked(&to_i8(&w.l3w))?; let l3b = checked(&w.l3b)?;
     let cap = batch.min(chunk_size);
-    if cap == 0 { return Ok(Vec::new()); }
+    if cap == 0 { return Ok((Vec::new(), vec![0; w.ft])); }
     let stm_d = I32Buffer::new(ctx, cap * active)?; let nstm_d = I32Buffer::new(ctx, cap * active)?;
     let buckets_d = I32Buffer::new(ctx, cap)?;
     let ft_d = I32Buffer::new(ctx, cap * w.ft)?;
     let l1_d = I32Buffer::new(ctx, cap * (w.hidden + usize::from(w.skip)))?;
     let l2_d = I32Buffer::new(ctx, cap * w.l2)?; let out_d = I32Buffer::new(ctx, cap)?;
+    let flags_d = collect_saturation.then(|| I32Buffer::new(ctx, cap * w.ft)).transpose()?;
+    let counts_d = collect_saturation.then(|| I32Buffer::new(ctx, w.ft)).transpose()?;
+    let mut counts = vec![0u64; w.ft];
+    let mut chunk_counts = vec![0i32; w.ft];
     let mut out = vec![0; batch];
     for start in (0..batch).step_by(cap) {
         let n = cap.min(batch - start);
@@ -621,10 +637,18 @@ pub fn sfnn_ft8_exact_validation(ctx: &Context, weights: &SfnnFt8ExactWeights,
         check(unsafe { ffi::bulletou_sfnn_ft8_exact_validation(ctx.as_ptr(), stm_d.as_ptr(), nstm_d.as_ptr(),
             buckets_d.as_ptr(), l0w.as_ptr(), l0b.as_ptr(), l1w.as_ptr(), l1b.as_ptr(), l2w.as_ptr(), l2b.as_ptr(),
             l3w.as_ptr(), l3b.as_ptr(), ft_d.as_ptr(), l1_d.as_ptr(), l2_d.as_ptr(), out_d.as_ptr(),
+            flags_d.as_ref().map_or(std::ptr::null_mut(), |x| x.as_ptr()),
+            counts_d.as_ref().map_or(std::ptr::null_mut(), |x| x.as_ptr()),
             n, active, w.inputs, w.ft, w.hidden, w.l2, w.stacks, w.l1pad, w.l2pad, w.l3pad, i32::from(w.skip)) })?;
         out_d.download_prefix(ctx, &mut out[start..start + n])?;
+        if let Some(device_counts) = &counts_d {
+            device_counts.download_prefix(ctx, &mut chunk_counts)?;
+            for (total, &value) in counts.iter_mut().zip(&chunk_counts) {
+                *total += u64::try_from(value).map_err(|_| CudaCppError::message("negative FT8 saturation count"))?;
+            }
+        }
     }
-    Ok(out)
+    Ok((out, counts))
 }
 
 pub fn device_name(device: i32) -> Result<String> {
@@ -9885,6 +9909,7 @@ mod ffi {
             l3w: *mut BulletOuCudaCppI32Buffer, l3b: *mut BulletOuCudaCppI32Buffer,
             ft_out: *mut BulletOuCudaCppI32Buffer, l1_out: *mut BulletOuCudaCppI32Buffer,
             l2_out: *mut BulletOuCudaCppI32Buffer, raw_out: *mut BulletOuCudaCppI32Buffer,
+            saturation: *mut BulletOuCudaCppI32Buffer, saturation_counts: *mut BulletOuCudaCppI32Buffer,
             batch: usize, active: usize, inputs: usize, ft: usize, hidden: usize, l2: usize,
             stacks: usize, l1pad: usize, l2pad: usize, l3pad: usize, skip: i32) -> i32;
         pub fn bulletou_cuda_cpp_sgd_momentum_update_device(ctx: *mut BulletOuCudaCppContext,
