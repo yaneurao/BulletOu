@@ -671,6 +671,8 @@ struct NnueArch {
     feature: NnueArchFeature,
     cyf_ft8: bool,
     cyf_mixed: bool,
+    cyf_flags: u8,
+    cyf_marker: bool,
     l1: usize,
     l2: usize,
     l3: usize,
@@ -712,6 +714,8 @@ impl NnueArch {
             feature,
             cyf_ft8: false,
             cyf_mixed: false,
+            cyf_flags: 0,
+            cyf_marker: false,
             l1,
             l2,
             l3,
@@ -764,11 +768,22 @@ impl NnueArch {
 
     /// The arch's canonical CLI value.
     fn cli_name(self) -> String {
-        if self.cyf_ft8 {
-            return "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8".to_string();
-        }
-        if self.cyf_mixed {
-            return "SFNN_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8".to_string();
+        if self.cyf_ft8 || self.cyf_mixed {
+            let mut regular = self;
+            regular.cyf_ft8 = false; regular.cyf_mixed = false;
+            let base = regular.cli_name();
+            let suffix = base.strip_prefix("SFNN_halfkahm2_").expect("CYF requires halfkahm2 SFNN");
+            let mut prefix = if self.cyf_ft8 { "SFNN_FT8_halfkahm2".to_string() } else { "SFNN_halfkahm2".to_string() };
+            if self.cyf_marker { prefix.push_str("_CYF"); }
+            if self.cyf_flags & 1 != 0 { prefix.push_str("_ThreatFull"); }
+            if self.cyf_flags & 2 != 0 { prefix.push_str("_NEE"); }
+            if self.cyf_flags & 4 != 0 { prefix.push_str("_EK"); }
+            // Preserve the two established canonical names.
+            if self.cyf_marker && self.cyf_flags == 7 && self.dims() == (1024,15,64)
+                && self.layerstack == parse_sfnn_layerstack_spec("progress8", "CYF").ok() {
+                return format!("{prefix}_1024_15_64_Progress8");
+            }
+            return format!("{prefix}_{suffix}");
         }
         match self.family {
             NnueArchFamily::Nnue => {
@@ -941,18 +956,25 @@ impl std::str::FromStr for NnueArch {
         if s.to_ascii_uppercase().starts_with("YANEURAOU_ENGINE_") {
             return Err(format!("invalid arch `{s}`: pass the architecture name without the YANEURAOU_ENGINE_ prefix"));
         }
-        if s.eq_ignore_ascii_case("SFNN_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8") {
-            let layerstack = parse_sfnn_layerstack_spec("progress8", s)?;
-            let mut arch = NnueArch::new(NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm2,
-                1024, 15, 64, Some(layerstack)).validate_dims(s)?;
-            arch.cyf_mixed = true;
-            return Ok(arch);
-        }
-        if s.eq_ignore_ascii_case("SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_EK_1024_15_64_Progress8") {
-            let layerstack = parse_sfnn_layerstack_spec("progress8", s)?;
-            let mut arch = NnueArch::new(NnueArchFamily::Sfnn, NnueArchFeature::Halfkahm2,
-                1024, 15, 64, Some(layerstack)).validate_dims(s)?;
-            arch.cyf_ft8 = true;
+        let parts: Vec<&str> = s.split('_').collect();
+        let ft8 = parts.get(0).is_some_and(|x| x.eq_ignore_ascii_case("SFNN"))
+            && parts.get(1).is_some_and(|x| x.eq_ignore_ascii_case("FT8"));
+        let index = if ft8 { 2 } else { 1 };
+        let half = parts.get(index).is_some_and(|x| x.eq_ignore_ascii_case("halfkahm2"));
+        let marker = parts.get(index + 1).is_some_and(|x| x.eq_ignore_ascii_case("CYF"));
+        if half && (ft8 || marker) {
+            let mut i = index + 1 + usize::from(marker);
+            let mut flags = 0u8;
+            for (word, bit) in [("ThreatFull",1), ("NEE",2), ("EK",4)] {
+                if parts.get(i).is_some_and(|x| x.eq_ignore_ascii_case(word)) { flags |= bit; i += 1; }
+            }
+            if flags & 2 != 0 && flags & 1 == 0 { return Err("CYF NEE requires ThreatFull".into()); }
+            if !ft8 && !marker { return Err("CYF mixed FT requires the CYF marker".into()); }
+            let normalized = format!("SFNN_halfkahm2_{}", parts[i..].join("_"));
+            let mut arch: NnueArch = normalized.parse()?;
+            if arch.l1 % 64 != 0 { return Err("CYF FT width must be a multiple of 64".into()); }
+            arch.cyf_ft8 = ft8; arch.cyf_mixed = !ft8;
+            arch.cyf_flags = flags; arch.cyf_marker = marker;
             return Ok(arch);
         }
         if s.eq_ignore_ascii_case("SFNN1536") {
@@ -1809,6 +1831,10 @@ impl QuantizedTestArgs {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if (self.arch.cyf_ft8 || self.arch.cyf_mixed) && (self.arch.cyf_flags != 7 || self.arch.dims() != (1024,15,64)
+            || self.arch.layerstack != parse_sfnn_layerstack_spec("progress8", "CYF").ok()) {
+            return Err("CYF variant quantized-test is not yet integrated".into());
+        }
         if (self.arch.cyf_ft8 || self.arch.cyf_mixed) && self.mode != QuantizedTestMode::CpuExact {
             return Err("CYF quantized-test currently requires --mode cpu-exact".into());
         }
@@ -5839,6 +5865,10 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| (arch.cyf_ft8 || arch.cyf_mixed)
+            && (arch.cyf_flags != 7 || arch.dims() != (1024,15,64) || arch.layerstack != parse_sfnn_layerstack_spec("progress8", "CYF").ok())) {
+            return Err("CYF variant training is not yet integrated".into());
+        }
         if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_mixed && self.sfnn_qat_ft) {
             return Err("CYF mixed FT QAT is not yet supported; omit --sfnn-qat-ft".into());
         }
@@ -30520,6 +30550,22 @@ mod tests {
         let mut actual = vec![0u8; weights.ft_size];
         quantized_sfnn_ft_forward_sample(&weights, &batch, 0, 7, QuantizedRoundMode::Floor, &mut actual).unwrap();
         assert_eq!(actual, expected);
+    }
+    #[test]
+    fn cyf_arch_switches_and_widths_parse_and_roundtrip() {
+        for name in [
+            "SFNN_FT8_halfkahm2_2304_15_64_k21k21_progress8",
+            "SFNN_halfkahm2_CYF_EK_2304_15_64_k21k21_progress8",
+            "SFNN_FT8_halfkahm2_CYF_EK_2304_15_64_k21k21_progress8",
+            "SFNN_FT8_halfkahm2_CYF_ThreatFull_1024_15_64_progress8",
+            "SFNN_FT8_halfkahm2_CYF_ThreatFull_NEE_1024_15_64_progress8",
+            "SFNN_FT8_halfkahm2_ThreatFull_EK_1536_15_32_k3k3",
+        ] {
+            let arch: NnueArch = name.parse().unwrap();
+            assert_eq!(arch.cli_name().parse::<NnueArch>().unwrap(), arch, "{name}");
+        }
+        assert!("SFNN_FT8_halfkahm2_CYF_NEE_1024_15_64_progress8".parse::<NnueArch>().is_err());
+        assert!("SFNN_FT8_halfkahm2_1025_15_64_progress8".parse::<NnueArch>().is_err());
     }
     #[test]
     fn cyf_ft8_all_optim_requires_valid_batch_and_qat_combination() {
