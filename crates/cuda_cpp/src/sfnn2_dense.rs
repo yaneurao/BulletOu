@@ -24,6 +24,7 @@ unsafe extern "C" {
         batch: usize,
         inputs: usize,
         stacks: usize,
+        qat: i32,
     ) -> i32;
 }
 
@@ -59,6 +60,22 @@ pub fn forward_backward(
     inputs: usize,
     stacks: usize,
 ) -> Result<()> {
+    forward_backward_mode(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks, false)
+}
+
+/// Quantized integer forward with an identity STE for weights and activations.
+pub fn forward_backward_mode(
+    ctx: &Context,
+    input: &F32Buffer,
+    buckets: &I32Buffer,
+    weights: Weights<'_>,
+    output: &F32Buffer,
+    gradients: Option<Gradients<'_>>,
+    batch: usize,
+    inputs: usize,
+    stacks: usize,
+    qat: bool,
+) -> Result<()> {
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     // The CUDA entry point validates device ownership, lengths, and shape.
     check(unsafe {
@@ -84,6 +101,7 @@ pub fn forward_backward(
             batch,
             inputs,
             stacks,
+            i32::from(qat),
         )
     })
 }
@@ -91,6 +109,93 @@ pub fn forward_backward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qat_dense_matches_integer_fixture() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let x = f(&[127.0 / 128.0]);
+        let buckets = I32Buffer::from_host(&ctx, &[0]).unwrap();
+        let w1 = f(&[0.0; 16]);
+        let mut b = [0.0; 16];
+        b[14] = 1.0;
+        b[15] = 0.5;
+        let b1 = f(&b);
+        let w2 = f(&[0.0; 1024]);
+        let b2 = f(&[0.0; 32]);
+        let mut weights = [0.0; 96];
+        for (index, value) in [(14, 1.0), (15, 2.0), (30, 3.0), (31, 4.0)] {
+            weights[index] = value / 128.0;
+        }
+        let w3 = f(&weights);
+        let b3 = f(&[5.0 / 16384.0]);
+        let out = F32Buffer::new(&ctx, 1).unwrap();
+        forward_backward_mode(
+            &ctx,
+            &x,
+            &buckets,
+            Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
+            &out,
+            None,
+            1,
+            1,
+            1,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.download(&ctx).unwrap()[0], 9025.0 / 16384.0);
+    }
+    #[test]
+    fn qat_dense_ste_propagates_direct_and_l2_paths() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let x = f(&[0.5]);
+        let buckets = I32Buffer::from_host(&ctx, &[0]).unwrap();
+        let mut a = [0.0; 16];
+        a[0] = 0.25;
+        let w1 = f(&a);
+        let mut a = [0.0; 16];
+        a[0] = 0.125;
+        let b1 = f(&a);
+        let mut a = [0.0; 1024];
+        a[16] = 0.5;
+        let w2 = f(&a);
+        let b2 = f(&[0.0; 32]);
+        let mut a = [0.0; 96];
+        a[0] = 0.125;
+        a[16] = 0.25;
+        a[32] = 0.125;
+        a[64] = 0.5;
+        let w3 = f(&a);
+        let b3 = f(&[0.0]);
+        let up = f(&[1.0]);
+        let out = F32Buffer::new(&ctx, 1).unwrap();
+        let gx = F32Buffer::new(&ctx, 1).unwrap();
+        let gw1 = F32Buffer::new(&ctx, 16).unwrap();
+        let gb1 = F32Buffer::new(&ctx, 16).unwrap();
+        let gw2 = F32Buffer::new(&ctx, 1024).unwrap();
+        let gb2 = F32Buffer::new(&ctx, 32).unwrap();
+        let gw3 = F32Buffer::new(&ctx, 96).unwrap();
+        let gb3 = F32Buffer::new(&ctx, 1).unwrap();
+        forward_backward_mode(
+            &ctx,
+            &x,
+            &buckets,
+            Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
+            &out,
+            Some(Gradients { upstream: &up, input: &gx, w1: &gw1, b1: &gb1, w2: &gw2, b2: &gb2, w3: &gw3, b3: &gb3 }),
+            1,
+            1,
+            1,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.download(&ctx).unwrap()[0], 2208.0 / 16384.0);
+        assert_eq!(gx.download(&ctx).unwrap()[0], 0.14453125);
+        assert_eq!(gb1.download(&ctx).unwrap()[0], 0.578125);
+        assert_eq!(gw1.download(&ctx).unwrap()[0], 0.2890625);
+        assert_eq!(gw2.download(&ctx).unwrap()[16], 0.1328125);
+        assert_eq!(gb2.download(&ctx).unwrap()[0], 0.53125);
+    }
     #[test]
     fn hidden_clamp_and_square_have_distinct_boundaries() {
         let ctx = Context::new(0).unwrap();

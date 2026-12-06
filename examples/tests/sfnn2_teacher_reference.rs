@@ -98,3 +98,69 @@ fn actual_halfkahm2_teacher_and_progress_train_reference() {
     assert!(losses.iter().all(|v| v.is_finite()));
     assert!(losses[15] < losses[0], "repeated batch loss {} -> {}", losses[0], losses[15]);
 }
+
+#[test]
+fn qat_dense_matches_independent_integer_reference_for_multiple_buckets() {
+    use bulletou_cuda_cpp::{Context, F32Buffer, I32Buffer, sfnn2_dense};
+    use bulletou_lib::sfnn2_reference::integer_forward;
+    let ctx = Context::new(0).unwrap();
+    let mut seed = 93271u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let batch = 24usize;
+    let inputs = 16usize;
+    let stacks = 3usize;
+    let x: Vec<u8> = (0..batch * inputs).map(|_| (next() % 128) as u8).collect();
+    let buckets: Vec<i32> = (0..batch).map(|i| (i % stacks) as i32).collect();
+    let mut weights = |n: usize| -> Vec<i8> { (0..n).map(|_| (next() % 41) as i8 - 20).collect() };
+    let w1 = weights(stacks * 16 * inputs);
+    let w2 = weights(stacks * 32 * 32);
+    let w3 = weights(stacks * 96);
+    let b1: Vec<i32> = (0..stacks * 16).map(|_| (next() % 4000) as i32 - 1000).collect();
+    let b2: Vec<i32> = (0..stacks * 32).map(|_| (next() % 3000) as i32 - 1000).collect();
+    let b3: Vec<i32> = (0..stacks).map(|_| (next() % 3000) as i32 - 1000).collect();
+    let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+    let xf = f(&x.iter().map(|&v| f32::from(v) / 128.0).collect::<Vec<_>>());
+    let bkt = I32Buffer::from_host(&ctx, &buckets).unwrap();
+    let cvt = |v: &[i8], scale: f32| v.iter().map(|&a| f32::from(a) / scale).collect::<Vec<_>>();
+    let bias = |v: &[i32], scale: f32| v.iter().map(|&a| a as f32 / scale).collect::<Vec<_>>();
+    let a = f(&cvt(&w1, 128.0));
+    let b = f(&bias(&b1, 16384.0));
+    let c = f(&cvt(&w2, 64.0));
+    let d = f(&bias(&b2, 8192.0));
+    let e = f(&cvt(&w3, 128.0));
+    let g = f(&bias(&b3, 16384.0));
+    let out = F32Buffer::new(&ctx, batch).unwrap();
+    sfnn2_dense::forward_backward_mode(
+        &ctx,
+        &xf,
+        &bkt,
+        sfnn2_dense::Weights { w1: &a, b1: &b, w2: &c, b2: &d, w3: &e, b3: &g },
+        &out,
+        None,
+        batch,
+        inputs,
+        stacks,
+        true,
+    )
+    .unwrap();
+    let got = out.download(&ctx).unwrap();
+    for i in 0..batch {
+        let k = buckets[i] as usize;
+        let expected = integer_forward(
+            &x[i * inputs..(i + 1) * inputs],
+            16,
+            32,
+            &w1[k * 16 * inputs..(k + 1) * 16 * inputs],
+            &b1[k * 16..(k + 1) * 16],
+            &w2[k * 1024..(k + 1) * 1024],
+            &b2[k * 32..(k + 1) * 32],
+            &w3[k * 96..(k + 1) * 96],
+            b3[k],
+        )
+        .unwrap();
+        assert_eq!(got[i], expected as f32 / 16384.0, "sample {i} bucket {k}");
+    }
+}

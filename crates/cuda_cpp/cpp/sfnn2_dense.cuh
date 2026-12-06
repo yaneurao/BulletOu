@@ -4,13 +4,23 @@
 
 __device__ __forceinline__ float sfnn2_c(float x) { return fminf(127.0f/128.0f, fmaxf(0.0f, x)); }
 __device__ __forceinline__ float sfnn2_s(float x) { return fminf(127.0f/128.0f, x*x); }
+__device__ __forceinline__ int sfnn2_qweight(float x, float scale) {
+    return __float2int_rn(fminf(127.0f,fmaxf(-127.0f,x*scale)));
+}
+__device__ __forceinline__ float sfnn2_weight(float x, float scale, int qat) {
+    return qat ? static_cast<float>(sfnn2_qweight(x,scale))/scale : x;
+}
+__device__ __forceinline__ int sfnn2_qbias(float x, double scale) {
+    const double q=fmin(2147483647.0,fmax(-2147483647.0,static_cast<double>(x)*scale));
+    return static_cast<int>(__double2ll_rn(q));
+}
 
 __global__ void sfnn2_dense_reference_kernel(
     const float* x, const int* buckets, const float* w1, const float* b1,
     const float* w2, const float* b2, const float* w3, const float* b3,
     const float* upstream, float* output, float* gx, float* gw1, float* gb1,
     float* gw2, float* gb2, float* gw3, float* gb3,
-    size_t batch, size_t inputs, size_t stacks) {
+    size_t batch, size_t inputs, size_t stacks, int qat) {
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     const int bucket = buckets[sample];
@@ -21,33 +31,63 @@ __global__ void sfnn2_dense_reference_kernel(
     }
     const size_t b = static_cast<size_t>(bucket);
     float h1[16], a1[32], h2[32], a2[64], d1[16], da1[32], d2[32];
+    int q1[16], q2[32], qa1[32], qa2[64];
     for (size_t i = 0; i < 16; ++i) {
         float v = b1[b*16+i];
-        for (size_t j = 0; j < inputs; ++j) v += w1[(b*16+i)*inputs+j] * x[sample*inputs+j];
-        h1[i] = v; a1[i] = sfnn2_s(v); a1[16+i] = sfnn2_c(v);
+        if (qat) {
+            int64_t sum=sfnn2_qbias(v,16384.0);
+            for (size_t j=0;j<inputs;++j) sum += sfnn2_qweight(w1[(b*16+i)*inputs+j],128.0f) * __float2int_rn(x[sample*inputs+j]*128.0f);
+            if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
+            q1[i]=static_cast<int>(sum); v=static_cast<float>(sum)/16384.0f;
+            qa1[i]=static_cast<int>(min(int64_t{127},(sum*sum)>>21)); qa1[16+i]=min(127,max(0,q1[i]>>7));
+            a1[i]=qa1[i]/128.0f; a1[16+i]=qa1[16+i]/128.0f;
+        } else {
+            for (size_t j = 0; j < inputs; ++j) v += w1[(b*16+i)*inputs+j] * x[sample*inputs+j];
+            a1[i] = sfnn2_s(v); a1[16+i] = sfnn2_c(v);
+        }
+        h1[i] = v;
     }
     for (size_t i = 0; i < 32; ++i) {
         float v = b2[b*32+i];
-        for (size_t j = 0; j < 32; ++j) v += w2[(b*32+i)*32+j] * a1[j];
-        h2[i] = v; a2[i] = sfnn2_s(v); a2[32+i] = sfnn2_c(v);
+        if (qat) {
+            int64_t sum=sfnn2_qbias(v,8192.0);
+            for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w2[(b*32+i)*32+j],64.0f)*qa1[j];
+            if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
+            q2[i]=static_cast<int>(sum); v=static_cast<float>(sum)/8192.0f;
+            qa2[i]=static_cast<int>(min(int64_t{127},(sum*sum)>>19)); qa2[32+i]=min(127,max(0,q2[i]>>6));
+            a2[i]=qa2[i]/128.0f; a2[32+i]=qa2[32+i]/128.0f;
+        } else {
+            for (size_t j = 0; j < 32; ++j) v += w2[(b*32+i)*32+j] * a1[j];
+            a2[i] = sfnn2_s(v); a2[32+i] = sfnn2_c(v);
+        }
+        h2[i] = v;
     }
-    float y = b3[b] + h1[14] - h1[15];
-    for (size_t j = 0; j < 32; ++j) y += w3[b*96+j] * a1[j];
-    for (size_t j = 0; j < 64; ++j) y += w3[b*96+32+j] * a2[j];
+    float y;
+    if (qat) {
+        int64_t sum=static_cast<int64_t>(sfnn2_qbias(b3[b],16384.0))+q1[14]-q1[15];
+        for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w3[b*96+j],128.0f)*qa1[j];
+        for (size_t j=0;j<64;++j) sum += sfnn2_qweight(w3[b*96+32+j],128.0f)*qa2[j];
+        if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
+        y=static_cast<float>(sum)/16384.0f;
+    } else {
+        y = b3[b] + h1[14] - h1[15];
+        for (size_t j = 0; j < 32; ++j) y += w3[b*96+j] * a1[j];
+        for (size_t j = 0; j < 64; ++j) y += w3[b*96+32+j] * a2[j];
+    }
     output[sample] = y;
     if (!upstream) return;
     const float g = upstream[sample];
     atomicAdd(gb3+b, g);
-    for (size_t j = 0; j < 32; ++j) { atomicAdd(gw3+b*96+j, g*a1[j]); da1[j] = g*w3[b*96+j]; }
+    for (size_t j = 0; j < 32; ++j) { atomicAdd(gw3+b*96+j, g*a1[j]); da1[j] = g*sfnn2_weight(w3[b*96+j],128.0f,qat); }
     for (size_t j = 0; j < 64; ++j) atomicAdd(gw3+b*96+32+j, g*a2[j]);
     for (size_t i = 0; i < 32; ++i) {
         const float v = h2[i];
-        d2[i] = g * ((v*v<127.0f/128.0f ? 2.0f*v*w3[b*96+32+i] : 0.0f)
-                    + (v>0.0f && v<127.0f/128.0f ? w3[b*96+64+i] : 0.0f));
+        d2[i] = g * ((v*v<127.0f/128.0f ? 2.0f*v*sfnn2_weight(w3[b*96+32+i],128.0f,qat) : 0.0f)
+                    + (v>0.0f && v<127.0f/128.0f ? sfnn2_weight(w3[b*96+64+i],128.0f,qat) : 0.0f));
         atomicAdd(gb2+b*32+i, d2[i]);
         for (size_t j = 0; j < 32; ++j) {
             atomicAdd(gw2+(b*32+i)*32+j, d2[i]*a1[j]);
-            da1[j] += d2[i]*w2[(b*32+i)*32+j];
+            da1[j] += d2[i]*sfnn2_weight(w2[(b*32+i)*32+j],64.0f,qat);
         }
     }
     for (size_t i = 0; i < 16; ++i) {
@@ -60,7 +100,7 @@ __global__ void sfnn2_dense_reference_kernel(
     }
     for (size_t j = 0; j < inputs; ++j) {
         float v = 0.0f;
-        for (size_t i = 0; i < 16; ++i) v += d1[i]*w1[(b*16+i)*inputs+j];
+        for (size_t i = 0; i < 16; ++i) v += d1[i]*sfnn2_weight(w1[(b*16+i)*inputs+j],128.0f,qat);
         gx[sample*inputs+j] = v;
     }
 }
@@ -72,7 +112,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gx,
     BulletOuCudaCppF32Buffer* gw1, BulletOuCudaCppF32Buffer* gb1, BulletOuCudaCppF32Buffer* gw2,
     BulletOuCudaCppF32Buffer* gb2, BulletOuCudaCppF32Buffer* gw3, BulletOuCudaCppF32Buffer* gb3,
-    size_t batch, size_t inputs, size_t stacks) {
+    size_t batch, size_t inputs, size_t stacks, int qat) {
     if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 1024 || !stacks || stacks > 4096)
         return fail_message("invalid SFNN2 reference shape");
     if (validate_buffer(ctx,x,batch*inputs,"SFNN2 x") || validate_i32_buffer(ctx,buckets,batch,"SFNN2 buckets") ||
@@ -93,6 +133,6 @@ extern "C" int bulletou_sfnn2_dense_reference(
     sfnn2_dense_reference_kernel<<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr,
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr,
         gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr,
-        batch,inputs,stacks);
+        batch,inputs,stacks,qat);
     return check_kernel_launch("SFNN2 dense reference");
 }

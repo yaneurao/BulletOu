@@ -4,7 +4,7 @@
 __global__ void sfnn2_ft_reference_kernel(
     const int* stm, const int* nstm, const float* weights, const float* bias,
     const float* upstream, float* output, float* gw, float* gb,
-    size_t batch, size_t active, size_t rows, size_t width) {
+    size_t batch, size_t active, size_t rows, size_t width, int qat) {
     const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t half = width / 2;
     if (t >= batch * width) return;
@@ -14,16 +14,23 @@ __global__ void sfnn2_ft_reference_kernel(
     const size_t unit = column % half;
     const int* indices = (other ? nstm : stm) + sample * active;
     float x = bias[unit], y = bias[unit + half];
+    int ix = qat ? __float2int_rn(fminf(32767.0f,fmaxf(-32767.0f,x*256.0f))) : 0;
+    int iy = qat ? __float2int_rn(fminf(32767.0f,fmaxf(-32767.0f,y*256.0f))) : 0;
     for (size_t j = 0; j < active; ++j) {
         int row = indices[j];
         if (row < 0) continue;
         if (static_cast<size_t>(row) >= rows) { output[t] = NAN; return; }
-        x += weights[static_cast<size_t>(row)*width+unit];
-        y += weights[static_cast<size_t>(row)*width+unit+half];
+        const float wx=weights[static_cast<size_t>(row)*width+unit];
+        const float wy=weights[static_cast<size_t>(row)*width+unit+half];
+        if (qat) {
+            ix += __float2int_rn(fminf(127.0f,fmaxf(-127.0f,wx*256.0f)));
+            iy += __float2int_rn(fminf(127.0f,fmaxf(-127.0f,wy*256.0f)));
+        } else { x += wx; y += wy; }
     }
+    if (qat) { ix=static_cast<int16_t>(ix); iy=static_cast<int16_t>(iy); x=ix/256.0f; y=iy/256.0f; }
     constexpr float cap = 255.0f / 256.0f;
     const float cx = fminf(cap, fmaxf(0.0f, x)), cy = fminf(cap, fmaxf(0.0f, y));
-    output[t] = cx * cy;
+    output[t] = qat ? static_cast<float>((min(255,max(0,ix))*min(255,max(0,iy))) >> 9)/128.0f : cx * cy;
     if (!upstream) return;
     const float g = upstream[t];
     const float dx = x > 0.0f && x < cap ? g*cy : 0.0f;
@@ -42,7 +49,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppContext* ctx, BulletOuCudaCppI32Buffer* stm, BulletOuCudaCppI32Buffer* nstm,
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gw, BulletOuCudaCppF32Buffer* gb,
-    size_t batch, size_t active, size_t rows, size_t width) {
+    size_t batch, size_t active, size_t rows, size_t width, int qat) {
     if (!ctx || !batch || batch > 16777216 || !active || active > 1024 || !rows || rows > 1000000 ||
         !width || width > 4096 || width % 2) return fail_message("invalid SFNN2 FT reference shape");
     if (validate_i32_buffer(ctx,stm,batch*active,"SFNN2 stm") || validate_i32_buffer(ctx,nstm,batch*active,"SFNN2 nstm") ||
@@ -58,6 +65,6 @@ extern "C" int bulletou_sfnn2_ft_reference(
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
     sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
-        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width);
+        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat);
     return check_kernel_launch("SFNN2 FT reference");
 }

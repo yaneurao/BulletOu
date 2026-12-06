@@ -149,6 +149,19 @@ impl Runner {
         kind: ScalarLossKind,
         output_inv_scale: f32,
     ) -> Result<ScalarLossReadback> {
+        self.step_with_qat(ctx, batch, params, kind, output_inv_scale, false)
+    }
+
+    /// Reference QAT uses already-folded FT rows; virtual factorizer rows are not supported.
+    pub fn step_with_qat(
+        &self,
+        ctx: &Context,
+        batch: Batch<'_>,
+        params: RangerUpdateParams,
+        kind: ScalarLossKind,
+        output_inv_scale: f32,
+        qat: bool,
+    ) -> Result<ScalarLossReadback> {
         self.validate_batch(&batch)?;
         params.validate()?;
         if !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
@@ -159,7 +172,7 @@ impl Runner {
         self.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
-        sfnn2_ft::forward_backward(
+        sfnn2_ft::forward_backward_mode(
             ctx,
             &self.stm,
             &self.nstm,
@@ -171,8 +184,9 @@ impl Runner {
             self.active,
             self.rows,
             self.width,
+            qat,
         )?;
-        sfnn2_dense::forward_backward(
+        sfnn2_dense::forward_backward_mode(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -182,6 +196,7 @@ impl Runner {
             self.batch,
             self.width,
             self.stacks,
+            qat,
         )?;
         scalar_loss_device_from_buffers(
             ctx,
@@ -193,7 +208,7 @@ impl Runner {
             &self.entry,
             &self.loss,
         )?;
-        sfnn2_dense::forward_backward(
+        sfnn2_dense::forward_backward_mode(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -212,8 +227,9 @@ impl Runner {
             self.batch,
             self.width,
             self.stacks,
+            qat,
         )?;
-        sfnn2_ft::forward_backward(
+        sfnn2_ft::forward_backward_mode(
             ctx,
             &self.stm,
             &self.nstm,
@@ -229,6 +245,7 @@ impl Runner {
             self.active,
             self.rows,
             self.width,
+            qat,
         )?;
         for i in 0..self.weights.len() {
             let s = &self.optimizer[i];
@@ -299,6 +316,15 @@ mod tests {
     use super::*;
     #[test]
     fn runner_trains_and_rejects_invalid_batch_without_updating() {
+        train_and_resume(false);
+    }
+
+    #[test]
+    fn qat_runner_trains_and_resumes() {
+        train_and_resume(true);
+    }
+
+    fn train_and_resume(qat: bool) {
         let ctx = Context::new(0).unwrap();
         let ft = vec![0.1, 0.05, 0.15, 0.05, 0.2, 0.1, 0.05, 0.1];
         let ft_bias = vec![0.2, 0.3, 0.25, 0.2];
@@ -349,7 +375,12 @@ mod tests {
                 radam: RAdamUpdateParams { step, learning_rate: 0.005, ..Default::default() },
                 ..Default::default()
             };
-            losses.push(runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap().mean);
+            losses.push(
+                runner
+                    .step_with_qat(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0, qat)
+                    .unwrap()
+                    .mean,
+            );
         }
         assert!(losses[63] < losses[0], "loss {} -> {}", losses[0], losses[63]);
         let after = runner.download_weights(&ctx).unwrap();
@@ -365,7 +396,7 @@ mod tests {
             radam: RAdamUpdateParams { step: 65, learning_rate: 0.005, ..Default::default() },
             ..Default::default()
         };
-        let first = runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap();
+        let first = runner.step_with_qat(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap();
         let expected = runner.snapshot(&ctx).unwrap();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-sfnn2-checkpoint-{}-{nonce}.bin", std::process::id()));
@@ -388,7 +419,8 @@ mod tests {
         assert!(crate::sfnn2_checkpoint::Checkpoint::read_from(&corrupt[..corrupt.len() - 1]).is_err());
         std::fs::remove_file(&path).unwrap();
         runner.restore(&ctx, &loaded.snapshot).unwrap();
-        let second = runner.step(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0).unwrap();
+        let second =
+            runner.step_with_qat(&ctx, mkbatch(&[0]), params, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap();
         assert_eq!(first, second);
         assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
     }

@@ -16,6 +16,7 @@ unsafe extern "C" {
         active: usize,
         rows: usize,
         width: usize,
+        qat: i32,
     ) -> i32;
 }
 
@@ -40,6 +41,25 @@ pub fn forward_backward(
     rows: usize,
     width: usize,
 ) -> Result<()> {
+    forward_backward_mode(ctx, stm, nstm, weights, bias, output, gradients, batch, active, rows, width, false)
+}
+
+/// FT8 fake quantization for unfactorized rows; real and virtual weights must
+/// be folded before this call. Uses an identity STE for quantization.
+pub fn forward_backward_mode(
+    ctx: &Context,
+    stm: &I32Buffer,
+    nstm: &I32Buffer,
+    weights: &F32Buffer,
+    bias: &F32Buffer,
+    output: &F32Buffer,
+    gradients: Option<Gradients<'_>>,
+    batch: usize,
+    active: usize,
+    rows: usize,
+    width: usize,
+    qat: bool,
+) -> Result<()> {
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     // The backend validates shape, ownership, and all buffer lengths.
     check(unsafe {
@@ -57,6 +77,7 @@ pub fn forward_backward(
             active,
             rows,
             width,
+            i32::from(qat),
         )
     })
 }
@@ -64,6 +85,44 @@ pub fn forward_backward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qat_ft_matches_integer_fixture() {
+        let ctx = Context::new(0).unwrap();
+        let indices = I32Buffer::from_host(&ctx, &[-1]).unwrap();
+        let weights = F32Buffer::from_host(&ctx, &[0.0, 0.0]).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &[1.0, 1.0]).unwrap();
+        let out = F32Buffer::new(&ctx, 2).unwrap();
+        forward_backward_mode(&ctx, &indices, &indices, &weights, &bias, &out, None, 1, 1, 1, 2, true).unwrap();
+        assert_eq!(out.download(&ctx).unwrap(), vec![127.0 / 128.0; 2]);
+    }
+    #[test]
+    fn qat_ft_ste_uses_quantized_accumulators() {
+        let ctx = Context::new(0).unwrap();
+        let idx = I32Buffer::from_host(&ctx, &[-1]).unwrap();
+        let weights = F32Buffer::from_host(&ctx, &[0.0, 0.0]).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &[0.25, 0.5]).unwrap();
+        let up = F32Buffer::from_host(&ctx, &[1.0, 0.0]).unwrap();
+        let out = F32Buffer::new(&ctx, 2).unwrap();
+        let gw = F32Buffer::new(&ctx, 2).unwrap();
+        let gb = F32Buffer::new(&ctx, 2).unwrap();
+        forward_backward_mode(
+            &ctx,
+            &idx,
+            &idx,
+            &weights,
+            &bias,
+            &out,
+            Some(Gradients { upstream: &up, weights: &gw, bias: &gb }),
+            1,
+            1,
+            1,
+            2,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.download(&ctx).unwrap(), vec![0.125, 0.125]);
+        assert_eq!(gb.download(&ctx).unwrap(), vec![0.5, 0.25]);
+    }
     #[test]
     fn ft_upper_boundary_matches_stockfish_scale() {
         let ctx = Context::new(0).unwrap();
