@@ -35,15 +35,16 @@ fn validate(w: &Weights<'_>, input: &[f64]) {
 }
 
 fn activate(h: &[f64]) -> Vec<f64> {
-    h.iter().map(|v| (v * v).min(1.0)).chain(h.iter().map(|v| v.clamp(0.0, 1.0))).collect()
+    const CAP: f64 = 127.0 / 128.0;
+    h.iter().map(|v| (v * v).min(CAP)).chain(h.iter().map(|v| v.clamp(0.0, CAP))).collect()
 }
 
 fn activation_backward(h: &[f64], gradient: &[f64]) -> Vec<f64> {
     (0..h.len())
         .map(|i| {
             let v = h[i];
-            let square = if v.abs() < 1.0 { 2.0 * v } else { 0.0 };
-            let linear = if v > 0.0 && v < 1.0 { 1.0 } else { 0.0 };
+            let square = if v * v < 127.0 / 128.0 { 2.0 * v } else { 0.0 };
+            let linear = if v > 0.0 && v < 127.0 / 128.0 { 1.0 } else { 0.0 };
             square * gradient[i] + linear * gradient[h.len() + i]
         })
         .collect()

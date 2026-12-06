@@ -35,6 +35,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/batch_norm.cuh");
     println!("cargo:rerun-if-changed=cpp/bn_qat.cuh");
     println!("cargo:rerun-if-changed=cpp/sfnn2_dense.cuh");
+    println!("cargo:rerun-if-changed=cpp/sfnn2_ft.cuh");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");

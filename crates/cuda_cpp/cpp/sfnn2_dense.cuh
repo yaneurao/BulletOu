@@ -2,8 +2,8 @@
 // This is not connected to the trainer and does not implement QAT.
 #pragma once
 
-__device__ __forceinline__ float sfnn2_c(float x) { return fminf(1.0f, fmaxf(0.0f, x)); }
-__device__ __forceinline__ float sfnn2_s(float x) { return fminf(1.0f, x*x); }
+__device__ __forceinline__ float sfnn2_c(float x) { return fminf(127.0f/128.0f, fmaxf(0.0f, x)); }
+__device__ __forceinline__ float sfnn2_s(float x) { return fminf(127.0f/128.0f, x*x); }
 
 __global__ void sfnn2_dense_reference_kernel(
     const float* x, const int* buckets, const float* w1, const float* b1,
@@ -42,8 +42,8 @@ __global__ void sfnn2_dense_reference_kernel(
     for (size_t j = 0; j < 64; ++j) atomicAdd(gw3+b*96+32+j, g*a2[j]);
     for (size_t i = 0; i < 32; ++i) {
         const float v = h2[i];
-        d2[i] = g * ((fabsf(v)<1.0f ? 2.0f*v*w3[b*96+32+i] : 0.0f)
-                    + (v>0.0f && v<1.0f ? w3[b*96+64+i] : 0.0f));
+        d2[i] = g * ((v*v<127.0f/128.0f ? 2.0f*v*w3[b*96+32+i] : 0.0f)
+                    + (v>0.0f && v<127.0f/128.0f ? w3[b*96+64+i] : 0.0f));
         atomicAdd(gb2+b*32+i, d2[i]);
         for (size_t j = 0; j < 32; ++j) {
             atomicAdd(gw2+(b*32+i)*32+j, d2[i]*a1[j]);
@@ -52,8 +52,8 @@ __global__ void sfnn2_dense_reference_kernel(
     }
     for (size_t i = 0; i < 16; ++i) {
         const float v = h1[i];
-        d1[i] = (fabsf(v)<1.0f ? 2.0f*v*da1[i] : 0.0f)
-              + (v>0.0f && v<1.0f ? da1[16+i] : 0.0f)
+        d1[i] = (v*v<127.0f/128.0f ? 2.0f*v*da1[i] : 0.0f)
+              + (v>0.0f && v<127.0f/128.0f ? da1[16+i] : 0.0f)
               + (i==14 ? g : i==15 ? -g : 0.0f);
         atomicAdd(gb1+b*16+i, d1[i]);
         for (size_t j = 0; j < inputs; ++j) atomicAdd(gw1+(b*16+i)*inputs+j, d1[i]*x[sample*inputs+j]);

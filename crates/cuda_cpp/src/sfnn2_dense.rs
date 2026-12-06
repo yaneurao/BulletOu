@@ -92,6 +92,47 @@ pub fn forward_backward(
 mod tests {
     use super::*;
     #[test]
+    fn hidden_clamp_and_square_have_distinct_boundaries() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let x = f(&[0.0]);
+        let buckets = I32Buffer::from_host(&ctx, &[0]).unwrap();
+        let w1 = f(&[0.0; 16]);
+        let mut bh = [0.0; 16];
+        bh[0] = 0.995;
+        let b1 = f(&bh);
+        let w2 = f(&[0.0; 1024]);
+        let b2 = f(&[0.0; 32]);
+        let mut ow = [0.0; 96];
+        ow[0] = 1.0;
+        ow[16] = 1.0;
+        let w3 = f(&ow);
+        let b3 = f(&[0.0]);
+        let up = f(&[1.0]);
+        let out = F32Buffer::new(&ctx, 1).unwrap();
+        let gx = F32Buffer::new(&ctx, 1).unwrap();
+        let gw1 = F32Buffer::new(&ctx, 16).unwrap();
+        let gb1 = F32Buffer::new(&ctx, 16).unwrap();
+        let gw2 = F32Buffer::new(&ctx, 1024).unwrap();
+        let gb2 = F32Buffer::new(&ctx, 32).unwrap();
+        let gw3 = F32Buffer::new(&ctx, 96).unwrap();
+        let gb3 = F32Buffer::new(&ctx, 1).unwrap();
+        forward_backward(
+            &ctx,
+            &x,
+            &buckets,
+            Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
+            &out,
+            Some(Gradients { upstream: &up, input: &gx, w1: &gw1, b1: &gb1, w2: &gw2, b2: &gb2, w3: &gw3, b3: &gb3 }),
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        assert!((out.download(&ctx).unwrap()[0] - (0.995 * 0.995 + 127.0 / 128.0)).abs() < 1e-6);
+        assert!((gb1.download(&ctx).unwrap()[0] - 1.99).abs() < 1e-6);
+    }
+    #[test]
     fn shortcut_and_bucket_gradients() {
         let ctx = Context::new(0).unwrap();
         let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
