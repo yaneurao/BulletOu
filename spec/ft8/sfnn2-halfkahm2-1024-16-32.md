@@ -2,7 +2,7 @@
 
 状態: **実装中・未検証**。この文書の整数演算とファイル形式を両実装の共通仕様とする。既存SFNN_FT8とは互換ではない。実装済み・利用可能を意味しない。
 
-BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・QAT・ディスク保存・復元テストは成功したが、既存CLI・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。QATのFTはfactorizerを畳み込み済みの入力行のみを扱い、factorizer有効の学習には未対応。
+BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・QAT・ディスク保存・復元テストは成功したが、既存CLI・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。独立したFTカーネルと書き出し変換はfactorizerの畳み込みに対応しているが、参照ランナーへの接続と実効重みのclipは未完了であり、factorizer有効の学習にはまだ使えない。
 
 2026-12-07追記: 実教師データを既存のHalfKA_hm2バッチ作成器で読み、実際のprogress.binでk3k3×progress8のbucketを生成して、参照ランナーへ渡す独立試験を実施した。16局面の同一バッチをRAdamで16回繰り返したlossは0.713171→0.7099596。これは単一バッチを使った経路確認であり、16 sbの学習・汎化・実用速度の確認ではない。試験は[参照テスト](../../examples/tests/sfnn2_teacher_reference.rs)で環境変数の教師・progress指定が必要。本番学習フォルダの書き換えはしていない。
 

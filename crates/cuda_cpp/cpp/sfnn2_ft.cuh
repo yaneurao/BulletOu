@@ -1,10 +1,11 @@
-// Correctness-first sparse FT for SFNN2. Not connected to the trainer or QAT.
+// Correctness-first sparse FT for SFNN2; not connected to the production trainer.
 #pragma once
 
 __global__ void sfnn2_ft_reference_kernel(
     const int* stm, const int* nstm, const float* weights, const float* bias,
     const float* upstream, float* output, float* gw, float* gb,
-    size_t batch, size_t active, size_t rows, size_t width, int qat) {
+    size_t batch, size_t active, size_t rows, size_t width, int qat,
+    size_t base, size_t virtual_rows, float alpha) {
     const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t half = width / 2;
     if (t >= batch * width) return;
@@ -19,9 +20,14 @@ __global__ void sfnn2_ft_reference_kernel(
     for (size_t j = 0; j < active; ++j) {
         int row = indices[j];
         if (row < 0) continue;
-        if (static_cast<size_t>(row) >= rows) { output[t] = NAN; return; }
-        const float wx=weights[static_cast<size_t>(row)*width+unit];
-        const float wy=weights[static_cast<size_t>(row)*width+unit+half];
+        if (static_cast<size_t>(row) >= (virtual_rows ? base : rows)) { output[t] = NAN; return; }
+        float wx=weights[static_cast<size_t>(row)*width+unit];
+        float wy=weights[static_cast<size_t>(row)*width+unit+half];
+        if (virtual_rows) {
+            const size_t v = (base + static_cast<size_t>(row) % virtual_rows) * width;
+            wx=__fadd_rn(wx,__fmul_rn(alpha,weights[v+unit]));
+            wy=__fadd_rn(wy,__fmul_rn(alpha,weights[v+unit+half]));
+        }
         if (qat) {
             ix += __float2int_rn(fminf(127.0f,fmaxf(-127.0f,wx*256.0f)));
             iy += __float2int_rn(fminf(127.0f,fmaxf(-127.0f,wy*256.0f)));
@@ -42,6 +48,11 @@ __global__ void sfnn2_ft_reference_kernel(
         if (row < 0) continue;
         atomicAdd(gw+static_cast<size_t>(row)*width+unit, dx);
         atomicAdd(gw+static_cast<size_t>(row)*width+unit+half, dy);
+        if (virtual_rows) {
+            const size_t v=(base+static_cast<size_t>(row)%virtual_rows)*width;
+            atomicAdd(gw+v+unit, alpha*dx);
+            atomicAdd(gw+v+unit+half, alpha*dy);
+        }
     }
 }
 
@@ -49,9 +60,12 @@ extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppContext* ctx, BulletOuCudaCppI32Buffer* stm, BulletOuCudaCppI32Buffer* nstm,
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gw, BulletOuCudaCppF32Buffer* gb,
-    size_t batch, size_t active, size_t rows, size_t width, int qat) {
+    size_t batch, size_t active, size_t rows, size_t width, int qat,
+    size_t base, size_t virtual_rows, float alpha) {
     if (!ctx || !batch || batch > 16777216 || !active || active > 1024 || !rows || rows > 1000000 ||
-        !width || width > 4096 || width % 2) return fail_message("invalid SFNN2 FT reference shape");
+        !width || width > 4096 || width % 2 || !isfinite(alpha) || alpha < 0.0f ||
+        (virtual_rows && (!base || base > rows || virtual_rows != rows-base)) ||
+        (!virtual_rows && base != 0)) return fail_message("invalid SFNN2 FT reference shape");
     if (validate_i32_buffer(ctx,stm,batch*active,"SFNN2 stm") || validate_i32_buffer(ctx,nstm,batch*active,"SFNN2 nstm") ||
         validate_buffer(ctx,weights,rows*width,"SFNN2 FT weights") || validate_buffer(ctx,bias,width,"SFNN2 FT bias") ||
         validate_buffer(ctx,output,batch*width,"SFNN2 FT output") || set_context_device(ctx)) return -1;
@@ -65,6 +79,6 @@ extern "C" int bulletou_sfnn2_ft_reference(
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
     sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
-        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat);
+        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha);
     return check_kernel_launch("SFNN2 FT reference");
 }

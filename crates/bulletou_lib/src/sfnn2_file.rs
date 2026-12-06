@@ -95,7 +95,21 @@ fn get_i8s(r: &mut impl Read, n: usize) -> io::Result<Vec<i8>> {
 impl Network {
     /// Convert unfactorized reference weights; out-of-range values are errors.
     pub fn from_float(w: &FloatWeights<'_>) -> io::Result<Self> {
-        if w.ft.len() != FT_ROWS * FT_WIDTH
+        Self::from_float_inner(w, None)
+    }
+
+    /// Fold the HalfKA_hm2 FT factorizer before quantization, without modifying the input.
+    pub fn from_factorized_float(w: &FloatWeights<'_>, alpha: f32) -> io::Result<Self> {
+        if !alpha.is_finite() || alpha < 0.0 {
+            return Err(invalid("invalid SFNN2 FT factorizer coefficient"));
+        }
+        Self::from_float_inner(w, Some(alpha))
+    }
+
+    fn from_float_inner(w: &FloatWeights<'_>, factorizer: Option<f32>) -> io::Result<Self> {
+        const VIRTUAL_ROWS: usize = 1629;
+        let expected_ft_rows = FT_ROWS + if factorizer.is_some() { VIRTUAL_ROWS } else { 0 };
+        if w.ft.len() != expected_ft_rows * FT_WIDTH
             || w.ft_bias.len() != FT_WIDTH
             || w.l1.len() != STACKS * 16 * FT_WIDTH
             || w.l1_bias.len() != STACKS * 16
@@ -113,7 +127,20 @@ impl Network {
             |v: &[f32], scale| -> io::Result<Vec<i32>> { v.iter().map(|&x| quantize(x, scale, i32::MAX)).collect() };
         let ft_bias =
             w.ft_bias.iter().map(|&x| quantize(x, 256.0, 32767).map(|q| q as i16)).collect::<io::Result<Vec<_>>>()?;
-        let ft_weights = q8(w.ft, 256.0)?;
+        let ft_weights = if let Some(alpha) = factorizer {
+            let mut folded = Vec::with_capacity(FT_ROWS * FT_WIDTH);
+            for row in 0..FT_ROWS {
+                let virtual_offset = (FT_ROWS + row % VIRTUAL_ROWS) * FT_WIDTH;
+                let real_offset = row * FT_WIDTH;
+                for unit in 0..FT_WIDTH {
+                    let value = w.ft[real_offset + unit] + alpha * w.ft[virtual_offset + unit];
+                    folded.push(quantize(value, 256.0, 127)? as i8);
+                }
+            }
+            folded
+        } else {
+            q8(w.ft, 256.0)?
+        };
         let mut buckets = Vec::with_capacity(STACKS);
         for k in 0..STACKS {
             buckets.push(Bucket {
@@ -277,6 +304,15 @@ mod tests {
         invalid_output[0] = 1.0;
         let invalid_range = FloatWeights { output: &invalid_output, ..w };
         assert!(Network::from_float(&invalid_range).is_err());
+        let mut factorized_ft = ft.clone();
+        factorized_ft.resize((FT_ROWS + 1629) * FT_WIDTH, 0.0);
+        factorized_ft[(FT_ROWS + 1) * FT_WIDTH + 2] = 1.0 / 256.0;
+        let factorized = FloatWeights { ft: &factorized_ft, ..w };
+        assert!(Network::from_factorized_float(&factorized, f32::NAN).is_err());
+        assert!(Network::from_factorized_float(&factorized, -1.0).is_err());
+        let folded = Network::from_factorized_float(&factorized, 0.5).unwrap();
+        assert_eq!(folded.ft_weights[FT_WIDTH + 2], -1);
+        assert_eq!(folded.ft_weights[1630 * FT_WIDTH + 2], 0); // 0.5 ties to even
     }
     #[test]
     fn quantization_rounds_ties_even_and_rejects_overflow() {

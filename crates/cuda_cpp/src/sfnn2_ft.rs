@@ -17,6 +17,9 @@ unsafe extern "C" {
         rows: usize,
         width: usize,
         qat: i32,
+        base: usize,
+        virtual_rows: usize,
+        alpha: f32,
     ) -> i32;
 }
 
@@ -24,6 +27,14 @@ pub struct Gradients<'a> {
     pub upstream: &'a F32Buffer,
     pub weights: &'a F32Buffer,
     pub bias: &'a F32Buffer,
+}
+
+/// Virtual row for physical row r is `base + r % virtual_rows`.
+#[derive(Debug, Clone, Copy)]
+pub struct Factorizer {
+    pub base: usize,
+    pub virtual_rows: usize,
+    pub alpha: f32,
 }
 
 /// Float FT forward/backward. Negative indices denote padding; non-negative out-of-range
@@ -60,7 +71,30 @@ pub fn forward_backward_mode(
     width: usize,
     qat: bool,
 ) -> Result<()> {
+    forward_backward_factorized(ctx, stm, nstm, weights, bias, output, gradients, batch, active, rows, width, qat, None)
+}
+
+/// Computes physical + alpha * virtual before quantization and propagates its STE to both rows.
+pub fn forward_backward_factorized(
+    ctx: &Context,
+    stm: &I32Buffer,
+    nstm: &I32Buffer,
+    weights: &F32Buffer,
+    bias: &F32Buffer,
+    output: &F32Buffer,
+    gradients: Option<Gradients<'_>>,
+    batch: usize,
+    active: usize,
+    rows: usize,
+    width: usize,
+    qat: bool,
+    factorizer: Option<Factorizer>,
+) -> Result<()> {
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
+    let f = factorizer.unwrap_or(Factorizer { base: 0, virtual_rows: 0, alpha: 0.0 });
+    if factorizer.is_some() && (f.virtual_rows == 0 || f.base.checked_add(f.virtual_rows) != Some(rows)) {
+        return Err(CudaCppError::message("invalid SFNN2 FT factorizer dimensions"));
+    }
     // The backend validates shape, ownership, and all buffer lengths.
     check(unsafe {
         bulletou_sfnn2_ft_reference(
@@ -78,6 +112,9 @@ pub fn forward_backward_mode(
             rows,
             width,
             i32::from(qat),
+            f.base,
+            f.virtual_rows,
+            f.alpha,
         )
     })
 }
@@ -85,6 +122,71 @@ pub fn forward_backward_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn factorized_ft_folds_before_quantizing_and_accumulates_shared_gradients() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let idx = I32Buffer::from_host(&ctx, &[0, 1]).unwrap();
+        let empty = I32Buffer::from_host(&ctx, &[-1, -1]).unwrap();
+        let weights = [0.5 / 256.0, 0.12, 0.09, 0.14, 1.0 / 256.0, 0.06];
+        let folded = [
+            weights[0] + 0.5 * weights[4],
+            weights[1] + 0.5 * weights[5],
+            weights[2] + 0.5 * weights[4],
+            weights[3] + 0.5 * weights[5],
+        ];
+        let w = f(&weights);
+        let wf = f(&folded);
+        let bias = f(&[0.2, 0.3]);
+        let upstream = f(&[1.0, 0.0]);
+        let out = F32Buffer::new(&ctx, 2).unwrap();
+        let expected_out = F32Buffer::new(&ctx, 2).unwrap();
+        let gw = F32Buffer::new(&ctx, 6).unwrap();
+        let gwf = F32Buffer::new(&ctx, 4).unwrap();
+        let gb = F32Buffer::new(&ctx, 2).unwrap();
+        let gbf = F32Buffer::new(&ctx, 2).unwrap();
+        for qat in [false, true] {
+            forward_backward_factorized(
+                &ctx,
+                &idx,
+                &empty,
+                &w,
+                &bias,
+                &out,
+                Some(Gradients { upstream: &upstream, weights: &gw, bias: &gb }),
+                1,
+                2,
+                3,
+                2,
+                qat,
+                Some(Factorizer { base: 2, virtual_rows: 1, alpha: 0.5 }),
+            )
+            .unwrap();
+            forward_backward_mode(
+                &ctx,
+                &idx,
+                &empty,
+                &wf,
+                &bias,
+                &expected_out,
+                Some(Gradients { upstream: &upstream, weights: &gwf, bias: &gbf }),
+                1,
+                2,
+                2,
+                2,
+                qat,
+            )
+            .unwrap();
+            assert_eq!(out.download(&ctx).unwrap(), expected_out.download(&ctx).unwrap());
+            let g = gw.download(&ctx).unwrap();
+            let expected = gwf.download(&ctx).unwrap();
+            assert_eq!(&g[..4], &expected);
+            for unit in 0..2 {
+                assert!((g[4 + unit] - 0.5 * (g[unit] + g[2 + unit])).abs() < 1e-6);
+            }
+            assert_eq!(gb.download(&ctx).unwrap(), gbf.download(&ctx).unwrap());
+        }
+    }
     #[test]
     fn qat_ft_matches_integer_fixture() {
         let ctx = Context::new(0).unwrap();
