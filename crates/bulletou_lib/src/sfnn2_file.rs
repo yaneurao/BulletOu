@@ -30,6 +30,19 @@ pub struct Network {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+/// Stockfish-compatible round-to-nearest, ties-to-even and symmetric range.
+/// `scale` must be the exact layer scale specified by the file format.
+pub fn quantize(value: f32, scale: f32, max: i32) -> io::Result<i32> {
+    if !value.is_finite() || !scale.is_finite() || scale <= 0.0 || max <= 0 {
+        return Err(invalid("non-finite SFNN2 value or invalid quantization scale"));
+    }
+    let rounded = (value * scale).round_ties_even();
+    if !rounded.is_finite() || f64::from(rounded).abs() > f64::from(max) {
+        return Err(invalid("SFNN2 quantized value outside symmetric range"));
+    }
+    Ok(rounded as i32)
+}
 fn put_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
@@ -165,6 +178,17 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quantization_rounds_ties_even_and_rejects_overflow() {
+        assert_eq!(quantize(0.5 / 256.0, 256.0, 127).unwrap(), 0);
+        assert_eq!(quantize(1.5 / 256.0, 256.0, 127).unwrap(), 2);
+        assert_eq!(quantize(-1.5 / 256.0, 256.0, 127).unwrap(), -2);
+        assert_eq!(quantize(127.0 / 256.0, 256.0, 127).unwrap(), 127);
+        assert!(quantize(-128.0 / 256.0, 256.0, 127).is_err());
+        assert!(quantize(f32::NAN, 256.0, 127).is_err());
+        assert!(quantize(1.0, 0.0, 127).is_err());
+        assert!(quantize(2_147_483_648.0, 1.0, i32::MAX).is_err());
+    }
     #[test]
     fn v1_fixture_roundtrip_and_reject_corruption() {
         let mut buckets = Vec::new();
