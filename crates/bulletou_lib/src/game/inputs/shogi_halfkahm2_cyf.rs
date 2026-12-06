@@ -71,11 +71,13 @@ fn entering_king_points(board: &ShogiBoard, color: Color) -> usize {
     let hand = board.hand(color);
     let mut points: usize = hand.counts[..5].iter().map(|&n| n as usize).sum();
     points += 5 * (usize::from(hand.counts[5]) + usize::from(hand.counts[6]));
-    for (sq, piece) in board.board.iter().enumerate() {
-        let rank = sq % 9;
-        let in_enemy_camp = match color { Color::Black => rank < 3, Color::White => rank >= 6 };
-        if !in_enemy_camp || piece.is_none() || piece.color != color || piece.piece_type == PieceType::King { continue; }
-        points += if matches!(piece.piece_type, PieceType::Bishop | PieceType::Rook | PieceType::Horse | PieceType::Dragon) { 5 } else { 1 };
+    let first_rank = if color == Color::Black { 0 } else { 6 };
+    for file in 0..9 {
+        for rank in first_rank..first_rank + 3 {
+            let piece = board.board[file * 9 + rank];
+            if piece.is_none() || piece.color != color || piece.piece_type == PieceType::King { continue; }
+            points += if matches!(piece.piece_type, PieceType::Bishop | PieceType::Rook | PieceType::Horse | PieceType::Dragon) { 5 } else { 1 };
+        }
     }
     points
 }
@@ -204,6 +206,31 @@ mod tests {
                 assert!(stm[..a].contains(&((ek_start + 35) as i32)));
             }
             if !threat && !ek { assert_eq!((a,b), (40,40)); }
+        }
+    }
+    #[test]
+    fn entering_king_camp_scan_matches_full_board_scan() {
+        let mut board = ShogiBoard::default();
+        let mut state = 0x243f_6a88u32;
+        for _ in 0..512 {
+            for piece in &mut board.board {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let kind = PieceType::from_u8(((state >> 16) % 15) as u8);
+                let color = if state & 0x8000_0000 == 0 { Color::Black } else { Color::White };
+                *piece = Piece::new(color, kind);
+            }
+            for color in [Color::Black, Color::White] {
+                let hand = board.hand(color);
+                let mut expected: usize = hand.counts[..5].iter().map(|&n| n as usize).sum();
+                expected += 5 * (usize::from(hand.counts[5]) + usize::from(hand.counts[6]));
+                for (sq, piece) in board.board.iter().enumerate() {
+                    let in_camp = if color == Color::Black { sq % 9 < 3 } else { sq % 9 >= 6 };
+                    if in_camp && !piece.is_none() && piece.color == color && piece.piece_type != PieceType::King {
+                        expected += if matches!(piece.piece_type, PieceType::Bishop | PieceType::Rook | PieceType::Horse | PieceType::Dragon) { 5 } else { 1 };
+                    }
+                }
+                assert_eq!(entering_king_points(&board, color), expected);
+            }
         }
     }
     #[test]
