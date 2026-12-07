@@ -303,8 +303,8 @@ fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
 fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), String> {
     validate_sfnn2_factorizer_settings(args)?;
     let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
-    let incompatible = at.all_optim || !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
-        || at.sfnn_ft_fp16 || at.sfnn_ft_fp16_grad || at.sfnn_ft_fp16_act || at.sfnn_ft_fp16_moments
+    at.validate_arch_flags().map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
+    let incompatible = !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
         || at.batches_per_update != 1 || at.optimizer_weight_clip.is_some()
         || [at.sfnn_ft_lr_mult, at.sfnn_l1_lr_mult, at.sfnn_l2_lr_mult, at.sfnn_l2_bias_lr_mult, at.sfnn_l3_lr_mult]
             .into_iter().any(|v| !v.is_finite() || v < 0.0)
@@ -373,14 +373,14 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "sfnn_ft_lr_mult",
-            "sfnn_l1_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k"];
+            "sfnn_l1_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
+            "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
         }
     }
     if args.backend != BackendKind::CudaCpp || args.optimizer != OptimizerKind::RAdam
         || !args.loss_bce_with_logits || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
-        || args.all_optim || args.sfnn_ft_fp16 || args.sfnn_ft_fp16_grad || args.sfnn_ft_fp16_act || args.sfnn_ft_fp16_moments
         || args.superbatches.is_none() || args.max_epochs.is_none() {
         return Err("SFNN2 requires cuda-cpp, RAdam, BCE, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
     }
@@ -399,7 +399,7 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
         test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
         trace_updates: false,
     };
-    eprintln!("  SFNN2: RAdam, QAT enabled, shared L1 factorizer; all_optim is unavailable");
+    eprintln!("  SFNN2: RAdam, QAT enabled, shared L1 factorizer; FT weights and activations use integer QAT");
     run_scheduled_batches(&args, &identity)?;
     Ok(())
 }
@@ -413,8 +413,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
         || args.initial_state.is_some() || args.initial_dataloader_pos.is_some() || args.transfer_radam_momentum
         || args.optimizer != OptimizerKind::RAdam || args.lambda != 1.0 || args.batches_per_update != 1
-        || args.all_optim || !args.ft_factorizer || args.ft_factorizer_alpha != 1.0
-        || args.sfnn_ft_fp16 || args.sfnn_ft_fp16_grad || args.sfnn_ft_fp16_act || args.sfnn_ft_fp16_moments
+        || !args.ft_factorizer || args.ft_factorizer_alpha != 1.0
         || args.teacher != identity_args.teacher || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
         || effective_batch_size(args) != identity_args.batch_size || args.lr.to_bits() != identity_args.lr.to_bits()
         || identity_args.batch_size == 0 || identity_args.batch_size > 65_536 || args.score_drop_abs != identity_args.score_drop_abs
@@ -520,7 +519,13 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let step = losses.len() + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
         if cached_epoch_args.as_ref().is_none_or(|(epoch, _)| *epoch != position.epoch) {
-            cached_epoch_args = Some((position.epoch, args_at_epoch(args, position.epoch)?));
+            let at = args_at_epoch(args, position.epoch)?;
+            let r = runner.as_ref().unwrap();
+            r.set_ft_half_moments(&ctx, at.sfnn_ft_fp16_moments).map_err(|e| e.to_string())?;
+            r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
+            eprintln!("  SFNN2 epoch {}: FT weight/activation integer QAT, FP16 FT gradients={}, FP16 FT moments={}",
+                position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
+            cached_epoch_args = Some((position.epoch, at));
         }
         let epoch_args = &cached_epoch_args.as_ref().unwrap().1;
         let lr = schedule.lr_for_step(epoch_args, step - 1, identity_args.batch_size);
@@ -542,6 +547,12 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
         if position.batch_in_superbatch == position.batches_per_superbatch {
+            let [clipped, nan] = ctx.take_ft_half_grad_counts().map_err(|e| e.to_string())?;
+            if clipped != 0 { eprintln!("  WARN: {clipped} scaled FT gradients exceeded FP16 range in this superbatch and were clipped"); }
+            if nan != 0 { eprintln!("  WARN: {nan} scaled FT gradients were NaN in this superbatch and remain NaN"); }
+            let [clipped, nan] = r.take_ft_half_moment_counts(&ctx).map_err(|e| e.to_string())?;
+            if clipped != 0 { eprintln!("  WARN: {clipped} scaled FT optimizer moments exceeded FP16 range and were clipped"); }
+            if nan != 0 { eprintln!("  WARN: {nan} scaled FT optimizer moments were NaN and remain NaN"); }
             let run_positions = step.saturating_mul(identity_args.batch_size);
             let stats = progress_meter.sample(run_positions, wall_started.elapsed().as_secs_f64(), train_elapsed.as_secs_f64());
             eprintln!("  [lr] epoch {} sb {} batch {}/{} base_lr={:.12}", position.epoch,
@@ -1520,7 +1531,7 @@ mod tests {
         assert!(validate_cli_options(&other, &raw).is_err());
         other.loss_bce_with_logits = true;
         other.epoch_settings_json = Some(r#"{"sfnn_ft_fp16":{"epoch1":false,"epoch2":true}}"#.into());
-        assert!(validate_cli_options(&other, &raw).unwrap_err().contains("sfnn_ft_fp16"));
+        validate_cli_options(&other, &raw).unwrap();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-sfnn2-cli-options-{}-{nonce}.json", std::process::id()));
         other.epoch_settings_json = None;
@@ -1746,7 +1757,13 @@ mod tests {
         check_scheduled_epoch_settings(&args, 1).unwrap();
         args.epoch_settings_json = Some(r#"{"all_optim":{"epoch1":false,"epoch2":true}}"#.into());
         check_scheduled_epoch_settings(&args, 1).unwrap();
-        assert!(check_scheduled_epoch_settings(&args, 2).unwrap_err().contains("epoch 2"));
+        check_scheduled_epoch_settings(&args, 2).unwrap();
+        let enabled = args_at_epoch(&args, 2).unwrap();
+        assert!(enabled.sfnn_ft_fp16 && enabled.sfnn_ft_fp16_grad && enabled.sfnn_ft_fp16_act && enabled.sfnn_ft_fp16_moments);
+        args.epoch_settings_json = Some(r#"{"all_optim":{"epoch1":true,"epoch2":false}}"#.into());
+        assert!(args_at_epoch(&args, 1).unwrap().sfnn_ft_fp16_moments);
+        assert!(!args_at_epoch(&args, 2).unwrap().sfnn_ft_fp16_moments);
+        check_scheduled_epoch_settings(&args, 2).unwrap();
         args.epoch_settings_json = Some(r#"{"sfnn_l2_lr_mult":{"epoch1":1.0,"epoch2":0.5}}"#.into());
         check_scheduled_epoch_settings(&args, 2).unwrap();
         assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 1).unwrap()).l2, 1.0);
@@ -1897,6 +1914,127 @@ mod tests {
         }
         assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "requires real teacher and progress; writes ~3.8 GiB temporary checkpoints"]
+    fn actual_scheduled_all_optim_switches_and_resumes() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-all-optim-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
+            "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
+            "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
+            "--loader-threads", "2", "--batch-queue-size", "3", "--optimizer", "radam",
+            "--lr", "0.001", "--lr-min", "0.0001", "--loss-bce-with-logits", "--wrm-in-offset", "0",
+        ]).unwrap();
+        args.epoch_settings_json = Some(r#"{"all_optim":{"epoch1":true,"epoch2":false,"epoch3":true}}"#.into());
+        let identity = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress, steps: 3, batch_size: 32,
+            lr: 0.001, device: 0, seed: 1, checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0,
+            checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
+        };
+        let first = run_scheduled_batches(&args, &identity).unwrap();
+        assert!(is_complete_checkpoint_dir(&root.join("0001-0001sb")));
+        args.resume = Some(true); args.max_epochs = Some(3);
+        let resumed = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(resumed.len(), 2);
+        assert!(is_complete_checkpoint_dir(&root.join("0002-0001sb")));
+        assert!(is_complete_checkpoint_dir(&root.join("0003-0001sb")));
+        let mut continuous_args = args.clone();
+        continuous_args.resume = Some(false); continuous_args.save_rate = Some(0);
+        continuous_args.save_epoch_end = false; continuous_args.output = Some(root.join("continuous"));
+        let continuous = run_scheduled_batches(&continuous_args, &identity).unwrap();
+        assert_eq!(continuous.len(), 3);
+        assert!((continuous[0] - first[0]).abs() < 1e-7);
+        for i in 0..2 { assert!((continuous[i+1] - resumed[i]).abs() < 1e-7); }
+        let summary = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        for epoch in 1..=3 { assert!(summary.contains(&format!("{epoch:04}-0001sb"))); }
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "requires real teacher and progress; writes ~1.3 GiB temporary checkpoint"]
+    fn actual_all_optim_resumes_within_epoch() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-all-optim-mid-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
+            "--positions-per-superbatch", "32", "--superbatches", "3", "--max-epochs", "1",
+            "--save-rate", "2", "--save-epoch-end", "false", "--output", root.to_str().unwrap(),
+            "--resume", "false", "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1",
+            "--threads", "2", "--loader-threads", "2", "--batch-queue-size", "3",
+            "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
+            "--loss-bce-with-logits", "--wrm-in-offset", "0", "--all-optim",
+            "--test-teacher", &teacher, "--test-positions", "17", "--test-sample", "sequential",
+            "--validation-rate", "1", "--quantized-validation-rate", "1",
+        ]).unwrap();
+        args.apply_all_optim();
+        let identity = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress, steps: 3, batch_size: 32,
+            lr: 0.001, device: 0, seed: 1, checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0,
+            checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
+        };
+        let initial = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(initial.len(), 3);
+        assert!(is_complete_checkpoint_dir(&root.join("0001-0002sb")));
+        let before = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        let rows: Vec<_> = before.lines().skip(1).map(split_log_csv_row).collect();
+        args.resume = Some(true);
+        let resumed = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert!((initial[2] - resumed[0]).abs() < 1e-7);
+        let after = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        let after_rows: Vec<_> = after.lines().skip(1).map(split_log_csv_row).collect();
+        assert_eq!(&rows[2][1..7], &after_rows[2][1..7]);
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "requires real teacher, progress and CYF-sized GPU memory"]
+    fn actual_cyf_all_optim_trains() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-cyf-all-optim-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", CYF_ARCH,
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "16",
+            "--positions-per-superbatch", "16", "--superbatches", "2", "--max-epochs", "1",
+            "--save-rate", "0", "--save-epoch-end", "false", "--output", root.to_str().unwrap(),
+            "--resume", "false", "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1",
+            "--threads", "2", "--loader-threads", "2", "--batch-queue-size", "1",
+            "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
+            "--loss-bce-with-logits", "--wrm-in-offset", "0", "--all-optim",
+            "--test-teacher", &teacher, "--test-positions", "17", "--test-sample", "sequential",
+            "--validation-rate", "1", "--quantized-validation-rate", "1",
+        ]).unwrap();
+        args.apply_all_optim();
+        let identity = ReferenceArgs {
+            arch: CYF_ARCH.into(), teacher, progress_bin: progress, steps: 2, batch_size: 16,
+            lr: 0.001, device: 0, seed: 1, checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0,
+            checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
+        };
+        let losses = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(losses.len(), 2);
+        assert!(losses.iter().all(|v| v.is_finite()));
+        let summary = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        let rows: Vec<_> = summary.lines().skip(1).map(split_log_csv_row).collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows { for index in 3..=6 { assert!(row[index].parse::<f64>().unwrap().is_finite()); } }
+        if root.exists() {
+            assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
     #[test]
     #[ignore = "requires SFNN2 teacher, validation teacher and progress environment variables; writes ~1.3 GiB"]

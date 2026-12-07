@@ -5905,9 +5905,6 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
-        if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) && self.sfnn_ft_fp16 {
-            return Err("SFNN2 FT FP16/all_optim is not supported yet".into());
-        }
         if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_)))
             && (self.sfnn_bn_ft || self.sfnn_bn_l1 || self.sfnn_bn_l2 || self.sfnn_bn_qat
                 || self.sfnn_l1_center || self.sfnn_l2_l3_center) {
@@ -5951,7 +5948,8 @@ impl Args {
         if self.sfnn_ft_fp16_grad && (!self.sfnn_ft_fp16 || self.sfnn_ft_saturation_penalty != 0.0) {
             return Err("--sfnn-ft-fp16-grad requires --sfnn-ft-fp16 and FT saturation penalty off".into());
         }
-        if self.sfnn_ft_fp16 && (self.backend != BackendKind::CudaCpp || self.arch().feature != NnueArchFeature::Halfkahm2
+        if self.sfnn_ft_fp16 && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_)))
+            && (self.backend != BackendKind::CudaCpp || self.arch().feature != NnueArchFeature::Halfkahm2
             || !(matches!(self.arch().l1, 1536 | 2304) || ((self.arch().cyf_ft8 || self.arch().cyf_mixed) && self.arch().l1 == 1024))
             || effective_batch_size(self) < 1024 || self.lr_schedule == LrScheduleKind::Plateau
             || self.sfnn_bn_ft || (self.sfnn_qat_ft && !(self.arch().cyf_ft8

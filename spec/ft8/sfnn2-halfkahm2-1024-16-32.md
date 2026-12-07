@@ -58,9 +58,9 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 
 固定検証1024局面ではstep 32のacc 48.2422%、qacc 50.1953%、loss 0.69462788、qloss 0.69388159から、step 128のacc 57.3242%、qacc 57.6172%、loss 0.71593656、qloss 0.71572676となった。精度は上がったがlossは悪化しており、通常規模の収束は未検証。128はミニバッチ数であり、superbatch数ではない。
 
-教師読み込みはbuffer_mb、threads、loader_threads、batch_queue_sizeを反映する。checkpoint再開時の順序を保証できるまで教師shuffleは拒否する。圧縮教師のqueue深度2以上も再開位置の検証が済むまで拒否する。通常の設定ファイル・grid searchは限定条件で対応した。all_optimと高速な更新経路は未対応。スケジュールのbatch位置検索は二分探索とし、epoch設定の再解析をepoch切替時に限定する。学習全体の速度改善幅は未計測。
+教師読み込みはbuffer_mb、threads、loader_threads、batch_queue_sizeを反映する。checkpoint再開時の順序を保証できるまで教師shuffleは拒否する。圧縮教師のqueue深度2以上も再開位置の検証が済むまで拒否する。通常の設定ファイル・grid searchは限定条件で対応した。all_optimのepoch切替に対応した。スケジュールのbatch位置検索は二分探索とし、epoch設定の再解析をepoch切替時に限定する。学習全体の速度改善幅は未計測。
 
-通常CLIのSFNN2学習は、cuda-cpp、RAdam、BCE、lambda=1、QAT有効、FT factorizer有効、L1 shared factorizer、batches_per_update=1、教師shuffle無効に限定する。設定ファイル内の未対応キーはfalseやnullでも拒否する。初期状態の移行、SGD、all_optim、BN、revive、GPTQ、圧縮教師の先読み、workerは未対応。再開には`--resume`を明示し、既存の出力先へ新規学習を上書きしない。通常CLIとgrid searchのrelease版で、実教師を使った短い保存・次epochへの再開を確認した。
+通常CLIのSFNN2学習は、cuda-cpp、RAdam、BCE、lambda=1、QAT有効、FT factorizer有効、L1 shared factorizer、batches_per_update=1、教師shuffle無効に限定する。設定ファイル内の未対応キーはfalseやnullでも拒否する。初期状態の移行、SGD、BN、revive、GPTQ、圧縮教師の先読み、workerは未対応。再開には`--resume`を明示し、既存の出力先へ新規学習を上書きしない。通常CLIとgrid searchのrelease版で、実教師を使った短い保存・次epochへの再開を確認した。
 
 通常CLIの最小設定例（パスは使用環境に合わせて変更する）:
 
@@ -181,7 +181,7 @@ FTのQATでも、factorizerを合成した実効重みを更新ごとにint8で�
 
 L1のQAT forwardでint8の4要素積和命令を試した。入力をint8へ変換し、範囲外の値を従来の積和へ戻す実装で、RTX 4090、RAdam、lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面の各1回の試験では、4sb目のtrain時間は48.3秒から49.8秒へ増加した。qaccは0.603162から0.602649、qlossは0.72781034から0.72753160だった。速度が低下したため試作は採用せず、符号付き重みとint8範囲内・範囲外入力の出力・勾配比較テストを残した。短期の検証値から長期品質は判断できない。
 
-`all_optim`に向けた独立試作として、FT重みのRAdam momentだけをFP16にする内部APIを追加した。FP32との切替、moment範囲超過・NaN件数の取得、checkpointを使った復元後の継続を小型モデルで検証した。これはFT重み・勾配・中間値のFP16化を含まず、設定ファイルの`all_optim`は引き続き未対応である。現段階では既存のFP32 moment領域も残すため、GPUメモリ削減にもなっていない。SGDはこの試作経路では拒否する。
+`all_optim`に向けた独立試作として、FT重みのRAdam momentだけをFP16にする内部APIを追加した。FP32との切替、moment範囲超過・NaN件数の取得、checkpointを使った復元後の継続を小型モデルで検証した。当時の試作はFT重み・勾配・中間値のFP16化を含まなかった。現段階では既存のFP32 moment領域も残すため、GPUメモリ削減にもなっていない。SGDはこの試作経路では拒否する。
 
 実教師・RTX 4090・RAdam・lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面で、FT momentのみFP16にした試験。比較対象のFP32 momentは4sb目train 48.3秒、qacc 0.603162、qloss 0.72781034。各sbのクリップ件数はmomentの更新・保存時に範囲超過した回数であり、異なる重みの数ではない。
 
@@ -192,9 +192,15 @@ L1のQAT forwardでint8の4要素積和命令を試した。入力をint8へ変�
 | 3 | 47.9 | 0.596229 | 0.72974687 | 2,641,411 | 0 |
 | 4 | 47.9 | 0.603613 | 0.73007963 | 3,170,484 | 0 |
 
-4sb目の速度差は0.4秒であり、1回の比較から安定した改善とは判断できない。範囲超過が増加しており、その長期的な影響は未検証。残る3機能、実用的なメモリ削減、設定・epoch途中切替、継続学習における検証を完了するまでは`all_optim`として公開しない。
+4sb目の速度差は0.4秒であり、1回の比較から安定した改善とは判断できない。範囲超過が増加しており、その長期的な影響は未検証。その後、FT勾配のFP16化とepoch切替を追加した。実用的なメモリ削減と長期の継続学習における検証は残る。
 
-内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。L1は共有factorizer（係数1）に限り、none・axis・pair、係数変更、count gate、factorizerのepoch切替は試験開始前に拒否する。all_optimなど未対応の設定が将来のepochに指定された場合もエラーにする。
+通常CLIのSFNN2では`"all_optim": true`、または`"all_optim": {"epoch1": true, "epoch5": false}`のようなepoch別指定を受け付ける。FP16 momentとFT重み勾配は各epochの開始時に切り替え、checkpoint再開時も次に処理するepochの設定を使う。FP16 momentはcheckpoint保存時にFP32へデコードし、再開時に必要なら再エンコードする。勾配は既存SFNNと同じ`16384 × batch_size`でスケールしてFP16に丸め、範囲超過をclipしてから元のスケールに戻す。FT bias勾配はFP32のまま。勾配とmomentのclip・NaNは各sbで警告する。
+
+SFNN2は`all_optim`の有無にかかわらずFT重みをint8、FT活性値を整数のQAT表現で扱う。したがって`sfnn_ft_fp16`と`sfnn_ft_fp16_act`はSFNN2のQATにおいて追加のFP16丸めや別バッファを導入しない。実際に変わるのは`sfnn_ft_fp16_grad`と`sfnn_ft_fp16_moments`で、現在の実装はFP32 moment領域も保持するため、メモリ削減は未実現である。これは従来SFNNのFP16中間表現と同じ処理ではなく、SFNN2の整数QATに合わせた実装である。
+
+実教師・RTX 4090・RAdam・lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面の各1回の4sb試験では、4sb目のtrain時間はall_optim=falseの48.3秒に対してtrueは47.9秒、qaccは0.603162に対して0.605960、qlossは0.72781034に対して0.72661492だった。この試験のtrueの各sbにおける勾配clip件数は0、2、64、43、moment clip件数は296,574、1,311,166、2,728,352、3,218,579で、NaN警告はなかった。最終コードでの再試験では4sb目train 48.6秒、qacc 0.605649、qloss 0.72510288で、各sbの勾配clipは0、2、16、6件、moment clipは291,509、1,285,758、2,589,346、3,084,222件、NaN警告はなかった。件数は更新ごとの発生回数で、重複しない重みの数ではない。速度差は小さく、clipや短期間の検証値が長期品質に及ぼす影響は未検証である。実教師の小型batchでtrue→false→trueの保存・再開後のlossが連続実行と一致し、同一epoch内のcheckpoint再開でもlossと4つの検証指標が一致した。通常CLIとgrid searchからも設定・保存・再開を確認し、生成されたnn.binをやねうら王で読み込んで初期局面のevalと深さ2の探索を確認した。
+
+内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。L1は共有factorizer（係数1）に限り、none・axis・pair、係数変更、count gate、factorizerのepoch切替は試験開始前に拒否する。未対応の設定が将来のepochに指定された場合もエラーにする。
 
 通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。通常CLIとgrid searchからSFNN2の学習ループと番号付きcheckpointを使用できる。workerはまだ対応していない。
 
@@ -202,7 +208,7 @@ L1のQAT forwardでint8の4要素積和命令を試した。入力をint8へ変�
 
 参照checkpointの入力識別情報には開始lrが含まれる。途中のlrを識別情報の固定lrとして保存しない。通常CLIでは明示的なresumeを使い、入力識別情報とcheckpointを照合する。
 
-限定された内部試験経路では、既存スケジューラーに従ってRAdam更新し、番号付きcheckpointからepochをまたいで再開できる。実教師・batch 16・1 batch/superbatchの試験で、再開後のlossと検証17局面のacc・qacc・loss・qlossが連続実行と一致した。checkpointを先に保存し、その後で検証とCSV更新を行う。検証と保存の間隔は別々に指定でき、保存しない検証回もsummaryに記録する。各superbatchの最終batchで現在のbase lr、累計局面数、wall時間、batch学習処理時間、その時間に基づく局面処理速度を表示する。保存後に進んだ分を再開するときは元のsummaryをバックアップして未保存分の行を取り除く。実教師の試験では、2 sbで保存後の3 sb目を再開して、lossと4指標の一致を確認した。score_drop_abs以上の局面は教師batchでは損失の重みを0にし、検証集計から除外する。再開時にも保存済みの条件と照合する。現状はbatchごとに1回更新する内部試験に限り、勾配蓄積とall_optimには未対応。
+限定された内部試験経路では、既存スケジューラーに従ってRAdam更新し、番号付きcheckpointからepochをまたいで再開できる。実教師・batch 16・1 batch/superbatchの試験で、再開後のlossと検証17局面のacc・qacc・loss・qlossが連続実行と一致した。checkpointを先に保存し、その後で検証とCSV更新を行う。検証と保存の間隔は別々に指定でき、保存しない検証回もsummaryに記録する。各superbatchの最終batchで現在のbase lr、累計局面数、wall時間、batch学習処理時間、その時間に基づく局面処理速度を表示する。保存後に進んだ分を再開するときは元のsummaryをバックアップして未保存分の行を取り除く。実教師の試験では、2 sbで保存後の3 sb目を再開して、lossと4指標の一致を確認した。score_drop_abs以上の局面は教師batchでは損失の重みを0にし、検証集計から除外する。再開時にも保存済みの条件と照合する。現状はbatchごとに1回更新する経路に限り、勾配蓄積には未対応。
 
 参照経路でbatch 65,536、RAdam、lr 0.001、QAT、lambda 1.0の64ミニバッチ（4,194,304局面）を実行した。先頭batchで採取した重みのうち、16 batch後にはL1のbucket重みと共通重みは変化していなかったが、64 batch後にはそれぞれ16,096/16,384、16,224/16,384が変化した。FT・L2・出力層の採取した重みにも変化を確認した。これは採取範囲での比較であり、全体の更新率ではない。また、batchごとの教師局面は異なり、この試験では固定検証指標を測っていないため、収束を示すものではない。
 
