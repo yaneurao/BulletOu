@@ -22,6 +22,17 @@ pub struct Batch<'a> {
     pub entry_weights: &'a [f32],
 }
 
+/// Counts at the upper QAT activation limit, over real validation positions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaturationCounts {
+    pub positions: usize,
+    pub ft_upper: u64,
+    pub l1_upper: u64,
+    pub l1_square_upper: u64,
+    pub l2_upper: u64,
+    pub l2_square_upper: u64,
+}
+
 /// Learning-rate multipliers for each SFNN2 parameter group. L2 bias uses
 /// `l2 * l2_bias`, matching the ordinary SFNN trainer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,11 +234,15 @@ impl Runner {
 
     /// Evaluate the same forward path as training, without updating weights.
     pub fn forward(&self, ctx: &Context, batch: Batch<'_>, qat: bool) -> Result<Vec<f32>> {
+        self.forward_impl(ctx, batch, qat, false)
+    }
+
+    fn forward_impl(&self, ctx: &Context, batch: Batch<'_>, qat: bool, cache: bool) -> Result<Vec<f32>> {
         self.validate_batch(&batch)?;
         self.stm.upload(ctx, batch.stm)?;
         self.nstm.upload(ctx, batch.nstm)?;
         self.buckets.upload(ctx, batch.buckets)?;
-        sfnn2_ft::forward_backward_factorized(
+        sfnn2_ft::forward_backward_factorized_cached(
             ctx,
             &self.stm,
             &self.nstm,
@@ -241,8 +256,9 @@ impl Runner {
             self.width,
             qat,
             self.factorizer,
+            cache.then_some(&self.ft_cache),
         )?;
-        sfnn2_dense::forward_backward_shared(
+        sfnn2_dense::forward_backward_shared_cached(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -254,8 +270,34 @@ impl Runner {
             self.stacks,
             qat,
             self.shared_l1(false),
+            cache.then_some(&self.dense_cache),
         )?;
         self.dense_out.download(ctx)
+    }
+
+    /// Count quantized activations reaching the upper limit, excluding batch padding.
+    pub fn forward_quantized_saturation(&self, ctx: &Context, batch: Batch<'_>, positions: usize)
+        -> Result<(Vec<f32>, SaturationCounts)> {
+        if positions == 0 || positions > self.batch {
+            return Err(CudaCppError::message("invalid SFNN2 saturation position count"));
+        }
+        let output = self.forward_impl(ctx, batch, true, true)?;
+        let ft = self.ft_cache.download(ctx)?;
+        let dense = self.dense_cache.download(ctx)?;
+        let mut counts = SaturationCounts { positions, ..Default::default() };
+        // Each float's raw bits store two pairs of quantized FT activations.
+        for value in &ft[..positions * self.width / 2] {
+            let bytes = value.to_bits().to_le_bytes();
+            counts.ft_upper += bytes.iter().filter(|&&x| x == 255).count() as u64;
+        }
+        let cap = 127.0 / 128.0;
+        for sample in dense[..positions * 145].chunks_exact(145) {
+            counts.l1_square_upper += sample[16..32].iter().filter(|&&x| x >= cap).count() as u64;
+            counts.l1_upper += sample[32..48].iter().filter(|&&x| x >= cap).count() as u64;
+            counts.l2_square_upper += sample[80..112].iter().filter(|&&x| x >= cap).count() as u64;
+            counts.l2_upper += sample[112..144].iter().filter(|&&x| x >= cap).count() as u64;
+        }
+        Ok((output, counts))
     }
 
     /// Runs one non-QAT batch and updates all weights. This deliberately favors
@@ -580,6 +622,26 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quantized_saturation_counts_real_positions_and_matches_forward() {
+        let ctx = Context::new(0).unwrap();
+        let mut b1 = vec![0.0; 16]; b1[0] = 2.0; b1[1] = -2.0;
+        let mut b2 = vec![0.0; 32]; b2[0] = 2.0; b2[1] = -2.0;
+        let runner = Runner::new(&ctx, 2, 1, 1, 4, 1, InitialWeights {
+            ft: &[0.0; 4], ft_bias: &[1.0, 0.0, 1.0, 0.0],
+            l1: &[0.0; 64], l1_bias: &b1, l2: &[0.0; 1024], l2_bias: &b2,
+            output: &[0.0; 96], output_bias: &[0.0],
+        }).unwrap();
+        let batch = || Batch { stm: &[0, -1], nstm: &[0, -1], buckets: &[0, 0],
+            targets: &[0.5, 0.5], entry_weights: &[1.0, 0.0] };
+        let expected = runner.forward(&ctx, batch(), true).unwrap();
+        let (actual, stats) = runner.forward_quantized_saturation(&ctx, batch(), 1).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(stats, SaturationCounts { positions: 1, ft_upper: 4, l1_upper: 1,
+            l1_square_upper: 2, l2_upper: 1, l2_square_upper: 2 });
+        assert!(runner.forward_quantized_saturation(&ctx, batch(), 0).is_err());
+        assert!(runner.forward_quantized_saturation(&ctx, batch(), 3).is_err());
+    }
     #[test]
     fn half_ft_moments_toggle_and_restore_continue_training() {
         let ctx = Context::new(0).unwrap();

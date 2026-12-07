@@ -1434,6 +1434,7 @@ fn validate_reference(
 ) -> Result<ReferenceValidation, String> {
     let mut float = Vec::with_capacity(positions.len());
     let mut quantized = Vec::with_capacity(positions.len());
+    let mut saturation = sfnn2_runner::SaturationCounts::default();
     for chunk in positions.chunks(batch_size) {
         let mut b = build_sfnn_validation_fast_batch(feature, layerstack, chunk, progress)?;
         if b.layout.max_active != max_active {
@@ -1452,9 +1453,28 @@ fn validate_reference(
             entry_weights: &b.weights,
         };
         let f = runner.forward(ctx, host(), false).map_err(|e| e.to_string())?;
-        let q = runner.forward(ctx, host(), true).map_err(|e| e.to_string())?;
+        let q = if collect_diagnostics {
+            let (values, counts) = runner.forward_quantized_saturation(ctx, host(), chunk.len())
+                .map_err(|e| e.to_string())?;
+            saturation.positions += counts.positions;
+            saturation.ft_upper += counts.ft_upper;
+            saturation.l1_upper += counts.l1_upper;
+            saturation.l1_square_upper += counts.l1_square_upper;
+            saturation.l2_upper += counts.l2_upper;
+            saturation.l2_square_upper += counts.l2_square_upper;
+            values
+        } else {
+            runner.forward(ctx, host(), true).map_err(|e| e.to_string())?
+        };
         float.extend_from_slice(&f[..chunk.len()]);
         quantized.extend_from_slice(&q[..chunk.len()]);
+    }
+    if collect_diagnostics {
+        let n = saturation.positions as f64;
+        println!("  [qstats] mode=gpu-sfnn2 positions={} ft_upper={:.4}% l1_upper={:.4}% l1_square_upper={:.4}% l2_upper={:.4}% l2_square_upper={:.4}%",
+            saturation.positions, 100.0 * saturation.ft_upper as f64 / (n * (2 * sfnn2_file::FT_WIDTH) as f64),
+            100.0 * saturation.l1_upper as f64 / (n * 16.0), 100.0 * saturation.l1_square_upper as f64 / (n * 16.0),
+            100.0 * saturation.l2_upper as f64 / (n * 32.0), 100.0 * saturation.l2_square_upper as f64 / (n * 32.0));
     }
     let scores: Vec<i16> = positions.iter().map(|p| p.score()).collect();
     let outcomes: Vec<i8> = positions.iter().map(|p| p.game_result()).collect();
