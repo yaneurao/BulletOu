@@ -29,6 +29,22 @@ __device__ __forceinline__ void sfnn2_shared_atomic_add(float* address, float va
     }
 }
 
+// Lanes with the same bucket update the same residual-L1 parameter. Group
+// only those lanes; distinct buckets must never share a reduction. On older
+// architectures retain the original per-lane atomic path.
+__device__ __forceinline__ void sfnn2_bucket_atomic_add(float* address, float value, unsigned peers) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if ((peers & (peers - 1u)) != 0) {
+        float sum = 0.0f;
+        for (unsigned remaining = peers; remaining; remaining &= remaining - 1u)
+            sum += __shfl_sync(peers, value, __ffs(remaining) - 1);
+        if ((threadIdx.x & 31) == __ffs(peers) - 1) atomicAdd(address, sum);
+        return;
+    }
+#endif
+    atomicAdd(address, value);
+}
+
 __global__ void sfnn2_dense_reference_kernel(
     const float* x, const int* buckets, const float* w1, const float* b1,
     const float* w2, const float* b2, const float* w3, const float* b3,
@@ -91,6 +107,11 @@ __global__ void sfnn2_dense_reference_kernel(
     }
     output[sample] = y;
     if (!upstream) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const unsigned bucket_peers = __match_any_sync(__activemask(), bucket);
+#else
+    const unsigned bucket_peers = 0;
+#endif
     const float g = upstream[sample];
     atomicAdd(gb3+b, g);
     for (size_t j = 0; j < 32; ++j) { atomicAdd(gw3+b*96+j, g*a1[j]); da1[j] = g*sfnn2_weight(w3[b*96+j],128.0f,qat); }
@@ -110,11 +131,11 @@ __global__ void sfnn2_dense_reference_kernel(
         d1[i] = (v*v<127.0f/128.0f ? 2.0f*v*da1[i] : 0.0f)
               + (v>0.0f && v<127.0f/128.0f ? da1[16+i] : 0.0f)
               + (i==14 ? g : i==15 ? -g : 0.0f);
-        atomicAdd(gb1+b*16+i, d1[i]);
+        sfnn2_bucket_atomic_add(gb1+b*16+i, d1[i], bucket_peers);
         if (gshared_b) sfnn2_shared_atomic_add(gshared_b+i, d1[i]);
         for (size_t j = 0; j < inputs; ++j) {
             const float grad=d1[i]*x[sample*inputs+j];
-            atomicAdd(gw1+(b*16+i)*inputs+j, grad);
+            sfnn2_bucket_atomic_add(gw1+(b*16+i)*inputs+j, grad, bucket_peers);
             if (gshared_w) sfnn2_shared_atomic_add(gshared_w+i*inputs+j, grad);
         }
     }

@@ -195,6 +195,40 @@ mod tests {
                             gradients: Some(SharedL1Gradients { weights: &sgw, bias: &sgb }) })).unwrap();
                     let bucket_w = gw1.download(&ctx).unwrap(); let shared = sgw.download(&ctx).unwrap();
                     let bucket_b = gb1.download(&ctx).unwrap(); let shared_bias = sgb.download(&ctx).unwrap();
+                    // Compare each bucket independently with single-sample launches,
+                    // which cannot use the warp-grouped atomic path.
+                    if batch == 65 && invalid {
+                        let mut expected_w = vec![0.0f32; 128];
+                        let mut expected_b = vec![0.0f32; 32];
+                        for sample in 0..batch {
+                            if bucket_values[sample] < 0 { continue; }
+                            let sx = f(&inputs[sample*4..sample*4+4]);
+                            let sbucket = I32Buffer::from_host(&ctx, &bucket_values[sample..sample+1]).unwrap();
+                            let sup = f(&upstream[sample..sample+1]);
+                            let sout = F32Buffer::new(&ctx, 1).unwrap();
+                            let sgx = F32Buffer::new(&ctx, 4).unwrap();
+                            let sgw1 = F32Buffer::new(&ctx, 128).unwrap();
+                            let sgb1 = F32Buffer::new(&ctx, 32).unwrap();
+                            let sgw2 = F32Buffer::new(&ctx, 2048).unwrap();
+                            let sgb2 = F32Buffer::new(&ctx, 64).unwrap();
+                            let sgw3 = F32Buffer::new(&ctx, 192).unwrap();
+                            let sgb3 = F32Buffer::new(&ctx, 2).unwrap();
+                            let sample_shared_w = F32Buffer::new(&ctx, 64).unwrap();
+                            let sample_shared_b = F32Buffer::new(&ctx, 16).unwrap();
+                            forward_backward_shared(&ctx, &sx, &sbucket, Weights { w1: &w1, b1: &b1,
+                                w2: &w2, b2: &b2, w3: &w3, b3: &b3 }, &sout,
+                                Some(Gradients { upstream: &sup, input: &sgx, w1: &sgw1, b1: &sgb1,
+                                    w2: &sgw2, b2: &sgb2, w3: &sgw3, b3: &sgb3 }),
+                                1, 4, 2, qat, Some(SharedL1 { weights: &shared_w, bias: &shared_b,
+                                    gradients: Some(SharedL1Gradients { weights: &sample_shared_w, bias: &sample_shared_b }) })).unwrap();
+                            for (acc, value) in expected_w.iter_mut().zip(sgw1.download(&ctx).unwrap()) { *acc += value; }
+                            for (acc, value) in expected_b.iter_mut().zip(sgb1.download(&ctx).unwrap()) { *acc += value; }
+                        }
+                        for i in 0..128 { assert!((bucket_w[i] - expected_w[i]).abs() < 2e-5,
+                            "bucket weight={i}, qat={qat}: {} != {}", bucket_w[i], expected_w[i]); }
+                        for i in 0..32 { assert!((bucket_b[i] - expected_b[i]).abs() < 2e-5,
+                            "bucket bias={i}, qat={qat}: {} != {}", bucket_b[i], expected_b[i]); }
+                    }
                     for i in 0..64 {
                         assert!((shared[i] - bucket_w[i] - bucket_w[64+i]).abs() < 2e-5,
                             "batch={batch}, invalid={invalid}, qat={qat}, weight={i}");
