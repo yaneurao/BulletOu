@@ -283,6 +283,13 @@ fn clip_scheduled_epoch_end(args: &Args, epoch: usize, superbatch: usize,
     Ok(())
 }
 
+fn validate_sfnn2_prefetch(format: DataFormat, queue_depth: usize) -> Result<(), String> {
+    if queue_depth > 1 && !matches!(format, DataFormat::Hcpe | DataFormat::Psv) {
+        return Err("SFNN2 scheduled prefetch with compressed teachers is not validated for exact resume; set batch_queue_size to 1".into());
+    }
+    Ok(())
+}
+
 /// Limited scheduled path used to verify the production scheduler and native
 /// checkpoint integration. It is intentionally not dispatched from the CLI.
 #[allow(dead_code)]
@@ -319,6 +326,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)
     }).transpose()?;
     let schedule = cuda_cpp_run_schedule(args)?;
+    validate_teacher_shuffle_buffer(args, schedule.batches_per_superbatch)?;
+    if effective_teacher_shuffle_buffer_batches(args, schedule.batches_per_superbatch)? != 0 {
+        return Err("SFNN2 scheduled training does not support teacher shuffle with checkpoint resume yet; set teacher_shuffle_buffer_sbs to 0".into());
+    }
     if schedule.chunks.iter().any(|c| c.batches_per_update != 1) {
         return Err("SFNN2 scheduled test requires one batch per update".into());
     }
@@ -338,6 +349,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     }
     if schedule.total_steps == 0 { return Ok(Vec::new()); }
     let identity = input_identity(identity_args)?;
+    let paths = expand_teacher(&identity_args.teacher)?;
+    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let format = infer_data_format(&path_refs)?;
+    let queue_depth = cuda_cpp_effective_batch_queue_size(args);
+    validate_sfnn2_prefetch(format, queue_depth)?;
     let progress = read_sfnn_progress_params_from_progress_bin(&identity_args.progress_bin)?;
     let layerstack = arch.layerstack()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
@@ -357,7 +373,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         teacher: &identity_args.teacher, batch_size: identity_args.batch_size,
         batch_index: usize::try_from(prior_steps).map_err(|_| "SFNN2 batch index overflow")?,
         dataloader_resume_pos: cursor, layerstack_bucket: layerstack.bucket_kind(),
-        buffer_mb: 16, loader_threads: 1, threads: 1, queue_depth: 1,
+        buffer_mb: args.buffer_mb, loader_threads: cuda_cpp_effective_loader_threads(args),
+        threads: cuda_cpp_effective_teacher_threads(args), queue_depth,
         lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
         hard_progress_params: Some(progress), score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: identity_args.seed, profile_prepare: false,
@@ -1292,6 +1309,35 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 mod tests {
     use super::*;
     #[test]
+    fn scheduled_prefetch_requires_fixed_record_teacher() {
+        for format in [DataFormat::Hcpe, DataFormat::Psv] { assert!(validate_sfnn2_prefetch(format, 3).is_ok()); }
+        for format in [DataFormat::Hcpe3, DataFormat::Pack] {
+            assert!(validate_sfnn2_prefetch(format, 1).is_ok());
+            assert!(validate_sfnn2_prefetch(format, 3).is_err());
+        }
+    }
+    #[test]
+    fn scheduled_training_rejects_unimplemented_shuffle_before_reading_teacher() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-no-shuffle-{}-{nonce}", std::process::id()));
+        let args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", "missing-progress.bin", "--batch-size", "16",
+            "--positions-per-superbatch", "16", "--superbatches", "1", "--max-epochs", "1",
+            "--output", root.to_str().unwrap(), "--resume", "false", "--optimizer", "radam",
+            "--score-drop-abs", "0", "--lr", "0.001",
+        ]).unwrap();
+        let identity = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher: "missing.bin".into(), progress_bin: "missing-progress.bin".into(),
+            steps: 1, batch_size: 16, lr: 0.001, device: 0, seed: 1,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None, test_teacher: None,
+            test_positions: 17, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
+            trace_updates: false, score_drop_abs: 0,
+        };
+        assert!(run_scheduled_batches(&args, &identity).unwrap_err().contains("does not support teacher shuffle"));
+        assert!(!root.exists());
+    }
+    #[test]
     fn score_filter_handles_boundary_and_i16_min() {
         assert!(score_is_included(i16::MIN, 0));
         assert!(score_is_included(31999, 32000));
@@ -1495,6 +1541,8 @@ mod tests {
             "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "16",
             "--positions-per-superbatch", "16", "--superbatches", "1", "--max-epochs", "1",
             "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
+            "--loader-threads", "2", "--batch-queue-size", "3",
             "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
             "--test-teacher", &test_teacher, "--test-positions", "17", "--test-sample", "sequential",
             "--score-drop-abs", "32000", "--validation-rate", "1", "--quantized-validation-rate", "1",
@@ -1548,6 +1596,8 @@ mod tests {
             "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "16",
             "--positions-per-superbatch", "16", "--superbatches", "3", "--max-epochs", "1",
             "--save-rate", "2", "--save-epoch-end", "false", "--output", root.to_str().unwrap(),
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
+            "--loader-threads", "2", "--batch-queue-size", "3",
             "--resume", "false", "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
             "--sfnn-ft-lr-mult", "0.5", "--sfnn-l1-lr-mult", "0.7", "--sfnn-l2-lr-mult", "0.8",
             "--sfnn-l2-bias-lr-mult", "0.6", "--sfnn-l3-lr-mult", "0.9",
