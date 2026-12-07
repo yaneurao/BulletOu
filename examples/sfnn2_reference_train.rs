@@ -1282,10 +1282,18 @@ fn print_reference_validation(step: u64, v: ReferenceValidation) {
 fn print_sfnn2_scheduled_validation(epoch: usize, sb: usize, v: ReferenceValidation, float: bool, quantized: bool) {
     let accuracy = |x: Option<f64>| x.map_or_else(|| "n/a".to_string(), |n| format!("{n:.7}"));
     if float {
-        println!("[valid] epoch {epoch} sb {sb} test_value_accuracy={} test_value_loss={:.8}", accuracy(v.accuracy), v.loss);
+        println!("  {}  {}  {}, {}",
+            paint_log_tag("[valid]", ConsoleColor::Yellow),
+            paint(format!("epoch {epoch} sb {sb}"), ConsoleColor::BoldYellow),
+            paint(format!("test_value_accuracy={}", accuracy(v.accuracy)), ConsoleColor::Magenta),
+            paint(format!("test_value_loss={:.8}", v.loss), ConsoleColor::Magenta));
     }
     if quantized {
-        println!("[qvalid] epoch {epoch} sb {sb} quantized_value_accuracy={} quantized_value_loss={:.8}", accuracy(v.quantized_accuracy), v.quantized_loss);
+        println!("  {}  {}  {}, {}",
+            paint_log_tag("[qvalid]", ConsoleColor::Cyan),
+            paint(format!("epoch {epoch} sb {sb}"), ConsoleColor::BoldYellow),
+            paint(format!("quantized_value_accuracy={}", accuracy(v.quantized_accuracy)), ConsoleColor::Magenta),
+            paint(format!("quantized_value_loss={:.8}", v.quantized_loss), ConsoleColor::Magenta));
     }
 }
 
