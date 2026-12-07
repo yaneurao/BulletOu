@@ -13061,7 +13061,11 @@ fn main() {
             match sfnn2_reference_train::run(&args) {
                 Ok(report) => {
                     println!("[sfnn2-reference] complete: steps={} first_loss={:.8} last_loss={:.8}", report.steps, report.first_loss, report.last_loss);
-                    if report.validation.is_some() { println!("[sfnn2-reference] validation runs={}", report.validation_steps.len()); }
+                    if report.validation.is_some() {
+                        debug_assert_eq!(report.validation_steps.len(), report.validation_history.len());
+                        println!("[sfnn2-reference] validation runs={}", report.validation_steps.len());
+                    }
+                    if !report.trace.is_empty() { println!("[sfnn2-reference] sampled update groups={}", report.trace.len()); }
                 }
                 Err(e) => { eprintln!("error: sfnn2-reference: {e}"); std::process::exit(2); }
             }

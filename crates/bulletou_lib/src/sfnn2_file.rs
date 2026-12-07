@@ -9,6 +9,15 @@ pub const FT_ROWS: usize = 73_305;
 pub const FT_WIDTH: usize = 1024;
 pub const STACKS: usize = 72;
 pub const FILE_BYTES: usize = 76_341_113;
+pub const CYF_ARCH: &str = "SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1024_16_32_PROGRESS8";
+pub const CYF_FT_ROWS: usize = 291_321;
+pub const CYF_STACKS: usize = 8;
+pub const CYF_FILE_BYTES: usize = 12
+    + CYF_ARCH.len()
+    + 4
+    + FT_WIDTH * 2
+    + CYF_FT_ROWS * FT_WIDTH
+    + CYF_STACKS * (4 + 16 * 4 + 16 * FT_WIDTH + 32 * 4 + 32 * 32 + 4 + 96);
 
 #[derive(Debug, PartialEq)]
 pub struct Bucket {
@@ -25,6 +34,12 @@ pub struct Network {
     pub ft_bias: Vec<i16>,
     pub ft_weights: Vec<i8>,
     pub buckets: Vec<Bucket>,
+}
+
+/// CYF ThreatFull NEE CYF_EK uses the same dense format with eight stacks.
+#[derive(Debug, PartialEq)]
+pub struct CyfNetwork {
+    pub inner: Network,
 }
 
 /// Unfactorized floating-point weights in the reference runner's group order.
@@ -115,6 +130,17 @@ impl Network {
         factorizer: Option<f32>,
         shared_l1: Option<&SharedL1<'_>>,
     ) -> io::Result<Self> {
+        Self::from_float_layout(w, factorizer, shared_l1, FT_ROWS, STACKS, FT_ROWS)
+    }
+
+    fn from_float_layout(
+        w: &FloatWeights<'_>,
+        factorizer: Option<f32>,
+        shared_l1: Option<&SharedL1<'_>>,
+        rows: usize,
+        stacks: usize,
+        factorized_rows: usize,
+    ) -> io::Result<Self> {
         if factorizer.is_some_and(|alpha| !alpha.is_finite() || alpha < 0.0) {
             return Err(invalid("invalid SFNN2 FT factorizer coefficient"));
         }
@@ -122,15 +148,15 @@ impl Network {
             return Err(invalid("invalid SFNN2 L1 factorizer shape"));
         }
         const VIRTUAL_ROWS: usize = 1629;
-        let expected_ft_rows = FT_ROWS + if factorizer.is_some() { VIRTUAL_ROWS } else { 0 };
+        let expected_ft_rows = rows + if factorizer.is_some() { VIRTUAL_ROWS } else { 0 };
         if w.ft.len() != expected_ft_rows * FT_WIDTH
             || w.ft_bias.len() != FT_WIDTH
-            || w.l1.len() != STACKS * 16 * FT_WIDTH
-            || w.l1_bias.len() != STACKS * 16
-            || w.l2.len() != STACKS * 32 * 32
-            || w.l2_bias.len() != STACKS * 32
-            || w.output.len() != STACKS * 96
-            || w.output_bias.len() != STACKS
+            || w.l1.len() != stacks * 16 * FT_WIDTH
+            || w.l1_bias.len() != stacks * 16
+            || w.l2.len() != stacks * 32 * 32
+            || w.l2_bias.len() != stacks * 32
+            || w.output.len() != stacks * 96
+            || w.output_bias.len() != stacks
         {
             return Err(invalid("invalid SFNN2 float weight shape"));
         }
@@ -142,12 +168,16 @@ impl Network {
         let ft_bias =
             w.ft_bias.iter().map(|&x| quantize(x, 256.0, 32767).map(|q| q as i16)).collect::<io::Result<Vec<_>>>()?;
         let ft_weights = if let Some(alpha) = factorizer {
-            let mut folded = Vec::with_capacity(FT_ROWS * FT_WIDTH);
-            for row in 0..FT_ROWS {
-                let virtual_offset = (FT_ROWS + row % VIRTUAL_ROWS) * FT_WIDTH;
+            let mut folded = Vec::with_capacity(rows * FT_WIDTH);
+            for row in 0..rows {
+                let virtual_offset = (rows + row % VIRTUAL_ROWS) * FT_WIDTH;
                 let real_offset = row * FT_WIDTH;
                 for unit in 0..FT_WIDTH {
-                    let value = w.ft[real_offset + unit] + alpha * w.ft[virtual_offset + unit];
+                    let value = if row < factorized_rows {
+                        w.ft[real_offset + unit] + alpha * w.ft[virtual_offset + unit]
+                    } else {
+                        w.ft[real_offset + unit]
+                    };
                     folded.push(quantize(value, 256.0, 127)? as i8);
                 }
             }
@@ -155,8 +185,8 @@ impl Network {
         } else {
             q8(w.ft, 256.0)?
         };
-        let mut buckets = Vec::with_capacity(STACKS);
-        for k in 0..STACKS {
+        let mut buckets = Vec::with_capacity(stacks);
+        for k in 0..stacks {
             let l1_weights = &w.l1[k * 16 * FT_WIDTH..(k + 1) * 16 * FT_WIDTH];
             let l1_bias = &w.l1_bias[k * 16..(k + 1) * 16];
             let (w1, b1) = if let Some(shared) = shared_l1 {
@@ -186,9 +216,8 @@ impl Network {
         Ok(Self { ft_bias, ft_weights, buckets })
     }
 
-    fn validate(&self) -> io::Result<()> {
-        if self.ft_bias.len() != FT_WIDTH || self.ft_weights.len() != FT_ROWS * FT_WIDTH || self.buckets.len() != STACKS
-        {
+    fn validate_layout(&self, rows: usize, stacks: usize) -> io::Result<()> {
+        if self.ft_bias.len() != FT_WIDTH || self.ft_weights.len() != rows * FT_WIDTH || self.buckets.len() != stacks {
             return Err(invalid("invalid SFNN2 FT or bucket shape"));
         }
         if self.ft_bias.contains(&i16::MIN) || self.ft_weights.contains(&i8::MIN) {
@@ -218,11 +247,15 @@ impl Network {
 
     /// Validates the complete network before writing any bytes.
     pub fn write(&self, mut w: impl Write) -> io::Result<()> {
-        self.validate()?;
+        self.write_layout(&mut w, ARCH, FT_ROWS, STACKS)
+    }
+
+    fn write_layout(&self, mut w: impl Write, arch: &str, rows: usize, stacks: usize) -> io::Result<()> {
+        self.validate_layout(rows, stacks)?;
         put_u32(&mut w, VERSION)?;
         put_u32(&mut w, NETWORK_HASH)?;
-        put_u32(&mut w, ARCH.len() as u32)?;
-        w.write_all(ARCH.as_bytes())?;
+        put_u32(&mut w, arch.len() as u32)?;
+        w.write_all(arch.as_bytes())?;
         put_u32(&mut w, FT_HASH)?;
         for &v in &self.ft_bias {
             w.write_all(&v.to_le_bytes())?;
@@ -241,13 +274,20 @@ impl Network {
     }
 
     /// Reads one complete file, rejecting unknown headers, truncation, and trailing bytes.
-    pub fn read(mut r: impl Read) -> io::Result<Self> {
-        if get_u32(&mut r)? != VERSION || get_u32(&mut r)? != NETWORK_HASH || get_u32(&mut r)? != ARCH.len() as u32 {
+    pub fn read(r: impl Read) -> io::Result<Self> {
+        Self::read_layout(r, ARCH, FT_ROWS, STACKS)
+    }
+
+    fn read_layout(mut r: impl Read, expected_arch: &str, rows: usize, stacks: usize) -> io::Result<Self> {
+        if get_u32(&mut r)? != VERSION
+            || get_u32(&mut r)? != NETWORK_HASH
+            || get_u32(&mut r)? != expected_arch.len() as u32
+        {
             return Err(invalid("invalid SFNN2 header"));
         }
-        let mut arch = vec![0u8; ARCH.len()];
+        let mut arch = vec![0u8; expected_arch.len()];
         r.read_exact(&mut arch)?;
-        if arch != ARCH.as_bytes() || get_u32(&mut r)? != FT_HASH {
+        if arch != expected_arch.as_bytes() || get_u32(&mut r)? != FT_HASH {
             return Err(invalid("invalid SFNN2 architecture or FT hash"));
         }
         let mut ft_bias = Vec::with_capacity(FT_WIDTH);
@@ -256,9 +296,9 @@ impl Network {
             r.read_exact(&mut bytes)?;
             ft_bias.push(i16::from_le_bytes(bytes));
         }
-        let ft_weights = get_i8s(&mut r, FT_ROWS * FT_WIDTH)?;
-        let mut buckets = Vec::with_capacity(STACKS);
-        for _ in 0..STACKS {
+        let ft_weights = get_i8s(&mut r, rows * FT_WIDTH)?;
+        let mut buckets = Vec::with_capacity(stacks);
+        for _ in 0..stacks {
             if get_u32(&mut r)? != NETWORK_HASH {
                 return Err(invalid("invalid SFNN2 bucket hash"));
             }
@@ -275,14 +315,62 @@ impl Network {
             return Err(invalid("trailing SFNN2 bytes"));
         }
         let network = Self { ft_bias, ft_weights, buckets };
-        network.validate()?;
+        network.validate_layout(rows, stacks)?;
         Ok(network)
+    }
+}
+
+impl CyfNetwork {
+    /// FT factorizer applies only to the 73,305 piece rows, not ThreatFull/EK.
+    pub fn from_float_with_factorizers(
+        w: &FloatWeights<'_>,
+        alpha: Option<f32>,
+        shared_l1: Option<&SharedL1<'_>>,
+    ) -> io::Result<Self> {
+        Ok(Self { inner: Network::from_float_layout(w, alpha, shared_l1, CYF_FT_ROWS, CYF_STACKS, FT_ROWS)? })
+    }
+    pub fn write(&self, w: impl Write) -> io::Result<()> {
+        self.inner.write_layout(w, CYF_ARCH, CYF_FT_ROWS, CYF_STACKS)
+    }
+    pub fn read(r: impl Read) -> io::Result<Self> {
+        Ok(Self { inner: Network::read_layout(r, CYF_ARCH, CYF_FT_ROWS, CYF_STACKS)? })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "allocates ~600 MiB for CYF format round-trip"]
+    fn cyf_format_roundtrip_and_arch_isolation() {
+        let bucket = || Bucket {
+            b1: vec![0; 16],
+            w1: vec![0; 16 * FT_WIDTH],
+            b2: vec![0; 32],
+            w2: vec![0; 1024],
+            b3: 0,
+            w3: vec![0; 96],
+        };
+        let mut net = CyfNetwork {
+            inner: Network {
+                ft_bias: vec![0; FT_WIDTH],
+                ft_weights: vec![0; CYF_FT_ROWS * FT_WIDTH],
+                buckets: (0..CYF_STACKS).map(|_| bucket()).collect(),
+            },
+        };
+        for (row, value) in [(0, 1), (FT_ROWS - 1, 2), (FT_ROWS, 3), (290_024, 4), (290_025, 5), (CYF_FT_ROWS - 1, 6)] {
+            net.inner.ft_weights[row * FT_WIDTH] = value;
+        }
+        net.inner.buckets[7].b3 = 123;
+        let mut bytes = Vec::new();
+        net.write(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), CYF_FILE_BYTES);
+        assert!(Network::read(bytes.as_slice()).is_err());
+        let loaded = CyfNetwork::read(bytes.as_slice()).unwrap();
+        assert_eq!(loaded, net);
+        bytes.push(0);
+        assert!(CyfNetwork::read(bytes.as_slice()).is_err());
+    }
     #[test]
     fn float_weights_convert_in_runner_order_and_validate() {
         let mut ft = vec![0.0; FT_ROWS * FT_WIDTH];

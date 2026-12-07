@@ -6,6 +6,49 @@ use bulletou_cuda_cpp::{
 use bulletou_lib::{sfnn2_cursor, sfnn2_file, sfnn2_init, value::SfnnTeacherBatchConfig};
 use serde::{Deserialize, Serialize};
 
+use bulletou_lib::sfnn2_file::CYF_ARCH;
+const OLD_CYF_ARCH: &str = "SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_16_32_PROGRESS8";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReferenceArch {
+    Halfka,
+    Cyf,
+}
+impl ReferenceArch {
+    fn parse(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case(sfnn2_file::ARCH) {
+            Ok(Self::Halfka)
+        } else if s.eq_ignore_ascii_case(CYF_ARCH) {
+            Ok(Self::Cyf)
+        } else if s.eq_ignore_ascii_case(OLD_CYF_ARCH) {
+            Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
+        } else {
+            Err(format!("unsupported SFNN2 reference arch: {s}"))
+        }
+    }
+    fn feature(self) -> CudaCppSfnnFeatureKind {
+        match self {
+            Self::Halfka => CudaCppSfnnFeatureKind::Halfka2hm,
+            Self::Cyf => CudaCppSfnnFeatureKind::Halfka2hmCyf,
+        }
+    }
+    fn rows(self) -> usize {
+        self.feature().base_input_size()
+    }
+    fn stacks(self) -> usize {
+        match self {
+            Self::Halfka => 72,
+            Self::Cyf => 8,
+        }
+    }
+    fn layerstack(self) -> Result<LayerStackMode, String> {
+        match self {
+            Self::Halfka => parse_sfnn_layerstack_spec("k3k3_progress8", "SFNN2"),
+            Self::Cyf => parse_sfnn_layerstack_spec("progress8", "SFNN2"),
+        }
+    }
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "bulletou sfnn2-reference",
@@ -52,6 +95,9 @@ pub(super) struct ReferenceArgs {
     /// Existing directory for periodic reference checkpoints.
     #[arg(long)]
     checkpoint_dir: Option<PathBuf>,
+    /// Report changes in a sample of active FT rows and dense weights.
+    #[arg(long)]
+    trace_updates: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +116,8 @@ struct ReferenceIdentity {
     batch_size: usize,
     lr_bits: u32,
     seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -110,6 +158,7 @@ fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
         batch_size: args.batch_size,
         lr_bits: args.lr.to_bits(),
         seed: args.seed,
+        arch: if args.arch.eq_ignore_ascii_case(CYF_ARCH) { Some(CYF_ARCH.into()) } else { None },
     })
 }
 
@@ -120,6 +169,22 @@ pub(super) struct ReferenceReport {
     pub last_loss: f32,
     pub validation: Option<ReferenceValidation>,
     pub validation_steps: Vec<u64>,
+    pub validation_history: Vec<ReferenceValidation>,
+    pub trace: Vec<TraceSummary>,
+}
+
+#[derive(Debug)]
+pub(super) struct TraceSummary {
+    pub name: &'static str,
+    pub changed: usize,
+    pub total: usize,
+    pub max_abs_delta: f32,
+}
+struct Probe {
+    name: &'static str,
+    group: usize,
+    offsets: Vec<usize>,
+    before: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,9 +198,7 @@ pub(super) struct ReferenceValidation {
 }
 
 pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
-    if !args.arch.eq_ignore_ascii_case(sfnn2_file::ARCH) {
-        return Err(format!("unsupported SFNN2 reference arch: {}", args.arch));
-    }
+    let reference_arch = ReferenceArch::parse(&args.arch)?;
     if args.steps == 0 || args.batch_size == 0 || args.batch_size > 4096 || !args.lr.is_finite() || args.lr <= 0.0 {
         return Err(
             "steps and batch-size must be positive (batch-size <= 4096), and lr must be finite and positive".into()
@@ -188,12 +251,12 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         }
         let pos = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
         if state.shape.batch != args.batch_size
-            || state.shape.rows != sfnn2_file::FT_ROWS + 1629
+            || state.shape.rows != reference_arch.rows() + 1629
             || state.shape.width != sfnn2_file::FT_WIDTH
-            || state.shape.stacks != sfnn2_file::STACKS
+            || state.shape.stacks != reference_arch.stacks()
             || state.snapshot.weights.len() != 10
             || state.snapshot.ft_factorizer
-                != Some(sfnn2_ft::Factorizer { base: sfnn2_file::FT_ROWS, virtual_rows: 1629, alpha: 1.0 })
+                != Some(sfnn2_ft::Factorizer { base: reference_arch.rows(), virtual_rows: 1629, alpha: 1.0 })
         {
             return Err("reference checkpoint architecture or factorizer differs".into());
         }
@@ -226,7 +289,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         }
     }
     let progress = read_sfnn_progress_params_from_progress_bin(&args.progress_bin)?;
-    let arch: NnueArch = "SFNN_halfkahm2_1024_16_32_k3k3_progress8".parse()?;
+    let layerstack = reference_arch.layerstack()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
         let positions = read_teacher_positions_prefix(path, args.test_positions)
             .map_err(|e| format!("validation teacher {path}: {e}"))?;
@@ -242,7 +305,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         batch_size: args.batch_size,
         batch_index: usize::try_from(prior_steps).map_err(|_| "reference batch index overflow")?,
         dataloader_resume_pos: restored.as_ref().map(|(_, pos)| *pos),
-        layerstack_bucket: arch.layerstack.unwrap().bucket_kind(),
+        layerstack_bucket: layerstack.bucket_kind(),
         buffer_mb: 16,
         loader_threads: 1,
         threads: 1,
@@ -262,129 +325,136 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     let mut losses = Vec::new();
     let mut validation = None;
     let mut validation_steps = Vec::new();
+    let mut validation_history = Vec::new();
+    let mut probes: Option<Vec<Probe>> = None;
     let mut last_saved_path: Option<PathBuf> = None;
-    let run_result =
-        for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, args.steps, |sample| {
-            let cursor = sample.dataloader_pos;
-            let b = sample.batch;
-            if runner.is_none() {
-                let fresh_groups;
-                let groups = if let Some((state, _)) = restored.as_ref() {
-                    if state.shape.active != b.layout.max_active || state.shape.batch != b.layout.batch_size {
-                        return Err("reference checkpoint batch layout differs from teacher".into());
-                    }
-                    &state.snapshot.weights
-                } else {
-                    fresh_groups = sfnn2_init::InitialModel::new(
-                        sfnn2_init::Shape {
-                            physical_rows: sfnn2_file::FT_ROWS,
-                            virtual_rows: 1629,
-                            width: sfnn2_file::FT_WIDTH,
-                            stacks: sfnn2_file::STACKS,
-                            shared_l1: true,
-                        },
-                        args.seed,
-                    )
-                    .map_err(str::to_owned)?
-                    .groups;
-                    &fresh_groups
-                };
-                let init = sfnn2_runner::InitialWeights {
-                    ft: &groups[0],
-                    ft_bias: &groups[1],
-                    l1: &groups[2],
-                    l1_bias: &groups[3],
-                    l2: &groups[4],
-                    l2_bias: &groups[5],
-                    output: &groups[6],
-                    output_bias: &groups[7],
-                };
-                let r = sfnn2_runner::Runner::new_with_factorizer(
-                    &ctx,
-                    b.layout.batch_size,
-                    b.layout.max_active,
-                    sfnn2_file::FT_ROWS + 1629,
-                    sfnn2_file::FT_WIDTH,
-                    sfnn2_file::STACKS,
-                    init,
-                    Some(sfnn2_ft::Factorizer { base: sfnn2_file::FT_ROWS, virtual_rows: 1629, alpha: 1.0 }),
-                )
-                .map_err(|e| e.to_string())?;
-                let r = r.with_shared_l1(&ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
-                if let Some((state, _)) = restored.take() {
-                    r.restore(&ctx, &state.snapshot).map_err(|e| e.to_string())?;
+    let run_result = for_each_cuda_cpp_sfnn_teacher_batch(reference_arch.feature(), &config, args.steps, |sample| {
+        let cursor = sample.dataloader_pos;
+        let b = sample.batch;
+        if runner.is_none() {
+            let fresh_groups;
+            let groups = if let Some((state, _)) = restored.as_ref() {
+                if state.shape.active != b.layout.max_active || state.shape.batch != b.layout.batch_size {
+                    return Err("reference checkpoint batch layout differs from teacher".into());
                 }
-                runner = Some(r);
-            }
-            let p = RangerUpdateParams {
-                radam: RAdamUpdateParams {
-                    step: prior_steps + (losses.len() + 1) as u64,
-                    learning_rate: args.lr,
-                    ..Default::default()
-                },
-                lookahead_period: u64::MAX,
-                ..Default::default()
-            };
-            let host = sfnn2_runner::Batch {
-                stm: &b.stm,
-                nstm: &b.nstm,
-                buckets: &b.buckets,
-                targets: &b.targets,
-                entry_weights: &b.weights,
-            };
-            let loss = runner
-                .as_ref()
-                .unwrap()
-                .step_with_qat(&ctx, host, p, ScalarLossKind::BceWithLogits, 1.0, true)
-                .map_err(|e| e.to_string())?
-                .mean;
-            if !loss.is_finite() {
-                return Err("non-finite SFNN2 reference loss".into());
-            }
-            losses.push(loss);
-            let step = prior_steps + losses.len() as u64;
-            println!("[sfnn2-reference] step {step} (run {}/{}) loss={loss:.8}", losses.len(), args.steps);
-            let is_final = losses.len() == args.steps;
-            let periodic = args.checkpoint_every > 0 && step % args.checkpoint_every == 0;
-            let save_path = if is_final && args.checkpoint_out.is_some() {
-                args.checkpoint_out.clone()
-            } else if periodic {
-                Some(args.checkpoint_dir.as_ref().unwrap().join(format!("step{step:012}.state")))
+                &state.snapshot.weights
             } else {
-                None
+                fresh_groups = sfnn2_init::InitialModel::new(
+                    sfnn2_init::Shape {
+                        physical_rows: reference_arch.rows(),
+                        virtual_rows: 1629,
+                        width: sfnn2_file::FT_WIDTH,
+                        stacks: reference_arch.stacks(),
+                        shared_l1: true,
+                    },
+                    args.seed,
+                )
+                .map_err(str::to_owned)?
+                .groups;
+                &fresh_groups
             };
-            if let Some(path) = save_path {
-                let cursor = cursor.ok_or("teacher format did not supply a checkpoint cursor")?;
-                save_reference_checkpoint(
-                    args,
-                    identity.as_ref().ok_or("missing reference input identity")?,
+            let init = sfnn2_runner::InitialWeights {
+                ft: &groups[0],
+                ft_bias: &groups[1],
+                l1: &groups[2],
+                l1_bias: &groups[3],
+                l2: &groups[4],
+                l2_bias: &groups[5],
+                output: &groups[6],
+                output_bias: &groups[7],
+            };
+            let r = sfnn2_runner::Runner::new_with_factorizer(
+                &ctx,
+                b.layout.batch_size,
+                b.layout.max_active,
+                reference_arch.rows() + 1629,
+                sfnn2_file::FT_WIDTH,
+                reference_arch.stacks(),
+                init,
+                Some(sfnn2_ft::Factorizer { base: reference_arch.rows(), virtual_rows: 1629, alpha: 1.0 }),
+            )
+            .map_err(|e| e.to_string())?;
+            let r = r.with_shared_l1(&ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
+            if let Some((state, _)) = restored.take() {
+                r.restore(&ctx, &state.snapshot).map_err(|e| e.to_string())?;
+            }
+            runner = Some(r);
+        }
+        if args.trace_updates && probes.is_none() {
+            probes = Some(make_update_probes(runner.as_ref().unwrap(), &ctx, &b, reference_arch)?);
+        }
+        let p = RangerUpdateParams {
+            radam: RAdamUpdateParams {
+                step: prior_steps + (losses.len() + 1) as u64,
+                learning_rate: args.lr,
+                ..Default::default()
+            },
+            lookahead_period: u64::MAX,
+            ..Default::default()
+        };
+        let host = sfnn2_runner::Batch {
+            stm: &b.stm,
+            nstm: &b.nstm,
+            buckets: &b.buckets,
+            targets: &b.targets,
+            entry_weights: &b.weights,
+        };
+        let loss = runner
+            .as_ref()
+            .unwrap()
+            .step_with_qat(&ctx, host, p, ScalarLossKind::BceWithLogits, 1.0, true)
+            .map_err(|e| e.to_string())?
+            .mean;
+        if !loss.is_finite() {
+            return Err("non-finite SFNN2 reference loss".into());
+        }
+        losses.push(loss);
+        let step = prior_steps + losses.len() as u64;
+        println!("[sfnn2-reference] step {step} (run {}/{}) loss={loss:.8}", losses.len(), args.steps);
+        let is_final = losses.len() == args.steps;
+        let periodic = args.checkpoint_every > 0 && step % args.checkpoint_every == 0;
+        let save_path = if is_final && args.checkpoint_out.is_some() {
+            args.checkpoint_out.clone()
+        } else if periodic {
+            Some(args.checkpoint_dir.as_ref().unwrap().join(format!("step{step:012}.state")))
+        } else {
+            None
+        };
+        if let Some(path) = save_path {
+            let cursor = cursor.ok_or("teacher format did not supply a checkpoint cursor")?;
+            save_reference_checkpoint(
+                args,
+                reference_arch,
+                identity.as_ref().ok_or("missing reference input identity")?,
+                runner.as_ref().unwrap(),
+                &ctx,
+                b.layout.max_active,
+                cursor,
+                step,
+                &path,
+            )?;
+            last_saved_path = Some(path);
+        }
+        if let Some(positions) = validation_positions.as_deref() {
+            if is_final || (args.validation_every > 0 && step % args.validation_every == 0) {
+                let v = validate_reference(
                     runner.as_ref().unwrap(),
                     &ctx,
+                    args.batch_size,
                     b.layout.max_active,
-                    cursor,
-                    step,
-                    &path,
+                    layerstack,
+                    reference_arch.feature(),
+                    positions,
+                    config.hard_progress_params.as_ref(),
                 )?;
-                last_saved_path = Some(path);
+                print_reference_validation(step, v);
+                validation = Some(v);
+                validation_steps.push(step);
+                validation_history.push(v);
             }
-            if let Some(positions) = validation_positions.as_deref() {
-                if is_final || (args.validation_every > 0 && step % args.validation_every == 0) {
-                    let v = validate_reference(
-                        runner.as_ref().unwrap(),
-                        &ctx,
-                        args.batch_size,
-                        b.layout.max_active,
-                        arch.layerstack.unwrap(),
-                        positions,
-                        config.hard_progress_params.as_ref(),
-                    )?;
-                    print_reference_validation(step, v);
-                    validation = Some(v);
-                    validation_steps.push(step);
-                }
-            }
-            Ok(())
-        });
+        }
+        Ok(())
+    });
     run_result.map_err(|e| match &last_saved_path {
         Some(path) => format!("last checkpoint saved at {}; {e}", path.display()),
         None => e,
@@ -397,6 +467,18 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         });
     }
     let r = runner.as_ref().ok_or("missing SFNN2 reference runner")?;
+    let trace = if let Some(probes) = probes.as_deref() {
+        let stats = read_update_probes(r, &ctx, probes)?;
+        for s in &stats {
+            println!(
+                "[sfnn2-reference sampled-update] {} changed={}/{} max_abs_delta={:.9}",
+                s.name, s.changed, s.total, s.max_abs_delta
+            );
+        }
+        stats
+    } else {
+        Vec::new()
+    };
     if let Some(nn_path) = &args.nn_bin_out {
         let path = args.checkpoint_out.as_ref().ok_or("nn.bin requires a checkpoint")?;
         // Mid-epoch master weights were saved unchanged; clip only for final export.
@@ -404,7 +486,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         let export_weights = r
             .download_weights(&ctx)
             .map_err(|e| format!("checkpoint saved at {}; export readback failed: {e}", path.display()))?;
-        export_nn_bin(nn_path, &export_weights)
+        export_nn_bin(nn_path, &export_weights, reference_arch)
             .map_err(|e| format!("checkpoint saved at {}; nn.bin export failed: {e}", path.display()))?;
         println!("[sfnn2-reference] nn.bin saved: {}", nn_path.display());
     }
@@ -414,11 +496,81 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         last_loss: *losses.last().unwrap(),
         validation,
         validation_steps,
+        validation_history,
+        trace,
     })
+}
+
+fn make_update_probes(
+    runner: &sfnn2_runner::Runner,
+    ctx: &Context,
+    batch: &bulletou_lib::value::FastBatchHost,
+    arch: ReferenceArch,
+) -> Result<Vec<Probe>, String> {
+    let mut pieces = BTreeSet::new();
+    let mut threats = BTreeSet::new();
+    let mut ek = BTreeSet::new();
+    for &i in batch.stm.iter().chain(&batch.nstm) {
+        if i < 0 {
+            continue;
+        }
+        let i = i as usize;
+        if i < 73_305 && pieces.len() < 8 {
+            pieces.insert(i);
+        } else if arch == ReferenceArch::Cyf && (73_305..290_025).contains(&i) && threats.len() < 8 {
+            threats.insert(i);
+        } else if arch == ReferenceArch::Cyf && (290_025..291_321).contains(&i) && ek.len() < 8 {
+            ek.insert(i);
+        }
+    }
+    let width = sfnn2_file::FT_WIDTH;
+    let cells =
+        |rows: &BTreeSet<usize>| rows.iter().flat_map(|&row| row * width..(row + 1) * width).collect::<Vec<_>>();
+    let virtual_rows: BTreeSet<usize> = pieces.iter().map(|&row| arch.rows() + row % 1629).collect();
+    let bucket = *batch.buckets.first().ok_or("empty batch for update probes")? as usize;
+    let mut specs = vec![("FT-piece", 0, cells(&pieces)), ("FT-shared", 0, cells(&virtual_rows))];
+    if arch == ReferenceArch::Cyf {
+        specs.push(("FT-threat", 0, cells(&threats)));
+        specs.push(("FT-CYF_EK", 0, cells(&ek)));
+    }
+    specs.push(("L1-bucket", 2, (bucket * 16 * width..(bucket + 1) * 16 * width).collect()));
+    specs.push(("L1-shared", 8, (0..16 * width).collect()));
+    specs.push(("L2-bucket", 4, (bucket * 1024..(bucket + 1) * 1024).collect()));
+    specs.push(("output-bucket", 6, (bucket * 96..(bucket + 1) * 96).collect()));
+    specs
+        .into_iter()
+        .map(|(name, group, offsets)| {
+            let before = runner.probe_weights(ctx, group, &offsets).map_err(|e| e.to_string())?;
+            Ok(Probe { name, group, offsets, before })
+        })
+        .collect()
+}
+
+fn read_update_probes(
+    runner: &sfnn2_runner::Runner,
+    ctx: &Context,
+    probes: &[Probe],
+) -> Result<Vec<TraceSummary>, String> {
+    probes
+        .iter()
+        .map(|p| {
+            let after = runner.probe_weights(ctx, p.group, &p.offsets).map_err(|e| e.to_string())?;
+            let mut changed = 0;
+            let mut max_abs_delta = 0.0_f32;
+            for (&a, &b) in p.before.iter().zip(&after) {
+                if a != b {
+                    changed += 1;
+                }
+                max_abs_delta = max_abs_delta.max((a - b).abs());
+            }
+            Ok(TraceSummary { name: p.name, changed, total: after.len(), max_abs_delta })
+        })
+        .collect()
 }
 
 fn save_reference_checkpoint(
     args: &ReferenceArgs,
+    reference_arch: ReferenceArch,
     identity: &ReferenceIdentity,
     runner: &sfnn2_runner::Runner,
     ctx: &Context,
@@ -434,9 +586,9 @@ fn save_reference_checkpoint(
         shape: sfnn2_checkpoint::Shape {
             batch: args.batch_size,
             active,
-            rows: sfnn2_file::FT_ROWS + 1629,
+            rows: reference_arch.rows() + 1629,
             width: sfnn2_file::FT_WIDTH,
-            stacks: sfnn2_file::STACKS,
+            stacks: reference_arch.stacks(),
         },
         // Reference execution has no epoch or superbatch schedule.
         epoch: 1,
@@ -514,13 +666,14 @@ fn validate_reference(
     batch_size: usize,
     max_active: usize,
     layerstack: LayerStackMode,
+    feature: CudaCppSfnnFeatureKind,
     positions: &[bulletou_lib::shogi::PackedSfenValue],
     progress: Option<&ShogiSfnnProgressQ16Params>,
 ) -> Result<ReferenceValidation, String> {
     let mut float = Vec::with_capacity(positions.len());
     let mut quantized = Vec::with_capacity(positions.len());
     for chunk in positions.chunks(batch_size) {
-        let mut b = build_sfnn_validation_fast_batch(CudaCppSfnnFeatureKind::Halfka2hm, layerstack, chunk, progress)?;
+        let mut b = build_sfnn_validation_fast_batch(feature, layerstack, chunk, progress)?;
         if b.layout.max_active != max_active {
             return Err("validation sparse layout differs from training".into());
         }
@@ -546,7 +699,7 @@ fn validate_reference(
     reference_metrics(&float, &quantized, &scores, &outcomes)
 }
 
-fn export_nn_bin(path: &Path, groups: &[Vec<f32>]) -> Result<(), String> {
+fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
     use std::io::Write;
     if groups.len() != 10 {
         return Err("SFNN2 reference expects FT and L1 factorizers".into());
@@ -562,15 +715,30 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>]) -> Result<(), String> {
         output_bias: &groups[7],
     };
     let shared = sfnn2_file::SharedL1 { weights: &groups[8], bias: &groups[9] };
-    let network =
-        sfnn2_file::Network::from_float_with_factorizers(&w, Some(1.0), Some(&shared)).map_err(|e| e.to_string())?;
+    enum ExportNetwork {
+        Basic(sfnn2_file::Network),
+        Cyf(sfnn2_file::CyfNetwork),
+    }
+    let network = match arch {
+        ReferenceArch::Halfka => ExportNetwork::Basic(
+            sfnn2_file::Network::from_float_with_factorizers(&w, Some(1.0), Some(&shared))
+                .map_err(|e| e.to_string())?,
+        ),
+        ReferenceArch::Cyf => ExportNetwork::Cyf(
+            sfnn2_file::CyfNetwork::from_float_with_factorizers(&w, Some(1.0), Some(&shared))
+                .map_err(|e| e.to_string())?,
+        ),
+    };
     let mut partial_name = path.file_name().ok_or("invalid nn.bin path")?.to_os_string();
     partial_name.push(".partial");
     let partial = path.with_file_name(partial_name);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| e.to_string())?;
     let result = (|| -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(file);
-        network.write(&mut out)?;
+        match &network {
+            ExportNetwork::Basic(n) => n.write(&mut out)?,
+            ExportNetwork::Cyf(n) => n.write(&mut out)?,
+        };
         out.flush()?;
         out.get_ref().sync_all()?;
         drop(out);
@@ -585,6 +753,16 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cyf_arch_has_explicit_cyf_ek_and_correct_shape() {
+        let arch = ReferenceArch::parse("SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8").unwrap();
+        assert_eq!(arch, ReferenceArch::Cyf);
+        assert_eq!(arch.rows(), 291_321);
+        assert_eq!(arch.stacks(), 8);
+        assert_eq!(arch.layerstack().unwrap().num_stacks(), 8);
+        assert!(ReferenceArch::parse(OLD_CYF_ARCH).unwrap_err().contains("CYF_EK"));
+        assert_eq!(ReferenceArch::parse(sfnn2_file::ARCH).unwrap().layerstack().unwrap().num_stacks(), 72);
+    }
     #[test]
     fn validation_counts_draws_and_uses_engine_truncation() {
         let v = reference_metrics(&[1.0, -1.0, 0.0], &[-0.001, -1.0, 0.0], &[400, -400, 0], &[1, -1, 0]).unwrap();
@@ -623,6 +801,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
+            trace_updates: false,
         };
         let before = input_identity(&args).unwrap();
         args.batch_size = 32;
@@ -658,6 +837,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
+            trace_updates: false,
         };
         assert!(run(&args).unwrap_err().contains("already exists"));
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
@@ -732,6 +912,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 2,
             checkpoint_dir: Some(dir.clone()),
+            trace_updates: false,
         };
         assert!(run(&args).unwrap_err().contains("periodic checkpoint already exists"));
         assert_eq!(std::fs::read(&checkpoint).unwrap(), b"keep");
@@ -763,6 +944,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
+            trace_updates: false,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 2);
@@ -789,6 +971,7 @@ mod tests {
             validation_every: 1,
             checkpoint_every: 0,
             checkpoint_dir: None,
+            trace_updates: false,
         };
         let report = run(&args).unwrap();
         let valid = report.validation.unwrap();
@@ -796,6 +979,150 @@ mod tests {
         assert_eq!(report.validation_steps, vec![1, 2]);
         assert!(valid.decisive > 0 && valid.loss.is_finite() && valid.quantized_loss.is_finite());
         eprintln!("SFNN2 held-out reference validation: {valid:?}");
+    }
+
+    #[test]
+    #[ignore = "requires teacher, progress and test teacher; writes ~4.8 GiB temporary checkpoint"]
+    fn actual_cyf_training_export_and_resume() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let stem = format!("bulletou-sfnn2-cyf-{}-{nonce}", std::process::id());
+        let checkpoint = std::env::temp_dir().join(format!("{stem}.state"));
+        let nn_bin = std::env::temp_dir().join(format!("{stem}.nn.bin"));
+        let args = ReferenceArgs {
+            arch: CYF_ARCH.into(),
+            teacher: std::env::var("BULLETOU_SFNN2_TEACHER").unwrap(),
+            progress_bin: std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap().into(),
+            steps: 2,
+            batch_size: 16,
+            lr: 0.001,
+            device: 0,
+            seed: 1,
+            checkpoint_out: Some(checkpoint.clone()),
+            nn_bin_out: Some(nn_bin.clone()),
+            resume_from: None,
+            test_teacher: Some(std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap()),
+            test_positions: 17,
+            validation_every: 1,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
+            trace_updates: true,
+        };
+        let report = run(&args).unwrap();
+        assert_eq!(report.validation_steps, vec![1, 2]);
+        for name in ["FT-piece", "FT-threat", "FT-CYF_EK"] {
+            let t = report.trace.iter().find(|t| t.name == name).unwrap();
+            assert!(t.total > 0 && t.changed > 0, "{t:?}");
+        }
+        let state = sfnn2_checkpoint::Checkpoint::load(&checkpoint).unwrap();
+        assert_eq!(state.shape.rows, sfnn2_file::CYF_FT_ROWS + 1629);
+        assert_eq!(state.shape.stacks, 8);
+        assert_eq!(state.optimizer_step, 2);
+        assert_eq!(std::fs::metadata(&nn_bin).unwrap().len(), sfnn2_file::CYF_FILE_BYTES as u64);
+        let network =
+            sfnn2_file::CyfNetwork::read(std::io::BufReader::new(std::fs::File::open(&nn_bin).unwrap())).unwrap();
+        let w = &state.snapshot.weights;
+        let piece = w[0][0] + w[0][sfnn2_file::CYF_FT_ROWS * sfnn2_file::FT_WIDTH];
+        assert_eq!(network.inner.ft_weights[0], sfnn2_file::quantize(piece, 256.0, 127).unwrap() as i8);
+        for row in [73_305usize, 290_025] {
+            assert_eq!(
+                network.inner.ft_weights[row * 1024],
+                sfnn2_file::quantize(w[0][row * 1024], 256.0, 127).unwrap() as i8
+            );
+        }
+        // Cross-check the exported integer network against the GPU reference on held-out positions.
+        let ctx = Context::new(0).unwrap();
+        let init = sfnn2_runner::InitialWeights {
+            ft: &w[0],
+            ft_bias: &w[1],
+            l1: &w[2],
+            l1_bias: &w[3],
+            l2: &w[4],
+            l2_bias: &w[5],
+            output: &w[6],
+            output_bias: &w[7],
+        };
+        let runner = sfnn2_runner::Runner::new_with_factorizer(
+            &ctx,
+            state.shape.batch,
+            state.shape.active,
+            state.shape.rows,
+            state.shape.width,
+            state.shape.stacks,
+            init,
+            state.snapshot.ft_factorizer,
+        )
+        .unwrap()
+        .with_shared_l1(&ctx, &w[8], &w[9])
+        .unwrap();
+        runner.restore(&ctx, &state.snapshot).unwrap();
+        runner.clip_ft(&ctx).unwrap();
+        let validation = read_teacher_positions_prefix(args.test_teacher.as_ref().unwrap(), 16).unwrap();
+        let progress = read_sfnn_progress_params_from_progress_bin(&args.progress_bin).unwrap();
+        let b = build_sfnn_validation_fast_batch(
+            ReferenceArch::Cyf.feature(),
+            ReferenceArch::Cyf.layerstack().unwrap(),
+            &validation,
+            Some(&progress),
+        )
+        .unwrap();
+        let gpu = runner
+            .forward(
+                &ctx,
+                sfnn2_runner::Batch {
+                    stm: &b.stm,
+                    nstm: &b.nstm,
+                    buckets: &b.buckets,
+                    targets: &b.targets,
+                    entry_weights: &b.weights,
+                },
+                true,
+            )
+            .unwrap();
+        for (i, &value) in gpu.iter().enumerate() {
+            let start = i * b.layout.max_active;
+            let end = start + b.layout.max_active;
+            let active =
+                |v: &[i32]| v[start..end].iter().copied().filter(|&x| x >= 0).map(|x| x as usize).collect::<Vec<_>>();
+            let a = bulletou_lib::sfnn2_reference::integer_ft(
+                1024,
+                &network.inner.ft_weights,
+                &network.inner.ft_bias,
+                &active(&b.stm),
+            )
+            .unwrap();
+            let c = bulletou_lib::sfnn2_reference::integer_ft(
+                1024,
+                &network.inner.ft_weights,
+                &network.inner.ft_bias,
+                &active(&b.nstm),
+            )
+            .unwrap();
+            let input = [a, c].concat();
+            let bucket = &network.inner.buckets[b.buckets[i] as usize];
+            let raw = bulletou_lib::sfnn2_reference::integer_forward(
+                &input, 16, 32, &bucket.w1, &bucket.b1, &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3,
+            )
+            .unwrap();
+            assert_eq!(value, raw as f32 / 16384.0, "held-out sample {i}");
+        }
+        drop(runner);
+        drop(ctx);
+        drop(network);
+        drop(state);
+        let mut resume = args.clone();
+        resume.steps = 1;
+        resume.checkpoint_out = None;
+        resume.nn_bin_out = None;
+        resume.resume_from = Some(checkpoint.clone());
+        resume.trace_updates = false;
+        let resumed = run(&resume).unwrap();
+        let mut continuous = resume.clone();
+        continuous.steps = 3;
+        continuous.resume_from = None;
+        let uninterrupted = run(&continuous).unwrap();
+        assert!((resumed.first_loss - uninterrupted.last_loss).abs() < 1e-7);
+        std::fs::remove_file(checkpoint).unwrap();
+        std::fs::remove_file(nn_bin).unwrap();
     }
 
     #[test]
@@ -821,6 +1148,7 @@ mod tests {
             validation_every: 1,
             checkpoint_every: 2,
             checkpoint_dir: Some(dir.clone()),
+            trace_updates: false,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.validation_steps, vec![1, 2]);
@@ -861,6 +1189,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
+            trace_updates: false,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 1);
@@ -899,5 +1228,35 @@ mod tests {
         assert!(run(&resume_args).unwrap_err().contains("changed"));
         std::fs::remove_file(checkpoint).unwrap();
         std::fs::remove_file(nn_bin).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires teacher, progress and held-out teacher; runs 128 minibatches"]
+    fn actual_cyf_radam_updates_all_sampled_layer_groups() {
+        let args = ReferenceArgs {
+            arch: CYF_ARCH.into(),
+            teacher: std::env::var("BULLETOU_SFNN2_TEACHER").unwrap(),
+            progress_bin: std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap().into(),
+            steps: 128,
+            batch_size: 1024,
+            lr: 0.001,
+            device: 0,
+            seed: 1,
+            checkpoint_out: None,
+            nn_bin_out: None,
+            resume_from: None,
+            test_teacher: Some(std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap()),
+            test_positions: 1024,
+            validation_every: 32,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
+            trace_updates: true,
+        };
+        let report = run(&args).unwrap();
+        assert_eq!(report.validation_steps, vec![32, 64, 96, 128]);
+        for trace in &report.trace {
+            assert!(trace.total > 0 && trace.changed > 0, "{trace:?}");
+        }
+        assert!(report.validation_history.iter().all(|v| v.loss.is_finite() && v.quantized_loss.is_finite()));
     }
 }
