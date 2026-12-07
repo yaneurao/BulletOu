@@ -39,6 +39,7 @@ unsafe extern "C" {
         alpha: f32,
         cache: *mut ffi::BulletOuCudaCppF32Buffer,
         quant_ft: *mut ffi::BulletOuCudaCppF32Buffer,
+        half_grad: i32,
     ) -> i32;
 }
 
@@ -162,6 +163,16 @@ pub(crate) fn forward_backward_factorized_prepared(
     output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, active: usize,
     rows: usize, width: usize, qat: bool, factorizer: Option<Factorizer>, cache: Option<&F32Buffer>, quant_ft: Option<&F32Buffer>,
 ) -> Result<()> {
+    forward_backward_factorized_with_half_grad(ctx, stm, nstm, weights, bias, output, gradients,
+        batch, active, rows, width, qat, factorizer, cache, quant_ft, false)
+}
+
+pub(crate) fn forward_backward_factorized_with_half_grad(
+    ctx: &Context, stm: &I32Buffer, nstm: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, active: usize,
+    rows: usize, width: usize, qat: bool, factorizer: Option<Factorizer>, cache: Option<&F32Buffer>,
+    quant_ft: Option<&F32Buffer>, half_grad: bool,
+) -> Result<()> {
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     let f = factorizer.unwrap_or(Factorizer { base: 0, virtual_rows: 0, alpha: 0.0 });
     if factorizer.is_some() && (f.virtual_rows == 0 || f.base.checked_add(f.virtual_rows) != Some(rows)) {
@@ -189,6 +200,7 @@ pub(crate) fn forward_backward_factorized_prepared(
             f.alpha,
             ptr(cache),
             ptr(quant_ft),
+            i32::from(half_grad),
         )
     })
 }
@@ -231,6 +243,34 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn half_weight_gradients_scale_round_clip_and_leave_bias_full_precision() {
+        let ctx = Context::new(0).unwrap();
+        let stm = I32Buffer::from_host(&ctx, &[0]).unwrap();
+        let nstm = I32Buffer::from_host(&ctx, &[-1]).unwrap();
+        let weights = F32Buffer::from_host(&ctx, &[0.0; 4]).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &[0.25, 0.5]).unwrap();
+        let upstream = F32Buffer::from_host(&ctx, &[1.0003/8192.0, 0.0]).unwrap();
+        let output = F32Buffer::new(&ctx, 2).unwrap();
+        let gw = F32Buffer::new(&ctx, 4).unwrap(); let gb = F32Buffer::new(&ctx, 2).unwrap();
+        let factorizer = Some(Factorizer { base: 1, virtual_rows: 1, alpha: 0.5 });
+        forward_backward_factorized_with_half_grad(&ctx, &stm, &nstm, &weights, &bias, &output,
+            Some(Gradients { upstream: &upstream, weights: &gw, bias: &gb }), 1, 1, 2, 2, false, factorizer, None, None, true).unwrap();
+        let got = gw.download(&ctx).unwrap(); let biases = gb.download(&ctx).unwrap();
+        assert_eq!(got, vec![1.0/16384.0, 0.5/16384.0, 0.5/16384.0, 0.25/16384.0]);
+        assert_eq!(biases, vec![1.0003/16384.0, 1.0003/32768.0]);
+        assert_eq!(ctx.take_ft_half_grad_counts().unwrap(), [0, 0]);
+        upstream.upload(&ctx, &[1000.0, 0.0]).unwrap();
+        forward_backward_factorized_with_half_grad(&ctx, &stm, &nstm, &weights, &bias, &output,
+            Some(Gradients { upstream: &upstream, weights: &gw, bias: &gb }), 1, 1, 2, 2, false, factorizer, None, None, true).unwrap();
+        let got = gw.download(&ctx).unwrap();
+        assert_eq!(got, vec![65504.0/16384.0, 65504.0/16384.0, 32752.0/16384.0, 32752.0/16384.0]);
+        assert_eq!(gb.download(&ctx).unwrap(), vec![500.0, 250.0]);
+        assert_eq!(ctx.take_ft_half_grad_counts().unwrap(), [2, 0]);
+        forward_backward_factorized(&ctx, &stm, &nstm, &weights, &bias, &output,
+            Some(Gradients { upstream: &upstream, weights: &gw, bias: &gb }), 1, 1, 2, 2, false, factorizer).unwrap();
+        assert_eq!(gw.download(&ctx).unwrap(), vec![500.0, 250.0, 250.0, 125.0]);
     }
     #[test]
     fn prepared_ft_rounds_after_factorizer_and_clips_to_i8() {

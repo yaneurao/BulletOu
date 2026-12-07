@@ -63,6 +63,7 @@ pub struct Runner {
     weights: Vec<F32Buffer>,
     optimizer: Vec<RangerParamState>,
     ft_half_moments: RefCell<Option<FtHalfMoments>>,
+    ft_half_gradients: Cell<bool>,
     ft_half_counts: Cell<[u64; 2]>,
     gradients: Vec<F32Buffer>,
     ft_out: F32Buffer,
@@ -166,6 +167,7 @@ impl Runner {
             weights,
             optimizer,
             ft_half_moments: RefCell::new(None),
+            ft_half_gradients: Cell::new(false),
             ft_half_counts: Cell::new([0; 2]),
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,
@@ -392,7 +394,7 @@ impl Runner {
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
         )?;
-        sfnn2_ft::forward_backward_factorized_prepared(
+        sfnn2_ft::forward_backward_factorized_with_half_grad(
             ctx,
             &self.stm,
             &self.nstm,
@@ -412,6 +414,7 @@ impl Runner {
             self.factorizer,
             qat.then_some(&self.ft_cache),
             qat.then_some(&self.quant_ft),
+            self.ft_half_gradients.get(),
         )?;
         for i in 0..self.weights.len() {
             let s = &self.optimizer[i];
@@ -457,6 +460,9 @@ impl Runner {
     pub fn probe_ft_outputs(&self, ctx: &Context, offsets: &[usize]) -> Result<Vec<f32>> {
         sfnn2_ft::probe(ctx, &self.ft_out, offsets)
     }
+
+    /// Use scaled FP16 sparse FT weight gradients; bias gradients remain FP32.
+    pub fn set_ft_half_gradients(&self, enabled: bool) { self.ft_half_gradients.set(enabled); }
 
     /// Experimental FP16 FT optimizer moments. This does not enable all_optim.
     pub fn set_ft_half_moments(&self, ctx: &Context, enabled: bool) -> Result<()> {
@@ -559,6 +565,7 @@ mod tests {
         runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
         let fp32 = runner.snapshot(&ctx).unwrap();
         runner.set_ft_half_moments(&ctx, true).unwrap();
+        runner.set_ft_half_gradients(true);
         for step in 2..=6 {
             p.radam.step = step;
             runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
@@ -586,6 +593,7 @@ mod tests {
         runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
         assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
         runner.set_ft_half_moments(&ctx, false).unwrap();
+        runner.set_ft_half_gradients(false);
         assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
         p.radam.step = 8;
         runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();

@@ -5,7 +5,8 @@ __global__ void sfnn2_ft_reference_kernel(
     const int* stm, const int* nstm, const float* weights, const float* bias,
     const float* upstream, float* output, float* gw, float* gb,
     size_t batch, size_t active, size_t rows, size_t width, int qat,
-    size_t base, size_t virtual_rows, float alpha, unsigned short* cache, const signed char* quant_ft) {
+    size_t base, size_t virtual_rows, float alpha, unsigned short* cache, const signed char* quant_ft,
+    unsigned long long* half_grad_counts) {
     const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t half = width / 2;
     if (t >= batch * width) return;
@@ -60,15 +61,21 @@ __global__ void sfnn2_ft_reference_kernel(
     const float dy = y_active ? g*cx : 0.0f;
     atomicAdd(gb+unit, dx);
     atomicAdd(gb+unit+half, dy);
+    float weight_dx = dx, weight_dy = dy;
+    if (half_grad_counts) {
+        const float scale = 16384.0f * static_cast<float>(batch);
+        weight_dx = __half2float(sfnn_scaled_half_gradient(dx, scale, half_grad_counts)) / scale;
+        weight_dy = __half2float(sfnn_scaled_half_gradient(dy, scale, half_grad_counts)) / scale;
+    }
     for (size_t j = 0; j < active; ++j) {
         int row=indices[j];
         if (row < 0) continue;
-        atomicAdd(gw+static_cast<size_t>(row)*width+unit, dx);
-        atomicAdd(gw+static_cast<size_t>(row)*width+unit+half, dy);
+        atomicAdd(gw+static_cast<size_t>(row)*width+unit, weight_dx);
+        atomicAdd(gw+static_cast<size_t>(row)*width+unit+half, weight_dy);
         if (virtual_rows && (!sfnn_cyf_extra_base(base) || static_cast<size_t>(row) < SFNN_HALFKA_HM2_BASE_INPUT_SIZE)) {
             const size_t v=(base+static_cast<size_t>(row)%virtual_rows)*width;
-            atomicAdd(gw+v+unit, alpha*dx);
-            atomicAdd(gw+v+unit+half, alpha*dy);
+            atomicAdd(gw+v+unit, alpha*weight_dx);
+            atomicAdd(gw+v+unit+half, alpha*weight_dy);
         }
     }
 }
@@ -78,7 +85,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gw, BulletOuCudaCppF32Buffer* gb,
     size_t batch, size_t active, size_t rows, size_t width, int qat,
-    size_t base, size_t virtual_rows, float alpha, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_ft) {
+    size_t base, size_t virtual_rows, float alpha, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_ft, int half_grad) {
     if (!ctx || !batch || batch > 16777216 || !active || active > 4096 || !rows || rows > 1000000 ||
         !width || width > 4096 || width % 2 || !isfinite(alpha) || alpha < 0.0f ||
         (virtual_rows && (!base || base > rows || virtual_rows != rows-base)) ||
@@ -89,6 +96,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
     if (cache && (!qat || validate_buffer(ctx,cache,(batch*width+1)/2,"SFNN2 FT cache"))) return -1;
     if (quant_ft && (!qat || validate_buffer(ctx,quant_ft,((virtual_rows ? base : rows)*width+3)/4,"SFNN2 quantized FT"))) return -1;
     if (upstream) {
+        if (half_grad && prepare_sfnn_ft_half_gradients(ctx,0)) return -1;
         if (validate_buffer(ctx,upstream,batch*width,"SFNN2 FT upstream") ||
             validate_buffer(ctx,gw,rows*width,"SFNN2 FT gw") || validate_buffer(ctx,gb,width,"SFNN2 FT gb")) return -1;
         if (cudaMemsetAsync(gw->ptr,0,gw->len*sizeof(float),ctx->stream)!=cudaSuccess ||
@@ -98,7 +106,8 @@ extern "C" int bulletou_sfnn2_ft_reference(
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
     sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
-        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha,cache?reinterpret_cast<unsigned short*>(cache->ptr):nullptr,quant_ft?reinterpret_cast<const signed char*>(quant_ft->ptr):nullptr);
+        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha,cache?reinterpret_cast<unsigned short*>(cache->ptr):nullptr,quant_ft?reinterpret_cast<const signed char*>(quant_ft->ptr):nullptr,
+        upstream && half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr);
     return check_kernel_launch("SFNN2 FT reference");
 }
 
