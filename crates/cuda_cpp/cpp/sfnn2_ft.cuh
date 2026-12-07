@@ -23,7 +23,7 @@ __global__ void sfnn2_ft_reference_kernel(
         if (static_cast<size_t>(row) >= (virtual_rows ? base : rows)) { output[t] = NAN; return; }
         float wx=weights[static_cast<size_t>(row)*width+unit];
         float wy=weights[static_cast<size_t>(row)*width+unit+half];
-        if (virtual_rows) {
+        if (virtual_rows && (!sfnn_cyf_extra_base(base) || static_cast<size_t>(row) < SFNN_HALFKA_HM2_BASE_INPUT_SIZE)) {
             const size_t v = (base + static_cast<size_t>(row) % virtual_rows) * width;
             wx=__fadd_rn(wx,__fmul_rn(alpha,weights[v+unit]));
             wy=__fadd_rn(wy,__fmul_rn(alpha,weights[v+unit+half]));
@@ -48,7 +48,7 @@ __global__ void sfnn2_ft_reference_kernel(
         if (row < 0) continue;
         atomicAdd(gw+static_cast<size_t>(row)*width+unit, dx);
         atomicAdd(gw+static_cast<size_t>(row)*width+unit+half, dy);
-        if (virtual_rows) {
+        if (virtual_rows && (!sfnn_cyf_extra_base(base) || static_cast<size_t>(row) < SFNN_HALFKA_HM2_BASE_INPUT_SIZE)) {
             const size_t v=(base+static_cast<size_t>(row)%virtual_rows)*width;
             atomicAdd(gw+v+unit, alpha*dx);
             atomicAdd(gw+v+unit+half, alpha*dy);
@@ -62,7 +62,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gw, BulletOuCudaCppF32Buffer* gb,
     size_t batch, size_t active, size_t rows, size_t width, int qat,
     size_t base, size_t virtual_rows, float alpha) {
-    if (!ctx || !batch || batch > 16777216 || !active || active > 1024 || !rows || rows > 1000000 ||
+    if (!ctx || !batch || batch > 16777216 || !active || active > 4096 || !rows || rows > 1000000 ||
         !width || width > 4096 || width % 2 || !isfinite(alpha) || alpha < 0.0f ||
         (virtual_rows && (!base || base > rows || virtual_rows != rows-base)) ||
         (!virtual_rows && base != 0)) return fail_message("invalid SFNN2 FT reference shape");
@@ -88,7 +88,8 @@ __global__ void sfnn2_ft_clip_effective_kernel(float* weights, size_t base, size
     if (i >= base * width) return;
     const size_t row = i / width;
     const size_t col = i % width;
-    const float shared = virtual_rows ? __fmul_rn(alpha,weights[(base + row % virtual_rows) * width + col]) : 0.0f;
+    const bool factorized = virtual_rows && (!sfnn_cyf_extra_base(base) || row < SFNN_HALFKA_HM2_BASE_INPUT_SIZE);
+    const float shared = factorized ? __fmul_rn(alpha,weights[(base + row % virtual_rows) * width + col]) : 0.0f;
     const float effective = __fadd_rn(weights[i],shared);
     const float limit = 127.0f / 256.0f;
     weights[i] = __fsub_rn(fminf(limit,fmaxf(-limit,effective)),shared);
@@ -104,4 +105,19 @@ extern "C" int bulletou_sfnn2_ft_clip_effective(BulletOuCudaCppContext* ctx,
     if (block_count_1d(base*width,256,&blocks,"SFNN2 FT clip")) return -1;
     sfnn2_ft_clip_effective_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,base,virtual_rows,width,alpha);
     return check_kernel_launch("SFNN2 FT clip");
+}
+
+__global__ void sfnn2_probe_kernel(const float* weights, size_t weight_count, const int* indices, float* out, size_t n) {
+    const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i<n) out[i] = indices[i] < 0 || static_cast<size_t>(indices[i]) >= weight_count ? NAN : weights[indices[i]];
+}
+
+extern "C" int bulletou_sfnn2_probe(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
+    BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* output, size_t n) {
+    if (!ctx || !weights || !n || validate_i32_buffer(ctx,indices,n,"SFNN2 probe indices") ||
+        validate_buffer(ctx,output,n,"SFNN2 probe output") || set_context_device(ctx)) return -1;
+    int blocks=0;
+    if (block_count_1d(n,256,&blocks,"SFNN2 probe")) return -1;
+    sfnn2_probe_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,weights->len,indices->ptr,output->ptr,n);
+    return check_kernel_launch("SFNN2 probe");
 }

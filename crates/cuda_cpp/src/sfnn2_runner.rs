@@ -100,7 +100,7 @@ impl Runner {
             || width % 2 != 0
             || stacks == 0
             || batch > 16_777_216
-            || active > 1024
+            || active > 4096
             || rows > 1_000_000
             || width > 1024
             || stacks > 4096
@@ -382,6 +382,12 @@ impl Runner {
     /// Groups are FT weight/bias, L1 weight/bias, L2 weight/bias, output weight/bias.
     pub fn download_weights(&self, ctx: &Context) -> Result<Vec<Vec<f32>>> {
         self.weights.iter().map(|w| w.download(ctx)).collect()
+    }
+
+    /// Read selected master-weight cells without downloading a full tensor.
+    pub fn probe_weights(&self, ctx: &Context, group: usize, offsets: &[usize]) -> Result<Vec<f32>> {
+        let weights = self.weights.get(group).ok_or_else(|| CudaCppError::message("invalid SFNN2 probe group"))?;
+        sfnn2_ft::probe(ctx, weights, offsets)
     }
 
     pub fn snapshot(&self, ctx: &Context) -> Result<Snapshot> {

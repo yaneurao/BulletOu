@@ -48,7 +48,17 @@ impl InitialModel {
         }
         let mut rng = Random(seed);
         let ft_limit = 1.0 / (shape.physical_rows as f32).sqrt();
-        let mut ft = rng.vec(shape.physical_rows * shape.width, ft_limit);
+        let mut ft = if shape.physical_rows == 291_321 {
+            // HalfKA_hm2, CYF ThreatFull, and CYF_EK are separate feature blocks.
+            let mut values = Vec::with_capacity((shape.physical_rows + shape.virtual_rows) * shape.width);
+            for rows in [73_305usize, 216_720, 1_296] {
+                let limit = 1.0 / (rows as f32).sqrt();
+                values.extend((0..rows * shape.width).map(|_| rng.uniform(limit)));
+            }
+            values
+        } else {
+            rng.vec(shape.physical_rows * shape.width, ft_limit)
+        };
         ft.resize((shape.physical_rows + shape.virtual_rows) * shape.width, 0.0);
         let ft_bias = rng.vec(shape.width, ft_limit);
         let l1_limit = 1.0 / (shape.width as f32).sqrt();
@@ -86,5 +96,19 @@ mod tests {
             assert_ne!(a.groups[i][0], a.groups[i][1]);
         }
         assert!(InitialModel::new(Shape { width: 3, ..shape }, 1).is_err());
+    }
+    #[test]
+    fn cyf_feature_blocks_do_not_all_round_to_zero() {
+        let model = InitialModel::new(
+            Shape { physical_rows: 291_321, virtual_rows: 1629, width: 2, stacks: 1, shared_l1: true },
+            1,
+        )
+        .unwrap();
+        let ft = &model.groups[0];
+        for (start, end) in [(0, 73_305), (73_305, 290_025), (290_025, 291_321)] {
+            let block = &ft[start * 2..end * 2];
+            assert!(block.iter().any(|x| (x * 256.0).round_ties_even() != 0.0), "block {start}..{end}");
+        }
+        assert!(ft[291_321 * 2..].iter().all(|&x| x == 0.0));
     }
 }

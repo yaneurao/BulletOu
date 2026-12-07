@@ -26,7 +26,7 @@ impl Shape {
         if self.batch == 0
             || self.batch > 16_777_216
             || self.active == 0
-            || self.active > 1024
+            || self.active > 4096
             || self.rows == 0
             || self.rows > 1_000_000
             || self.width == 0

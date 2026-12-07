@@ -2,6 +2,13 @@
 use super::*;
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_probe(
+        ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *mut ffi::BulletOuCudaCppF32Buffer,
+        indices: *mut ffi::BulletOuCudaCppI32Buffer,
+        output: *mut ffi::BulletOuCudaCppF32Buffer,
+        n: usize,
+    ) -> i32;
     fn bulletou_sfnn2_ft_clip_effective(
         ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -31,6 +38,22 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+pub fn probe(ctx: &Context, weights: &F32Buffer, offsets: &[usize]) -> Result<Vec<f32>> {
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if offsets.iter().any(|&i| i >= weights.len() || i > i32::MAX as usize) {
+        return Err(CudaCppError::message("invalid SFNN2 probe offset"));
+    }
+    let host: Vec<i32> = offsets.iter().map(|&v| v as i32).collect();
+    let indices = I32Buffer::from_host(ctx, &host)?;
+    let output = F32Buffer::new(ctx, host.len())?;
+    check(unsafe {
+        bulletou_sfnn2_probe(ctx.as_ptr(), weights.as_ptr(), indices.as_ptr(), output.as_ptr(), host.len())
+    })?;
+    output.download(ctx)
+}
+
 /// Stockfish-style projection: clip the folded FT weight, change physical rows only.
 pub fn clip_effective(
     ctx: &Context,
@@ -49,7 +72,8 @@ pub struct Gradients<'a> {
     pub bias: &'a F32Buffer,
 }
 
-/// Virtual row for physical row r is `base + r % virtual_rows`.
+/// Virtual row for physical row r is `base + r % virtual_rows`. For known CYF
+/// layouts only the first 73,305 HalfKA rows are factorized; extras are not.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Factorizer {
     pub base: usize,
@@ -142,6 +166,62 @@ pub fn forward_backward_factorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn probe_reads_selected_cells_and_rejects_invalid_offsets() {
+        let ctx = Context::new(0).unwrap();
+        let w = F32Buffer::from_host(&ctx, &[1.0, -2.0, 3.0]).unwrap();
+        assert_eq!(probe(&ctx, &w, &[2, 0, 2]).unwrap(), vec![3.0, 1.0, 3.0]);
+        assert!(probe(&ctx, &w, &[3]).is_err());
+        assert!(probe(&ctx, &w, &[]).unwrap().is_empty());
+    }
+    #[test]
+    fn cyf_extra_rows_do_not_receive_halfka_factorizer() {
+        let ctx = Context::new(0).unwrap();
+        let base = 291_321usize;
+        let virtual_rows = 1629usize;
+        let width = 2usize;
+        let mut weights = vec![0.0; (base + virtual_rows) * width];
+        weights[0] = 0.1;
+        weights[1] = 0.1;
+        weights[73_305 * width] = 0.05;
+        weights[73_305 * width + 1] = 0.05;
+        weights[base * width] = 0.2;
+        weights[base * width + 1] = 0.4;
+        let w = F32Buffer::from_host(&ctx, &weights).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &[0.1, 0.1]).unwrap();
+        let idx = I32Buffer::from_host(&ctx, &[0, 73_305]).unwrap();
+        let empty = I32Buffer::from_host(&ctx, &[-1, -1]).unwrap();
+        let out = F32Buffer::new(&ctx, 2).unwrap();
+        let up = F32Buffer::from_host(&ctx, &[1.0, 0.0]).unwrap();
+        let gw = F32Buffer::new(&ctx, weights.len()).unwrap();
+        let gb = F32Buffer::new(&ctx, 2).unwrap();
+        forward_backward_factorized(
+            &ctx,
+            &idx,
+            &empty,
+            &w,
+            &bias,
+            &out,
+            Some(Gradients { upstream: &up, weights: &gw, bias: &gb }),
+            1,
+            2,
+            base + virtual_rows,
+            width,
+            false,
+            Some(Factorizer { base, virtual_rows, alpha: 1.0 }),
+        )
+        .unwrap();
+        assert!((out.download(&ctx).unwrap()[0] - 0.45 * 0.65).abs() < 1e-6);
+        let g = gw.download(&ctx).unwrap();
+        assert!((g[base * width] - 0.65).abs() < 1e-6);
+        assert!((g[base * width + 1] - 0.45).abs() < 1e-6);
+        weights[73_305 * width] = 1.0;
+        w.upload(&ctx, &weights).unwrap();
+        clip_effective(&ctx, &w, base, virtual_rows, width, 1.0).unwrap();
+        let projected = w.download(&ctx).unwrap();
+        assert_eq!(projected[73_305 * width], 127.0 / 256.0);
+        assert_eq!(&projected[base * width..base * width + 2], &weights[base * width..base * width + 2]);
+    }
     #[test]
     fn clip_effective_changes_only_physical_rows() {
         let ctx = Context::new(0).unwrap();
