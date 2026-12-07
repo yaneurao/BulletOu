@@ -63,6 +63,7 @@ pub struct Runner {
     optimizer: Vec<RangerParamState>,
     gradients: Vec<F32Buffer>,
     ft_out: F32Buffer,
+    ft_cache: F32Buffer,
     dense_out: F32Buffer,
     dense_cache: F32Buffer,
     ft_upstream: F32Buffer,
@@ -161,6 +162,7 @@ impl Runner {
             optimizer,
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,
+            ft_cache: F32Buffer::new(ctx, (batch * width + 1) / 2)?,
             dense_out: F32Buffer::new(ctx, batch)?,
             dense_cache: F32Buffer::new(ctx, batch * 145)?,
             ft_upstream: F32Buffer::new(ctx, batch * width)?,
@@ -306,7 +308,7 @@ impl Runner {
         self.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
-        sfnn2_ft::forward_backward_factorized(
+        sfnn2_ft::forward_backward_factorized_cached(
             ctx,
             &self.stm,
             &self.nstm,
@@ -320,6 +322,7 @@ impl Runner {
             self.width,
             qat,
             self.factorizer,
+            qat.then_some(&self.ft_cache),
         )?;
         sfnn2_dense::forward_backward_shared_cached(
             ctx,
@@ -368,7 +371,7 @@ impl Runner {
             self.shared_l1(true),
             Some(&self.dense_cache),
         )?;
-        sfnn2_ft::forward_backward_factorized(
+        sfnn2_ft::forward_backward_factorized_cached(
             ctx,
             &self.stm,
             &self.nstm,
@@ -386,6 +389,7 @@ impl Runner {
             self.width,
             qat,
             self.factorizer,
+            qat.then_some(&self.ft_cache),
         )?;
         for i in 0..self.weights.len() {
             let s = &self.optimizer[i];

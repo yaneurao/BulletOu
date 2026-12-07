@@ -163,6 +163,8 @@ acc/qaccは上昇したが、4sb目のloss/qlossは1sb目より高い。検証1,
 
 後段のforward中間値をbatch内で保持し、backwardで再計算せずに使用する変更を、同じ実教師・設定で4sb学習して比較した。4sb目のtrain時間は66.8秒から57.2秒（約14.4%短縮）、qaccは0.603519から0.605245、qlossは0.72719034から0.72497232だった。加算順序などの影響で学習値は完全には一致せず、この短期間の比較は長期的な品質同等性を保証しない。batch 65,536時の中間値バッファは約36.25 MiB。QATあり・なし、部分warpと不正bucketを含むケースで、出力・入力勾配・各層の勾配を従来経路と照合した。整数forwardが範囲外になった場合、前batchのキャッシュを使わないことも確認した。
 
+FTのQAT forwardでもclip後の値を1出力あたり2バイトで保持し、backwardのFT重み再読込を省いた。同条件の4sb目のtrain時間は57.2秒から54.2秒（約5.2%短縮）、qaccは0.605245から0.603955、qlossは0.72497232から0.72887834だった。1回ずつの短期比較で、学習の長期的な品質差は判断できない。batch 65,536・FT1024ではGPUメモリをさらに128 MiB使用する。factorizerあり・なし、CYF追加特徴、飽和境界、不正な特徴番号を含むQATケースで、出力とFT重み・biasの勾配を従来経路と照合した。実教師のcheckpoint保存・再開テストも通過した。非QATでは従来の再計算を使う。
+
 内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。L1は共有factorizer（係数1）に限り、none・axis・pair、係数変更、count gate、factorizerのepoch切替は試験開始前に拒否する。all_optimなど未対応の設定が将来のepochに指定された場合もエラーにする。
 
 通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。通常CLIとgrid searchからSFNN2の学習ループと番号付きcheckpointを使用できる。workerはまだ対応していない。

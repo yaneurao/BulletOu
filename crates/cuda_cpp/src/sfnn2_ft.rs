@@ -35,6 +35,7 @@ unsafe extern "C" {
         base: usize,
         virtual_rows: usize,
         alpha: f32,
+        cache: *mut ffi::BulletOuCudaCppF32Buffer,
     ) -> i32;
 }
 
@@ -134,6 +135,15 @@ pub fn forward_backward_factorized(
     qat: bool,
     factorizer: Option<Factorizer>,
 ) -> Result<()> {
+    forward_backward_factorized_cached(ctx, stm, nstm, weights, bias, output, gradients, batch, active, rows, width, qat, factorizer, None)
+}
+
+// Forward and backward must use the same input, weights and factorizer.
+pub(crate) fn forward_backward_factorized_cached(
+    ctx: &Context, stm: &I32Buffer, nstm: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, active: usize,
+    rows: usize, width: usize, qat: bool, factorizer: Option<Factorizer>, cache: Option<&F32Buffer>,
+) -> Result<()> {
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     let f = factorizer.unwrap_or(Factorizer { base: 0, virtual_rows: 0, alpha: 0.0 });
     if factorizer.is_some() && (f.virtual_rows == 0 || f.base.checked_add(f.virtual_rows) != Some(rows)) {
@@ -159,6 +169,7 @@ pub fn forward_backward_factorized(
             f.base,
             f.virtual_rows,
             f.alpha,
+            ptr(cache),
         )
     })
 }
@@ -166,6 +177,39 @@ pub fn forward_backward_factorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qat_cache_matches_recomputed_forward_and_gradients() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let batch = 4; let active = 2; let width = 8;
+        let stm = I32Buffer::from_host(&ctx, &[0, 1, 1, 2, 2, -1, 4, -1]).unwrap();
+        let nstm = I32Buffer::from_host(&ctx, &[2, 1, 1, 0, 0, -1, 4, -1]).unwrap();
+        let bias = f(&[-0.02, 0.0, 254.0/256.0, 255.0/256.0, 0.15, 0.5, 1.1, 0.01]);
+        let up = f(&(0..batch*width).map(|i| (i as f32 - 13.0) / 37.0).collect::<Vec<_>>());
+        for factorizer in [None, Some(Factorizer { base: 3, virtual_rows: 1, alpha: 0.5 })] {
+            let rows = if factorizer.is_some() { 4 } else { 3 };
+            let weights = f(&(0..rows*width).map(|i| (i as f32 % 7.0 - 3.0)/256.0).collect::<Vec<_>>());
+            let out = F32Buffer::new(&ctx, batch*width).unwrap();
+            let gw = F32Buffer::new(&ctx, rows*width).unwrap();
+            let gb = F32Buffer::new(&ctx, width).unwrap();
+            forward_backward_factorized(&ctx, &stm, &nstm, &weights, &bias, &out,
+                Some(Gradients { upstream: &up, weights: &gw, bias: &gb }),
+                batch, active, rows, width, true, factorizer).unwrap();
+            let baseline = [&out, &gw, &gb].map(|b| b.download(&ctx).unwrap());
+            let cache = F32Buffer::new(&ctx, batch*width/2).unwrap();
+            forward_backward_factorized_cached(&ctx, &stm, &nstm, &weights, &bias, &out,
+                None, batch, active, rows, width, true, factorizer, Some(&cache)).unwrap();
+            forward_backward_factorized_cached(&ctx, &stm, &nstm, &weights, &bias, &out,
+                Some(Gradients { upstream: &up, weights: &gw, bias: &gb }),
+                batch, active, rows, width, true, factorizer, Some(&cache)).unwrap();
+            for (buffer, expected) in [&out, &gw, &gb].into_iter().zip(baseline) {
+                for (actual, reference) in buffer.download(&ctx).unwrap().iter().zip(expected) {
+                    assert!((actual.is_nan() && reference.is_nan()) || (actual-reference).abs() < 2e-6,
+                        "factorizer={factorizer:?}, {actual} != {reference}");
+                }
+            }
+        }
+    }
     #[test]
     fn probe_reads_selected_cells_and_rejects_invalid_offsets() {
         let ctx = Context::new(0).unwrap();
@@ -215,6 +259,22 @@ mod tests {
         let g = gw.download(&ctx).unwrap();
         assert!((g[base * width] - 0.65).abs() < 1e-6);
         assert!((g[base * width + 1] - 0.45).abs() < 1e-6);
+        let factorizer = Some(Factorizer { base, virtual_rows, alpha: 1.0 });
+        forward_backward_factorized(&ctx, &idx, &empty, &w, &bias, &out,
+            Some(Gradients { upstream: &up, weights: &gw, bias: &gb }),
+            1, 2, base + virtual_rows, width, true, factorizer).unwrap();
+        let baseline_out = out.download(&ctx).unwrap();
+        let baseline_gw = gw.download(&ctx).unwrap();
+        let baseline_gb = gb.download(&ctx).unwrap();
+        let cache = F32Buffer::new(&ctx, width/2).unwrap();
+        forward_backward_factorized_cached(&ctx, &idx, &empty, &w, &bias, &out, None,
+            1, 2, base + virtual_rows, width, true, factorizer, Some(&cache)).unwrap();
+        forward_backward_factorized_cached(&ctx, &idx, &empty, &w, &bias, &out,
+            Some(Gradients { upstream: &up, weights: &gw, bias: &gb }),
+            1, 2, base + virtual_rows, width, true, factorizer, Some(&cache)).unwrap();
+        assert_eq!(out.download(&ctx).unwrap(), baseline_out);
+        assert_eq!(gw.download(&ctx).unwrap(), baseline_gw);
+        assert_eq!(gb.download(&ctx).unwrap(), baseline_gb);
         weights[73_305 * width] = 1.0;
         w.upload(&ctx, &weights).unwrap();
         clip_effective(&ctx, &w, base, virtual_rows, width, 1.0).unwrap();
