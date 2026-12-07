@@ -578,10 +578,19 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             if chunk.run_validation || chunk.run_quantized_validation {
                 let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
                 let metrics = validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
-                    layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config)
+                    layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config, args.verbose)
                     .map_err(|e| format!("SFNN2 validation failed: {e}"))?;
                 print_sfnn2_scheduled_validation(chunk.epoch, chunk.superbatch, metrics,
                     chunk.run_validation, chunk.run_quantized_validation);
+                if let Some(d) = metrics.diagnostics {
+                    println!("  [loss-diagnostics] epoch {} sb {} positions={} target_entropy={:.8} float_excess={:.8} quantized_excess={:.8} float_mean_abs_logit={:.6} quantized_mean_abs_logit={:.6} quantized_probability_mae={:.6}",
+                        chunk.epoch, chunk.superbatch, metrics.positions, d.target_entropy,
+                        metrics.loss - d.target_entropy, metrics.quantized_loss - d.target_entropy,
+                        d.float_mean_abs_logit, d.quantized_mean_abs_logit, d.quantized_probability_mae);
+                    let display = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |v| format!("{v:.6}"));
+                    println!("  [loss-diagnostics-sign] teacher_non_neutral={} disagreement={} disagreement_loss={} agreement_loss={}",
+                        d.non_neutral, d.sign_disagreement, display(d.sign_disagreement_loss), display(d.sign_agreement_loss));
+                }
                 if let Some(dir) = dir {
                     update_sfnn2_checkpoint_metrics(&dir, &output, chunk.epoch, chunk.superbatch, metrics,
                         chunk.run_validation, chunk.run_quantized_validation)?;
@@ -608,6 +617,19 @@ pub(super) struct ReferenceValidation {
     pub quantized_accuracy: Option<f64>,
     pub loss: f64,
     pub quantized_loss: f64,
+    diagnostics: Option<LossDiagnostics>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LossDiagnostics {
+    target_entropy: f64,
+    float_mean_abs_logit: f64,
+    quantized_mean_abs_logit: f64,
+    quantized_probability_mae: f64,
+    non_neutral: usize,
+    sign_disagreement: usize,
+    sign_disagreement_loss: Option<f64>,
+    sign_agreement_loss: Option<f64>,
 }
 
 pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
@@ -824,6 +846,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
                     positions,
                     config.hard_progress_params.as_ref(),
                     ReferenceLoss::Legacy,
+                    false,
                 )?;
                 print_reference_validation(step, v);
                 validation = Some(v);
@@ -1308,6 +1331,7 @@ fn reference_metrics(
     scores: &[i16],
     outcomes: &[i8],
     loss_config: ReferenceLoss,
+    collect_diagnostics: bool,
 ) -> Result<ReferenceValidation, String> {
     let n = scores.len();
     if n == 0 || float.len() != n || quantized.len() != n || outcomes.len() != n {
@@ -1318,6 +1342,14 @@ fn reference_metrics(
     let mut decisive = 0usize;
     let mut correct = 0usize;
     let mut qcorrect = 0usize;
+    let mut entropy = 0.0f64;
+    let mut float_abs = 0.0f64;
+    let mut quantized_abs = 0.0f64;
+    let mut probability_error = 0.0f64;
+    let mut disagree_count = 0usize;
+    let mut agree_count = 0usize;
+    let mut disagree_loss = 0.0f64;
+    let mut agree_loss = 0.0f64;
     for i in 0..n {
         if !float[i].is_finite() || !quantized[i].is_finite() {
             return Err(format!("non-finite validation output at position {i}"));
@@ -1327,7 +1359,22 @@ fn reference_metrics(
             ReferenceLoss::Bce { target, output_inv_scale } => (target.probability(f32::from(scores[i])), output_inv_scale),
         };
         loss += f64::from(bulletou_lib::validate::bce_with_logits(float[i] * scale, target));
-        qloss += f64::from(bulletou_lib::validate::bce_with_logits(quantized[i] * scale, target));
+        let q_sample_loss = f64::from(bulletou_lib::validate::bce_with_logits(quantized[i] * scale, target));
+        qloss += q_sample_loss;
+        if collect_diagnostics {
+            let t = f64::from(target);
+            if t > 0.0 { entropy -= t * t.ln(); }
+            if t < 1.0 { entropy -= (1.0 - t) * (1.0 - t).ln(); }
+            let f = f64::from(float[i] * scale);
+            let q = f64::from(quantized[i] * scale);
+            float_abs += f.abs(); quantized_abs += q.abs();
+            let probability = if q >= 0.0 { 1.0 / (1.0 + (-q).exp()) } else { let e = q.exp(); e / (1.0 + e) };
+            probability_error += (probability - t).abs();
+            if t != 0.5 {
+                if (t > 0.5) == (q >= 0.0) { agree_count += 1; agree_loss += q_sample_loss; }
+                else { disagree_count += 1; disagree_loss += q_sample_loss; }
+            }
+        }
         if outcomes[i] != 0 {
             decisive += 1;
             let truth = outcomes[i] > 0;
@@ -1344,6 +1391,13 @@ fn reference_metrics(
         quantized_accuracy: (decisive > 0).then(|| qcorrect as f64 / decisive as f64),
         loss: loss / n as f64,
         quantized_loss: qloss / n as f64,
+        diagnostics: collect_diagnostics.then_some(LossDiagnostics {
+            target_entropy: entropy / n as f64, float_mean_abs_logit: float_abs / n as f64,
+            quantized_mean_abs_logit: quantized_abs / n as f64, quantized_probability_mae: probability_error / n as f64,
+            non_neutral: agree_count + disagree_count, sign_disagreement: disagree_count,
+            sign_disagreement_loss: (disagree_count > 0).then(|| disagree_loss / disagree_count as f64),
+            sign_agreement_loss: (agree_count > 0).then(|| agree_loss / agree_count as f64),
+        }),
     })
 }
 
@@ -1365,6 +1419,7 @@ fn validate_reference(
     positions: &[bulletou_lib::shogi::PackedSfenValue],
     progress: Option<&ShogiSfnnProgressQ16Params>,
     loss_config: ReferenceLoss,
+    collect_diagnostics: bool,
 ) -> Result<ReferenceValidation, String> {
     let mut float = Vec::with_capacity(positions.len());
     let mut quantized = Vec::with_capacity(positions.len());
@@ -1392,7 +1447,7 @@ fn validate_reference(
     }
     let scores: Vec<i16> = positions.iter().map(|p| p.score()).collect();
     let outcomes: Vec<i8> = positions.iter().map(|p| p.game_result()).collect();
-    reference_metrics(&float, &quantized, &scores, &outcomes, loss_config)
+    reference_metrics(&float, &quantized, &scores, &outcomes, loss_config, collect_diagnostics)
 }
 
 fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
@@ -1522,12 +1577,23 @@ mod tests {
             "--bce-error-weight-k", "0.5",
         ]).unwrap();
         let mode = scheduled_loss(&args).unwrap();
-        let v = reference_metrics(&[0.4], &[-0.3], &[200], &[1], mode).unwrap();
+        let v = reference_metrics(&[0.4], &[-0.3], &[200], &[1], mode, true).unwrap();
         let target = 0.02 + 0.96 * (0.5 * (1.0 + 1.0 / (1.0 + (-120.0f32 / 380.0).exp())
             - 1.0 / (1.0 + (280.0f32 / 380.0).exp())));
         let bce = |logit: f32| (1.0 + logit.exp()).ln() - target * logit;
         assert!((v.loss - f64::from(bce(0.4 * 600.0 / 340.0))).abs() < 1e-6);
         assert!((v.quantized_loss - f64::from(bce(-0.3 * 600.0 / 340.0))).abs() < 1e-6);
+        let d = v.diagnostics.unwrap();
+        let t = f64::from(target);
+        assert!((d.target_entropy + t * t.ln() + (1.0 - t) * (1.0 - t).ln()).abs() < 1e-6);
+        assert!((d.quantized_mean_abs_logit - f64::from(0.3f32 * 600.0 / 340.0)).abs() < 1e-6);
+        assert_eq!((d.non_neutral, d.sign_disagreement), (1, 1));
+        assert_eq!(d.sign_disagreement_loss, Some(v.quantized_loss));
+        assert_eq!(d.sign_agreement_loss, None);
+        let mixed = reference_metrics(&[0.0; 3], &[0.4, 0.4, 0.0], &[200, -200, 0], &[1, -1, 0], mode, true).unwrap();
+        let split = mixed.diagnostics.unwrap();
+        assert_eq!((split.non_neutral, split.sign_disagreement), (2, 1));
+        assert!(split.sign_disagreement_loss.unwrap() > split.sign_agreement_loss.unwrap());
         assert!(matches!(cuda_cpp_scalar_loss_kind(&args), ScalarLossKind::BceErrorWeighted { k } if k == 0.5));
         args.wrm_in_scaling = 0.0;
         assert!(scheduled_loss(&args).is_err());
@@ -1708,7 +1774,7 @@ mod tests {
             dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 },
         };
         let metrics = ReferenceValidation { positions: 17, decisive: 17, accuracy: Some(0.6),
-            quantized_accuracy: Some(0.5), loss: 0.7, quantized_loss: 0.8 };
+            quantized_accuracy: Some(0.5), loss: 0.7, quantized_loss: 0.8, diagnostics: None };
         append_sfnn2_validation_summary(&args, log, metrics, true, false).unwrap();
         append_sfnn2_validation_summary(&args, log, metrics, false, true).unwrap();
         let content = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
@@ -1736,7 +1802,7 @@ mod tests {
         std::fs::write(root.join(SUMMARY_LEARN_LOG_NAME), format!("{SUMMARY_LEARN_LOG_HEADER}\n{row}\n")).unwrap();
         let metrics = ReferenceValidation {
             positions: 17, decisive: 0, accuracy: None, quantized_accuracy: None,
-            loss: 0.7, quantized_loss: 0.8,
+            loss: 0.7, quantized_loss: 0.8, diagnostics: None,
         };
         update_sfnn2_checkpoint_metrics(&checkpoint, &root, 1, 2, metrics, true, true).unwrap();
         for (path, index) in [(checkpoint.join("learn.log"), 4), (root.join(SUMMARY_LEARN_LOG_NAME), 3)] {
@@ -2146,16 +2212,16 @@ mod tests {
     }
     #[test]
     fn validation_counts_draws_and_uses_engine_truncation() {
-        let v = reference_metrics(&[1.0, -1.0, 0.0], &[-0.001, -1.0, 0.0], &[400, -400, 0], &[1, -1, 0], ReferenceLoss::Legacy).unwrap();
+        let v = reference_metrics(&[1.0, -1.0, 0.0], &[-0.001, -1.0, 0.0], &[400, -400, 0], &[1, -1, 0], ReferenceLoss::Legacy, false).unwrap();
         assert_eq!(v.positions, 3);
         assert_eq!(v.decisive, 2);
         assert_eq!(v.accuracy, Some(1.0));
         assert_eq!(v.quantized_accuracy, Some(1.0)); // -0.001 * 600 truncates to zero
         assert!(v.loss.is_finite() && v.quantized_loss.is_finite());
-        let only_draws = reference_metrics(&[0.0], &[0.0], &[0], &[0], ReferenceLoss::Legacy).unwrap();
+        let only_draws = reference_metrics(&[0.0], &[0.0], &[0], &[0], ReferenceLoss::Legacy, false).unwrap();
         assert_eq!(only_draws.accuracy, None);
         assert!((only_draws.loss - f64::from(std::f32::consts::LN_2)).abs() < 1e-7);
-        assert!(reference_metrics(&[f32::NAN], &[0.0], &[0], &[0], ReferenceLoss::Legacy).is_err());
+        assert!(reference_metrics(&[f32::NAN], &[0.0], &[0], &[0], ReferenceLoss::Legacy, false).is_err());
     }
     #[test]
     fn input_identity_detects_file_and_setting_changes() {
