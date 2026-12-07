@@ -10,6 +10,8 @@ const MAGIC: &[u8; 8] = b"BOSF2S01";
 const MAGIC_SHARED_L1: &[u8; 8] = b"BOSF2S02";
 const MAGIC_FT: &[u8; 8] = b"BOSF2S03";
 const MAGIC_FT_SHARED_L1: &[u8; 8] = b"BOSF2S04";
+const MAGIC_PAIR_L1: &[u8; 8] = b"BOSF2S05";
+const MAGIC_FT_PAIR_L1: &[u8; 8] = b"BOSF2S06";
 const MAX_CURSOR: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,14 +138,18 @@ impl Checkpoint {
     }
     fn validate(&self) -> io::Result<()> {
         let mut lengths = self.shape.lengths()?.to_vec();
-        if self.snapshot.weights.len() == 10 && self.snapshot.optimizer.len() == 10 {
+        if matches!(self.snapshot.weights.len(), 10 | 12) && self.snapshot.optimizer.len() == self.snapshot.weights.len() {
             lengths.extend([16 * self.shape.width, 16]);
+        }
+        if self.snapshot.weights.len() == 12 {
+            let axes = match self.shape.stacks { 72 => 86, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+            lengths.extend([axes * 16 * self.shape.width, axes * 16]);
         }
         // Epoch zero is the production scheduler's independent warmup epoch.
         if self.superbatch == 0
             || self.optimizer_step == 0
             || self.teacher_cursor.len() > MAX_CURSOR
-            || !matches!(self.snapshot.weights.len(), 8 | 10)
+            || !matches!(self.snapshot.weights.len(), 8 | 10 | 12)
             || self.snapshot.optimizer.len() != self.snapshot.weights.len()
         {
             return Err(invalid("invalid SFNN2 checkpoint metadata"));
@@ -174,11 +180,14 @@ impl Checkpoint {
 
     fn write_to(&self, mut w: impl Write) -> io::Result<()> {
         self.validate()?;
-        let magic = match (self.snapshot.ft_factorizer.is_some(), self.snapshot.weights.len() == 10) {
-            (false, false) => MAGIC,
-            (false, true) => MAGIC_SHARED_L1,
-            (true, false) => MAGIC_FT,
-            (true, true) => MAGIC_FT_SHARED_L1,
+        let magic = match (self.snapshot.ft_factorizer.is_some(), self.snapshot.weights.len()) {
+            (false, 8) => MAGIC,
+            (false, 10) => MAGIC_SHARED_L1,
+            (true, 8) => MAGIC_FT,
+            (true, 10) => MAGIC_FT_SHARED_L1,
+            (false, 12) => MAGIC_PAIR_L1,
+            (true, 12) => MAGIC_FT_PAIR_L1,
+            _ => return Err(invalid("invalid SFNN2 group count")),
         };
         w.write_all(magic)?;
         for v in [self.shape.batch, self.shape.active, self.shape.rows, self.shape.width, self.shape.stacks] {
@@ -206,7 +215,7 @@ impl Checkpoint {
     pub fn read_from(mut r: impl Read) -> io::Result<Self> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1].contains(&&magic) {
+        if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1, MAGIC_PAIR_L1, MAGIC_FT_PAIR_L1].contains(&&magic) {
             return Err(invalid("invalid SFNN2 checkpoint magic"));
         }
         let mut dim = || -> io::Result<usize> {
@@ -214,8 +223,12 @@ impl Checkpoint {
         };
         let shape = Shape { batch: dim()?, active: dim()?, rows: dim()?, width: dim()?, stacks: dim()? };
         let mut lengths = shape.lengths()?.to_vec();
-        if &magic == MAGIC_SHARED_L1 || &magic == MAGIC_FT_SHARED_L1 {
+        if &magic == MAGIC_SHARED_L1 || &magic == MAGIC_FT_SHARED_L1 || &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 {
             lengths.extend([16 * shape.width, 16]);
+        }
+        if &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 {
+            let axes = match shape.stacks { 72 => 86, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+            lengths.extend([axes * 16 * shape.width, axes * 16]);
         }
         let epoch = get_u64(&mut r)?;
         let superbatch = get_u64(&mut r)?;
@@ -226,7 +239,7 @@ impl Checkpoint {
         }
         let mut teacher_cursor = vec![0; cursor_len];
         r.read_exact(&mut teacher_cursor)?;
-        let ft_factorizer = if &magic == MAGIC_FT || &magic == MAGIC_FT_SHARED_L1 {
+        let ft_factorizer = if &magic == MAGIC_FT || &magic == MAGIC_FT_SHARED_L1 || &magic == MAGIC_FT_PAIR_L1 {
             let base = usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("FT factorizer base overflow"))?;
             let virtual_rows = usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("FT factorizer rows overflow"))?;
             let bits = u32::try_from(get_u64(&mut r)?).map_err(|_| invalid("FT factorizer coefficient overflow"))?;

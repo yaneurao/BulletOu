@@ -2,6 +2,9 @@
 use super::*;
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_pair_l1(ctx: *mut ffi::BulletOuCudaCppContext, residual: *mut ffi::BulletOuCudaCppF32Buffer,
+        shared: *mut ffi::BulletOuCudaCppF32Buffer, axis: *mut ffi::BulletOuCudaCppF32Buffer,
+        out: *mut ffi::BulletOuCudaCppF32Buffer, stride: usize, stacks: usize, mode: i32) -> i32;
     fn bulletou_sfnn2_transpose_ft(ctx: *mut ffi::BulletOuCudaCppContext, input: *mut ffi::BulletOuCudaCppF32Buffer,
         output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, width: usize) -> i32;
     fn bulletou_sfnn2_prepare_l1(ctx: *mut ffi::BulletOuCudaCppContext, weights: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -44,6 +47,12 @@ unsafe extern "C" {
         quant_w1: *mut ffi::BulletOuCudaCppF32Buffer,
         transposed: i32,
     ) -> i32;
+}
+
+pub(crate) fn pair_l1(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, axis: &F32Buffer,
+    out: Option<&F32Buffer>, stride: usize, stacks: usize, mode: i32) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_pair_l1(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), axis.as_ptr(),
+        out.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), stride, stacks, mode) })
 }
 
 pub struct SharedL1<'a> {
@@ -223,6 +232,40 @@ pub(crate) fn forward_backward_shared_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_fold_gradients_and_effective_clip_match_reference() {
+        let ctx = Context::new(0).unwrap();
+        for stacks in [8usize, 72] {
+            let axes = if stacks == 72 { 86 } else { 8 }; let stride = 3;
+            let residual: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 7.0 - 3.0) * 0.4).collect();
+            let shared = vec![0.1, -0.2, 0.3];
+            let axis: Vec<f32> = (0..axes*stride).map(|i| (i as f32 % 11.0 - 5.0) * 0.01).collect();
+            let grad: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 13.0 - 6.0) * 0.02).collect();
+            let r = F32Buffer::from_host(&ctx, &residual).unwrap(); let s = F32Buffer::from_host(&ctx, &shared).unwrap();
+            let a = F32Buffer::from_host(&ctx, &axis).unwrap(); let out = F32Buffer::new(&ctx, stacks*stride).unwrap();
+            pair_l1(&ctx,&r,&s,&a,Some(&out),stride,stacks,0).unwrap();
+            let actual = out.download(&ctx).unwrap();
+            let sg = F32Buffer::new(&ctx, stride).unwrap(); let ag = F32Buffer::new(&ctx, axes*stride).unwrap();
+            let g = F32Buffer::from_host(&ctx, &grad).unwrap();
+            pair_l1(&ctx,&g,&sg,&ag,None,stride,stacks,1).unwrap();
+            let mut expected_s = vec![0.0; stride]; let mut expected_a = vec![0.0; axes*stride];
+            for b in 0..stacks {
+                let p=b%8; let k=b/8;
+                let terms = if stacks == 72 { vec![k/3,3+k%3,6+p*9+k,78+p] } else { vec![p] };
+                for i in 0..stride {
+                    let mut factor=shared[i];
+                    for &id in &terms { factor += axis[id*stride+i]; expected_a[id*stride+i] += grad[b*stride+i]; }
+                    expected_s[i] += grad[b*stride+i];
+                    assert!((actual[b*stride+i] - (residual[b*stride+i]+factor)).abs() < 1e-6);
+                }
+            }
+            for (x,y) in sg.download(&ctx).unwrap().iter().zip(expected_s) { assert!((x-y).abs() < 1e-5); }
+            for (x,y) in ag.download(&ctx).unwrap().iter().zip(expected_a) { assert!((x-y).abs() < 1e-5); }
+            pair_l1(&ctx,&r,&s,&a,None,stride,stacks,2).unwrap();
+            pair_l1(&ctx,&r,&s,&a,Some(&out),stride,stacks,0).unwrap();
+            for value in out.download(&ctx).unwrap() { assert!(value.abs() <= 127.0/128.0 + 1e-6); }
+        }
+    }
     #[test]
     fn stockfish_fake_quant_dense_matches_pytorch_forward_and_gradients() {
         let ctx = Context::new(0).unwrap();

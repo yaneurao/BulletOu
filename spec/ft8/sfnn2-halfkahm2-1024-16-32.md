@@ -208,7 +208,7 @@ SFNN2は`all_optim`の有無にかかわらずFT重み・活性値のfake quanti
 
 FP32 moment領域の解放後、RTX 4090・同じ実教師・RAdam・lambda=1・batch 65,536・39,976,960局面/sbの4sb試験では、学習中のGPU全体使用量はall_optim=falseで3,908MiB、trueで3,616MiBだった。これは他プロセス分を含む観測値で、条件間では292MiB減少した。4sb目のtrain時間はfalse 48.8秒、true 48.4秒、qaccはfalse 0.605323、true 0.604250、qlossはfalse 0.72594490、true 0.73000795だった。trueの4sb目は勾配16件、moment 3,136,659件の範囲超過があり、NaN警告はなかった。各1回の短期比較であり、長期品質への影響は未検証。小型モデルのFP32↔FP16切替、分割checkpoint保存・復元、実教師でのepoch切替と同一epoch内の再開を確認した。
 
-内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。L1は共有factorizer（係数1）に限り、none・axis・pair、係数変更、count gate、factorizerのepoch切替は試験開始前に拒否する。未対応の設定が将来のepochに指定された場合もエラーにする。
+内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。当時のL1は共有factorizer（係数1）に限っていた。その後のpair対応とepoch設定の制限は「量子化と学習用重み」を参照。
 
 通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。通常CLIとgrid searchからSFNN2の学習ループと番号付きcheckpointを使用できる。workerはまだ対応していない。
 
@@ -252,6 +252,8 @@ raw    = b3 + dot(W3, concat(v1, v2)) + z1[14] - z1[15]
 `raw / 16384` が学習モデル出力。エンジン評価値の基準は `trunc(raw * 600 / 16384)`（0方向に切り捨て）。既存の可変 `FV_SCALE` を残す場合、既定 `FV_SCALE=16` でこの値と一致させ、`score = trunc(raw * 600 * 16 / (16384 * FV_SCALE))` とする。積と分母はi64で計算し、最後に既存の `VALUE_MAX_EVAL` 範囲へclipする。評価値を途中で整数化してからFV_SCALE除算すると丸めが変わるため、分数全体を1回だけ除算する。
 
 ## 量子化と学習用重み
+
+L1 factorizerは `shared` と `pair` に対応する。`k3k3_progress8` の `pair` はshared、2つの玉位置軸、玉位置対×進行度、進行度軸をbucket residualに加える。`progress8` のみの場合はsharedと進行度軸を加える。係数は1に限る。checkpointにはfactorizerとそのoptimizer状態を保存し、nn.binには実効重みを畳み込む。学習中にfactorizerを切り替えることは未対応で、指定した最終epoch以内に切替がある場合は学習開始前に拒否する。最終epochより後の切替指定は、実際にそのepochまで延長するまでは許容する。
 
 通常CLIのSFNN2学習では `"optimizer": "radam"` または `"optimizer": "adamw"` を指定できる。AdamWは1次・2次momentのバイアス補正と、勾配更新から独立したweight decayを使用する。`optimizer_beta1`、`optimizer_beta2`、`optimizer_epsilon`、`optimizer_weight_decay` と各層のlr倍率を適用する。FT momentのFP16化も利用できる。optimizer名はcheckpointに保存し、異なるoptimizerでのresumeは拒否する。名前が保存されていない従来checkpointはRAdamとして扱う。
 

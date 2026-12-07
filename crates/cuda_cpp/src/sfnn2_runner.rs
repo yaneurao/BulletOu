@@ -79,6 +79,7 @@ pub struct Runner {
     targets: F32Buffer,
     entry: F32Buffer,
     weights: Vec<F32Buffer>,
+    pair_effective_l1: Option<(F32Buffer, F32Buffer)>,
     optimizer: Vec<RefCell<RangerParamState>>,
     ft_half_moments: RefCell<Option<FtHalfMoments>>,
     ft_half_gradients: Cell<bool>,
@@ -96,6 +97,30 @@ pub struct Runner {
 }
 
 impl Runner {
+    /// Adds the axis tensors after shared L1; stack layouts are 8 or 9×8.
+    pub fn with_pair_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
+        let axes = match self.stacks { 72 => 86, 8 => 8, _ => return Err(CudaCppError::message("unsupported SFNN2 pair layout")) };
+        if self.weights.len() != 10 || weights.len() != axes * 16 * self.width || bias.len() != axes * 16
+            || weights.iter().chain(bias).any(|v| !v.is_finite()) {
+            return Err(CudaCppError::message("invalid SFNN2 pair L1 tensors"));
+        }
+        for values in [weights, bias] {
+            self.weights.push(F32Buffer::from_host(ctx, values)?);
+            self.optimizer.push(RefCell::new(RangerParamState::from_host_weights(ctx, values)?));
+            self.gradients.push(F32Buffer::new(ctx, values.len())?);
+        }
+        self.pair_effective_l1 = Some((F32Buffer::new(ctx, self.stacks * 16 * self.width)?,
+            F32Buffer::new(ctx, self.stacks * 16)?));
+        Ok(self)
+    }
+
+    fn prepare_pair_l1(&self, ctx: &Context) -> Result<()> {
+        if let Some((w, b)) = &self.pair_effective_l1 {
+            sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], Some(w), 16*self.width, self.stacks, 0)?;
+            sfnn2_dense::pair_l1(ctx, &self.weights[3], &self.weights[9], &self.weights[11], Some(b), 16, self.stacks, 0)?;
+        }
+        Ok(())
+    }
     /// Adds bucket-independent L1 weight and bias with independent optimizer state.
     pub fn with_shared_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
         if self.weights.len() != 8
@@ -184,6 +209,7 @@ impl Runner {
             targets: F32Buffer::new(ctx, batch)?,
             entry: F32Buffer::new(ctx, batch)?,
             weights,
+            pair_effective_l1: None,
             optimizer,
             ft_half_moments: RefCell::new(None),
             ft_half_gradients: Cell::new(false),
@@ -223,8 +249,8 @@ impl Runner {
 
     fn dense_weights(&self) -> sfnn2_dense::Weights<'_> {
         sfnn2_dense::Weights {
-            w1: &self.weights[2],
-            b1: &self.weights[3],
+            w1: self.pair_effective_l1.as_ref().map_or(&self.weights[2], |p| &p.0),
+            b1: self.pair_effective_l1.as_ref().map_or(&self.weights[3], |p| &p.1),
             w2: &self.weights[4],
             b2: &self.weights[5],
             w3: &self.weights[6],
@@ -248,6 +274,7 @@ impl Runner {
 
     fn forward_impl(&self, ctx: &Context, batch: Batch<'_>, qat: bool, cache: bool) -> Result<Vec<f32>> {
         self.validate_batch(&batch)?;
+        self.prepare_pair_l1(ctx)?;
         self.stm.upload(ctx, batch.stm)?;
         self.nstm.upload(ctx, batch.nstm)?;
         self.buckets.upload(ctx, batch.buckets)?;
@@ -341,6 +368,7 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
     ) -> Result<ScalarLossReadback> {
         self.validate_batch(&batch)?;
+        self.prepare_pair_l1(ctx)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
             return Err(CudaCppError::message("SFNN2 FP16 FT moments do not support SGD"));
@@ -350,13 +378,13 @@ impl Runner {
         }
         let mut group_params = vec![params; self.weights.len()];
         let multipliers = [lrs.ft, lrs.ft, lrs.l1, lrs.l1, lrs.l2, lrs.l2 * lrs.l2_bias,
-            lrs.output, lrs.output, lrs.l1, lrs.l1];
+            lrs.output, lrs.output, lrs.l1, lrs.l1, lrs.l1, lrs.l1];
         for (p, multiplier) in group_params.iter_mut().zip(multipliers) {
             p.radam.learning_rate *= multiplier;
             p.validate()?;
         }
         for (i, limit) in [(2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
-            if i == 2 && self.weights.len() == 10 {
+            if i == 2 && self.weights.len() >= 10 {
                 continue;
             }
             let p = &mut group_params[i];
@@ -405,7 +433,9 @@ impl Runner {
         let dense_input = if transpose { &self.ft_upstream } else { &self.ft_out };
         let ft_gradient = if transpose { &self.ft_out } else { &self.ft_upstream };
         if qat {
-            sfnn2_dense::prepare_l1_mode(ctx, &self.weights[2], self.weights.get(8), &self.quant_l1, self.width, self.stacks, true)?;
+            sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1,
+                if self.pair_effective_l1.is_some() { None } else { self.weights.get(8) },
+                &self.quant_l1, self.width, self.stacks, true)?;
         }
         sfnn2_dense::forward_backward_shared_mode(
             ctx,
@@ -480,6 +510,10 @@ impl Runner {
             qat.then_some(&self.quant_ft),
             self.ft_half_gradients.get(),
         )?;
+        if self.pair_effective_l1.is_some() {
+            sfnn2_dense::pair_l1(ctx, &self.gradients[2], &self.gradients[8], &self.gradients[10], None, 16*self.width, self.stacks, 1)?;
+            sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], None, 16, self.stacks, 1)?;
+        }
         for i in 0..self.weights.len() {
             let s = self.optimizer[i].borrow();
             let half = self.ft_half_moments.borrow();
@@ -497,7 +531,9 @@ impl Runner {
                 adamw,
             )?;
         }
-        if self.weights.len() == 10 {
+        if self.pair_effective_l1.is_some() {
+            sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], None, 16*self.width, self.stacks, 2)?;
+        } else if self.weights.len() == 10 {
             sfnn2_dense::clip_l1_shared(ctx, &self.weights[2], &self.weights[8], self.width, self.stacks)?;
         }
         self.loss.download(ctx)
@@ -645,6 +681,47 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_l1_updates_and_resumes_with_fp32_and_fp16_ft_moments() {
+        let ctx = Context::new(0).unwrap();
+        let ft = [0.1; 8]; let ft_bias = [0.2; 4];
+        let l1 = [0.01; 512]; let l1_bias = [0.15; 128];
+        let l2 = [0.02; 8192]; let l2_bias = [0.1; 256];
+        let output = [0.01; 768]; let output_bias = [0.0; 8];
+        let create = || Runner::new(&ctx, 2, 1, 2, 4, 8, InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }).unwrap().with_shared_l1(&ctx, &[0.02;64], &[0.01;16]).unwrap()
+            .with_pair_l1(&ctx, &[0.01;512], &[0.01;128]).unwrap();
+        let batch = || Batch { stm: &[0,1], nstm: &[1,0], buckets: &[0,7], targets: &[0.8,0.7], entry_weights: &[1.0;2] };
+        for (half, adamw) in [(false,false), (true,false), (false,true), (true,true)] {
+            let continuous=create(); continuous.set_ft_half_moments(&ctx,half).unwrap();
+            let step = |r: &Runner, n| {
+                let p=RangerUpdateParams { radam: RAdamUpdateParams { step:n, learning_rate:0.01, ..Default::default() },
+                    lookahead_period:u64::MAX, ..Default::default() };
+                r.step_with_qat_lrs_optimizer(&ctx,batch(),p,ScalarLossKind::BceWithLogits,1.0,true,
+                    LayerLrMultipliers::default(),adamw).unwrap();
+            };
+            for n in 1..=3 { step(&continuous,n); }
+            let saved=continuous.snapshot(&ctx).unwrap();
+            assert!(saved.weights[10].iter().any(|&v| v != 0.01));
+            assert!(saved.optimizer[10].momentum.iter().any(|&v| v != 0.0));
+            let checkpoint=crate::sfnn2_checkpoint::Checkpoint {
+                shape:crate::sfnn2_checkpoint::Shape { batch:2,active:1,rows:2,width:4,stacks:8 },
+                epoch:1,superbatch:1,optimizer_step:3,teacher_cursor:vec![],snapshot:saved.clone(),
+            };
+            let path=std::env::temp_dir().join(format!("sfnn2-pair-{}-{half}.bin",std::process::id()));
+            checkpoint.save_new(&path).unwrap();
+            let loaded=crate::sfnn2_checkpoint::Checkpoint::load(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(loaded.snapshot,saved);
+            let resumed=create(); resumed.restore(&ctx,&loaded.snapshot).unwrap(); resumed.set_ft_half_moments(&ctx,half).unwrap();
+            for n in 4..=6 { step(&continuous,n); step(&resumed,n); }
+            for (left,right) in continuous.snapshot(&ctx).unwrap().weights.iter().zip(resumed.snapshot(&ctx).unwrap().weights) {
+                for (&x,y) in left.iter().zip(right) { assert!((x-y).abs()<1e-6); }
+            }
+        }
+    }
     #[test]
     fn adamw_snapshot_resume_matches_continuous_updates() {
         let ctx = Context::new(0).unwrap();

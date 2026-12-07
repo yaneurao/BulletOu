@@ -301,6 +301,85 @@ extern "C" int bulletou_sfnn2_l1_clip_shared(BulletOuCudaCppContext* ctx, Bullet
     return check_kernel_launch("SFNN2 l1 clip");
 }
 
+// `pair` uses the ordinary SFNN layout: king axes, king/progress pairs,
+// then progress axis. Progress-only architectures have only the latter.
+__device__ __forceinline__ int sfnn2_pair_term(size_t bucket, size_t stacks, int term) {
+    const int progress = static_cast<int>(bucket % 8);
+    if (stacks == 8) return term == 0 ? progress : -1;
+    const int king = static_cast<int>(bucket / 8);
+    switch (term) {
+        case 0: return king / 3;
+        case 1: return 3 + king % 3;
+        case 2: return 6 + progress * 9 + king;
+        case 3: return 78 + progress;
+        default: return -1;
+    }
+}
+
+__global__ void sfnn2_pair_fold_kernel(const float* residual, const float* shared,
+    const float* axis, float* out, size_t stride, size_t stacks, bool clip) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= stacks * stride) return;
+    const size_t b = i / stride, cell = i % stride;
+    float factor = shared[cell];
+    for (int t = 0; t < 4; ++t) {
+        const int a = sfnn2_pair_term(b, stacks, t);
+        if (a >= 0) factor += axis[static_cast<size_t>(a) * stride + cell];
+    }
+    if (clip) {
+        const float limit = 127.0f / 128.0f;
+        out[i] = fminf(__fsub_rn(limit, factor), fmaxf(__fsub_rn(-limit, factor), residual[i]));
+    } else out[i] = residual[i] + factor;
+}
+
+__global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_grad,
+    float* axis_grad, size_t stride, size_t stacks, size_t axes) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= (axes + 1) * stride) return;
+    const size_t a = i / stride, cell = i % stride;
+    float sum = 0.0f;
+    if (a == 0) {
+        for (size_t b = 0; b < stacks; ++b) sum += bucket_grad[b * stride + cell];
+    } else if (stacks == 8) {
+        sum = bucket_grad[(a - 1) * stride + cell];
+    } else {
+        const size_t id = a - 1;
+        if (id < 6) {
+            for (size_t k = 0; k < 3; ++k) {
+                const size_t king = id < 3 ? id*3+k : k*3+id-3;
+                for (size_t p = 0; p < 8; ++p) sum += bucket_grad[(king*8+p)*stride+cell];
+            }
+        } else if (id < 78) {
+            const size_t p=(id-6)/9, king=(id-6)%9;
+            sum = bucket_grad[(king*8+p)*stride+cell];
+        } else {
+            const size_t p=id-78;
+            for (size_t king=0; king<9; ++king) sum += bucket_grad[(king*8+p)*stride+cell];
+        }
+    }
+    if (a == 0) shared_grad[cell] = sum;
+    else axis_grad[(a - 1) * stride + cell] = sum;
+}
+
+extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* residual,
+    BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* axis, BulletOuCudaCppF32Buffer* out,
+    size_t stride, size_t stacks, int mode) {
+    if (!ctx || !stride || (stacks != 8 && stacks != 72) || mode < 0 || mode > 2)
+        return fail_message("invalid SFNN2 pair layout");
+    const size_t axes = stacks == 72 ? 86 : 8;
+    if (validate_buffer(ctx,residual,stacks*stride,"SFNN2 pair residual") ||
+        validate_buffer(ctx,shared,stride,"SFNN2 pair shared") ||
+        validate_buffer(ctx,axis,axes*stride,"SFNN2 pair axes") ||
+        (mode == 0 && validate_buffer(ctx,out,stacks*stride,"SFNN2 pair output")) || set_context_device(ctx)) return -1;
+    const size_t count = mode == 1 ? (axes+1)*stride : stacks*stride;
+    int blocks=0;
+    if (block_count_1d(count,256,&blocks,"SFNN2 pair L1")) return -1;
+    if (mode == 1) sfnn2_pair_grad_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,axis->ptr,stride,stacks,axes);
+    else sfnn2_pair_fold_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,axis->ptr,
+        mode == 2 ? residual->ptr : out->ptr,stride,stacks,mode == 2);
+    return check_kernel_launch("SFNN2 pair L1");
+}
+
 // The FT cache packs four unsigned activations per 32-bit word. Dense cache
 // contains the quantized activation arrays in sample-major order.
 __global__ void sfnn2_saturation_counts_kernel(const unsigned* ft, const float* dense,

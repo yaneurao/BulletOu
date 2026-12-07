@@ -204,33 +204,40 @@ struct Probe {
 /// Construct the same runner for a fresh run or a scheduled resume.
 fn make_sfnn2_runner(
     ctx: &Context, arch: ReferenceArch, batch: usize, active: usize, seed: u64,
-    state: Option<&sfnn2_checkpoint::Checkpoint>,
+    state: Option<&sfnn2_checkpoint::Checkpoint>, pair: bool,
 ) -> Result<sfnn2_runner::Runner, String> {
     let factorizer = sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 };
     let fresh;
     let groups = if let Some(state) = state {
         if state.shape.batch != batch || state.shape.active != active
             || state.shape.rows != arch.rows() + 1629 || state.shape.width != sfnn2_file::FT_WIDTH
-            || state.shape.stacks != arch.stacks() || state.snapshot.weights.len() != 10
+            || state.shape.stacks != arch.stacks() || state.snapshot.weights.len() != if pair { 12 } else { 10 }
             || state.snapshot.ft_factorizer != Some(factorizer)
         {
             return Err("SFNN2 checkpoint architecture, factorizer or batch layout differs".into());
         }
         &state.snapshot.weights
     } else {
-        fresh = sfnn2_init::InitialModel::new(sfnn2_init::Shape {
+        let mut initial = sfnn2_init::InitialModel::new(sfnn2_init::Shape {
             physical_rows: arch.rows(), virtual_rows: 1629, width: sfnn2_file::FT_WIDTH,
             stacks: arch.stacks(), shared_l1: true,
         }, seed).map_err(str::to_owned)?.groups;
+        if pair {
+            let axes = if arch == ReferenceArch::Halfka { 86 } else { 8 };
+            initial.push(vec![0.0; axes * 16 * sfnn2_file::FT_WIDTH]);
+            initial.push(vec![0.0; axes * 16]);
+        }
+        fresh = initial;
         &fresh
     };
     let init = sfnn2_runner::InitialWeights {
         ft: &groups[0], ft_bias: &groups[1], l1: &groups[2], l1_bias: &groups[3],
         l2: &groups[4], l2_bias: &groups[5], output: &groups[6], output_bias: &groups[7],
     };
-    let runner = sfnn2_runner::Runner::new_with_factorizer(ctx, batch, active, arch.rows() + 1629,
+    let mut runner = sfnn2_runner::Runner::new_with_factorizer(ctx, batch, active, arch.rows() + 1629,
         sfnn2_file::FT_WIDTH, arch.stacks(), init, Some(factorizer)).map_err(|e| e.to_string())?
         .with_shared_l1(ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
+    if pair { runner = runner.with_pair_l1(ctx, &groups[10], &groups[11]).map_err(|e| e.to_string())?; }
     if let Some(state) = state {
         runner.restore(ctx, &state.snapshot).map_err(|e| e.to_string())?;
     }
@@ -258,20 +265,35 @@ fn scheduled_layer_lrs(args: &Args) -> sfnn2_runner::LayerLrMultipliers {
         l2: args.sfnn_l2_lr_mult, l2_bias: args.sfnn_l2_bias_lr_mult, output: args.sfnn_l3_lr_mult }
 }
 
-fn validate_sfnn2_factorizer_settings(args: &Args) -> Result<(), String> {
-    if args.sfnn_factorized == Some(false)
-        || args.sfnn_factorizer.is_some_and(|spec| spec != SfnnFactorizerSpec::SHARED)
-        || args.sfnn_factorizer_alpha.is_some_and(|alpha| !alpha.is_default())
-        || args.sfnn_factorizer_residual_decay != 0.0 || args.sfnn_bucket_counts.is_some() {
-        return Err("SFNN2 scheduled training currently requires L1 shared factorizer with coefficient 1 and no bucket-count gates".into());
-    }
+fn sfnn2_pair_setting(args: &Args) -> Result<bool, String> {
+    let mut spec = args.sfnn_factorizer.unwrap_or(SfnnFactorizerSpec::SHARED);
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)
             .map_err(|e| format!("invalid epoch settings: {e}"))?;
-        if settings.contains_key("sfnn_l1_factorizer") {
-            return Err("SFNN2 scheduled L1 factorizer changes are not supported yet".into());
+        if let Some(schedule) = settings.get("sfnn_l1_factorizer") {
+            validate_epoch_setting("sfnn_l1_factorizer", schedule)?;
+            spec = epoch_setting_value_for("sfnn_l1_factorizer", schedule, 1)?.as_str().unwrap().parse()?;
+            for (key, value) in schedule.as_object().unwrap() {
+                let epoch: usize = key[5..].parse().unwrap();
+                let scheduled: SfnnFactorizerSpec = value.as_str().unwrap().parse()?;
+                if epoch <= args.max_epochs.unwrap_or(usize::MAX) && scheduled != spec {
+                    return Err("SFNN2 L1 factorizer changes during training are not supported yet".into());
+                }
+            }
         }
     }
+    if spec == SfnnFactorizerSpec::PAIR { Ok(true) }
+    else if spec == SfnnFactorizerSpec::SHARED { Ok(false) }
+    else { Err("SFNN2 supports L1 shared or pair factorizer only".into()) }
+}
+
+fn validate_sfnn2_factorizer_settings(args: &Args) -> Result<(), String> {
+    if args.sfnn_factorized == Some(false)
+        || args.sfnn_factorizer_alpha.is_some_and(|alpha| !alpha.is_default())
+        || args.sfnn_factorizer_residual_decay != 0.0 || args.sfnn_bucket_counts.is_some() {
+        return Err("SFNN2 requires L1 shared or pair factorizer with coefficient 1 and no bucket-count gates".into());
+    }
+    sfnn2_pair_setting(args)?;
     Ok(())
 }
 
@@ -374,7 +396,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "sfnn_ft_lr_mult",
             "sfnn_l1_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
-            "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments"];
+            "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
         }
@@ -399,7 +421,8 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
         test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
         trace_updates: false,
     };
-    eprintln!("  SFNN2: {}, Stockfish-style fake quantization, shared L1 factorizer; qvalid uses integer inference", args.optimizer.cli_name());
+    eprintln!("  SFNN2: {}, Stockfish-style fake quantization, {} L1 factorizer; qvalid uses integer inference",
+        args.optimizer.cli_name(), if sfnn2_pair_setting(&args)? { "pair" } else { "shared" });
     run_scheduled_batches(&args, &identity)?;
     Ok(())
 }
@@ -523,7 +546,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let b = sample.batch;
         if runner.is_none() {
             runner = Some(make_sfnn2_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
-                identity_args.seed, restored.take().as_ref())?);
+                identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?);
         }
         let step = losses.len() + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
@@ -790,7 +813,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         if runner.is_none() {
             let state = restored.take().map(|(state, _)| state);
             runner = Some(make_sfnn2_runner(&ctx, reference_arch, b.layout.batch_size, b.layout.max_active,
-                args.seed, state.as_ref())?);
+                args.seed, state.as_ref(), false)?);
         }
         if args.trace_updates && probes.is_none() {
             probes = Some(make_update_probes(runner.as_ref().unwrap(), &ctx, &b, reference_arch)?);
@@ -1104,7 +1127,7 @@ fn write_numbered_checkpoint(
         || state.shape.rows != reference_arch.rows() + 1629
         || state.shape.width != sfnn2_file::FT_WIDTH
         || state.shape.stacks != reference_arch.stacks()
-        || state.snapshot.weights.len() != 10
+        || state.snapshot.weights.len() != if sfnn2_pair_setting(args)? { 12 } else { 10 }
         || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer {
             base: reference_arch.rows(), virtual_rows: 1629, alpha: 1.0,
         })
@@ -1233,7 +1256,7 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
         || state.shape.batch != args.batch_size || state.shape.active != arch.feature().max_active()
         || state.shape.rows != arch.rows() + 1629
         || state.shape.width != sfnn2_file::FT_WIDTH || state.shape.stacks != arch.stacks()
-        || state.snapshot.weights.len() != 10
+        || !matches!(state.snapshot.weights.len(), 10 | 12)
         || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 })
         || cursor != sidecar_cursor || saved.identity != identity
         || recorded_positions != Some(expected_positions) || recorded_batch != Some(saved_batches)
@@ -1494,14 +1517,35 @@ fn validate_reference(
 
 fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
     use std::io::Write;
-    if groups.len() != 10 {
+    if !matches!(groups.len(), 10 | 12) {
         return Err("SFNN2 reference expects FT and L1 factorizers".into());
     }
+    let fold = |residual: &[f32], shared: &[f32], axis: &[f32], stride: usize| -> Result<Vec<f32>, String> {
+        let stacks = arch.stacks(); let axes = if stacks == 72 { 86 } else { 8 };
+        if residual.len() != stacks*stride || shared.len() != stride || axis.len() != axes*stride {
+            return Err("invalid SFNN2 pair L1 export shape".into());
+        }
+        let mut out = vec![0.0; residual.len()];
+        for b in 0..stacks {
+            let p = b % 8; let king = b / 8;
+            let terms = if stacks == 72 { vec![king/3, 3+king%3, 6+p*9+king, 78+p] } else { vec![p] };
+            for i in 0..stride {
+                let mut factor = shared[i];
+                for &a in &terms { factor += axis[a*stride+i]; }
+                out[b*stride+i] = residual[b*stride+i] + factor;
+            }
+        }
+        Ok(out)
+    };
+    let folded = if groups.len() == 12 {
+        Some((fold(&groups[2], &groups[8], &groups[10], 16*sfnn2_file::FT_WIDTH)?,
+            fold(&groups[3], &groups[9], &groups[11], 16)?))
+    } else { None };
     let w = sfnn2_file::FloatWeights {
         ft: &groups[0],
         ft_bias: &groups[1],
-        l1: &groups[2],
-        l1_bias: &groups[3],
+        l1: folded.as_ref().map_or(&groups[2], |v| &v.0),
+        l1_bias: folded.as_ref().map_or(&groups[3], |v| &v.1),
         l2: &groups[4],
         l2_bias: &groups[5],
         output: &groups[6],
@@ -1514,11 +1558,11 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
     }
     let network = match arch {
         ReferenceArch::Halfka => ExportNetwork::Basic(
-            sfnn2_file::Network::from_float_with_factorizers(&w, Some(1.0), Some(&shared))
+            sfnn2_file::Network::from_float_with_factorizers(&w, Some(1.0), folded.is_none().then_some(&shared))
                 .map_err(|e| e.to_string())?,
         ),
         ReferenceArch::Cyf => ExportNetwork::Cyf(
-            sfnn2_file::CyfNetwork::from_float_with_factorizers(&w, Some(1.0), Some(&shared))
+            sfnn2_file::CyfNetwork::from_float_with_factorizers(&w, Some(1.0), folded.is_none().then_some(&shared))
                 .map_err(|e| e.to_string())?,
         ),
     };
@@ -1570,6 +1614,9 @@ mod tests {
         other.loss_bce_with_logits = true;
         other.epoch_settings_json = Some(r#"{"sfnn_ft_fp16":{"epoch1":false,"epoch2":true}}"#.into());
         validate_cli_options(&other, &raw).unwrap();
+        other.epoch_settings_json = Some(r#"{"sfnn_l1_factorizer":{"epoch1":"pair","epoch99":"shared"}}"#.into());
+        validate_cli_options(&other, &raw).unwrap();
+        assert!(sfnn2_pair_setting(&other).unwrap());
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-sfnn2-cli-options-{}-{nonce}.json", std::process::id()));
         other.epoch_settings_json = None;
@@ -1606,7 +1653,7 @@ mod tests {
         assert!(validate_sfnn2_factorizer_settings(&shared).is_ok());
         let mut pair = args.clone();
         pair.sfnn_factorizer = Some(SfnnFactorizerSpec::PAIR);
-        assert!(validate_sfnn2_factorizer_settings(&pair).unwrap_err().contains("shared"));
+        assert!(validate_sfnn2_factorizer_settings(&pair).is_ok());
         let mut none = args.clone();
         none.sfnn_factorized = Some(false);
         assert!(validate_sfnn2_factorizer_settings(&none).is_err());
@@ -1616,6 +1663,11 @@ mod tests {
         let mut scheduled = args;
         scheduled.epoch_settings_json = Some(r#"{"sfnn_l1_factorizer":{"epoch1":"shared","epoch3":"pair"}}"#.into());
         assert!(validate_sfnn2_factorizer_settings(&scheduled).unwrap_err().contains("changes"));
+        scheduled.max_epochs = Some(30);
+        scheduled.epoch_settings_json = Some(r#"{"sfnn_l1_factorizer":{"epoch1":"pair","epoch99":"shared"}}"#.into());
+        assert!(sfnn2_pair_setting(&scheduled).unwrap());
+        scheduled.max_epochs = Some(99);
+        assert!(sfnn2_pair_setting(&scheduled).unwrap_err().contains("changes"));
     }
     #[test]
     fn scheduled_bce_uses_configured_teacher_and_output_scaling() {
@@ -1903,10 +1955,12 @@ mod tests {
     fn actual_adamw_saves_and_resumes_without_optimizer_mismatch() {
         let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
         let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let cyf = std::env::var_os("BULLETOU_SFNN2_TEST_CYF").is_some();
+        let arch = if cyf { CYF_ARCH } else { sfnn2_file::ARCH };
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("bulletou-sfnn2-adamw-{}-{nonce}", std::process::id()));
         let mut args = Args::try_parse_from([
-            "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH,
+            "bulletou", "--teacher", &teacher, "--arch", arch,
             "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
             "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
             "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
@@ -1914,8 +1968,14 @@ mod tests {
             "--loader-threads", "2", "--batch-queue-size", "1",
             "--optimizer", "adamw", "--lr", "0.001", "--lr-min", "0.0001", "--score-drop-abs", "0",
         ]).unwrap();
+        if std::env::var_os("BULLETOU_SFNN2_TEST_PAIR").is_some() {
+            args.epoch_settings_json = Some(r#"{"sfnn_l1_factorizer":{"epoch1":"pair","epoch99":"shared"}}"#.into());
+        }
+        let chosen = if std::env::var_os("BULLETOU_SFNN2_TEST_RADAM").is_some() { OptimizerKind::RAdam } else { OptimizerKind::AdamW };
+        args.optimizer = chosen;
+        if std::env::var_os("BULLETOU_SFNN2_TEST_ALL_OPTIM").is_some() { args.all_optim = true; }
         let identity = ReferenceArgs {
-            arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress,
+            arch: arch.into(), teacher, progress_bin: progress,
             steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 17, validation_every: 0,
@@ -1923,12 +1983,27 @@ mod tests {
         };
         assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
         let checkpoint = root.join("0001-0001sb");
-        assert_eq!(std::fs::read_to_string(checkpoint.join("sfnn2-optimizer.txt")).unwrap().trim(), "adamw");
+        assert_eq!(std::fs::read_to_string(checkpoint.join("sfnn2-optimizer.txt")).unwrap().trim(), chosen.cli_name());
+        if std::env::var_os("BULLETOU_SFNN2_TEST_PAIR").is_some() {
+            let state = sfnn2_checkpoint::Checkpoint::load(&checkpoint.join("state.bin")).unwrap();
+            let w = &state.snapshot.weights;
+            assert_eq!(w.len(), 12);
+            let file = std::fs::File::open(checkpoint.join("nn.bin")).unwrap();
+            let nn = if cyf { sfnn2_file::CyfNetwork::read(file).unwrap().inner } else { sfnn2_file::Network::read(file).unwrap() };
+            let stride = 16*sfnn2_file::FT_WIDTH;
+            for i in 0..32 {
+                let mut factor = w[8][i];
+                let terms: &[usize] = if cyf { &[0] } else { &[0,3,6,78] };
+                for &a in terms { factor += w[10][a*stride+i]; }
+                let expected = sfnn2_file::quantize(w[2][i] + factor,128.0,127).unwrap() as i8;
+                assert_eq!(nn.buckets[0].w1[i], expected);
+            }
+        }
         args.resume = Some(true);
         args.max_epochs = Some(2);
-        args.optimizer = OptimizerKind::RAdam;
-        assert!(run_scheduled_batches(&args, &identity).unwrap_err().contains("checkpoint optimizer is adamw"));
-        args.optimizer = OptimizerKind::AdamW;
+        args.optimizer = if chosen == OptimizerKind::RAdam { OptimizerKind::AdamW } else { OptimizerKind::RAdam };
+        assert!(run_scheduled_batches(&args, &identity).unwrap_err().contains("checkpoint optimizer is"));
+        args.optimizer = chosen;
         assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
         assert!(is_complete_checkpoint_dir(&root.join("0002-0001sb")));
         assert!(root.starts_with(std::env::temp_dir()));
@@ -2314,7 +2389,7 @@ mod tests {
             epoch: 0, superbatch: 1, optimizer_step: 1, teacher_cursor: vec![],
             snapshot: sfnn2_runner::Snapshot { weights: vec![], optimizer: vec![], ft_factorizer: None },
         };
-        let error = match make_sfnn2_runner(&ctx, ReferenceArch::Halfka, 16, 40, 1, Some(&state)) {
+        let error = match make_sfnn2_runner(&ctx, ReferenceArch::Halfka, 16, 40, 1, Some(&state), false) {
             Ok(_) => panic!("incompatible checkpoint accepted"),
             Err(error) => error,
         };
