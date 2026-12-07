@@ -64,6 +64,7 @@ pub struct Runner {
     gradients: Vec<F32Buffer>,
     ft_out: F32Buffer,
     dense_out: F32Buffer,
+    dense_cache: F32Buffer,
     ft_upstream: F32Buffer,
     loss: ScalarLossWorkspace,
 }
@@ -161,6 +162,7 @@ impl Runner {
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,
             dense_out: F32Buffer::new(ctx, batch)?,
+            dense_cache: F32Buffer::new(ctx, batch * 145)?,
             ft_upstream: F32Buffer::new(ctx, batch * width)?,
             loss: ScalarLossWorkspace::new(ctx, ScalarLossWorkspaceLayout::new(batch))?,
         })
@@ -319,7 +321,7 @@ impl Runner {
             qat,
             self.factorizer,
         )?;
-        sfnn2_dense::forward_backward_shared(
+        sfnn2_dense::forward_backward_shared_cached(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -331,6 +333,7 @@ impl Runner {
             self.stacks,
             qat,
             self.shared_l1(false),
+            Some(&self.dense_cache),
         )?;
         scalar_loss_device_from_buffers(
             ctx,
@@ -342,7 +345,7 @@ impl Runner {
             &self.entry,
             &self.loss,
         )?;
-        sfnn2_dense::forward_backward_shared(
+        sfnn2_dense::forward_backward_shared_cached(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -363,6 +366,7 @@ impl Runner {
             self.stacks,
             qat,
             self.shared_l1(true),
+            Some(&self.dense_cache),
         )?;
         sfnn2_ft::forward_backward_factorized(
             ctx,

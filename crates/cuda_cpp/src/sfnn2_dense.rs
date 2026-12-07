@@ -36,6 +36,7 @@ unsafe extern "C" {
         shared_b: *mut ffi::BulletOuCudaCppF32Buffer,
         gshared_w: *mut ffi::BulletOuCudaCppF32Buffer,
         gshared_b: *mut ffi::BulletOuCudaCppF32Buffer,
+        cache: *mut ffi::BulletOuCudaCppF32Buffer,
     ) -> i32;
 }
 
@@ -125,6 +126,15 @@ pub fn forward_backward_shared(
     qat: bool,
     shared: Option<SharedL1<'_>>,
 ) -> Result<()> {
+    forward_backward_shared_cached(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks, qat, shared, None)
+}
+
+// Forward and backward must use identical inputs, weights, buckets and QAT mode.
+pub(crate) fn forward_backward_shared_cached(
+    ctx: &Context, input: &F32Buffer, buckets: &I32Buffer, weights: Weights<'_>,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
+    stacks: usize, qat: bool, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>,
+) -> Result<()> {
     if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
         return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
     }
@@ -158,6 +168,7 @@ pub fn forward_backward_shared(
             ptr(shared.as_ref().map(|s| s.bias)),
             ptr(shared.as_ref().and_then(|s| s.gradients.as_ref()).map(|g| g.weights)),
             ptr(shared.as_ref().and_then(|s| s.gradients.as_ref()).map(|g| g.bias)),
+            ptr(cache),
         )
     })
 }
@@ -251,6 +262,43 @@ mod tests {
                     for i in 0..16 {
                         assert!((shared_bias[i] - bucket_b[i] - bucket_b[16+i]).abs() < 2e-5,
                             "batch={batch}, invalid={invalid}, qat={qat}, bias={i}");
+                    }
+                    let baseline = [&out, &gx, &gw1, &gb1, &gw2, &gb2, &gw3, &gb3, &sgw, &sgb]
+                        .map(|buffer| buffer.download(&ctx).unwrap());
+                    let cache = F32Buffer::new(&ctx, batch * 145).unwrap();
+                    forward_backward_shared_cached(&ctx, &x, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2,
+                        b2: &b2, w3: &w3, b3: &b3 }, &out, None, batch, 4, 2, qat,
+                        Some(SharedL1 { weights: &shared_w, bias: &shared_b, gradients: None }), Some(&cache)).unwrap();
+                    forward_backward_shared_cached(&ctx, &x, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2,
+                        b2: &b2, w3: &w3, b3: &b3 }, &out,
+                        Some(Gradients { upstream: &up, input: &gx, w1: &gw1, b1: &gb1,
+                            w2: &gw2, b2: &gb2, w3: &gw3, b3: &gb3 }), batch, 4, 2, qat,
+                        Some(SharedL1 { weights: &shared_w, bias: &shared_b,
+                            gradients: Some(SharedL1Gradients { weights: &sgw, bias: &sgb }) }), Some(&cache)).unwrap();
+                    for (group, (buffer, expected)) in [&out, &gx, &gw1, &gb1, &gw2, &gb2, &gw3, &gb3, &sgw, &sgb]
+                        .into_iter().zip(baseline.iter()).enumerate() {
+                        for (i, (&actual, &reference)) in buffer.download(&ctx).unwrap().iter().zip(expected).enumerate() {
+                            assert!((actual.is_nan() && reference.is_nan()) || (actual-reference).abs() < 2e-5,
+                                "batch={batch}, invalid={invalid}, qat={qat}, group={group}, i={i}, {actual} != {reference}");
+                        }
+                    }
+                    if batch == 65 && invalid && qat {
+                        // Reuse a populated cache and force integer overflow in
+                        // forward: backward must not consume the previous values.
+                        let overflow_b1 = f(&[1.0e10; 32]);
+                        forward_backward_shared_cached(&ctx, &x, &buckets, Weights { w1: &w1, b1: &overflow_b1,
+                            w2: &w2, b2: &b2, w3: &w3, b3: &b3 }, &out, None, batch, 4, 2, true,
+                            Some(SharedL1 { weights: &shared_w, bias: &shared_b, gradients: None }), Some(&cache)).unwrap();
+                        forward_backward_shared_cached(&ctx, &x, &buckets, Weights { w1: &w1, b1: &overflow_b1,
+                            w2: &w2, b2: &b2, w3: &w3, b3: &b3 }, &out,
+                            Some(Gradients { upstream: &up, input: &gx, w1: &gw1, b1: &gb1,
+                                w2: &gw2, b2: &gb2, w3: &gw3, b3: &gb3 }), batch, 4, 2, true,
+                            Some(SharedL1 { weights: &shared_w, bias: &shared_b,
+                                gradients: Some(SharedL1Gradients { weights: &sgw, bias: &sgb }) }), Some(&cache)).unwrap();
+                        assert!(out.download(&ctx).unwrap().iter().all(|x| x.is_nan()));
+                        for buffer in [&gx, &gw1, &gb1, &gw2, &gb2, &gw3, &gb3, &sgw, &sgb] {
+                            assert!(buffer.download(&ctx).unwrap().iter().all(|&x| x == 0.0));
+                        }
                     }
                 }
             }

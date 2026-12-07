@@ -51,9 +51,10 @@ __global__ void sfnn2_dense_reference_kernel(
     const float* upstream, float* output, float* gx, float* gw1, float* gb1,
     float* gw2, float* gb2, float* gw3, float* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
-    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b) {
+    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache) {
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
+    if (cache && !upstream) cache[sample*145+144] = NAN;
     const int bucket = buckets[sample];
     if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) {
         output[sample] = NAN;
@@ -63,49 +64,68 @@ __global__ void sfnn2_dense_reference_kernel(
     const size_t b = static_cast<size_t>(bucket);
     float h1[16], a1[32], h2[32], a2[64], d1[16], da1[32], d2[32];
     int q1[16], q2[32], qa1[32], qa2[64];
-    for (size_t i = 0; i < 16; ++i) {
-        float v = b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f);
-        if (qat) {
-            int64_t sum=sfnn2_qbias(v,16384.0);
-            for (size_t j=0;j<inputs;++j) sum += sfnn2_qweight(w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f) * __float2int_rn(x[sample*inputs+j]*128.0f);
-            if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
-            q1[i]=static_cast<int>(sum); v=static_cast<float>(sum)/16384.0f;
-            qa1[i]=static_cast<int>(min(int64_t{127},(sum*sum)>>21)); qa1[16+i]=min(127,max(0,q1[i]>>7));
-            a1[i]=qa1[i]/128.0f; a1[16+i]=qa1[16+i]/128.0f;
-        } else {
-            for (size_t j = 0; j < inputs; ++j) v += (w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f)) * x[sample*inputs+j];
-            a1[i] = sfnn2_s(v); a1[16+i] = sfnn2_c(v);
+    if (cache && upstream) {
+        const float* c = cache + sample*145;
+        output[sample] = c[144];
+        if (!isfinite(c[144])) {
+            for (size_t j = 0; j < inputs; ++j) gx[sample*inputs+j] = 0.0f;
+            return;
         }
-        h1[i] = v;
-    }
-    for (size_t i = 0; i < 32; ++i) {
-        float v = b2[b*32+i];
-        if (qat) {
-            int64_t sum=sfnn2_qbias(v,8192.0);
-            for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w2[(b*32+i)*32+j],64.0f)*qa1[j];
-            if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
-            q2[i]=static_cast<int>(sum); v=static_cast<float>(sum)/8192.0f;
-            qa2[i]=static_cast<int>(min(int64_t{127},(sum*sum)>>19)); qa2[32+i]=min(127,max(0,q2[i]>>6));
-            a2[i]=qa2[i]/128.0f; a2[32+i]=qa2[32+i]/128.0f;
-        } else {
-            for (size_t j = 0; j < 32; ++j) v += w2[(b*32+i)*32+j] * a1[j];
-            a2[i] = sfnn2_s(v); a2[32+i] = sfnn2_c(v);
-        }
-        h2[i] = v;
-    }
-    float y;
-    if (qat) {
-        int64_t sum=static_cast<int64_t>(sfnn2_qbias(b3[b],16384.0))+q1[14]-q1[15];
-        for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w3[b*96+j],128.0f)*qa1[j];
-        for (size_t j=0;j<64;++j) sum += sfnn2_qweight(w3[b*96+32+j],128.0f)*qa2[j];
-        if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
-        y=static_cast<float>(sum)/16384.0f;
+        for (size_t i = 0; i < 16; ++i) h1[i] = c[i];
+        for (size_t i = 0; i < 32; ++i) { a1[i] = c[16+i]; h2[i] = c[48+i]; }
+        for (size_t i = 0; i < 64; ++i) a2[i] = c[80+i];
     } else {
-        y = b3[b] + h1[14] - h1[15];
-        for (size_t j = 0; j < 32; ++j) y += w3[b*96+j] * a1[j];
-        for (size_t j = 0; j < 64; ++j) y += w3[b*96+32+j] * a2[j];
+        for (size_t i = 0; i < 16; ++i) {
+            float v = b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f);
+            if (qat) {
+                int64_t sum=sfnn2_qbias(v,16384.0);
+                for (size_t j=0;j<inputs;++j) sum += sfnn2_qweight(w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f) * __float2int_rn(x[sample*inputs+j]*128.0f);
+                if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
+                q1[i]=static_cast<int>(sum); v=static_cast<float>(sum)/16384.0f;
+                qa1[i]=static_cast<int>(min(int64_t{127},(sum*sum)>>21)); qa1[16+i]=min(127,max(0,q1[i]>>7));
+                a1[i]=qa1[i]/128.0f; a1[16+i]=qa1[16+i]/128.0f;
+            } else {
+                for (size_t j = 0; j < inputs; ++j) v += (w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f)) * x[sample*inputs+j];
+                a1[i] = sfnn2_s(v); a1[16+i] = sfnn2_c(v);
+            }
+            h1[i] = v;
+        }
+        for (size_t i = 0; i < 32; ++i) {
+            float v = b2[b*32+i];
+            if (qat) {
+                int64_t sum=sfnn2_qbias(v,8192.0);
+                for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w2[(b*32+i)*32+j],64.0f)*qa1[j];
+                if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
+                q2[i]=static_cast<int>(sum); v=static_cast<float>(sum)/8192.0f;
+                qa2[i]=static_cast<int>(min(int64_t{127},(sum*sum)>>19)); qa2[32+i]=min(127,max(0,q2[i]>>6));
+                a2[i]=qa2[i]/128.0f; a2[32+i]=qa2[32+i]/128.0f;
+            } else {
+                for (size_t j = 0; j < 32; ++j) v += w2[(b*32+i)*32+j] * a1[j];
+                a2[i] = sfnn2_s(v); a2[32+i] = sfnn2_c(v);
+            }
+            h2[i] = v;
+        }
+        float y;
+        if (qat) {
+            int64_t sum=static_cast<int64_t>(sfnn2_qbias(b3[b],16384.0))+q1[14]-q1[15];
+            for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w3[b*96+j],128.0f)*qa1[j];
+            for (size_t j=0;j<64;++j) sum += sfnn2_qweight(w3[b*96+32+j],128.0f)*qa2[j];
+            if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
+            y=static_cast<float>(sum)/16384.0f;
+        } else {
+            y = b3[b] + h1[14] - h1[15];
+            for (size_t j = 0; j < 32; ++j) y += w3[b*96+j] * a1[j];
+            for (size_t j = 0; j < 64; ++j) y += w3[b*96+32+j] * a2[j];
+        }
+        output[sample] = y;
+        if (cache && !upstream) {
+            float* c = cache + sample*145;
+            for (size_t i = 0; i < 16; ++i) c[i] = h1[i];
+            for (size_t i = 0; i < 32; ++i) { c[16+i] = a1[i]; c[48+i] = h2[i]; }
+            for (size_t i = 0; i < 64; ++i) c[80+i] = a2[i];
+            c[144] = y;
+        }
     }
-    output[sample] = y;
     if (!upstream) return;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     const unsigned bucket_peers = __match_any_sync(__activemask(), bucket);
@@ -155,7 +175,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     BulletOuCudaCppF32Buffer* gb2, BulletOuCudaCppF32Buffer* gw3, BulletOuCudaCppF32Buffer* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
     BulletOuCudaCppF32Buffer* shared_w, BulletOuCudaCppF32Buffer* shared_b,
-    BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b) {
+    BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b, BulletOuCudaCppF32Buffer* cache) {
     if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 1024 || !stacks || stacks > 4096)
         return fail_message("invalid SFNN2 reference shape");
     if (validate_buffer(ctx,x,batch*inputs,"SFNN2 x") || validate_i32_buffer(ctx,buckets,batch,"SFNN2 buckets") ||
@@ -163,6 +183,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
         validate_buffer(ctx,w2,stacks*32*32,"SFNN2 w2") || validate_buffer(ctx,b2,stacks*32,"SFNN2 b2") ||
         validate_buffer(ctx,w3,stacks*96,"SFNN2 w3") || validate_buffer(ctx,b3,stacks,"SFNN2 b3") ||
         validate_buffer(ctx,output,batch,"SFNN2 output") || set_context_device(ctx)) return -1;
+    if (cache && validate_buffer(ctx,cache,batch*145,"SFNN2 dense cache")) return -1;
     if (!!shared_w != !!shared_b || (shared_w && (validate_buffer(ctx,shared_w,16*inputs,"SFNN2 shared w1") || validate_buffer(ctx,shared_b,16,"SFNN2 shared b1")))) return -1;
     if (upstream) {
         if (validate_buffer(ctx,upstream,batch,"SFNN2 upstream") || validate_buffer(ctx,gx,batch*inputs,"SFNN2 gx") ||
@@ -179,7 +200,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr,
         gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr,
         batch,inputs,stacks,qat,shared_w?shared_w->ptr:nullptr,shared_b?shared_b->ptr:nullptr,
-        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr);
+        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr);
     return check_kernel_launch("SFNN2 dense reference");
 }
 
