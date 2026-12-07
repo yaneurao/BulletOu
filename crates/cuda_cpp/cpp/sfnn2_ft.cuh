@@ -5,7 +5,7 @@ __global__ void sfnn2_ft_reference_kernel(
     const int* stm, const int* nstm, const float* weights, const float* bias,
     const float* upstream, float* output, float* gw, float* gb,
     size_t batch, size_t active, size_t rows, size_t width, int qat,
-    size_t base, size_t virtual_rows, float alpha, unsigned short* cache) {
+    size_t base, size_t virtual_rows, float alpha, unsigned short* cache, const signed char* quant_ft) {
     const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t half = width / 2;
     if (t >= batch * width) return;
@@ -30,6 +30,11 @@ __global__ void sfnn2_ft_reference_kernel(
             int row = indices[j];
             if (row < 0) continue;
             if (static_cast<size_t>(row) >= (virtual_rows ? base : rows)) { output[t] = NAN; return; }
+            if (quant_ft && qat) {
+                ix += static_cast<int>(quant_ft[static_cast<size_t>(row)*width+unit]);
+                iy += static_cast<int>(quant_ft[static_cast<size_t>(row)*width+unit+half]);
+                continue;
+            }
             float wx=weights[static_cast<size_t>(row)*width+unit];
             float wy=weights[static_cast<size_t>(row)*width+unit+half];
             if (virtual_rows && (!sfnn_cyf_extra_base(base) || static_cast<size_t>(row) < SFNN_HALFKA_HM2_BASE_INPUT_SIZE)) {
@@ -73,7 +78,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gw, BulletOuCudaCppF32Buffer* gb,
     size_t batch, size_t active, size_t rows, size_t width, int qat,
-    size_t base, size_t virtual_rows, float alpha, BulletOuCudaCppF32Buffer* cache) {
+    size_t base, size_t virtual_rows, float alpha, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_ft) {
     if (!ctx || !batch || batch > 16777216 || !active || active > 4096 || !rows || rows > 1000000 ||
         !width || width > 4096 || width % 2 || !isfinite(alpha) || alpha < 0.0f ||
         (virtual_rows && (!base || base > rows || virtual_rows != rows-base)) ||
@@ -82,6 +87,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
         validate_buffer(ctx,weights,rows*width,"SFNN2 FT weights") || validate_buffer(ctx,bias,width,"SFNN2 FT bias") ||
         validate_buffer(ctx,output,batch*width,"SFNN2 FT output") || set_context_device(ctx)) return -1;
     if (cache && (!qat || validate_buffer(ctx,cache,(batch*width+1)/2,"SFNN2 FT cache"))) return -1;
+    if (quant_ft && (!qat || validate_buffer(ctx,quant_ft,((virtual_rows ? base : rows)*width+3)/4,"SFNN2 quantized FT"))) return -1;
     if (upstream) {
         if (validate_buffer(ctx,upstream,batch*width,"SFNN2 FT upstream") ||
             validate_buffer(ctx,gw,rows*width,"SFNN2 FT gw") || validate_buffer(ctx,gb,width,"SFNN2 FT gb")) return -1;
@@ -92,8 +98,31 @@ extern "C" int bulletou_sfnn2_ft_reference(
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
     sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
-        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha,cache?reinterpret_cast<unsigned short*>(cache->ptr):nullptr);
+        upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha,cache?reinterpret_cast<unsigned short*>(cache->ptr):nullptr,quant_ft?reinterpret_cast<const signed char*>(quant_ft->ptr):nullptr);
     return check_kernel_launch("SFNN2 FT reference");
+}
+
+__global__ void sfnn2_prepare_ft_kernel(const float* weights, signed char* out, size_t physical, size_t width,
+    size_t virtual_rows, float alpha) {
+    const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i >= physical*width) return;
+    const size_t row=i/width, unit=i%width;
+    float value=weights[i];
+    if (virtual_rows && (!sfnn_cyf_extra_base(physical) || row < SFNN_HALFKA_HM2_BASE_INPUT_SIZE))
+        value=__fadd_rn(value,__fmul_rn(alpha,weights[(physical+row%virtual_rows)*width+unit]));
+    out[i]=static_cast<signed char>(__float2int_rn(fminf(127.0f,fmaxf(-127.0f,value*256.0f))));
+}
+
+extern "C" int bulletou_sfnn2_prepare_ft(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
+    BulletOuCudaCppF32Buffer* out, size_t physical, size_t virtual_rows, size_t width, float alpha) {
+    if (!ctx || !physical || physical > 1000000 || virtual_rows > 1000000-physical || !width || width > 4096 ||
+        !isfinite(alpha) || alpha < 0.0f || validate_buffer(ctx,weights,(physical+virtual_rows)*width,"SFNN2 FT weights") ||
+        validate_buffer(ctx,out,(physical*width+3)/4,"SFNN2 quantized FT") || set_context_device(ctx))
+        return fail_message("invalid SFNN2 quantized FT shape");
+    int blocks=0;
+    if (block_count_1d(physical*width,256,&blocks,"SFNN2 prepare FT")) return -1;
+    sfnn2_prepare_ft_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,reinterpret_cast<signed char*>(out->ptr),physical,width,virtual_rows,alpha);
+    return check_kernel_launch("SFNN2 prepare FT");
 }
 
 __global__ void sfnn2_ft_clip_effective_kernel(float* weights, size_t base, size_t virtual_rows, size_t width, float alpha) {

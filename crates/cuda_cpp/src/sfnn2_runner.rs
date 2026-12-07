@@ -64,6 +64,7 @@ pub struct Runner {
     gradients: Vec<F32Buffer>,
     ft_out: F32Buffer,
     ft_cache: F32Buffer,
+    quant_ft: F32Buffer,
     dense_out: F32Buffer,
     dense_cache: F32Buffer,
     quant_l1: F32Buffer,
@@ -164,6 +165,7 @@ impl Runner {
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,
             ft_cache: F32Buffer::new(ctx, (batch * width + 1) / 2)?,
+            quant_ft: F32Buffer::new(ctx, (factorizer.map_or(rows, |f| f.base) * width + 3) / 4)?,
             dense_out: F32Buffer::new(ctx, batch)?,
             dense_cache: F32Buffer::new(ctx, batch * 145)?,
             quant_l1: F32Buffer::new(ctx, (stacks * 16 * width + 3) / 4)?,
@@ -310,7 +312,10 @@ impl Runner {
         self.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
-        sfnn2_ft::forward_backward_factorized_cached(
+        if qat {
+            sfnn2_ft::prepare_ft(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer)?;
+        }
+        sfnn2_ft::forward_backward_factorized_prepared(
             ctx,
             &self.stm,
             &self.nstm,
@@ -325,6 +330,7 @@ impl Runner {
             qat,
             self.factorizer,
             qat.then_some(&self.ft_cache),
+            qat.then_some(&self.quant_ft),
         )?;
         if qat {
             sfnn2_dense::prepare_l1(ctx, &self.weights[2], self.weights.get(8), &self.quant_l1, self.width, self.stacks)?;
@@ -378,7 +384,7 @@ impl Runner {
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
         )?;
-        sfnn2_ft::forward_backward_factorized_cached(
+        sfnn2_ft::forward_backward_factorized_prepared(
             ctx,
             &self.stm,
             &self.nstm,
@@ -397,6 +403,7 @@ impl Runner {
             qat,
             self.factorizer,
             qat.then_some(&self.ft_cache),
+            qat.then_some(&self.quant_ft),
         )?;
         for i in 0..self.weights.len() {
             let s = &self.optimizer[i];
