@@ -754,6 +754,35 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires BULLETOU_SFNN2_NN, BULLETOU_SFNN2_PROGRESS and BULLETOU_SFNN2_TEST_TEACHER"]
+    fn engine_parity_teacher_positions() {
+        use bulletou_lib::sfnn2_reference::{integer_forward, integer_ft};
+        let net = sfnn2_file::Network::read(std::io::BufReader::new(
+            std::fs::File::open(std::env::var("BULLETOU_SFNN2_NN").unwrap()).unwrap(),
+        )).unwrap();
+        let progress = read_sfnn_progress_params_from_progress_bin(
+            Path::new(&std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap()),
+        ).unwrap();
+        let candidates = read_teacher_positions_prefix(&std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap(), 4096).unwrap();
+        let positions = candidates.into_iter().step_by(31).take(128).collect::<Vec<_>>();
+        let b = build_sfnn_validation_fast_batch(
+            ReferenceArch::Halfka.feature(), ReferenceArch::Halfka.layerstack().unwrap(), &positions, Some(&progress),
+        ).unwrap();
+        for (i, pos) in positions.iter().enumerate() {
+            let start = i * b.layout.max_active;
+            let end = start + b.layout.max_active;
+            let active = |v: &[i32]| v[start..end].iter().copied().filter(|x| *x >= 0).map(|x| x as usize).collect::<Vec<_>>();
+            let stm = integer_ft(1024, &net.ft_weights, &net.ft_bias, &active(&b.stm)).unwrap();
+            let nstm = integer_ft(1024, &net.ft_weights, &net.ft_bias, &active(&b.nstm)).unwrap();
+            let bucket = &net.buckets[b.buckets[i] as usize];
+            let raw = integer_forward(&[stm, nstm].concat(), 16, 32, &bucket.w1, &bucket.b1,
+                &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3).unwrap();
+            let score = (i64::from(raw) * 600 / 16384).clamp(-31753, 31753);
+            let packed = pos.sfen().as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            println!("SFNN2_PARITY {i} {packed} {score} bucket={} raw={raw}", b.buckets[i]);
+        }
+    }
+    #[test]
     fn cyf_arch_has_explicit_cyf_ek_and_correct_shape() {
         let arch = ReferenceArch::parse("SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8").unwrap();
         assert_eq!(arch, ReferenceArch::Cyf);

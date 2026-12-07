@@ -52,7 +52,9 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 
 ## やねうら王での読み込み確認（2026-12-07）
 
-やねうら王 76753689 を指定arch・AVX2でビルドし、BulletOuの sfnn2-reference でRAdam・batch 1024を128ミニバッチ学習したnn.bin（76,341,113 bytes）とprogress.binを読み込ませた。isready は readyok を返し、初期局面と 7g7f 3c3d 後の局面を評価できた。読み込み・評価の動作確認であり、BulletOuの同一局面における整数出力との一致確認ではない。
+やねうら王 76753689 を指定arch・AVX2でビルドし、BulletOuの sfnn2-reference でRAdam・batch 1024を128ミニバッチ学習したnn.bin（76,341,113 bytes）とprogress.binを読み込ませた。isready は readyok を返し、初期局面と 7g7f 3c3d 後の局面を評価できた。
+
+同一のnn.binとprogress.binについて、検証教師の先頭4,096局面から31局面おきに128局面を選び、BulletOuの整数参照計算とやねうら王のevalコマンドの手番側・internal unitsを比較した。evalが値を返した115局面はすべて一致し、王手中でevalが値を返さない13局面は対象外。128局面には15種類のbucketが含まれていた。全bucket・全局面での一致を保証するものではない。
 
 固定検証1024局面ではstep 32のacc 48.2422%、qacc 50.1953%、loss 0.69462788、qloss 0.69388159から、step 128のacc 57.3242%、qacc 57.6172%、loss 0.71593656、qloss 0.71572676となった。精度は上がったがlossは悪化しており、通常規模の収束は未検証。128はミニバッチ数であり、superbatch数ではない。
 
