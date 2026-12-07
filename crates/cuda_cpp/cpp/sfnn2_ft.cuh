@@ -25,16 +25,18 @@ __global__ void sfnn2_ft_reference_kernel(
         x_active = qx > 0 && qx < 255; y_active = qy > 0 && qy < 255;
     } else {
         float x = bias[unit], y = bias[unit + half];
-        int ix = qat ? __float2int_rn(fminf(32767.0f,fmaxf(-32767.0f,x*256.0f))) : 0;
-        int iy = qat ? __float2int_rn(fminf(32767.0f,fmaxf(-32767.0f,y*256.0f))) : 0;
+        int ix = qat == 1 ? __float2int_rn(fminf(32767.0f,fmaxf(-32767.0f,x*256.0f))) : 0;
+        int iy = qat == 1 ? __float2int_rn(fminf(32767.0f,fmaxf(-32767.0f,y*256.0f))) : 0;
+        if (qat == 2) { x = nearbyintf(x*256.0f)/256.0f; y = nearbyintf(y*256.0f)/256.0f; }
         for (size_t j = 0; j < active; ++j) {
             int row = indices[j];
             if (row < 0) continue;
             if (static_cast<size_t>(row) >= (virtual_rows ? base : rows)) { output[t] = NAN; return; }
             if (quant_ft && qat) {
-                ix += static_cast<int>(quant_ft[static_cast<size_t>(row)*width+unit]);
-                iy += static_cast<int>(quant_ft[static_cast<size_t>(row)*width+unit+half]);
-                continue;
+                const int qx = quant_ft[static_cast<size_t>(row)*width+unit];
+                const int qy = quant_ft[static_cast<size_t>(row)*width+unit+half];
+                if (qat == 1) { ix += qx; iy += qy; continue; }
+                if (qx != -128 && qy != -128) { x += qx/256.0f; y += qy/256.0f; continue; }
             }
             float wx=weights[static_cast<size_t>(row)*width+unit];
             float wy=weights[static_cast<size_t>(row)*width+unit+half];
@@ -43,17 +45,23 @@ __global__ void sfnn2_ft_reference_kernel(
                 wx=__fadd_rn(wx,__fmul_rn(alpha,weights[v+unit]));
                 wy=__fadd_rn(wy,__fmul_rn(alpha,weights[v+unit+half]));
             }
-            if (qat) {
+            if (qat == 1) {
                 ix += __float2int_rn(fminf(127.0f,fmaxf(-127.0f,wx*256.0f)));
                 iy += __float2int_rn(fminf(127.0f,fmaxf(-127.0f,wy*256.0f)));
-            } else { x += wx; y += wy; }
+            } else if (qat == 2) { x += nearbyintf(wx*256.0f)/256.0f; y += nearbyintf(wy*256.0f)/256.0f; }
+            else { x += wx; y += wy; }
         }
-        if (qat) { ix=static_cast<int16_t>(ix); iy=static_cast<int16_t>(iy); x=ix/256.0f; y=iy/256.0f; }
+        if (qat == 1) { ix=static_cast<int16_t>(ix); iy=static_cast<int16_t>(iy); x=ix/256.0f; y=iy/256.0f; }
+        if (qat == 2 && (!isfinite(x) || !isfinite(y))) { output[t] = NAN; return; }
         constexpr float cap = 255.0f / 256.0f;
         cx = fminf(cap, fmaxf(0.0f, x)); cy = fminf(cap, fmaxf(0.0f, y));
         x_active = x > 0.0f && x < cap; y_active = y > 0.0f && y < cap;
-        output[t] = qat ? static_cast<float>((min(255,max(0,ix))*min(255,max(0,iy))) >> 9)/128.0f : cx * cy;
-        if (cache && qat && !upstream) cache[t] = static_cast<unsigned short>(min(255,max(0,ix)) | (min(255,max(0,iy)) << 8));
+        output[t] = qat == 1 ? static_cast<float>((min(255,max(0,ix))*min(255,max(0,iy))) >> 9)/128.0f
+            : qat == 2 ? floorf(cx*cy*128.0f + 1e-5f)/128.0f : cx*cy;
+        if (cache && qat && !upstream) {
+            if (qat == 2) cache[t] = static_cast<unsigned short>(__float2int_rn(cx*256.0f) | (__float2int_rn(cy*256.0f) << 8));
+            else cache[t] = static_cast<unsigned short>(min(255,max(0,ix)) | (min(255,max(0,iy)) << 8));
+        }
     }
     if (!upstream) return;
     const float g = upstream[t];
@@ -112,25 +120,27 @@ extern "C" int bulletou_sfnn2_ft_reference(
 }
 
 __global__ void sfnn2_prepare_ft_kernel(const float* weights, signed char* out, size_t physical, size_t width,
-    size_t virtual_rows, float alpha) {
+    size_t virtual_rows, float alpha, int fake) {
     const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if (i >= physical*width) return;
     const size_t row=i/width, unit=i%width;
     float value=weights[i];
     if (virtual_rows && (!sfnn_cyf_extra_base(physical) || row < SFNN_HALFKA_HM2_BASE_INPUT_SIZE))
         value=__fadd_rn(value,__fmul_rn(alpha,weights[(physical+row%virtual_rows)*width+unit]));
-    out[i]=static_cast<signed char>(__float2int_rn(fminf(127.0f,fmaxf(-127.0f,value*256.0f))));
+    const float q=nearbyintf(value*256.0f);
+    out[i]=fake && (!isfinite(q) || q < -127.0f || q > 127.0f) ? static_cast<signed char>(-128)
+        : static_cast<signed char>(__float2int_rn(fminf(127.0f,fmaxf(-127.0f,value*256.0f))));
 }
 
 extern "C" int bulletou_sfnn2_prepare_ft(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
-    BulletOuCudaCppF32Buffer* out, size_t physical, size_t virtual_rows, size_t width, float alpha) {
+    BulletOuCudaCppF32Buffer* out, size_t physical, size_t virtual_rows, size_t width, float alpha, int fake) {
     if (!ctx || !physical || physical > 1000000 || virtual_rows > 1000000-physical || !width || width > 4096 ||
         !isfinite(alpha) || alpha < 0.0f || validate_buffer(ctx,weights,(physical+virtual_rows)*width,"SFNN2 FT weights") ||
         validate_buffer(ctx,out,(physical*width+3)/4,"SFNN2 quantized FT") || set_context_device(ctx))
         return fail_message("invalid SFNN2 quantized FT shape");
     int blocks=0;
     if (block_count_1d(physical*width,256,&blocks,"SFNN2 prepare FT")) return -1;
-    sfnn2_prepare_ft_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,reinterpret_cast<signed char*>(out->ptr),physical,width,virtual_rows,alpha);
+    sfnn2_prepare_ft_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,reinterpret_cast<signed char*>(out->ptr),physical,width,virtual_rows,alpha,fake);
     return check_kernel_launch("SFNN2 prepare FT");
 }
 

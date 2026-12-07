@@ -20,7 +20,13 @@ acc/qaccは引き分けを除く勝敗と予測符号の一致率で、qaccは�
 
 ### Stockfishに寄せた学習中のclip
 
-[nnue-pytorch 4582ecc6](https://github.com/official-stockfish/nnue-pytorch/tree/4582ecc6542b10e603db24b5c930abc2018e6271)の[clip設定](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/model/quantize.py)、[実行タイミング](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/trainer/callbacks.py)、[FT factorizerの処理](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/model/modules/features/k32h3.py)を参照する。SFNN2参照ランナーではQATの有無によらず後段重みを各更新後にL1=±127/128、L2=±127/64、出力層=±127/128へclipし、biasはこのclipの対象にしない。L1 factorizer有効時は共通重みを含む実効重みをclipし、共通重みは変更しない。FTは呼び出し元が `clip_ft` を明示実行し、実効重み `physical + alpha * virtual` を±127/256へclipしてphysicalへ戻す。virtual行とoptimizer状態は変更しない。Stockfishの既定はFTをepoch終了時にclipし、設定で一定step間隔に変更可能だが、SFNN2ではこのスケジュールの本番経路への接続は未実装。FT・L1 factorizerの参照checkpointへの保存・復元は小規模試験済みで、FTの構成・係数が一致しなければ復元を拒否する。本番学習・resumeへの接続は未実装。参照QATは整数推論を模擬するものであり、範囲外重みのfake quantizationなどStockfish学習器と完全に同じではない。
+[nnue-pytorch 4582ecc6](https://github.com/official-stockfish/nnue-pytorch/tree/4582ecc6542b10e603db24b5c930abc2018e6271)の[clip設定](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/model/quantize.py)と[実行タイミング](https://github.com/official-stockfish/nnue-pytorch/blob/4582ecc6542b10e603db24b5c930abc2018e6271/trainer/callbacks.py)を参照する。SFNN2は後段重みを各更新後にL1=±127/128、L2=±127/64、出力層=±127/128へclipし、biasは対象にしない。L1は共通factorizerを含む実効重みをclipし、共通重みは変更しない。FTは通常学習の各epoch末に `physical + alpha * virtual` を±127/256へclipしてphysicalへ戻す。virtual行とoptimizer状態は変更しない。途中checkpointのnn.bin書き出し時はコピーをclipし、学習中の重みを変更しない。nnue-pytorchのような一定stepごとのFT clipは未対応。CYF版では追加のThreat・CYF_EK行もFT clipの対象となる。
+
+学習用QATはnnue-pytorchのfake quantizationに合わせ、合成後のFT・L1重み、L2・出力重みとbiasを倍率で丸めるが、fake quantization自体では整数型の範囲にclipしない。FT累積もint16へ折り返さない。範囲内重みはint8キャッシュ、範囲外は元の実効重みから計算する。活性値のfloorには同じ1e-5を使い、最終出力も参照学習器の整数化・切り捨てを模倣する。FTのclamp境界の勾配は、参照学習器のCUDA融合経路に合わせ境界で0とする（PyTorch非融合経路とは異なる）。qvalidは従来どおりやねうら王の整数推論に合わせた別経路である。FP32演算の加算順序等が異なるため、nnue-pytorchとの全局面でのビット一致を保証しない。
+
+範囲外のFT・L1・L2・出力重み、factorizer、bias、出力量子化を含む小型fixtureで、PyTorchのforwardと各層勾配を照合した。FT biasと累積がint16範囲を超えても学習用QATでは折り返さないこと、FT clamp境界のCUDA融合経路の勾配、実機相当の整数qvalidが別経路であることも確認した。実教師で通常学習の同一epoch内checkpoint再開と、CYF参照学習のnn.bin・再開を検証した。
+
+RTX 4090、実教師、RAdam、all_optim=true、lambda=1、固定lr 0.0008、FT lr倍率0.5、batch 65,536、39,976,960局面/sb、検証65,536局面の4sb試験では、4sb目train 47.2秒、qacc 0.6051670、qloss 0.72954728だった。FT勾配39回、moment 3,039,594回のFP16範囲超過があった。従来の整数QATでは同条件に近い4sb目が40.0秒であり、今回のfake quantizationでは速度が低下している。各1回の短期試験であり、長期品質や速度差の再現性は未確認。QAT経路をコンパイル時に分割する試作は4sb目47.0秒で効果が小さく、採用しなかった。
 
 ## 対象
 
@@ -196,7 +202,7 @@ L1のQAT forwardでint8の4要素積和命令を試した。入力をint8へ変�
 
 通常CLIのSFNN2では`"all_optim": true`、または`"all_optim": {"epoch1": true, "epoch5": false}`のようなepoch別指定を受け付ける。FP16 momentとFT重み勾配は各epochの開始時に切り替え、checkpoint再開時も次に処理するepochの設定を使う。FP16 momentはcheckpoint保存時にFP32へデコードし、再開時に必要なら再エンコードする。勾配は既存SFNNと同じ`16384 × batch_size`でスケールしてFP16に丸め、範囲超過をclipしてから元のスケールに戻す。FT bias勾配はFP32のまま。勾配とmomentのclip・NaNは各sbで警告する。
 
-SFNN2は`all_optim`の有無にかかわらずFT重みをint8、FT活性値を整数のQAT表現で扱う。したがって`sfnn_ft_fp16`と`sfnn_ft_fp16_act`はSFNN2のQATにおいて追加のFP16丸めや別バッファを導入しない。実際に変わるのは`sfnn_ft_fp16_grad`と`sfnn_ft_fp16_moments`で、FP16 momentを有効にした後はFP32 momentの2領域を解放する。checkpoint保存時は最大1,048,576要素ずつFP32へ変換してCPUへ転送し、GPU上に全量を同時には復元しない。FP32へ切り替えるときはFP32領域を再確保する。これは従来SFNNのFP16中間表現と同じ処理ではなく、SFNN2の整数QATに合わせた実装である。
+SFNN2は`all_optim`の有無にかかわらずFT重み・活性値のfake quantizationを使う。範囲内のFT重みはint8キャッシュを使用するが、範囲外の値は元の実効重みから丸め、int8へ飽和させない。`sfnn_ft_fp16`と`sfnn_ft_fp16_act`は追加のFP16丸めや別バッファを導入しない。実際に変わるのは`sfnn_ft_fp16_grad`と`sfnn_ft_fp16_moments`で、FP16 momentを有効にした後はFP32 momentの2領域を解放する。checkpoint保存時は最大1,048,576要素ずつFP32へ変換してCPUへ転送し、GPU上に全量を同時には復元しない。FP32へ切り替えるときはFP32領域を再確保する。これは従来SFNNのFP16中間表現と同じ処理ではない。
 
 実教師・RTX 4090・RAdam・lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面の各1回の4sb試験では、4sb目のtrain時間はall_optim=falseの48.3秒に対してtrueは47.9秒、qaccは0.603162に対して0.605960、qlossは0.72781034に対して0.72661492だった。この試験のtrueの各sbにおける勾配clip件数は0、2、64、43、moment clip件数は296,574、1,311,166、2,728,352、3,218,579で、NaN警告はなかった。最終コードでの再試験では4sb目train 48.6秒、qacc 0.605649、qloss 0.72510288で、各sbの勾配clipは0、2、16、6件、moment clipは291,509、1,285,758、2,589,346、3,084,222件、NaN警告はなかった。件数は更新ごとの発生回数で、重複しない重みの数ではない。速度差は小さく、clipや短期間の検証値が長期品質に及ぼす影響は未検証である。実教師の小型batchでtrue→false→trueの保存・再開後のlossが連続実行と一致し、同一epoch内のcheckpoint再開でもlossと4つの検証指標が一致した。通常CLIとgrid searchからも設定・保存・再開を確認し、生成されたnn.binをやねうら王で読み込んで初期局面のevalと深さ2の探索を確認した。
 

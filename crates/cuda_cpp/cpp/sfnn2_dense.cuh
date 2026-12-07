@@ -8,8 +8,10 @@ __device__ __forceinline__ int sfnn2_qweight(float x, float scale) {
     return __float2int_rn(fminf(127.0f,fmaxf(-127.0f,x*scale)));
 }
 __device__ __forceinline__ float sfnn2_weight(float x, float scale, int qat) {
-    return qat ? static_cast<float>(sfnn2_qweight(x,scale))/scale : x;
+    return qat == 2 ? nearbyintf(x*scale)/scale : qat ? static_cast<float>(sfnn2_qweight(x,scale))/scale : x;
 }
+__device__ __forceinline__ float sfnn2_fake_act(float x) { return floorf(x*128.0f + 1e-5f)/128.0f; }
+__device__ __forceinline__ float sfnn2_fake_clip(float x) { return fminf(127.0f/128.0f, fmaxf(0.0f, sfnn2_fake_act(x))); }
 __device__ __forceinline__ int sfnn2_qbias(float x, double scale) {
     const double q=fmin(2147483647.0,fmax(-2147483647.0,static_cast<double>(x)*scale));
     return static_cast<int>(__double2ll_rn(q));
@@ -77,7 +79,17 @@ __global__ void sfnn2_dense_reference_kernel(
     } else {
         for (size_t i = 0; i < 16; ++i) {
             float v = b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f);
-            if (qat) {
+            if (qat == 2) {
+                v = nearbyintf(v*16384.0f)/16384.0f;
+                for (size_t j=0;j<inputs;++j) {
+                    const size_t index=(b*16+i)*inputs+j;
+                    const int q = quant_w1 ? quant_w1[index] : -128;
+                    const float w = q == -128 ? sfnn2_weight(w1[index] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f,2) : q/128.0f;
+                    v += w*x[transposed ? j*batch+sample : sample*inputs+j];
+                }
+                if (!isfinite(v)) { output[sample]=NAN; return; }
+                a1[i] = sfnn2_fake_clip(v*v); a1[16+i] = sfnn2_fake_clip(v);
+            } else if (qat) {
                 int64_t sum=sfnn2_qbias(v,16384.0);
                 for (size_t j=0;j<inputs;++j) sum += (quant_w1 ? static_cast<int>(quant_w1[(b*16+i)*inputs+j]) : sfnn2_qweight(w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f)) * __float2int_rn(x[transposed ? j*batch+sample : sample*inputs+j]*128.0f);
                 if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
@@ -92,7 +104,12 @@ __global__ void sfnn2_dense_reference_kernel(
         }
         for (size_t i = 0; i < 32; ++i) {
             float v = b2[b*32+i];
-            if (qat) {
+            if (qat == 2) {
+                v = nearbyintf(v*8192.0f)/8192.0f;
+                for (size_t j=0;j<32;++j) v += sfnn2_weight(w2[(b*32+i)*32+j],64.0f,2)*a1[j];
+                if (!isfinite(v)) { output[sample]=NAN; return; }
+                a2[i] = sfnn2_fake_clip(v*v); a2[32+i] = sfnn2_fake_clip(v);
+            } else if (qat) {
                 int64_t sum=sfnn2_qbias(v,8192.0);
                 for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w2[(b*32+i)*32+j],64.0f)*qa1[j];
                 if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
@@ -106,7 +123,15 @@ __global__ void sfnn2_dense_reference_kernel(
             h2[i] = v;
         }
         float y;
-        if (qat) {
+        if (qat == 2) {
+            y = nearbyintf(b3[b]*16384.0f)/16384.0f;
+            for (size_t j=0;j<32;++j) y += sfnn2_weight(w3[b*96+j],128.0f,2)*a1[j];
+            for (size_t j=0;j<64;++j) y += sfnn2_weight(w3[b*96+32+j],128.0f,2)*a2[j];
+            y += h1[14] - h1[15];
+            if (!isfinite(y)) { output[sample]=NAN; return; }
+            const double raw = nearbyint(static_cast<double>(y) * 32768.0);
+            y = static_cast<float>(trunc(raw * 9600.0 / 32768.0) / 9600.0);
+        } else if (qat) {
             int64_t sum=static_cast<int64_t>(sfnn2_qbias(b3[b],16384.0))+q1[14]-q1[15];
             for (size_t j=0;j<32;++j) sum += sfnn2_qweight(w3[b*96+j],128.0f)*qa1[j];
             for (size_t j=0;j<64;++j) sum += sfnn2_qweight(w3[b*96+32+j],128.0f)*qa2[j];
@@ -138,8 +163,8 @@ __global__ void sfnn2_dense_reference_kernel(
     for (size_t j = 0; j < 64; ++j) sfnn2_bucket_atomic_add(gw3+b*96+32+j, g*a2[j], bucket_peers);
     for (size_t i = 0; i < 32; ++i) {
         const float v = h2[i];
-        d2[i] = g * ((v*v<127.0f/128.0f ? 2.0f*v*sfnn2_weight(w3[b*96+32+i],128.0f,qat) : 0.0f)
-                    + (v>0.0f && v<127.0f/128.0f ? sfnn2_weight(w3[b*96+64+i],128.0f,qat) : 0.0f));
+        d2[i] = g * (((qat == 2 ? sfnn2_fake_act(v*v)<=127.0f/128.0f : v*v<127.0f/128.0f) ? 2.0f*v*sfnn2_weight(w3[b*96+32+i],128.0f,qat) : 0.0f)
+                    + ((qat == 2 ? sfnn2_fake_act(v)>=0.0f && sfnn2_fake_act(v)<=127.0f/128.0f : v>0.0f && v<127.0f/128.0f) ? sfnn2_weight(w3[b*96+64+i],128.0f,qat) : 0.0f));
         sfnn2_bucket_atomic_add(gb2+b*32+i, d2[i], bucket_peers);
         for (size_t j = 0; j < 32; ++j) {
             sfnn2_bucket_atomic_add(gw2+(b*32+i)*32+j, d2[i]*a1[j], bucket_peers);
@@ -148,8 +173,8 @@ __global__ void sfnn2_dense_reference_kernel(
     }
     for (size_t i = 0; i < 16; ++i) {
         const float v = h1[i];
-        d1[i] = (v*v<127.0f/128.0f ? 2.0f*v*da1[i] : 0.0f)
-              + (v>0.0f && v<127.0f/128.0f ? da1[16+i] : 0.0f)
+        d1[i] = ((qat == 2 ? sfnn2_fake_act(v*v)<=127.0f/128.0f : v*v<127.0f/128.0f) ? 2.0f*v*da1[i] : 0.0f)
+              + ((qat == 2 ? sfnn2_fake_act(v)>=0.0f && sfnn2_fake_act(v)<=127.0f/128.0f : v>0.0f && v<127.0f/128.0f) ? da1[16+i] : 0.0f)
               + (i==14 ? g : i==15 ? -g : 0.0f);
         sfnn2_bucket_atomic_add(gb1+b*16+i, d1[i], bucket_peers);
         if (gshared_b) sfnn2_shared_atomic_add(gshared_b+i, d1[i]);
@@ -161,7 +186,11 @@ __global__ void sfnn2_dense_reference_kernel(
     }
     for (size_t j = 0; j < inputs; ++j) {
         float v = 0.0f;
-        for (size_t i = 0; i < 16; ++i) v += d1[i]*(quant_w1 ? static_cast<float>(quant_w1[(b*16+i)*inputs+j])/128.0f : sfnn2_weight(w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f,qat));
+        for (size_t i = 0; i < 16; ++i) {
+            const size_t index=(b*16+i)*inputs+j;
+            const int q = quant_w1 ? quant_w1[index] : -128;
+            v += d1[i]*((quant_w1 && (qat != 2 || q != -128)) ? q/128.0f : sfnn2_weight(w1[index] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f,qat));
+        }
         gx[sample*inputs+j] = v;
     }
 }
@@ -231,20 +260,25 @@ extern "C" int bulletou_sfnn2_transpose_ft(BulletOuCudaCppContext* ctx,
 }
 
 // Prepare the effective QAT weights once per update rather than once per position.
-__global__ void sfnn2_prepare_l1_kernel(const float* w, const float* shared, signed char* out, size_t count, size_t shared_count) {
+__global__ void sfnn2_prepare_l1_kernel(const float* w, const float* shared, signed char* out, size_t count, size_t shared_count, int fake) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) out[i] = static_cast<signed char>(sfnn2_qweight(w[i] + (shared ? shared[i % shared_count] : 0.0f), 128.0f));
+    if (i < count) {
+        const float v=w[i] + (shared ? shared[i % shared_count] : 0.0f);
+        const float q=nearbyintf(v*128.0f);
+        out[i]=fake && (!isfinite(q) || q < -127.0f || q > 127.0f) ? static_cast<signed char>(-128)
+            : static_cast<signed char>(sfnn2_qweight(v,128.0f));
+    }
 }
 
 extern "C" int bulletou_sfnn2_prepare_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
-    BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* out, size_t inputs, size_t stacks) {
+    BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* out, size_t inputs, size_t stacks, int fake) {
     if (!ctx || !inputs || inputs > 1024 || !stacks || stacks > 4096) return fail_message("invalid SFNN2 quantized L1 shape");
     const size_t count = stacks * 16 * inputs, shared_count = 16 * inputs;
     if (validate_buffer(ctx,w,count,"SFNN2 L1 weights") || validate_buffer(ctx,out,(count+3)/4,"SFNN2 quantized L1") ||
         (shared && validate_buffer(ctx,shared,shared_count,"SFNN2 shared L1")) || set_context_device(ctx)) return -1;
     int blocks=0;
     if (block_count_1d(count,256,&blocks,"SFNN2 prepare L1")) return -1;
-    sfnn2_prepare_l1_kernel<<<blocks,256,0,ctx->stream>>>(w->ptr,shared?shared->ptr:nullptr,reinterpret_cast<signed char*>(out->ptr),count,shared_count);
+    sfnn2_prepare_l1_kernel<<<blocks,256,0,ctx->stream>>>(w->ptr,shared?shared->ptr:nullptr,reinterpret_cast<signed char*>(out->ptr),count,shared_count,fake);
     return check_kernel_launch("SFNN2 prepare L1");
 }
 

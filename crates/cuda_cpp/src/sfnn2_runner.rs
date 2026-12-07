@@ -1,5 +1,6 @@
 //! SFNN2 CUDA runner used by the supported training and reference paths.
-//! Optional FP16 FT moments are experimental and do not implement all_optim.
+//! Training uses Stockfish-style fake quantization; quantized validation uses
+//! the separate, exact engine-integer path.
 use super::*;
 use std::cell::{Cell, RefCell};
 
@@ -365,9 +366,9 @@ impl Runner {
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
         if qat {
-            sfnn2_ft::prepare_ft(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer)?;
+            sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
         }
-        sfnn2_ft::forward_backward_factorized_prepared(
+        sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,
             &self.nstm,
@@ -379,10 +380,11 @@ impl Runner {
             self.active,
             self.rows,
             self.width,
-            qat,
+            if qat { 2 } else { 0 },
             self.factorizer,
             qat.then_some(&self.ft_cache),
             qat.then_some(&self.quant_ft),
+            false,
         )?;
         let transpose = qat && self.transpose_ft;
         if transpose {
@@ -395,9 +397,9 @@ impl Runner {
         let dense_input = if transpose { &self.ft_upstream } else { &self.ft_out };
         let ft_gradient = if transpose { &self.ft_out } else { &self.ft_upstream };
         if qat {
-            sfnn2_dense::prepare_l1(ctx, &self.weights[2], self.weights.get(8), &self.quant_l1, self.width, self.stacks)?;
+            sfnn2_dense::prepare_l1_mode(ctx, &self.weights[2], self.weights.get(8), &self.quant_l1, self.width, self.stacks, true)?;
         }
-        sfnn2_dense::forward_backward_shared_prepared_layout(
+        sfnn2_dense::forward_backward_shared_mode(
             ctx,
             dense_input,
             &self.buckets,
@@ -407,7 +409,7 @@ impl Runner {
             self.batch,
             self.width,
             self.stacks,
-            qat,
+            if qat { 2 } else { 0 },
             self.shared_l1(false),
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
@@ -423,7 +425,7 @@ impl Runner {
             &self.entry,
             &self.loss,
         )?;
-        sfnn2_dense::forward_backward_shared_prepared_layout(
+        sfnn2_dense::forward_backward_shared_mode(
             ctx,
             dense_input,
             &self.buckets,
@@ -442,13 +444,13 @@ impl Runner {
             self.batch,
             self.width,
             self.stacks,
-            qat,
+            if qat { 2 } else { 0 },
             self.shared_l1(true),
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
             transpose,
         )?;
-        sfnn2_ft::forward_backward_factorized_with_half_grad(
+        sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,
             &self.nstm,
@@ -464,7 +466,7 @@ impl Runner {
             self.active,
             self.rows,
             self.width,
-            qat,
+            if qat { 2 } else { 0 },
             self.factorizer,
             qat.then_some(&self.ft_cache),
             qat.then_some(&self.quant_ft),

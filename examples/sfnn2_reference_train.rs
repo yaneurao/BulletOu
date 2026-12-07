@@ -399,7 +399,7 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
         test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
         trace_updates: false,
     };
-    eprintln!("  SFNN2: RAdam, QAT enabled, shared L1 factorizer; FT weights and activations use integer QAT");
+    eprintln!("  SFNN2: RAdam, Stockfish-style fake quantization, shared L1 factorizer; qvalid uses integer inference");
     run_scheduled_batches(&args, &identity)?;
     Ok(())
 }
@@ -523,7 +523,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             let r = runner.as_ref().unwrap();
             r.set_ft_half_moments(&ctx, at.sfnn_ft_fp16_moments).map_err(|e| e.to_string())?;
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
-            eprintln!("  SFNN2 epoch {}: FT weight/activation integer QAT, FP16 FT gradients={}, FP16 FT moments={}",
+            eprintln!("  SFNN2 epoch {}: Stockfish-style fake quantization for training; exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
                 position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
             cached_epoch_args = Some((position.epoch, at));
         }

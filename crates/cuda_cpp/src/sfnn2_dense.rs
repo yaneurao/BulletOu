@@ -5,7 +5,7 @@ unsafe extern "C" {
     fn bulletou_sfnn2_transpose_ft(ctx: *mut ffi::BulletOuCudaCppContext, input: *mut ffi::BulletOuCudaCppF32Buffer,
         output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, width: usize) -> i32;
     fn bulletou_sfnn2_prepare_l1(ctx: *mut ffi::BulletOuCudaCppContext, weights: *mut ffi::BulletOuCudaCppF32Buffer,
-        shared: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer, inputs: usize, stacks: usize) -> i32;
+        shared: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer, inputs: usize, stacks: usize, fake: i32) -> i32;
     fn bulletou_sfnn2_l1_clip_shared(
         ctx: *mut ffi::BulletOuCudaCppContext,
         residual: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -144,10 +144,15 @@ pub(crate) fn forward_backward_shared_cached(
     forward_backward_shared_prepared(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks, qat, shared, cache, None)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_l1(ctx: &Context, weights: &F32Buffer, shared: Option<&F32Buffer>, output: &F32Buffer,
     inputs: usize, stacks: usize) -> Result<()> {
+    prepare_l1_mode(ctx, weights, shared, output, inputs, stacks, false)
+}
+pub(crate) fn prepare_l1_mode(ctx: &Context, weights: &F32Buffer, shared: Option<&F32Buffer>, output: &F32Buffer,
+    inputs: usize, stacks: usize, fake: bool) -> Result<()> {
     check(unsafe { bulletou_sfnn2_prepare_l1(ctx.as_ptr(), weights.as_ptr(),
-        shared.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), output.as_ptr(), inputs, stacks) })
+        shared.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), output.as_ptr(), inputs, stacks, i32::from(fake)) })
 }
 
 pub(crate) fn forward_backward_shared_prepared(
@@ -166,6 +171,14 @@ pub(crate) fn forward_backward_shared_prepared_layout(
     ctx: &Context, input: &F32Buffer, buckets: &I32Buffer, weights: Weights<'_>,
     output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
     stacks: usize, qat: bool, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
+) -> Result<()> {
+    forward_backward_shared_mode(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks,
+        i32::from(qat), shared, cache, quant_w1, transposed)
+}
+pub(crate) fn forward_backward_shared_mode(
+    ctx: &Context, input: &F32Buffer, buckets: &I32Buffer, weights: Weights<'_>,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
+    stacks: usize, qat_mode: i32, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
 ) -> Result<()> {
     if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
         return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
@@ -195,7 +208,7 @@ pub(crate) fn forward_backward_shared_prepared_layout(
             batch,
             inputs,
             stacks,
-            i32::from(qat),
+            qat_mode,
             ptr(shared.as_ref().map(|s| s.weights)),
             ptr(shared.as_ref().map(|s| s.bias)),
             ptr(shared.as_ref().and_then(|s| s.gradients.as_ref()).map(|g| g.weights)),
@@ -210,6 +223,61 @@ pub(crate) fn forward_backward_shared_prepared_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stockfish_fake_quant_dense_matches_pytorch_forward_and_gradients() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let x=f(&[0.25,0.25,0.125,0.0]); let buckets=I32Buffer::from_host(&ctx,&[0]).unwrap();
+        let mut a=vec![0.0;64]; a[0]=1.2; a[5]=-1.2; let w1=f(&a);
+        let mut s=vec![0.0;64]; s[0]=0.1; let shared=f(&s); let shared_b=f(&[0.0;16]);
+        let mut a=vec![0.0;16]; a[0]=0.1; a[1]=0.2; a[14]=0.2; a[15]=-0.1; let b1=f(&a);
+        let mut a=vec![0.0;1024]; a[0]=2.5; let w2=f(&a);
+        let mut a=vec![0.0;32]; a[0]=0.05; let b2=f(&a);
+        let mut a=vec![0.0;96]; a[0]=1.1; a[16]=0.5; a[32]=1.1; a[64]=0.5; let w3=f(&a); let b3=f(&[0.01]);
+        let out=F32Buffer::new(&ctx,1).unwrap(); let up=f(&[1.0]); let gx=F32Buffer::new(&ctx,4).unwrap();
+        let gw1=F32Buffer::new(&ctx,64).unwrap(); let gb1=F32Buffer::new(&ctx,16).unwrap();
+        let gw2=F32Buffer::new(&ctx,1024).unwrap(); let gb2=F32Buffer::new(&ctx,32).unwrap();
+        let gw3=F32Buffer::new(&ctx,96).unwrap(); let gb3=F32Buffer::new(&ctx,1).unwrap();
+        let sgw=F32Buffer::new(&ctx,64).unwrap(); let sgb=F32Buffer::new(&ctx,16).unwrap();
+        let quant=F32Buffer::new(&ctx,16).unwrap(); let cache=F32Buffer::new(&ctx,145).unwrap();
+        prepare_l1_mode(&ctx,&w1,Some(&shared),&quant,4,1,true).unwrap();
+        for prepared in [None, Some(&quant)] {
+            let weights=|| Weights { w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3 };
+            forward_backward_shared_mode(&ctx,&x,&buckets,weights(),&out,None,1,4,1,2,
+                Some(SharedL1 { weights:&shared,bias:&shared_b,gradients:None }),Some(&cache),prepared,false).unwrap();
+            assert!((out.download(&ctx).unwrap()[0]-1.231666684).abs()<2e-6);
+            forward_backward_shared_mode(&ctx,&x,&buckets,weights(),&out,
+                Some(Gradients { upstream:&up,input:&gx,w1:&gw1,b1:&gb1,w2:&gw2,b2:&gb2,w3:&gw3,b3:&gb3 }),1,4,1,2,
+                Some(SharedL1 { weights:&shared,bias:&shared_b,gradients:Some(SharedL1Gradients { weights:&sgw,bias:&sgb }) }),Some(&cache),prepared,false).unwrap();
+            let check = |actual:f32, expected:f32| assert!((actual-expected).abs()<2e-5,"{actual} != {expected}");
+            check(gx.download(&ctx).unwrap()[0],6.261312); check(gw1.download(&ctx).unwrap()[0],1.2069999);
+            check(sgw.download(&ctx).unwrap()[0],1.2069999); let bias=gb1.download(&ctx).unwrap();
+            check(bias[0],4.8279996); check(bias[14],1.0); check(bias[15],-1.0);
+            check(gw2.download(&ctx).unwrap()[0],0.2874908); check(gb2.download(&ctx).unwrap()[0],1.5999489);
+            let g=gw3.download(&ctx).unwrap(); for (i,v) in [(0,0.1796875),(16,0.421875),(32,0.2421875),(64,0.4921875)] { check(g[i],v); }
+            check(gb3.download(&ctx).unwrap()[0],1.0);
+        }
+    }
+    #[test]
+    fn stockfish_fake_quant_dense_clamp_gradient_uses_quantized_boundary() {
+        let ctx=Context::new(0).unwrap(); let f=|v:&[f32]| F32Buffer::from_host(&ctx,v).unwrap();
+        let x=f(&[0.0;4]); let buckets=I32Buffer::from_host(&ctx,&[0]).unwrap(); let up=f(&[1.0]);
+        let w1=f(&[0.0;64]); let w2=f(&[0.0;1024]); let b2=f(&[0.0;32]);
+        let mut a=[0.0;96]; a[16]=1.0; let w3=f(&a); let b3=f(&[0.0]);
+        let out=F32Buffer::new(&ctx,1).unwrap(); let gx=F32Buffer::new(&ctx,4).unwrap();
+        let gw1=F32Buffer::new(&ctx,64).unwrap(); let gb1=F32Buffer::new(&ctx,16).unwrap();
+        let gw2=F32Buffer::new(&ctx,1024).unwrap(); let gb2=F32Buffer::new(&ctx,32).unwrap();
+        let gw3=F32Buffer::new(&ctx,96).unwrap(); let gb3=F32Buffer::new(&ctx,1).unwrap();
+        let cache=F32Buffer::new(&ctx,145).unwrap();
+        for (v,expected) in [(0.0,1.0),(127.0/128.0,1.0),(127.0/128.0+1.0/16384.0,1.0),(1.0,0.0)] {
+            let mut a=[0.0;16]; a[0]=v; let b1=f(&a);
+            let weights=|| Weights { w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3 };
+            forward_backward_shared_mode(&ctx,&x,&buckets,weights(),&out,None,1,4,1,2,None,Some(&cache),None,false).unwrap();
+            forward_backward_shared_mode(&ctx,&x,&buckets,weights(),&out,Some(Gradients { upstream:&up,input:&gx,w1:&gw1,b1:&gb1,
+                w2:&gw2,b2:&gb2,w3:&gw3,b3:&gb3 }),1,4,1,2,None,Some(&cache),None,false).unwrap();
+            assert_eq!(gb1.download(&ctx).unwrap()[0],expected,"v={v}");
+        }
+    }
     #[test]
     fn shared_warp_reduction_matches_bucket_gradients_for_full_and_partial_warps() {
         let ctx = Context::new(0).unwrap();

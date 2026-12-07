@@ -3,7 +3,7 @@ use super::*;
 
 unsafe extern "C" {
     fn bulletou_sfnn2_prepare_ft(ctx: *mut ffi::BulletOuCudaCppContext, weights: *mut ffi::BulletOuCudaCppF32Buffer,
-        out: *mut ffi::BulletOuCudaCppF32Buffer, physical: usize, virtual_rows: usize, width: usize, alpha: f32) -> i32;
+        out: *mut ffi::BulletOuCudaCppF32Buffer, physical: usize, virtual_rows: usize, width: usize, alpha: f32, fake: i32) -> i32;
     fn bulletou_sfnn2_probe(
         ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -152,10 +152,15 @@ pub(crate) fn forward_backward_factorized_cached(
         batch, active, rows, width, qat, factorizer, cache, None)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_ft(ctx: &Context, weights: &F32Buffer, out: &F32Buffer, rows: usize,
     width: usize, factorizer: Option<Factorizer>) -> Result<()> {
+    prepare_ft_mode(ctx, weights, out, rows, width, factorizer, false)
+}
+pub(crate) fn prepare_ft_mode(ctx: &Context, weights: &F32Buffer, out: &F32Buffer, rows: usize,
+    width: usize, factorizer: Option<Factorizer>, fake: bool) -> Result<()> {
     let (physical, virtual_rows, alpha) = factorizer.map_or((rows, 0, 0.0), |f| (f.base, f.virtual_rows, f.alpha));
-    check(unsafe { bulletou_sfnn2_prepare_ft(ctx.as_ptr(), weights.as_ptr(), out.as_ptr(), physical, virtual_rows, width, alpha) })
+    check(unsafe { bulletou_sfnn2_prepare_ft(ctx.as_ptr(), weights.as_ptr(), out.as_ptr(), physical, virtual_rows, width, alpha, i32::from(fake)) })
 }
 
 pub(crate) fn forward_backward_factorized_prepared(
@@ -171,6 +176,16 @@ pub(crate) fn forward_backward_factorized_with_half_grad(
     ctx: &Context, stm: &I32Buffer, nstm: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
     output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, active: usize,
     rows: usize, width: usize, qat: bool, factorizer: Option<Factorizer>, cache: Option<&F32Buffer>,
+    quant_ft: Option<&F32Buffer>, half_grad: bool,
+) -> Result<()> {
+    forward_backward_factorized_mode(ctx, stm, nstm, weights, bias, output, gradients, batch, active, rows, width,
+        i32::from(qat), factorizer, cache, quant_ft, half_grad)
+}
+
+pub(crate) fn forward_backward_factorized_mode(
+    ctx: &Context, stm: &I32Buffer, nstm: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, active: usize,
+    rows: usize, width: usize, qat_mode: i32, factorizer: Option<Factorizer>, cache: Option<&F32Buffer>,
     quant_ft: Option<&F32Buffer>, half_grad: bool,
 ) -> Result<()> {
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
@@ -194,7 +209,7 @@ pub(crate) fn forward_backward_factorized_with_half_grad(
             active,
             rows,
             width,
-            i32::from(qat),
+            qat_mode,
             f.base,
             f.virtual_rows,
             f.alpha,
@@ -208,6 +223,65 @@ pub(crate) fn forward_backward_factorized_with_half_grad(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stockfish_fake_quant_keeps_out_of_range_ft_and_ste() {
+        let ctx = Context::new(0).unwrap();
+        let weights = F32Buffer::from_host(&ctx, &[0.8,0.4,-0.3,0.2, -0.7,0.1,0.55,0.4, 0.03,-0.01,0.02,-0.02]).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &[0.1;4]).unwrap();
+        let ids = I32Buffer::from_host(&ctx, &[0,1]).unwrap();
+        let output = F32Buffer::new(&ctx, 4).unwrap();
+        let cache = F32Buffer::new(&ctx, 4).unwrap();
+        let quant = F32Buffer::new(&ctx, 2).unwrap();
+        let upstream = F32Buffer::from_host(&ctx, &[1.0;4]).unwrap();
+        let gw = F32Buffer::new(&ctx, 12).unwrap(); let gb = F32Buffer::new(&ctx, 4).unwrap();
+        let factorizer = Some(Factorizer { base: 2, virtual_rows: 1, alpha: 0.5 });
+        prepare_ft_mode(&ctx, &weights, &quant, 3, 4, factorizer, true).unwrap();
+        for prepared in [None, Some(&quant)] {
+            forward_backward_factorized_mode(&ctx, &ids, &ids, &weights, &bias, &output, None,
+                1, 2, 3, 4, 2, factorizer, Some(&cache), prepared, false).unwrap();
+            let out = output.download(&ctx).unwrap();
+            for (a,b) in out.iter().zip([0.0859375,0.3984375,0.0859375,0.3984375]) { assert!((a-b).abs()<1e-7); }
+            forward_backward_factorized_mode(&ctx, &ids, &ids, &weights, &bias, &output,
+                Some(Gradients { upstream: &upstream, weights: &gw, bias: &gb }),
+                1, 2, 3, 4, 2, factorizer, Some(&cache), prepared, false).unwrap();
+            let expected = [0.7421875, 1.3671875, 0.46875, 1.1796875];
+            for (a,b) in gb.download(&ctx).unwrap().iter().zip(expected) { assert!((a-b).abs()<1e-6); }
+            for row in gw.download(&ctx).unwrap().chunks_exact(4) {
+                for (a,b) in row.iter().zip(expected) { assert!((a-b).abs()<1e-6); }
+            }
+        }
+        forward_backward_factorized_mode(&ctx, &ids, &ids, &weights, &bias, &output, None,
+            1, 2, 3, 4, 1, factorizer, None, None, false).unwrap();
+        assert_ne!(output.download(&ctx).unwrap(), vec![0.0859375,0.3984375,0.0859375,0.3984375],
+            "engine-integer evaluation must remain separate from fake quantization");
+    }
+    #[test]
+    fn stockfish_fake_quant_ft_clamp_boundaries_match_fused_kernel() {
+        let ctx=Context::new(0).unwrap();
+        let weights=F32Buffer::from_host(&ctx,&[0.0;4]).unwrap();
+        let bias=F32Buffer::from_host(&ctx,&[0.0,255.0/256.0,0.5,0.5]).unwrap();
+        let ids=I32Buffer::from_host(&ctx,&[-1]).unwrap();
+        let out=F32Buffer::new(&ctx,4).unwrap(); let cache=F32Buffer::new(&ctx,4).unwrap();
+        let up=F32Buffer::from_host(&ctx,&[1.0;4]).unwrap(); let gw=F32Buffer::new(&ctx,4).unwrap(); let gb=F32Buffer::new(&ctx,4).unwrap();
+        forward_backward_factorized_mode(&ctx,&ids,&ids,&weights,&bias,&out,None,1,1,1,4,2,None,Some(&cache),None,false).unwrap();
+        forward_backward_factorized_mode(&ctx,&ids,&ids,&weights,&bias,&out,
+            Some(Gradients { upstream:&up,weights:&gw,bias:&gb }),1,1,1,4,2,None,Some(&cache),None,false).unwrap();
+        let g=gb.download(&ctx).unwrap();
+        for (x,y) in g.iter().zip([0.0,0.0,0.0,510.0/256.0]) { assert!((x-y).abs()<1e-6,"{x} != {y}"); }
+    }
+    #[test]
+    fn stockfish_fake_quant_ft_bias_and_accumulator_do_not_wrap() {
+        let ctx=Context::new(0).unwrap();
+        let weights=F32Buffer::from_host(&ctx,&[-127.9,0.0]).unwrap();
+        let bias=F32Buffer::from_host(&ctx,&[128.0,0.5]).unwrap();
+        let ids=I32Buffer::from_host(&ctx,&[0]).unwrap(); let out=F32Buffer::new(&ctx,2).unwrap();
+        let quant=F32Buffer::new(&ctx,1).unwrap();
+        prepare_ft_mode(&ctx,&weights,&quant,1,2,None,true).unwrap();
+        for prepared in [None,Some(&quant)] {
+            forward_backward_factorized_mode(&ctx,&ids,&ids,&weights,&bias,&out,None,1,1,1,2,2,None,None,prepared,false).unwrap();
+            assert_eq!(out.download(&ctx).unwrap(),vec![0.046875;2]);
+        }
+    }
     #[test]
     fn qat_cache_matches_recomputed_forward_and_gradients() {
         let ctx = Context::new(0).unwrap();
