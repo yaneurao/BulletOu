@@ -13057,7 +13057,7 @@ fn main() {
         #[cfg(feature = "cuda-cpp-backend")]
         {
             let args = sfnn2_reference_train::ReferenceArgs::parse_from(raw_args);
-            eprintln!("SFNN2 reference only: no checkpoints, validation, or production training");
+            eprintln!("SFNN2 reference only: no validation, resume, or production training");
             match sfnn2_reference_train::run(&args) {
                 Ok(report) => println!("[sfnn2-reference] complete: steps={} first_loss={:.8} last_loss={:.8}", report.steps, report.first_loss, report.last_loss),
                 Err(e) => { eprintln!("error: sfnn2-reference: {e}"); std::process::exit(2); }
