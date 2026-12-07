@@ -203,8 +203,16 @@ impl FtHalfMoments {
         Ok(Self { raw: NonNull::new(raw).ok_or_else(|| CudaCppError::message("FT FP16 moment allocation returned null"))? })
     }
     fn decode(&self, ctx: &Context, state: &RangerParamState) -> Result<()> {
+        self.decode_buffers(ctx, &state.momentum, &state.velocity)
+    }
+    fn decode_buffers(&self, ctx: &Context, momentum: &F32Buffer, velocity: &F32Buffer) -> Result<()> {
         check(unsafe { ffi::bulletou_cuda_cpp_ft_half_moments_decode(ctx.as_ptr(), self.raw.as_ptr(),
-            state.momentum.as_ptr(), state.velocity.as_ptr()) })
+            momentum.as_ptr(), velocity.as_ptr()) })
+    }
+    fn decode_range(&self, ctx: &Context, momentum: &F32Buffer, velocity: &F32Buffer,
+        offset: usize, count: usize) -> Result<()> {
+        check(unsafe { ffi::bulletou_cuda_cpp_ft_half_moments_decode_range(ctx.as_ptr(), self.raw.as_ptr(),
+            momentum.as_ptr(), velocity.as_ptr(), offset, count) })
     }
     #[cfg(test)]
     fn take_clipped(&self, ctx: &Context) -> Result<u64> {
@@ -9779,7 +9787,16 @@ pub fn ranger_update_device(ctx: &Context, params: RangerUpdateParams, state: Ra
 fn ranger_update_device_with_half_moments(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>) -> Result<()> {
     params.validate()?;
-    let len = state.validate()?;
+    let len = if half.is_some() && params.sgd_momentum.is_none() && !params.tatara_sgd {
+        let len = state.gradients.len();
+        expect_len("RAdam weights", len, state.weights.len())?;
+        expect_len("RAdam slow params", len, state.slow_params.len())?;
+        if !(state.momentum.is_empty() && state.velocity.is_empty()) {
+            expect_len("RAdam momentum", len, state.momentum.len())?;
+            expect_len("RAdam velocity", len, state.velocity.len())?;
+        }
+        len
+    } else { state.validate()? };
     if let Some(momentum) = params.sgd_momentum.filter(|_| !params.tatara_sgd) {
         if params.norm_loss_strength != 0.0 {
             return Err(CudaCppError::message("SGD does not support norm loss"));
@@ -10905,6 +10922,9 @@ mod ffi {
         pub fn bulletou_cuda_cpp_ft_half_moments_decode(ctx: *mut BulletOuCudaCppContext,
             state: *mut BulletOuCudaCppHalfMoments, momentum: *mut BulletOuCudaCppF32Buffer,
             velocity: *mut BulletOuCudaCppF32Buffer) -> i32;
+        pub fn bulletou_cuda_cpp_ft_half_moments_decode_range(ctx: *mut BulletOuCudaCppContext,
+            state: *mut BulletOuCudaCppHalfMoments, momentum: *mut BulletOuCudaCppF32Buffer,
+            velocity: *mut BulletOuCudaCppF32Buffer, offset: usize, count: usize) -> i32;
         pub fn bulletou_cuda_cpp_ft_half_moments_take_counts(ctx: *mut BulletOuCudaCppContext,
             state: *mut BulletOuCudaCppHalfMoments, out: *mut u64) -> i32;
         pub fn bulletou_cuda_cpp_ft_half_moments_destroy(state: *mut BulletOuCudaCppHalfMoments) -> i32;

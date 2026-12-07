@@ -61,7 +61,7 @@ pub struct Runner {
     targets: F32Buffer,
     entry: F32Buffer,
     weights: Vec<F32Buffer>,
-    optimizer: Vec<RangerParamState>,
+    optimizer: Vec<RefCell<RangerParamState>>,
     ft_half_moments: RefCell<Option<FtHalfMoments>>,
     ft_half_gradients: Cell<bool>,
     ft_half_counts: Cell<[u64; 2]>,
@@ -88,7 +88,7 @@ impl Runner {
         }
         for values in [weights, bias] {
             self.weights.push(F32Buffer::from_host(ctx, values)?);
-            self.optimizer.push(RangerParamState::from_host_weights(ctx, values)?);
+            self.optimizer.push(RefCell::new(RangerParamState::from_host_weights(ctx, values)?));
             self.gradients.push(F32Buffer::new(ctx, values.len())?);
         }
         Ok(self)
@@ -150,7 +150,7 @@ impl Runner {
         }
         let weights = initial.iter().map(|v| F32Buffer::from_host(ctx, v)).collect::<Result<Vec<_>>>()?;
         let optimizer =
-            initial.iter().map(|v| RangerParamState::from_host_weights(ctx, v)).collect::<Result<Vec<_>>>()?;
+            initial.iter().map(|v| RangerParamState::from_host_weights(ctx, v).map(RefCell::new)).collect::<Result<Vec<_>>>()?;
         let gradients = sizes.iter().map(|&n| F32Buffer::new(ctx, n)).collect::<Result<Vec<_>>>()?;
         Ok(Self {
             batch,
@@ -417,7 +417,7 @@ impl Runner {
             self.ft_half_gradients.get(),
         )?;
         for i in 0..self.weights.len() {
-            let s = &self.optimizer[i];
+            let s = self.optimizer[i].borrow();
             let half = self.ft_half_moments.borrow();
             ranger_update_device_with_half_moments(
                 ctx,
@@ -467,17 +467,30 @@ impl Runner {
     /// Experimental FP16 FT optimizer moments. This does not enable all_optim.
     pub fn set_ft_half_moments(&self, ctx: &Context, enabled: bool) -> Result<()> {
         let mut half = self.ft_half_moments.borrow_mut();
+        let mut optimizer = self.optimizer[0].borrow_mut();
+        let len = self.weights[0].len();
         if enabled && half.is_none() {
-            if self.weights[0].len() % 4 != 0 {
+            if len % 4 != 0 {
                 return Err(CudaCppError::message("SFNN2 FP16 FT moments require a length divisible by four"));
             }
-            *half = Some(FtHalfMoments::new(ctx, &self.optimizer[0], false)?);
+            let empty_momentum = F32Buffer::new(ctx, 0)?;
+            let empty_velocity = F32Buffer::new(ctx, 0)?;
+            let encoded = FtHalfMoments::new(ctx, &optimizer, false)?;
+            // Encoding reads the old FP32 buffers asynchronously.
+            ctx.synchronize()?;
+            optimizer.momentum = empty_momentum;
+            optimizer.velocity = empty_velocity;
+            *half = Some(encoded);
         } else if !enabled {
             if let Some(state) = half.as_ref() {
-                state.decode(ctx, &self.optimizer[0])?;
+                let momentum = F32Buffer::new(ctx, len)?;
+                let velocity = F32Buffer::new(ctx, len)?;
+                state.decode_buffers(ctx, &momentum, &velocity)?;
                 let counts = state.take_counts(ctx)?;
                 let previous = self.ft_half_counts.get();
                 self.ft_half_counts.set([previous[0].saturating_add(counts[0]), previous[1].saturating_add(counts[1])]);
+                optimizer.momentum = momentum;
+                optimizer.velocity = velocity;
             }
             *half = None;
         }
@@ -494,12 +507,33 @@ impl Runner {
     }
 
     pub fn snapshot(&self, ctx: &Context) -> Result<Snapshot> {
-        if let Some(half) = self.ft_half_moments.borrow().as_ref() { half.decode(ctx, &self.optimizer[0])?; }
-        Ok(Snapshot {
-            weights: self.download_weights(ctx)?,
-            optimizer: self.optimizer.iter().map(|s| s.download(ctx)).collect::<Result<Vec<_>>>()?,
-            ft_factorizer: self.factorizer,
-        })
+        let mut optimizer = Vec::with_capacity(self.optimizer.len());
+        for (i, state) in self.optimizer.iter().enumerate() {
+            let state = state.borrow();
+            if i == 0 {
+                if let Some(half) = self.ft_half_moments.borrow().as_ref() {
+                    let len = self.weights[0].len();
+                    let chunk = len.min(1 << 20);
+                    let momentum = F32Buffer::new(ctx, chunk)?;
+                    let velocity = F32Buffer::new(ctx, chunk)?;
+                    let mut host_momentum = vec![0.0; len];
+                    let mut host_velocity = vec![0.0; len];
+                    for offset in (0..len).step_by(chunk) {
+                        let count = chunk.min(len - offset);
+                        half.decode_range(ctx, &momentum, &velocity, offset, count)?;
+                        momentum.download_prefix(ctx, &mut host_momentum[offset..offset+count])?;
+                        velocity.download_prefix(ctx, &mut host_velocity[offset..offset+count])?;
+                    }
+                    optimizer.push(RangerParamStateReadback {
+                        momentum: host_momentum, velocity: host_velocity,
+                        slow_params: state.slow_params.download(ctx)?,
+                    });
+                    continue;
+                }
+            }
+            optimizer.push(state.download(ctx)?);
+        }
+        Ok(Snapshot { weights: self.download_weights(ctx)?, optimizer, ft_factorizer: self.factorizer })
     }
 
     /// Checks all lengths and values before touching device state.
@@ -532,7 +566,7 @@ impl Runner {
         for i in 0..self.weights.len() {
             self.weights[i].upload(ctx, &snapshot.weights[i])?;
             let o = &snapshot.optimizer[i];
-            self.optimizer[i].upload(
+            self.optimizer[i].borrow().upload(
                 ctx,
                 self.weights[i].len(),
                 RangerParamHostState { momentum: &o.momentum, velocity: &o.velocity, slow_params: &o.slow_params },
@@ -565,12 +599,25 @@ mod tests {
         runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
         let fp32 = runner.snapshot(&ctx).unwrap();
         runner.set_ft_half_moments(&ctx, true).unwrap();
+        assert!(runner.optimizer[0].borrow().momentum.is_empty());
+        assert!(runner.optimizer[0].borrow().velocity.is_empty());
         runner.set_ft_half_gradients(true);
         for step in 2..=6 {
             p.radam.step = step;
             runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
         }
         let saved = runner.snapshot(&ctx).unwrap();
+        assert!(runner.optimizer[0].borrow().momentum.is_empty());
+        assert!(runner.optimizer[0].borrow().velocity.is_empty());
+        {
+            let half = runner.ft_half_moments.borrow();
+            let half = half.as_ref().unwrap();
+            let m = F32Buffer::new(&ctx, 5).unwrap(); let v = F32Buffer::new(&ctx, 5).unwrap();
+            half.decode_range(&ctx, &m, &v, 3, 5).unwrap();
+            assert_eq!(m.download(&ctx).unwrap(), saved.optimizer[0].momentum[3..8]);
+            assert_eq!(v.download(&ctx).unwrap(), saved.optimizer[0].velocity[3..8]);
+            assert!(half.decode_range(&ctx, &m, &v, ft.len()-1, 2).is_err());
+        }
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-sfnn2-half-moments-{}-{nonce}.bin", std::process::id()));
         let checkpoint = crate::sfnn2_checkpoint::Checkpoint {
@@ -593,6 +640,8 @@ mod tests {
         runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
         assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
         runner.set_ft_half_moments(&ctx, false).unwrap();
+        assert_eq!(runner.optimizer[0].borrow().momentum.len(), ft.len());
+        assert_eq!(runner.optimizer[0].borrow().velocity.len(), ft.len());
         runner.set_ft_half_gradients(false);
         assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
         p.radam.step = 8;

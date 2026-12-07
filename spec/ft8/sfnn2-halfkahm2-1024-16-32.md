@@ -181,7 +181,7 @@ FTのQATでも、factorizerを合成した実効重みを更新ごとにint8で�
 
 L1のQAT forwardでint8の4要素積和命令を試した。入力をint8へ変換し、範囲外の値を従来の積和へ戻す実装で、RTX 4090、RAdam、lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面の各1回の試験では、4sb目のtrain時間は48.3秒から49.8秒へ増加した。qaccは0.603162から0.602649、qlossは0.72781034から0.72753160だった。速度が低下したため試作は採用せず、符号付き重みとint8範囲内・範囲外入力の出力・勾配比較テストを残した。短期の検証値から長期品質は判断できない。
 
-`all_optim`に向けた独立試作として、FT重みのRAdam momentだけをFP16にする内部APIを追加した。FP32との切替、moment範囲超過・NaN件数の取得、checkpointを使った復元後の継続を小型モデルで検証した。当時の試作はFT重み・勾配・中間値のFP16化を含まなかった。現段階では既存のFP32 moment領域も残すため、GPUメモリ削減にもなっていない。SGDはこの試作経路では拒否する。
+`all_optim`に向けた独立試作として、FT重みのRAdam momentだけをFP16にする内部APIを追加した。FP32との切替、moment範囲超過・NaN件数の取得、checkpointを使った復元後の継続を小型モデルで検証した。当時の試作はFT重み・勾配・中間値のFP16化を含まなかった。当時の試作は既存のFP32 moment領域も残していたため、GPUメモリ削減にはなっていなかった。SGDはこの試作経路では拒否する。
 
 実教師・RTX 4090・RAdam・lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面で、FT momentのみFP16にした試験。比較対象のFP32 momentは4sb目train 48.3秒、qacc 0.603162、qloss 0.72781034。各sbのクリップ件数はmomentの更新・保存時に範囲超過した回数であり、異なる重みの数ではない。
 
@@ -192,13 +192,15 @@ L1のQAT forwardでint8の4要素積和命令を試した。入力をint8へ変�
 | 3 | 47.9 | 0.596229 | 0.72974687 | 2,641,411 | 0 |
 | 4 | 47.9 | 0.603613 | 0.73007963 | 3,170,484 | 0 |
 
-4sb目の速度差は0.4秒であり、1回の比較から安定した改善とは判断できない。範囲超過が増加しており、その長期的な影響は未検証。その後、FT勾配のFP16化とepoch切替を追加した。実用的なメモリ削減と長期の継続学習における検証は残る。
+4sb目の速度差は0.4秒であり、1回の比較から安定した改善とは判断できない。範囲超過が増加しており、その長期的な影響は未検証。その後、FT勾配のFP16化とepoch切替を追加した。その後FP32 moment領域を解放する対応を行った。長期の継続学習における検証は残る。
 
 通常CLIのSFNN2では`"all_optim": true`、または`"all_optim": {"epoch1": true, "epoch5": false}`のようなepoch別指定を受け付ける。FP16 momentとFT重み勾配は各epochの開始時に切り替え、checkpoint再開時も次に処理するepochの設定を使う。FP16 momentはcheckpoint保存時にFP32へデコードし、再開時に必要なら再エンコードする。勾配は既存SFNNと同じ`16384 × batch_size`でスケールしてFP16に丸め、範囲超過をclipしてから元のスケールに戻す。FT bias勾配はFP32のまま。勾配とmomentのclip・NaNは各sbで警告する。
 
-SFNN2は`all_optim`の有無にかかわらずFT重みをint8、FT活性値を整数のQAT表現で扱う。したがって`sfnn_ft_fp16`と`sfnn_ft_fp16_act`はSFNN2のQATにおいて追加のFP16丸めや別バッファを導入しない。実際に変わるのは`sfnn_ft_fp16_grad`と`sfnn_ft_fp16_moments`で、現在の実装はFP32 moment領域も保持するため、メモリ削減は未実現である。これは従来SFNNのFP16中間表現と同じ処理ではなく、SFNN2の整数QATに合わせた実装である。
+SFNN2は`all_optim`の有無にかかわらずFT重みをint8、FT活性値を整数のQAT表現で扱う。したがって`sfnn_ft_fp16`と`sfnn_ft_fp16_act`はSFNN2のQATにおいて追加のFP16丸めや別バッファを導入しない。実際に変わるのは`sfnn_ft_fp16_grad`と`sfnn_ft_fp16_moments`で、FP16 momentを有効にした後はFP32 momentの2領域を解放する。checkpoint保存時は最大1,048,576要素ずつFP32へ変換してCPUへ転送し、GPU上に全量を同時には復元しない。FP32へ切り替えるときはFP32領域を再確保する。これは従来SFNNのFP16中間表現と同じ処理ではなく、SFNN2の整数QATに合わせた実装である。
 
 実教師・RTX 4090・RAdam・lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面の各1回の4sb試験では、4sb目のtrain時間はall_optim=falseの48.3秒に対してtrueは47.9秒、qaccは0.603162に対して0.605960、qlossは0.72781034に対して0.72661492だった。この試験のtrueの各sbにおける勾配clip件数は0、2、64、43、moment clip件数は296,574、1,311,166、2,728,352、3,218,579で、NaN警告はなかった。最終コードでの再試験では4sb目train 48.6秒、qacc 0.605649、qloss 0.72510288で、各sbの勾配clipは0、2、16、6件、moment clipは291,509、1,285,758、2,589,346、3,084,222件、NaN警告はなかった。件数は更新ごとの発生回数で、重複しない重みの数ではない。速度差は小さく、clipや短期間の検証値が長期品質に及ぼす影響は未検証である。実教師の小型batchでtrue→false→trueの保存・再開後のlossが連続実行と一致し、同一epoch内のcheckpoint再開でもlossと4つの検証指標が一致した。通常CLIとgrid searchからも設定・保存・再開を確認し、生成されたnn.binをやねうら王で読み込んで初期局面のevalと深さ2の探索を確認した。
+
+FP32 moment領域の解放後、RTX 4090・同じ実教師・RAdam・lambda=1・batch 65,536・39,976,960局面/sbの4sb試験では、学習中のGPU全体使用量はall_optim=falseで3,908MiB、trueで3,616MiBだった。これは他プロセス分を含む観測値で、条件間では292MiB減少した。4sb目のtrain時間はfalse 48.8秒、true 48.4秒、qaccはfalse 0.605323、true 0.604250、qlossはfalse 0.72594490、true 0.73000795だった。trueの4sb目は勾配16件、moment 3,136,659件の範囲超過があり、NaN警告はなかった。各1回の短期比較であり、長期品質への影響は未検証。小型モデルのFP32↔FP16切替、分割checkpoint保存・復元、実教師でのepoch切替と同一epoch内の再開を確認した。
 
 内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。L1は共有factorizer（係数1）に限り、none・axis・pair、係数変更、count gate、factorizerのepoch切替は試験開始前に拒否する。未対応の設定が将来のepochに指定された場合もエラーにする。
 

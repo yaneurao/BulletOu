@@ -10465,6 +10465,20 @@ extern "C" int bulletou_cuda_cpp_ft_half_moments_decode(BulletOuCudaCppContext* 
     return check_kernel_launch("FT FP16 moments decode");
 }
 
+extern "C" int bulletou_cuda_cpp_ft_half_moments_decode_range(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppHalfMoments* state, BulletOuCudaCppF32Buffer* momentum, BulletOuCudaCppF32Buffer* velocity,
+    size_t offset, size_t count) {
+    if (!ctx || !state || state->device != ctx->device || offset > state->len || count > state->len-offset || state->sgd)
+        return fail_message("invalid RAdam FT FP16 moment range");
+    if (validate_buffer(ctx,momentum,count,"FT momentum range") || validate_buffer(ctx,velocity,count,"FT velocity range") || set_context_device(ctx)) return -1;
+    if (count == 0) return ok();
+    int blocks=0;
+    if (block_count_1d(count,256,&blocks,"FT FP16 moments decode range")) return -1;
+    ft_half_moments_decode<<<blocks,256,0,ctx->stream>>>(state->momentum+offset,state->velocity+offset,
+        momentum->ptr,velocity->ptr,count,state->momentum_scale,false);
+    return check_kernel_launch("FT FP16 moments decode range");
+}
+
 extern "C" int bulletou_cuda_cpp_ft_half_moments_take_counts(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppHalfMoments* state, unsigned long long* out) {
     if (!ctx || !state || !out || state->device != ctx->device) return fail_message("invalid FT FP16 moment counter request");
@@ -10680,7 +10694,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
     BulletOuCudaCppF32Buffer* slow_params,
     BulletOuCudaCppHalfMoments* half_moments) {
     if (validate_buffer(ctx, gradients, len, "gradients") != 0 || validate_buffer(ctx, weights, len, "weights") != 0 ||
-        validate_buffer(ctx, momentum, len, "momentum") != 0 || validate_buffer(ctx, velocity, len, "velocity") != 0 ||
+        (!half_moments && (validate_buffer(ctx, momentum, len, "momentum") != 0 || validate_buffer(ctx, velocity, len, "velocity") != 0)) ||
         validate_buffer(ctx, slow_params, len, "slow_params") != 0) {
         return -1;
     }
