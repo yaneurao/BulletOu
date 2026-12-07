@@ -200,6 +200,10 @@ mod tests {
                     if batch == 65 && invalid {
                         let mut expected_w = vec![0.0f32; 128];
                         let mut expected_b = vec![0.0f32; 32];
+                        let mut expected_w2 = vec![0.0f32; 2048];
+                        let mut expected_b2 = vec![0.0f32; 64];
+                        let mut expected_w3 = vec![0.0f32; 192];
+                        let mut expected_b3 = vec![0.0f32; 2];
                         for sample in 0..batch {
                             if bucket_values[sample] < 0 { continue; }
                             let sx = f(&inputs[sample*4..sample*4+4]);
@@ -223,6 +227,17 @@ mod tests {
                                     gradients: Some(SharedL1Gradients { weights: &sample_shared_w, bias: &sample_shared_b }) })).unwrap();
                             for (acc, value) in expected_w.iter_mut().zip(sgw1.download(&ctx).unwrap()) { *acc += value; }
                             for (acc, value) in expected_b.iter_mut().zip(sgb1.download(&ctx).unwrap()) { *acc += value; }
+                            for (acc, value) in expected_w2.iter_mut().zip(sgw2.download(&ctx).unwrap()) { *acc += value; }
+                            for (acc, value) in expected_b2.iter_mut().zip(sgb2.download(&ctx).unwrap()) { *acc += value; }
+                            for (acc, value) in expected_w3.iter_mut().zip(sgw3.download(&ctx).unwrap()) { *acc += value; }
+                            for (acc, value) in expected_b3.iter_mut().zip(sgb3.download(&ctx).unwrap()) { *acc += value; }
+                        }
+                        for (actual, expected) in [(gw2.download(&ctx).unwrap(), expected_w2),
+                            (gb2.download(&ctx).unwrap(), expected_b2), (gw3.download(&ctx).unwrap(), expected_w3),
+                            (gb3.download(&ctx).unwrap(), expected_b3)] {
+                            for (i, (a, b)) in actual.iter().zip(expected.iter()).enumerate() {
+                                assert!((a - b).abs() < 2e-5, "dense gradient={i}, qat={qat}: {a} != {b}");
+                            }
                         }
                         for i in 0..128 { assert!((bucket_w[i] - expected_w[i]).abs() < 2e-5,
                             "bucket weight={i}, qat={qat}: {} != {}", bucket_w[i], expected_w[i]); }

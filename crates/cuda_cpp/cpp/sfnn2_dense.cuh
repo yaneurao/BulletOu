@@ -113,16 +113,16 @@ __global__ void sfnn2_dense_reference_kernel(
     const unsigned bucket_peers = 0;
 #endif
     const float g = upstream[sample];
-    atomicAdd(gb3+b, g);
-    for (size_t j = 0; j < 32; ++j) { atomicAdd(gw3+b*96+j, g*a1[j]); da1[j] = g*sfnn2_weight(w3[b*96+j],128.0f,qat); }
-    for (size_t j = 0; j < 64; ++j) atomicAdd(gw3+b*96+32+j, g*a2[j]);
+    sfnn2_bucket_atomic_add(gb3+b, g, bucket_peers);
+    for (size_t j = 0; j < 32; ++j) { sfnn2_bucket_atomic_add(gw3+b*96+j, g*a1[j], bucket_peers); da1[j] = g*sfnn2_weight(w3[b*96+j],128.0f,qat); }
+    for (size_t j = 0; j < 64; ++j) sfnn2_bucket_atomic_add(gw3+b*96+32+j, g*a2[j], bucket_peers);
     for (size_t i = 0; i < 32; ++i) {
         const float v = h2[i];
         d2[i] = g * ((v*v<127.0f/128.0f ? 2.0f*v*sfnn2_weight(w3[b*96+32+i],128.0f,qat) : 0.0f)
                     + (v>0.0f && v<127.0f/128.0f ? sfnn2_weight(w3[b*96+64+i],128.0f,qat) : 0.0f));
-        atomicAdd(gb2+b*32+i, d2[i]);
+        sfnn2_bucket_atomic_add(gb2+b*32+i, d2[i], bucket_peers);
         for (size_t j = 0; j < 32; ++j) {
-            atomicAdd(gw2+(b*32+i)*32+j, d2[i]*a1[j]);
+            sfnn2_bucket_atomic_add(gw2+(b*32+i)*32+j, d2[i]*a1[j], bucket_peers);
             da1[j] += d2[i]*sfnn2_weight(w2[(b*32+i)*32+j],64.0f,qat);
         }
     }
