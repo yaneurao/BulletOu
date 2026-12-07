@@ -30781,6 +30781,8 @@ mod tests {
         assert_eq!(schedule.total_steps, 18);
         let first_epoch2 = schedule.chunks.iter().find(|c| c.epoch == 2).unwrap();
         assert!((first_epoch2.lr_start - 0.0005).abs() < 1e-8);
+        let epoch2_args = super::args_at_epoch(&args, 2).unwrap();
+        assert!((schedule.lr_for_step(&epoch2_args, 10, 64) - 0.0005).abs() < 1e-8);
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
