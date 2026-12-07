@@ -43,6 +43,15 @@ pub(super) struct ReferenceArgs {
     /// Maximum validation positions from the fixed prefix.
     #[arg(long, default_value_t = 1024)]
     test_positions: usize,
+    /// Validate every N optimizer steps, plus the final step; 0 means final only.
+    #[arg(long, default_value_t = 0)]
+    validation_every: u64,
+    /// Save a new reference checkpoint every N optimizer steps; 0 disables periodic saves.
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: u64,
+    /// Existing directory for periodic reference checkpoints.
+    #[arg(long)]
+    checkpoint_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,9 +119,10 @@ pub(super) struct ReferenceReport {
     pub first_loss: f32,
     pub last_loss: f32,
     pub validation: Option<ReferenceValidation>,
+    pub validation_steps: Vec<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct ReferenceValidation {
     pub positions: usize,
     pub decisive: usize,
@@ -134,11 +144,22 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     if args.test_teacher.is_some() && args.test_positions == 0 {
         return Err("test-positions must be positive".into());
     }
+    if args.validation_every > 0 && args.test_teacher.is_none() {
+        return Err("validation-every requires test-teacher".into());
+    }
+    if (args.checkpoint_every > 0) != args.checkpoint_dir.is_some() {
+        return Err("checkpoint-every and checkpoint-dir must be specified together".into());
+    }
+    if args.checkpoint_dir.as_ref().is_some_and(|p| !p.is_dir()) {
+        return Err("checkpoint-dir must be an existing directory".into());
+    }
     if args.nn_bin_out.is_some() && (args.checkpoint_out.is_none() || args.nn_bin_out == args.checkpoint_out) {
         return Err("nn.bin output requires a distinct checkpoint path".into());
     }
     for path in [&args.checkpoint_out, &args.nn_bin_out].into_iter().flatten() {
-        if path.exists() {
+        let mut partial = path.as_os_str().to_os_string();
+        partial.push(".partial");
+        if path.exists() || Path::new(&partial).exists() {
             return Err(format!("output already exists: {}", path.display()));
         }
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -146,7 +167,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
             return Err(format!("output parent directory does not exist: {}", path.display()));
         }
     }
-    let identity = if args.checkpoint_out.is_some() || args.resume_from.is_some() {
+    let identity = if args.checkpoint_out.is_some() || args.checkpoint_dir.is_some() || args.resume_from.is_some() {
         Some(input_identity(args)?)
     } else {
         None
@@ -185,6 +206,25 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         .checked_add(args.steps as u64)
         .filter(|&n| n < u64::MAX)
         .ok_or("SFNN2 reference step count overflow")?;
+    if let Some(dir) = &args.checkpoint_dir {
+        let end = prior_steps + args.steps as u64;
+        let advance = args.checkpoint_every - (prior_steps % args.checkpoint_every);
+        let mut next = prior_steps.checked_add(advance);
+        while let Some(step) = next.filter(|&step| step <= end) {
+            if !(step == end && args.checkpoint_out.is_some()) {
+                let path = dir.join(format!("step{step:012}.state"));
+                if args.checkpoint_out.as_ref() == Some(&path) || args.nn_bin_out.as_ref() == Some(&path) {
+                    return Err(format!("periodic checkpoint conflicts with final output: {}", path.display()));
+                }
+                let mut partial = path.as_os_str().to_os_string();
+                partial.push(".partial");
+                if path.exists() || Path::new(&partial).exists() {
+                    return Err(format!("periodic checkpoint already exists: {}", path.display()));
+                }
+            }
+            next = step.checked_add(args.checkpoint_every);
+        }
+    }
     let progress = read_sfnn_progress_params_from_progress_bin(&args.progress_bin)?;
     let arch: NnueArch = "SFNN_halfkahm2_1024_16_32_k3k3_progress8".parse()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
@@ -220,140 +260,143 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     let ctx = Context::new(args.device).map_err(|e| e.to_string())?;
     let mut runner: Option<sfnn2_runner::Runner> = None;
     let mut losses = Vec::new();
-    let mut last_cursor = None;
-    let mut last_active = 0;
-    for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, args.steps, |sample| {
-        last_cursor = sample.dataloader_pos;
-        let b = sample.batch;
-        last_active = b.layout.max_active;
-        if runner.is_none() {
-            let fresh_groups;
-            let groups = if let Some((state, _)) = restored.as_ref() {
-                if state.shape.active != b.layout.max_active || state.shape.batch != b.layout.batch_size {
-                    return Err("reference checkpoint batch layout differs from teacher".into());
-                }
-                &state.snapshot.weights
-            } else {
-                fresh_groups = sfnn2_init::InitialModel::new(
-                    sfnn2_init::Shape {
-                        physical_rows: sfnn2_file::FT_ROWS,
-                        virtual_rows: 1629,
-                        width: sfnn2_file::FT_WIDTH,
-                        stacks: sfnn2_file::STACKS,
-                        shared_l1: true,
-                    },
-                    args.seed,
+    let mut validation = None;
+    let mut validation_steps = Vec::new();
+    let mut last_saved_path: Option<PathBuf> = None;
+    let run_result =
+        for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, args.steps, |sample| {
+            let cursor = sample.dataloader_pos;
+            let b = sample.batch;
+            if runner.is_none() {
+                let fresh_groups;
+                let groups = if let Some((state, _)) = restored.as_ref() {
+                    if state.shape.active != b.layout.max_active || state.shape.batch != b.layout.batch_size {
+                        return Err("reference checkpoint batch layout differs from teacher".into());
+                    }
+                    &state.snapshot.weights
+                } else {
+                    fresh_groups = sfnn2_init::InitialModel::new(
+                        sfnn2_init::Shape {
+                            physical_rows: sfnn2_file::FT_ROWS,
+                            virtual_rows: 1629,
+                            width: sfnn2_file::FT_WIDTH,
+                            stacks: sfnn2_file::STACKS,
+                            shared_l1: true,
+                        },
+                        args.seed,
+                    )
+                    .map_err(str::to_owned)?
+                    .groups;
+                    &fresh_groups
+                };
+                let init = sfnn2_runner::InitialWeights {
+                    ft: &groups[0],
+                    ft_bias: &groups[1],
+                    l1: &groups[2],
+                    l1_bias: &groups[3],
+                    l2: &groups[4],
+                    l2_bias: &groups[5],
+                    output: &groups[6],
+                    output_bias: &groups[7],
+                };
+                let r = sfnn2_runner::Runner::new_with_factorizer(
+                    &ctx,
+                    b.layout.batch_size,
+                    b.layout.max_active,
+                    sfnn2_file::FT_ROWS + 1629,
+                    sfnn2_file::FT_WIDTH,
+                    sfnn2_file::STACKS,
+                    init,
+                    Some(sfnn2_ft::Factorizer { base: sfnn2_file::FT_ROWS, virtual_rows: 1629, alpha: 1.0 }),
                 )
-                .map_err(str::to_owned)?
-                .groups;
-                &fresh_groups
-            };
-            let init = sfnn2_runner::InitialWeights {
-                ft: &groups[0],
-                ft_bias: &groups[1],
-                l1: &groups[2],
-                l1_bias: &groups[3],
-                l2: &groups[4],
-                l2_bias: &groups[5],
-                output: &groups[6],
-                output_bias: &groups[7],
-            };
-            let r = sfnn2_runner::Runner::new_with_factorizer(
-                &ctx,
-                b.layout.batch_size,
-                b.layout.max_active,
-                sfnn2_file::FT_ROWS + 1629,
-                sfnn2_file::FT_WIDTH,
-                sfnn2_file::STACKS,
-                init,
-                Some(sfnn2_ft::Factorizer { base: sfnn2_file::FT_ROWS, virtual_rows: 1629, alpha: 1.0 }),
-            )
-            .map_err(|e| e.to_string())?;
-            let r = r.with_shared_l1(&ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
-            if let Some((state, _)) = restored.take() {
-                r.restore(&ctx, &state.snapshot).map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?;
+                let r = r.with_shared_l1(&ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
+                if let Some((state, _)) = restored.take() {
+                    r.restore(&ctx, &state.snapshot).map_err(|e| e.to_string())?;
+                }
+                runner = Some(r);
             }
-            runner = Some(r);
-        }
-        let p = RangerUpdateParams {
-            radam: RAdamUpdateParams {
-                step: prior_steps + (losses.len() + 1) as u64,
-                learning_rate: args.lr,
+            let p = RangerUpdateParams {
+                radam: RAdamUpdateParams {
+                    step: prior_steps + (losses.len() + 1) as u64,
+                    learning_rate: args.lr,
+                    ..Default::default()
+                },
+                lookahead_period: u64::MAX,
                 ..Default::default()
-            },
-            lookahead_period: u64::MAX,
-            ..Default::default()
-        };
-        let host = sfnn2_runner::Batch {
-            stm: &b.stm,
-            nstm: &b.nstm,
-            buckets: &b.buckets,
-            targets: &b.targets,
-            entry_weights: &b.weights,
-        };
-        let loss = runner
-            .as_ref()
-            .unwrap()
-            .step_with_qat(&ctx, host, p, ScalarLossKind::BceWithLogits, 1.0, true)
-            .map_err(|e| e.to_string())?
-            .mean;
-        if !loss.is_finite() {
-            return Err("non-finite SFNN2 reference loss".into());
-        }
-        losses.push(loss);
-        println!("[sfnn2-reference] step {}/{} loss={loss:.8}", losses.len(), args.steps);
-        Ok(())
+            };
+            let host = sfnn2_runner::Batch {
+                stm: &b.stm,
+                nstm: &b.nstm,
+                buckets: &b.buckets,
+                targets: &b.targets,
+                entry_weights: &b.weights,
+            };
+            let loss = runner
+                .as_ref()
+                .unwrap()
+                .step_with_qat(&ctx, host, p, ScalarLossKind::BceWithLogits, 1.0, true)
+                .map_err(|e| e.to_string())?
+                .mean;
+            if !loss.is_finite() {
+                return Err("non-finite SFNN2 reference loss".into());
+            }
+            losses.push(loss);
+            let step = prior_steps + losses.len() as u64;
+            println!("[sfnn2-reference] step {step} (run {}/{}) loss={loss:.8}", losses.len(), args.steps);
+            let is_final = losses.len() == args.steps;
+            let periodic = args.checkpoint_every > 0 && step % args.checkpoint_every == 0;
+            let save_path = if is_final && args.checkpoint_out.is_some() {
+                args.checkpoint_out.clone()
+            } else if periodic {
+                Some(args.checkpoint_dir.as_ref().unwrap().join(format!("step{step:012}.state")))
+            } else {
+                None
+            };
+            if let Some(path) = save_path {
+                let cursor = cursor.ok_or("teacher format did not supply a checkpoint cursor")?;
+                save_reference_checkpoint(
+                    args,
+                    identity.as_ref().ok_or("missing reference input identity")?,
+                    runner.as_ref().unwrap(),
+                    &ctx,
+                    b.layout.max_active,
+                    cursor,
+                    step,
+                    &path,
+                )?;
+                last_saved_path = Some(path);
+            }
+            if let Some(positions) = validation_positions.as_deref() {
+                if is_final || (args.validation_every > 0 && step % args.validation_every == 0) {
+                    let v = validate_reference(
+                        runner.as_ref().unwrap(),
+                        &ctx,
+                        args.batch_size,
+                        b.layout.max_active,
+                        arch.layerstack.unwrap(),
+                        positions,
+                        config.hard_progress_params.as_ref(),
+                    )?;
+                    print_reference_validation(step, v);
+                    validation = Some(v);
+                    validation_steps.push(step);
+                }
+            }
+            Ok(())
+        });
+    run_result.map_err(|e| match &last_saved_path {
+        Some(path) => format!("last checkpoint saved at {}; {e}", path.display()),
+        None => e,
     })?;
     if losses.len() != args.steps {
-        return Err(format!("teacher produced {} of {} requested steps", losses.len(), args.steps));
+        let error = format!("teacher produced {} of {} requested steps", losses.len(), args.steps);
+        return Err(match &last_saved_path {
+            Some(path) => format!("last checkpoint saved at {}; {error}", path.display()),
+            None => error,
+        });
     }
     let r = runner.as_ref().ok_or("missing SFNN2 reference runner")?;
-    if let Some(path) = &args.checkpoint_out {
-        if identity.as_ref() != Some(&input_identity(args)?) {
-            return Err("teacher or progress.bin changed during reference training; checkpoint not saved".into());
-        }
-        let cursor = last_cursor.ok_or("teacher format did not supply a checkpoint cursor")?;
-        let checkpoint = sfnn2_checkpoint::Checkpoint {
-            shape: sfnn2_checkpoint::Shape {
-                batch: args.batch_size,
-                active: last_active,
-                rows: sfnn2_file::FT_ROWS + 1629,
-                width: sfnn2_file::FT_WIDTH,
-                stacks: sfnn2_file::STACKS,
-            },
-            // A reference run has no epoch or superbatch schedule; these values are placeholders.
-            epoch: 1,
-            superbatch: 1,
-            optimizer_step: prior_steps + losses.len() as u64,
-            teacher_cursor: serde_json::to_vec(&SavedCursor {
-                identity: identity.unwrap(),
-                cursor: sfnn2_cursor::encode(cursor).map_err(str::to_owned)?.to_vec(),
-            })
-            .map_err(|e| e.to_string())?,
-            snapshot: r.snapshot(&ctx).map_err(|e| e.to_string())?,
-        };
-        checkpoint.save_new(path).map_err(|e| format!("reference checkpoint {}: {e}", path.display()))?;
-        println!("[sfnn2-reference] checkpoint saved: {}", path.display());
-    }
-    let validation = if let Some(positions) = validation_positions.as_deref() {
-        Some(
-            validate_reference(
-                r,
-                &ctx,
-                args.batch_size,
-                last_active,
-                arch.layerstack.unwrap(),
-                positions,
-                config.hard_progress_params.as_ref(),
-            )
-            .map_err(|e| match &args.checkpoint_out {
-                Some(path) => format!("checkpoint saved at {}; validation failed: {e}", path.display()),
-                None => e,
-            })?,
-        )
-    } else {
-        None
-    };
     if let Some(nn_path) = &args.nn_bin_out {
         let path = args.checkpoint_out.as_ref().ok_or("nn.bin requires a checkpoint")?;
         // Mid-epoch master weights were saved unchanged; clip only for final export.
@@ -365,7 +408,63 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
             .map_err(|e| format!("checkpoint saved at {}; nn.bin export failed: {e}", path.display()))?;
         println!("[sfnn2-reference] nn.bin saved: {}", nn_path.display());
     }
-    Ok(ReferenceReport { steps: losses.len(), first_loss: losses[0], last_loss: *losses.last().unwrap(), validation })
+    Ok(ReferenceReport {
+        steps: losses.len(),
+        first_loss: losses[0],
+        last_loss: *losses.last().unwrap(),
+        validation,
+        validation_steps,
+    })
+}
+
+fn save_reference_checkpoint(
+    args: &ReferenceArgs,
+    identity: &ReferenceIdentity,
+    runner: &sfnn2_runner::Runner,
+    ctx: &Context,
+    active: usize,
+    cursor: bulletou_lib::value::TeacherDataloaderPos,
+    step: u64,
+    path: &Path,
+) -> Result<(), String> {
+    if *identity != input_identity(args)? {
+        return Err("teacher or progress.bin changed during reference training; checkpoint not saved".into());
+    }
+    let checkpoint = sfnn2_checkpoint::Checkpoint {
+        shape: sfnn2_checkpoint::Shape {
+            batch: args.batch_size,
+            active,
+            rows: sfnn2_file::FT_ROWS + 1629,
+            width: sfnn2_file::FT_WIDTH,
+            stacks: sfnn2_file::STACKS,
+        },
+        // Reference execution has no epoch or superbatch schedule.
+        epoch: 1,
+        superbatch: 1,
+        optimizer_step: step,
+        teacher_cursor: serde_json::to_vec(&SavedCursor {
+            identity: identity.clone(),
+            cursor: sfnn2_cursor::encode(cursor).map_err(str::to_owned)?.to_vec(),
+        })
+        .map_err(|e| e.to_string())?,
+        snapshot: runner.snapshot(ctx).map_err(|e| e.to_string())?,
+    };
+    checkpoint.save_new(path).map_err(|e| format!("reference checkpoint {}: {e}", path.display()))?;
+    println!("[sfnn2-reference] step {step} checkpoint saved: {}", path.display());
+    Ok(())
+}
+
+fn print_reference_validation(step: u64, v: ReferenceValidation) {
+    let percent = |x: Option<f64>| x.map_or_else(|| "n/a".to_string(), |v| format!("{:.4}%", 100.0 * v));
+    println!(
+        "[sfnn2-reference valid] step={step} positions={} decisive={} acc={} qacc(engine)={} loss={:.8} qloss(raw)={:.8}",
+        v.positions,
+        v.decisive,
+        percent(v.accuracy),
+        percent(v.quantized_accuracy),
+        v.loss,
+        v.quantized_loss
+    );
 }
 
 fn reference_metrics(
@@ -521,6 +620,9 @@ mod tests {
             resume_from: None,
             test_teacher: None,
             test_positions: 1024,
+            validation_every: 0,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
         };
         let before = input_identity(&args).unwrap();
         args.batch_size = 32;
@@ -553,10 +655,19 @@ mod tests {
             resume_from: None,
             test_teacher: None,
             test_positions: 1024,
+            validation_every: 0,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
         };
         assert!(run(&args).unwrap_err().contains("already exists"));
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut partial = path.as_os_str().to_os_string();
+        partial.push(".partial");
+        std::fs::write(&partial, b"keep partial").unwrap();
+        assert!(run(&args).unwrap_err().contains("already exists"));
+        assert_eq!(std::fs::read(&partial).unwrap(), b"keep partial");
+        std::fs::remove_file(partial).unwrap();
     }
     #[test]
     fn rejects_other_arch_before_opening_teacher() {
@@ -572,6 +683,65 @@ mod tests {
             "1",
         ]);
         assert!(run(&args).unwrap_err().contains("unsupported SFNN2"));
+    }
+    #[test]
+    fn rejects_incomplete_periodic_settings_before_opening_teacher() {
+        let mut args = ReferenceArgs::parse_from([
+            "reference",
+            "--arch",
+            sfnn2_file::ARCH,
+            "--teacher",
+            "missing",
+            "--progress-bin",
+            "missing",
+            "--steps",
+            "1",
+            "--validation-every",
+            "1",
+        ]);
+        assert!(run(&args).unwrap_err().contains("requires test-teacher"));
+        args.validation_every = 0;
+        args.checkpoint_every = 1;
+        assert!(run(&args).unwrap_err().contains("specified together"));
+    }
+    #[test]
+    fn rejects_existing_periodic_checkpoint_before_training() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("bulletou-sfnn2-collision-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let teacher = dir.join("teacher.bin");
+        let progress = dir.join("progress.dat");
+        let checkpoint = dir.join("step000000000002.state");
+        std::fs::write(&teacher, b"teacher").unwrap();
+        std::fs::write(&progress, b"progress").unwrap();
+        std::fs::write(&checkpoint, b"keep").unwrap();
+        let mut args = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(),
+            teacher: teacher.to_string_lossy().into_owned(),
+            progress_bin: progress.clone(),
+            steps: 2,
+            batch_size: 16,
+            lr: 0.001,
+            device: 0,
+            seed: 1,
+            checkpoint_out: None,
+            nn_bin_out: None,
+            resume_from: None,
+            test_teacher: None,
+            test_positions: 17,
+            validation_every: 0,
+            checkpoint_every: 2,
+            checkpoint_dir: Some(dir.clone()),
+        };
+        assert!(run(&args).unwrap_err().contains("periodic checkpoint already exists"));
+        assert_eq!(std::fs::read(&checkpoint).unwrap(), b"keep");
+        std::fs::remove_file(&checkpoint).unwrap();
+        args.steps = 3;
+        args.checkpoint_out = Some(checkpoint);
+        assert!(run(&args).unwrap_err().contains("conflicts with final output"));
+        std::fs::remove_file(progress).unwrap();
+        std::fs::remove_file(teacher).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS"]
@@ -590,6 +760,9 @@ mod tests {
             resume_from: None,
             test_teacher: None,
             test_positions: 1024,
+            validation_every: 0,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 2);
@@ -603,7 +776,7 @@ mod tests {
             arch: sfnn2_file::ARCH.into(),
             teacher: std::env::var("BULLETOU_SFNN2_TEACHER").unwrap(),
             progress_bin: std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap().into(),
-            steps: 1,
+            steps: 2,
             batch_size: 16,
             lr: 0.001,
             device: 0,
@@ -613,12 +786,55 @@ mod tests {
             resume_from: None,
             test_teacher: Some(std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap()),
             test_positions: 17,
+            validation_every: 1,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
         };
         let report = run(&args).unwrap();
         let valid = report.validation.unwrap();
         assert_eq!(valid.positions, 17);
+        assert_eq!(report.validation_steps, vec![1, 2]);
         assert!(valid.decisive > 0 && valid.loss.is_finite() && valid.quantized_loss.is_finite());
         eprintln!("SFNN2 held-out reference validation: {valid:?}");
+    }
+
+    #[test]
+    #[ignore = "requires teacher, progress and test teacher; writes ~1.25 GiB temporary checkpoint"]
+    fn periodic_checkpoint_and_validation_resume() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("bulletou-sfnn2-periodic-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let args = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(),
+            teacher: std::env::var("BULLETOU_SFNN2_TEACHER").unwrap(),
+            progress_bin: std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap().into(),
+            steps: 2,
+            batch_size: 16,
+            lr: 0.001,
+            device: 0,
+            seed: 1,
+            checkpoint_out: None,
+            nn_bin_out: None,
+            resume_from: None,
+            test_teacher: Some(std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap()),
+            test_positions: 17,
+            validation_every: 1,
+            checkpoint_every: 2,
+            checkpoint_dir: Some(dir.clone()),
+        };
+        let report = run(&args).unwrap();
+        assert_eq!(report.validation_steps, vec![1, 2]);
+        let path = dir.join("step000000000002.state");
+        assert!(path.is_file());
+        let mut resume = args.clone();
+        resume.resume_from = Some(path.clone());
+        resume.steps = 1;
+        resume.checkpoint_every = 0;
+        resume.checkpoint_dir = None;
+        let resumed = run(&resume).unwrap();
+        assert_eq!(resumed.validation_steps, vec![3]);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -642,6 +858,9 @@ mod tests {
             resume_from: None,
             test_teacher: std::env::var("BULLETOU_SFNN2_TEST_TEACHER").ok(),
             test_positions: 17,
+            validation_every: 0,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 1);

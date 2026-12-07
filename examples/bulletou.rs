@@ -13061,11 +13061,7 @@ fn main() {
             match sfnn2_reference_train::run(&args) {
                 Ok(report) => {
                     println!("[sfnn2-reference] complete: steps={} first_loss={:.8} last_loss={:.8}", report.steps, report.first_loss, report.last_loss);
-                    if let Some(v) = report.validation {
-                        let percent = |x: Option<f64>| x.map_or_else(|| "n/a".to_string(), |v| format!("{:.4}%", 100.0*v));
-                        println!("[sfnn2-reference valid] positions={} decisive={} acc={} qacc(engine)={} loss={:.8} qloss(raw)={:.8}",
-                            v.positions, v.decisive, percent(v.accuracy), percent(v.quantized_accuracy), v.loss, v.quantized_loss);
-                    }
+                    if report.validation.is_some() { println!("[sfnn2-reference] validation runs={}", report.validation_steps.len()); }
                 }
                 Err(e) => { eprintln!("error: sfnn2-reference: {e}"); std::process::exit(2); }
             }
