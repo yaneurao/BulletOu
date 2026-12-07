@@ -1113,6 +1113,22 @@ enum TrainArch {
     Kppt,
     KppKkpt,
     Nnue(NnueArch),
+    Sfnn2(Sfnn2Arch),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sfnn2Arch {
+    Halfkahm2,
+    CyfThreatNeeCyfEk,
+}
+
+impl Sfnn2Arch {
+    fn cli_name(self) -> &'static str {
+        match self {
+            Self::Halfkahm2 => "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            Self::CyfThreatNeeCyfEk => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8",
+        }
+    }
 }
 
 impl TrainArch {
@@ -1121,12 +1137,13 @@ impl TrainArch {
             Self::Kppt => EvalType::Kppt,
             Self::KppKkpt => EvalType::KppKkpt,
             Self::Nnue(arch) => arch.expected_eval_type(),
+            Self::Sfnn2(_) => EvalType::SfnnHalfka2hm,
         }
     }
 
     fn nnue_arch(self) -> Option<NnueArch> {
         match self {
-            Self::Kppt | Self::KppKkpt => None,
+            Self::Kppt | Self::KppKkpt | Self::Sfnn2(_) => None,
             Self::Nnue(arch) => Some(arch),
         }
     }
@@ -1136,6 +1153,7 @@ impl TrainArch {
             Self::Kppt => "KPPT".to_string(),
             Self::KppKkpt => "KPP_KKPT".to_string(),
             Self::Nnue(arch) => arch.cli_name(),
+            Self::Sfnn2(arch) => arch.cli_name().to_string(),
         }
     }
 }
@@ -1155,6 +1173,14 @@ impl std::str::FromStr for TrainArch {
         }
         if s.eq_ignore_ascii_case("KPP_KKPT") || s.eq_ignore_ascii_case("KPP-KKPT") {
             return Ok(Self::KppKkpt);
+        }
+        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk] {
+            if s.eq_ignore_ascii_case(arch.cli_name()) {
+                return Ok(Self::Sfnn2(arch));
+            }
+        }
+        if s.to_ascii_uppercase().starts_with("SFNN2_") {
+            return Err(format!("unsupported SFNN2 training architecture `{s}`; CYF entering-king features use CYF_EK"));
         }
         NnueArch::from_str(s).map(Self::Nnue)
     }
@@ -5828,7 +5854,7 @@ impl Args {
         let mut name = self.eval_type().cli_name().to_string();
         if self.eval_type().uses_arch() {
             name.push('-');
-            name.push_str(&self.arch().cli_name());
+            name.push_str(&self.train_arch().expect("training architecture required").cli_name());
         }
         if let Some(tag) = &self.tag {
             if !tag.is_empty() {
@@ -5850,6 +5876,13 @@ impl Args {
 
     fn train_arch(&self) -> Option<TrainArch> {
         self.arch
+    }
+
+    fn ensure_sfnn2_training_connected(&self) -> Result<(), String> {
+        if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
+            return Err("SFNN2 normal settings/grid/worker training is not connected yet; use sfnn2-reference for experiments".into());
+        }
+        Ok(())
     }
 
     fn resolved_eval_type(&self) -> Option<EvalType> {
@@ -6116,6 +6149,11 @@ impl Args {
             return Ok(());
         }
 
+        // SFNN2 has its own architecture and execution path; legacy SFNN
+        // dimensional checks below must not interpret it as an NnueArch.
+        if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
+            return Ok(());
+        }
         let arch = self.arch();
         let expected = arch.expected_eval_type();
         if expected != eval_type {
@@ -11335,6 +11373,7 @@ fn worker_run_train(request: &serde_json::Value) -> Result<serde_json::Value, St
     }
     let raw_args = expand_settings_file_args(raw_args)?;
     let args = Args::try_parse_from(raw_args).map_err(|err| err.to_string())?;
+    args.ensure_sfnn2_training_connected()?;
     let batches_per_superbatch = effective_batches_per_superbatch(&args)?;
     args.validate_arch_flags()?;
     args.validate_backend_flags()?;
@@ -11393,6 +11432,7 @@ fn worker_args_from_json(request: &serde_json::Value, program: &str) -> Result<A
     }
     let raw_args = expand_settings_file_args(raw_args)?;
     let args = Args::try_parse_from(raw_args).map_err(|err| err.to_string())?;
+    args.ensure_sfnn2_training_connected()?;
     args.validate_arch_flags()?;
     args.validate_backend_flags()?;
     resolve_value_loss_runtime_params(&args)?;
@@ -13551,6 +13591,12 @@ fn main() {
         std::process::exit(2);
     });
     let mut args = Args::parse_from(raw_args);
+    // SFNN2 has a distinct network and checkpoint format. Until its normal
+    // scheduler is connected, never dispatch it to the legacy SFNN trainer.
+    if let Err(error) = args.ensure_sfnn2_training_connected() {
+        eprintln!("error: {error}");
+        std::process::exit(2);
+    }
     args.apply_all_optim();
     // `--count-teacher` operates standalone (no training): print position
     // counts for the supplied teacher path(s) and exit.
@@ -13807,6 +13853,7 @@ fn main() {
 }
 
 fn run_cuda_cpp_backend(args: &Args) -> Result<(), String> {
+    args.ensure_sfnn2_training_connected()?;
     args.validate_cuda_cpp_backend_options()?;
 
     #[cfg(feature = "cuda-cpp-backend")]
@@ -30677,6 +30724,106 @@ fn run_one_test_pass(cache: &TestPositionsCache, args: &Args, trainer_outputs: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sfnn2_training_arches_parse_separately_from_legacy_sfnn() {
+        use super::{Args, Sfnn2Arch, TrainArch};
+        use clap::Parser;
+        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk] {
+            let parsed: TrainArch = arch.cli_name().to_ascii_uppercase().parse().unwrap();
+            assert_eq!(parsed, TrainArch::Sfnn2(arch));
+            assert_eq!(parsed.cli_name(), arch.cli_name());
+            assert_eq!(parsed.nnue_arch(), None);
+            let args = Args::try_parse_from(["bulletou", "--teacher", "unused.bin", "--arch", arch.cli_name()]).unwrap();
+            assert_eq!(args.train_arch(), Some(parsed));
+            assert!(args.output_dir().to_string_lossy().contains(arch.cli_name()));
+            assert!(args.ensure_sfnn2_training_connected().unwrap_err().contains("not connected yet"));
+        }
+        let error = "SFNN2_halfkahm2_CYF_ThreatFull_NEE_EK_1024_16_32_Progress8"
+            .parse::<TrainArch>().unwrap_err();
+        assert!(error.contains("CYF_EK"));
+        assert!("SFNN2_halfkahm2_1024_15_64_progress8".parse::<TrainArch>().is_err());
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn2_worker_rejects_unimplemented_training_before_writing() {
+        let request = serde_json::json!({"args": [
+            "--teacher", "unused.bin", "--arch",
+            "SFNN2_halfkahm2_1024_16_32_k3k3_progress8"
+        ]});
+        let error = match super::worker_args_from_json(&request, "bulletou") {
+            Ok(_) => panic!("unsupported SFNN2 worker accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("not connected yet"));
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn2_schedule_resolves_epoch_lengths_save_rates_and_learning_rates() {
+        use clap::Parser;
+        let mut args = super::Args::try_parse_from([
+            "bulletou", "--teacher", "unused.bin", "--arch",
+            "SFNN2_halfkahm2_1024_16_32_k3k3_progress8", "--resume", "false",
+            "--superbatches", "5", "--save-rate", "2", "--max-epochs", "2",
+            "--batch-size", "64", "--positions-per-superbatch", "128",
+            "--save-epoch-end", "false", "--lr", "0.001", "--lr-min", "0.0001",
+        ]).unwrap();
+        args.epoch_settings_json = Some(serde_json::json!({
+            "superbatches": {"epoch1": 5, "epoch2": 4},
+            "save_rate": {"epoch1": 2, "epoch2": 3},
+            "lr": {"epoch1": 0.001, "epoch2": 0.0005}
+        }).to_string());
+        let schedule = super::cuda_cpp_run_schedule(&args).unwrap();
+        let saves = schedule.chunks.iter().filter(|c| c.save_checkpoint)
+            .map(|c| (c.epoch, c.superbatch)).collect::<Vec<_>>();
+        assert_eq!(saves, vec![(1, 2), (1, 4), (2, 3)]);
+        assert_eq!(schedule.total_steps, 18);
+        let first_epoch2 = schedule.chunks.iter().find(|c| c.epoch == 2).unwrap();
+        assert!((first_epoch2.lr_start - 0.0005).abs() < 1e-8);
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn2_schedule_resumes_from_saved_superbatch() {
+        use clap::Parser;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-schedule-{}-{nonce}", std::process::id()));
+        let checkpoint = root.join("0001-0002sb");
+        std::fs::create_dir_all(&checkpoint).unwrap();
+        std::fs::write(checkpoint.join("state.bin"), b"test").unwrap();
+        std::fs::write(checkpoint.join("dataloader_pos.txt"), "256,0\n").unwrap();
+        std::fs::write(checkpoint.join("epoch_superbatches.txt"), "5\n").unwrap();
+        std::fs::write(checkpoint.join("learn.log"), format!(
+            "{}\nSFNN2,1,2,2,-,-,-,-,0.001,0.001,1,256,unused.bin\n", super::LEARN_LOG_HEADER,
+        )).unwrap();
+        let args = super::Args::try_parse_from([
+            "bulletou", "--teacher", "unused.bin", "--arch", "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            "--output", root.to_str().unwrap(), "--resume", "true", "--superbatches", "5", "--max-epochs", "1",
+            "--save-rate", "2", "--batch-size", "64", "--positions-per-superbatch", "128",
+        ]).unwrap();
+        let schedule = super::cuda_cpp_run_schedule(&args).unwrap();
+        let first = schedule.progress_for_step(1).unwrap();
+        assert_eq!((first.epoch, first.superbatch, first.batch_in_superbatch), (1, 3, 1));
+        assert_eq!(schedule.total_steps, 6);
+        assert_eq!(schedule.prior_positions, 256);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnn2_schedule_includes_warmup_epoch_zero() {
+        use clap::Parser;
+        let args = super::Args::try_parse_from([
+            "bulletou", "--teacher", "unused.bin", "--arch", "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            "--resume", "false", "--superbatches", "5", "--max-epochs", "1", "--warmup-sb", "1",
+            "--batch-size", "64", "--positions-per-superbatch", "128",
+        ]).unwrap();
+        let schedule = super::cuda_cpp_run_schedule(&args).unwrap();
+        let first = schedule.progress_for_step(1).unwrap();
+        assert_eq!((first.epoch, first.superbatch, first.batch_in_superbatch), (0, 1, 1));
+        assert_eq!(schedule.total_steps, 12);
+    }
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     #[ignore = "requires BULLETOU_CYF_REFERENCE and approximately 1 GiB RAM"]
