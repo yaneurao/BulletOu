@@ -241,3 +241,54 @@ extern "C" int bulletou_sfnn2_l1_clip_shared(BulletOuCudaCppContext* ctx, Bullet
     sfnn2_l1_clip_shared_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,stacks*16*inputs,16*inputs);
     return check_kernel_launch("SFNN2 l1 clip");
 }
+
+// The FT cache packs four unsigned activations per 32-bit word. Dense cache
+// contains the quantized activation arrays in sample-major order.
+__global__ void sfnn2_saturation_counts_kernel(const unsigned* ft, const float* dense,
+    unsigned long long* out, size_t positions, size_t width) {
+    __shared__ unsigned long long partial[5][256];
+    unsigned long long counts[5] = {};
+    const size_t lane = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = lane; i < positions * width / 2; i += stride) {
+        const unsigned v = ft[i];
+        counts[0] += ((v & 255u) == 255u) + (((v >> 8) & 255u) == 255u)
+                   + (((v >> 16) & 255u) == 255u) + ((v >> 24) == 255u);
+    }
+    constexpr float cap = 127.0f / 128.0f;
+    for (size_t i = lane; i < positions; i += stride) {
+        const float* c = dense + i * 145;
+        for (int j = 0; j < 16; ++j) {
+            counts[1] += c[32+j] >= cap;
+            counts[2] += c[16+j] >= cap;
+        }
+        for (int j = 0; j < 32; ++j) {
+            counts[3] += c[112+j] >= cap;
+            counts[4] += c[80+j] >= cap;
+        }
+    }
+    for (int k = 0; k < 5; ++k) partial[k][threadIdx.x] = counts[k];
+    __syncthreads();
+    for (int offset = 128; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset)
+            for (int k = 0; k < 5; ++k) partial[k][threadIdx.x] += partial[k][threadIdx.x + offset];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+        for (int k = 0; k < 5; ++k) atomicAdd(out + k, partial[k][0]);
+}
+
+extern "C" int bulletou_sfnn2_saturation_counts(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* ft, BulletOuCudaCppF32Buffer* dense,
+    BulletOuCudaCppF32Buffer* out, size_t positions, size_t width) {
+    if (!ctx || !positions || !width || width > 1024 || (width & 1) || positions > 16777216)
+        return fail_message("invalid SFNN2 saturation shape");
+    if (validate_buffer(ctx, ft, positions * width / 2, "SFNN2 saturation FT") ||
+        validate_buffer(ctx, dense, positions * 145, "SFNN2 saturation dense") ||
+        validate_buffer(ctx, out, 10, "SFNN2 saturation output") || set_context_device(ctx)) return -1;
+    cudaError_t status = cudaMemsetAsync(out->ptr, 0, 5 * sizeof(unsigned long long), ctx->stream);
+    if (status != cudaSuccess) return fail("SFNN2 saturation clear", status);
+    sfnn2_saturation_counts_kernel<<<256,256,0,ctx->stream>>>(reinterpret_cast<const unsigned*>(ft->ptr), dense->ptr,
+        reinterpret_cast<unsigned long long*>(out->ptr), positions, width);
+    return check_kernel_launch("SFNN2 saturation counts");
+}

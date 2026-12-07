@@ -3,6 +3,12 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 
+unsafe extern "C" {
+    fn bulletou_sfnn2_saturation_counts(ctx: *mut ffi::BulletOuCudaCppContext,
+        ft: *mut ffi::BulletOuCudaCppF32Buffer, dense: *mut ffi::BulletOuCudaCppF32Buffer,
+        out: *mut ffi::BulletOuCudaCppF32Buffer, positions: usize, width: usize) -> i32;
+}
+
 pub struct InitialWeights<'a> {
     pub ft: &'a [f32],
     pub ft_bias: &'a [f32],
@@ -282,21 +288,13 @@ impl Runner {
             return Err(CudaCppError::message("invalid SFNN2 saturation position count"));
         }
         let output = self.forward_impl(ctx, batch, true, true)?;
-        let ft = self.ft_cache.download(ctx)?;
-        let dense = self.dense_cache.download(ctx)?;
-        let mut counts = SaturationCounts { positions, ..Default::default() };
-        // Each float's raw bits store two pairs of quantized FT activations.
-        for value in &ft[..positions * self.width / 2] {
-            let bytes = value.to_bits().to_le_bytes();
-            counts.ft_upper += bytes.iter().filter(|&&x| x == 255).count() as u64;
-        }
-        let cap = 127.0 / 128.0;
-        for sample in dense[..positions * 145].chunks_exact(145) {
-            counts.l1_square_upper += sample[16..32].iter().filter(|&&x| x >= cap).count() as u64;
-            counts.l1_upper += sample[32..48].iter().filter(|&&x| x >= cap).count() as u64;
-            counts.l2_square_upper += sample[80..112].iter().filter(|&&x| x >= cap).count() as u64;
-            counts.l2_upper += sample[112..144].iter().filter(|&&x| x >= cap).count() as u64;
-        }
+        let result = F32Buffer::new(ctx, 10)?;
+        check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), self.ft_cache.as_ptr(),
+            self.dense_cache.as_ptr(), result.as_ptr(), positions, self.width) })?;
+        let words = result.download(ctx)?;
+        let count = |i: usize| u64::from(words[i * 2].to_bits()) | (u64::from(words[i * 2 + 1].to_bits()) << 32);
+        let counts = SaturationCounts { positions, ft_upper: count(0), l1_upper: count(1),
+            l1_square_upper: count(2), l2_upper: count(3), l2_square_upper: count(4) };
         Ok((output, counts))
     }
 
@@ -641,6 +639,63 @@ mod tests {
             l1_square_upper: 2, l2_upper: 1, l2_square_upper: 2 });
         assert!(runner.forward_quantized_saturation(&ctx, batch(), 0).is_err());
         assert!(runner.forward_quantized_saturation(&ctx, batch(), 3).is_err());
+    }
+    #[test]
+    fn saturation_gpu_reduction_matches_host_for_multiple_blocks() {
+        let ctx = Context::new(0).unwrap();
+        let positions = 513usize; let width = 4usize;
+        let words: Vec<u32> = (0..positions * width / 2).map(|i| {
+            let mut word = 0u32;
+            for j in 0..4 { word |= (if (i * 7 + j) % 11 == 0 { 255 } else { 17 }) << (j * 8); }
+            word
+        }).collect();
+        let ft = F32Buffer::from_host(&ctx, &words.iter().map(|v| f32::from_bits(*v)).collect::<Vec<_>>()).unwrap();
+        let dense_host: Vec<f32> = (0..positions * 145).map(|i| if i % 7 == 0 { 127.0 / 128.0 } else { 0.25 }).collect();
+        let dense = F32Buffer::from_host(&ctx, &dense_host).unwrap();
+        let result = F32Buffer::new(&ctx, 10).unwrap();
+        check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), ft.as_ptr(), dense.as_ptr(),
+            result.as_ptr(), positions, width) }).unwrap();
+        let actual = result.download(&ctx).unwrap();
+        let values: Vec<u64> = (0..5).map(|i| u64::from(actual[2*i].to_bits()) | (u64::from(actual[2*i+1].to_bits()) << 32)).collect();
+        let mut expected = [0u64; 5];
+        expected[0] = words.iter().flat_map(|v| v.to_le_bytes()).filter(|&b| b == 255).count() as u64;
+        for sample in dense_host.chunks_exact(145) {
+            for (k, (start, len)) in [(32,16), (16,16), (112,32), (80,32)].into_iter().enumerate() {
+                expected[k+1] += sample[start..start+len].iter().filter(|&&v| v >= 127.0 / 128.0).count() as u64;
+            }
+        }
+        assert_eq!(values, expected);
+    }
+    #[test]
+    #[ignore = "GPU timing: allocates about 200 MiB; no training"]
+    fn saturation_reduction_timing() {
+        let ctx = Context::new(0).unwrap();
+        let positions = 65_536usize; let width = 1024usize;
+        let ft = F32Buffer::from_host(&ctx, &vec![f32::from_bits(0xff01ff02); positions * width / 2]).unwrap();
+        let dense = F32Buffer::from_host(&ctx, &vec![0.25; positions * 145]).unwrap();
+        let result = F32Buffer::new(&ctx, 10).unwrap();
+        let started = std::time::Instant::now();
+        let host_ft = ft.download(&ctx).unwrap(); let host_dense = dense.download(&ctx).unwrap();
+        let host_ft_count: usize = host_ft.iter().flat_map(|v| v.to_bits().to_le_bytes()).filter(|&v| v == 255).count();
+        let mut host_dense_counts = [0usize; 4];
+        for sample in host_dense.chunks_exact(145) {
+            for (k, (start, len)) in [(32,16), (16,16), (112,32), (80,32)].into_iter().enumerate() {
+                host_dense_counts[k] += sample[start..start+len].iter().filter(|&&v| v >= 127.0 / 128.0).count();
+            }
+        }
+        let host_time = started.elapsed();
+        check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), ft.as_ptr(), dense.as_ptr(),
+            result.as_ptr(), positions, width) }).unwrap();
+        result.download(&ctx).unwrap(); // Warm up the kernel.
+        let started = std::time::Instant::now();
+        check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), ft.as_ptr(), dense.as_ptr(),
+            result.as_ptr(), positions, width) }).unwrap();
+        let words = result.download(&ctx).unwrap();
+        let gpu_time = started.elapsed();
+        let count = |i: usize| u64::from(words[i*2].to_bits()) | (u64::from(words[i*2+1].to_bits()) << 32);
+        assert_eq!(count(0), host_ft_count as u64);
+        for i in 0..4 { assert_eq!(count(i+1), host_dense_counts[i] as u64); }
+        println!("SFNN2 saturation 65536 positions: host={host_time:?} gpu={gpu_time:?}");
     }
     #[test]
     fn half_ft_moments_toggle_and_restore_continue_training() {
