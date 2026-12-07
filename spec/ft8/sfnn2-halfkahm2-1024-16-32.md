@@ -50,6 +50,14 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 
 最終raw整数は出力層の整数積和に `h1[14]-h1[15]` を加えたもの。raw尺度は16384を浮動小数点値1とする。以下に整数演算とファイル形式を定める。
 
+## やねうら王での読み込み確認（2026-12-07）
+
+やねうら王 76753689 を指定arch・AVX2でビルドし、BulletOuの sfnn2-reference でRAdam・batch 1024を128ミニバッチ学習したnn.bin（76,341,113 bytes）とprogress.binを読み込ませた。isready は readyok を返し、初期局面と 7g7f 3c3d 後の局面を評価できた。読み込み・評価の動作確認であり、BulletOuの同一局面における整数出力との一致確認ではない。
+
+固定検証1024局面ではstep 32のacc 48.2422%、qacc 50.1953%、loss 0.69462788、qloss 0.69388159から、step 128のacc 57.3242%、qacc 57.6172%、loss 0.71593656、qloss 0.71572676となった。精度は上がったがlossは悪化しており、通常規模の収束は未検証。128はミニバッチ数であり、superbatch数ではない。
+
+通常の設定ファイル・grid search、本番checkpoint、all_optimと高速な更新経路は未対応。
+
 ## 入力特徴・bucket
 
 - FTの行番号は既存 `HalfKA_hm2(Friend)` と同一。駒配置・持ち駒を表す73,305行で、既存の不足駒の扱い、視点ごとの回転、左右ミラー、玉位置、行順を再利用する。ThreatFull、EK、NNUEのPSQTは含まない。
