@@ -390,6 +390,11 @@ impl Runner {
         sfnn2_ft::probe(ctx, weights, offsets)
     }
 
+    /// Sample the FT outputs from the most recent forward/backward call.
+    pub fn probe_ft_outputs(&self, ctx: &Context, offsets: &[usize]) -> Result<Vec<f32>> {
+        sfnn2_ft::probe(ctx, &self.ft_out, offsets)
+    }
+
     pub fn snapshot(&self, ctx: &Context) -> Result<Snapshot> {
         Ok(Snapshot {
             weights: self.download_weights(ctx)?,

@@ -199,9 +199,9 @@ pub(super) struct ReferenceValidation {
 
 pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     let reference_arch = ReferenceArch::parse(&args.arch)?;
-    if args.steps == 0 || args.batch_size == 0 || args.batch_size > 4096 || !args.lr.is_finite() || args.lr <= 0.0 {
+    if args.steps == 0 || args.batch_size == 0 || args.batch_size > 65_536 || !args.lr.is_finite() || args.lr <= 0.0 {
         return Err(
-            "steps and batch-size must be positive (batch-size <= 4096), and lr must be finite and positive".into()
+            "steps and batch-size must be positive (batch-size <= 65536), and lr must be finite and positive".into()
         );
     }
     if args.test_teacher.is_some() && args.test_positions == 0 {
@@ -412,6 +412,13 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         let step = prior_steps + losses.len() as u64;
         println!("[sfnn2-reference] step {step} (run {}/{}) loss={loss:.8}", losses.len(), args.steps);
         let is_final = losses.len() == args.steps;
+        if args.trace_updates && (losses.len() == 1 || is_final) {
+            let count = args.batch_size.min(64) * sfnn2_file::FT_WIDTH;
+            let offsets = (0..count).collect::<Vec<_>>();
+            let samples = runner.as_ref().unwrap().probe_ft_outputs(&ctx, &offsets).map_err(|e| e.to_string())?;
+            let nonzero = samples.iter().filter(|&&x| x != 0.0).count();
+            println!("[sfnn2-reference sampled-ft] step={step} nonzero={nonzero}/{count}");
+        }
         let periodic = args.checkpoint_every > 0 && step % args.checkpoint_every == 0;
         let save_path = if is_final && args.checkpoint_out.is_some() {
             args.checkpoint_out.clone()
@@ -777,6 +784,36 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; runs 64 65536-position batches"]
+    fn actual_full_size_reference_batch() {
+        let args = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(),
+            teacher: std::env::var("BULLETOU_SFNN2_TEACHER").unwrap(),
+            progress_bin: std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap().into(),
+            steps: 64,
+            batch_size: 65_536,
+            lr: 0.001,
+            device: 0,
+            seed: 1,
+            checkpoint_out: None,
+            nn_bin_out: None,
+            resume_from: None,
+            test_teacher: None,
+            test_positions: 1024,
+            validation_every: 0,
+            checkpoint_every: 0,
+            checkpoint_dir: None,
+            trace_updates: true,
+        };
+        let report = run(&args).unwrap();
+        assert_eq!(report.steps, 64);
+        assert!(report.first_loss.is_finite());
+        for group in ["FT-piece", "FT-shared", "L1-bucket", "L1-shared", "L2-bucket", "output-bucket"] {
+            let update = report.trace.iter().find(|t| t.name == group).unwrap();
+            assert!(update.changed > 0, "{update:?}");
+        }
+    }
     #[test]
     fn export_clip_preserves_live_weights_and_only_factors_piece_rows() {
         let live = vec![0.7, -0.7, 0.45, -0.45, 0.8, -0.8, 0.1, -0.1];
