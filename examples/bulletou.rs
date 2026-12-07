@@ -5908,6 +5908,11 @@ impl Args {
         if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) && self.sfnn_ft_fp16 {
             return Err("SFNN2 FT FP16/all_optim is not supported yet".into());
         }
+        if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_)))
+            && (self.sfnn_bn_ft || self.sfnn_bn_l1 || self.sfnn_bn_l2 || self.sfnn_bn_qat
+                || self.sfnn_l1_center || self.sfnn_l2_l3_center) {
+            return Err("SFNN2 batch normalization and centering are not supported yet".into());
+        }
         if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_mixed && self.sfnn_qat_ft) {
             return Err("CYF mixed FT QAT is not yet supported; omit --sfnn-qat-ft".into());
         }
@@ -6021,8 +6026,13 @@ impl Args {
             return Err("L1 initialization options require --backend cuda-cpp and an SFNN arch".into());
         }
         if self.sfnn_l1_effective_weight_clip {
+            let incompatible_dense_layout = match self.train_arch() {
+                Some(TrainArch::Sfnn2(_)) => false,
+                Some(TrainArch::Nnue(arch)) => arch.sfnn_l1_group_count() != 1 || arch.sfnn_l1_common_size.is_some(),
+                _ => true,
+            };
             if self.backend != BackendKind::CudaCpp || !self.eval_type().uses_layerstack()
-                || self.arch().sfnn_l1_group_count() != 1 || self.arch().sfnn_l1_common_size.is_some()
+                || incompatible_dense_layout
                 || self.sfnn_bucket_counts.is_some() || self.sfnn_update_scope != SfnnUpdateScopeArg::All {
                 return Err("--sfnn-l1-effective-weight-clip requires cuda-cpp dense SFNN L1, no bucket counts and update-scope=all".into());
             }

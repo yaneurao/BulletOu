@@ -440,6 +440,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut last_saved = previous;
     let mut cached_epoch_args: Option<(usize, Args)> = None;
     let mut next_chunk = 0usize;
+    let wall_started = std::time::Instant::now();
+    let mut train_elapsed = std::time::Duration::ZERO;
+    let mut progress_meter = CudaCppProgressMeter::default();
     let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, schedule.total_steps, |sample| {
         let b = sample.batch;
         if runner.is_none() {
@@ -462,12 +465,22 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             ReferenceLoss::Legacy => (ScalarLossKind::BceWithLogits, 1.0),
             ReferenceLoss::Bce { output_inv_scale, .. } => (cuda_cpp_scalar_loss_kind(epoch_args), output_inv_scale),
         };
+        let train_started = std::time::Instant::now();
         let loss = r.step_with_qat_and_lrs(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
         }, params, loss_kind, output_inv_scale, true, scheduled_layer_lrs(epoch_args))
             .map_err(|e| e.to_string())?.mean;
+        train_elapsed += train_started.elapsed();
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
+        if position.batch_in_superbatch == position.batches_per_superbatch {
+            let run_positions = step.saturating_mul(identity_args.batch_size);
+            let stats = progress_meter.sample(run_positions, wall_started.elapsed().as_secs_f64(), train_elapsed.as_secs_f64());
+            eprintln!("  [lr] epoch {} sb {} batch {}/{} base_lr={:.12}", position.epoch,
+                position.superbatch, position.batch_in_superbatch, position.batches_per_superbatch, lr);
+            print_cuda_cpp_superbatch_progress("SFNN2", Some(position), identity_args.batch_size,
+                schedule.display_positions(run_positions), stats);
+        }
         if let Some(chunk) = schedule.chunks.get(next_chunk).filter(|c| c.cumulative_steps == step) {
             next_chunk += 1;
             // Match SFNN2's Stockfish-style FT clipping schedule. Clip the live
@@ -1368,6 +1381,22 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduled_sfnn2_effective_clip_with_epoch_settings_does_not_use_legacy_arch() {
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--backend", "cuda-cpp", "--arch", sfnn2_file::ARCH,
+            "--sfnn-l1-effective-weight-clip", "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
+        ]).unwrap();
+        args.epoch_settings_json = Some(r#"{"lr":{"epoch1":0.001,"epoch2":0.0005}}"#.into());
+        assert!(args_at_epoch(&args, 1).unwrap().sfnn_l1_effective_weight_clip);
+        assert_eq!(args_at_epoch(&args, 2).unwrap().lr, 0.0005);
+        check_scheduled_epoch_settings(&args, 2).unwrap();
+        args.sfnn_bn_ft = true;
+        assert!(args_at_epoch(&args, 1).unwrap_err().contains("not supported"));
+        args.sfnn_bn_ft = false;
+        args.sfnn_l1_center = true;
+        assert!(args_at_epoch(&args, 1).is_err());
+    }
     #[test]
     fn scheduled_factorizer_rejects_configuration_that_would_be_ignored() {
         let args = Args::try_parse_from(["bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH]).unwrap();
