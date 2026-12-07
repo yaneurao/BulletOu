@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use bulletou_lib::sfnn2_file::CYF_ARCH;
 const OLD_CYF_ARCH: &str = "SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_16_32_PROGRESS8";
+const CHECKPOINT_BATCHES_PER_SUPERBATCH: &str = "sfnn2-batches-per-superbatch.txt";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReferenceArch {
@@ -145,21 +146,26 @@ fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
             modified_ns,
         });
     }
-    let bytes = std::fs::read(&args.progress_bin).map_err(|e| format!("progress.bin: {e}"))?;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in &bytes {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let (progress_size, progress_hash) = progress_fingerprint(&args.progress_bin)?;
     Ok(ReferenceIdentity {
         version: 1,
         teacher,
-        progress_size: bytes.len() as u64,
-        progress_hash: hash,
+        progress_size,
+        progress_hash,
         batch_size: args.batch_size,
         lr_bits: args.lr.to_bits(),
         seed: args.seed,
         arch: if args.arch.eq_ignore_ascii_case(CYF_ARCH) { Some(CYF_ARCH.into()) } else { None },
     })
+}
+
+fn progress_fingerprint(path: &Path) -> Result<(u64, u64), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("progress.bin {}: {e}", path.display()))?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in &bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok((bytes.len() as u64, hash))
 }
 
 #[derive(Debug)]
@@ -629,6 +635,189 @@ fn save_reference_checkpoint(
     Ok(())
 }
 
+/// Publish the state and metadata before attempting nn.bin export. This helper
+/// is shared with the forthcoming scheduled runner; it never changes the live
+/// training weights and never replaces an existing complete checkpoint.
+#[allow(dead_code)]
+fn write_numbered_checkpoint(
+    args: &Args,
+    identity_args: &ReferenceArgs,
+    state: &sfnn2_checkpoint::Checkpoint,
+    log: CudaCppCheckpointLog,
+    quantized_metrics: Option<TestMetrics>,
+    export: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    if !matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
+        return Err("SFNN2 checkpoint requires an SFNN2 training architecture".into());
+    }
+    if state.epoch != log.epoch as u64 || state.superbatch != log.superbatch as u64 {
+        return Err("SFNN2 checkpoint position differs from log position".into());
+    }
+    if log.superbatch == 0 || log.superbatch > configured_epoch_superbatches(args, log.epoch)
+        || args.lambda != 1.0 || !log.lr_start.is_finite() || log.lr_start <= 0.0
+        || !log.lr_end.is_finite() || log.lr_end <= 0.0
+    {
+        return Err("invalid SFNN2 checkpoint schedule, lambda or learning rate".into());
+    }
+    let epoch_args = args_at_epoch(args, log.epoch)?;
+    if args.cuda_cpp_train_steps.is_some() || epoch_args.batches_per_update != 1
+        || log.curr_batch != effective_batches_per_superbatch(&epoch_args)?
+    {
+        return Err("SFNN2 numbered checkpoint must be at a complete superbatch with one batch per update".into());
+    }
+    let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor)
+        .map_err(|_| "SFNN2 checkpoint input identity is missing or invalid".to_string())?;
+    let cursor = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
+    if cursor != log.dataloader_pos || saved.identity != input_identity(identity_args)? {
+        return Err("SFNN2 checkpoint teacher cursor or input identity differs".into());
+    }
+    let expected_arch = args.train_arch().unwrap().cli_name();
+    let reference_arch = ReferenceArch::parse(&identity_args.arch)?;
+    if !identity_args.arch.eq_ignore_ascii_case(&expected_arch)
+        || args.teacher != identity_args.teacher
+        || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
+        || effective_batch_size(args) != state.shape.batch
+        || state.shape.active != reference_arch.feature().max_active()
+        || state.shape.rows != reference_arch.rows() + 1629
+        || state.shape.width != sfnn2_file::FT_WIDTH
+        || state.shape.stacks != reference_arch.stacks()
+        || state.snapshot.weights.len() != 10
+        || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer {
+            base: reference_arch.rows(), virtual_rows: 1629, alpha: 1.0,
+        })
+    {
+        return Err("SFNN2 checkpoint settings do not match its input identity".into());
+    }
+    if state.shape.batch == 0 || args.batches_per_update != 1 || log.prior_positions % state.shape.batch != 0
+        || (log.prior_positions / state.shape.batch).checked_add(log.train_steps)
+            .and_then(|n| u64::try_from(n).ok()) != Some(state.optimizer_step)
+    {
+        return Err("SFNN2 checkpoint update count does not match recorded positions (batches_per_update must be 1)".into());
+    }
+    let recorded_positions = log.train_steps.checked_mul(state.shape.batch)
+        .and_then(|n| log.prior_positions.checked_add(n)).and_then(|n| u64::try_from(n).ok());
+    if state.optimizer_step == 0 || state.optimizer_step.checked_mul(state.shape.batch as u64) != recorded_positions
+        || recorded_positions.is_none() {
+        return Err("SFNN2 checkpoint position count is invalid or overflows".into());
+    }
+    if log.test_metrics.into_iter().chain(quantized_metrics).any(|m|
+        !m.accuracy.is_finite() || !(0.0..=1.0).contains(&m.accuracy) || !m.loss.is_finite()) {
+        return Err("SFNN2 checkpoint validation metrics are invalid".into());
+    }
+    let (output, name, dir, tmp) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
+    let write_result = (|| -> Result<(), String> {
+        state.save_new(&tmp.join("state.bin")).map_err(|e| format!("failed to save SFNN2 checkpoint state: {e}"))?;
+        std::fs::write(tmp.join("dataloader_pos.txt"), format!("{},{}\n", cursor.byte_offset, cursor.plies))
+            .map_err(|e| format!("failed to save SFNN2 teacher cursor: {e}"))?;
+        std::fs::write(tmp.join("teacher.txt"), format!("{}\n", args.teacher))
+            .map_err(|e| format!("failed to save SFNN2 teacher name: {e}"))?;
+        std::fs::write(tmp.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME),
+            format!("{}\n", configured_epoch_superbatches(args, log.epoch)))
+            .map_err(|e| format!("failed to save SFNN2 epoch length: {e}"))?;
+        std::fs::write(tmp.join(CHECKPOINT_BATCHES_PER_SUPERBATCH), format!("{}\n", log.curr_batch))
+            .map_err(|e| format!("failed to save SFNN2 superbatch length: {e}"))?;
+        std::fs::write(tmp.join("learn.log"), format!("{LEARN_LOG_HEADER}\n{}", sfnn2_learn_log_row(args, log, quantized_metrics)))
+            .map_err(|e| format!("failed to save SFNN2 learn log: {e}"))?;
+        std::fs::copy(&identity_args.progress_bin, tmp.join("progress.bin"))
+            .map_err(|e| format!("failed to save SFNN2 progress.bin: {e}"))?;
+        if progress_fingerprint(&tmp.join("progress.bin"))? != (saved.identity.progress_size, saved.identity.progress_hash)
+            || input_identity(identity_args)? != saved.identity
+        {
+            return Err("SFNN2 teacher or progress.bin changed while saving".into());
+        }
+        write_build_info_file(&tmp).map_err(|e| format!("failed to save SFNN2 build information: {e}"))?;
+        if let Some(settings) = &args.settings_file {
+            std::fs::copy(settings, tmp.join("bulletou-settings.json"))
+                .map_err(|e| format!("failed to save SFNN2 settings: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        return Err(format!("{error}; checkpoint staging directory remains at {}", tmp.display()));
+    }
+    if let Err(error) = commit_checkpoint_then_export(&tmp, &dir, export) {
+        if is_complete_checkpoint_dir(&dir) {
+            if let Err(summary_error) = append_cuda_cpp_direct_checkpoint_summary(&output, &name, args) {
+                return Err(format!("{error}; checkpoint summary update also failed: {summary_error}"));
+            }
+        }
+        return Err(error);
+    }
+    append_cuda_cpp_direct_checkpoint_summary(&output, &name, args)
+        .map_err(|e| format!("checkpoint state and nn.bin saved at {}; summary update failed: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn sfnn2_learn_log_row(args: &Args, log: CudaCppCheckpointLog, quantized: Option<TestMetrics>) -> String {
+    let metrics = |value: Option<TestMetrics>| value.map_or_else(
+        || ("-".to_string(), "-".to_string()),
+        |m| (format!("{:.6}", m.accuracy), format!("{:.6}", m.loss)),
+    );
+    let (accuracy, loss) = metrics(log.test_metrics);
+    let (qaccuracy, qloss) = metrics(quantized);
+    let positions = log.prior_positions.saturating_add(log.train_steps.saturating_mul(effective_batch_size(args)));
+    format!("{}-{},{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{},{}\n",
+        args.eval_type().cli_name(), args.train_arch().unwrap().cli_name(), log.epoch, log.superbatch,
+        log.curr_batch, accuracy, loss, qaccuracy, qloss, log.lr_start, log.lr_end, args.lambda,
+        positions, csv_escape(&resolve_teacher_for_log(&args.teacher)))
+}
+
+/// Validate every independently stored resume position and sidecar before the
+/// scheduled runner uses a numbered checkpoint.
+#[allow(dead_code)]
+fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_checkpoint::Checkpoint, String> {
+    if !is_complete_checkpoint_dir(dir) {
+        return Err(format!("incomplete SFNN2 checkpoint {}", dir.display()));
+    }
+    let (epoch, superbatch) = dir.file_name().and_then(|n| n.to_str()).and_then(parse_checkpoint_dir_name)
+        .ok_or_else(|| format!("invalid SFNN2 checkpoint directory {}", dir.display()))?;
+    let arch = ReferenceArch::parse(&args.arch)?;
+    let expected_size = match arch { ReferenceArch::Halfka => sfnn2_file::FILE_BYTES, ReferenceArch::Cyf => sfnn2_file::CYF_FILE_BYTES };
+    match std::fs::metadata(dir.join("nn.bin")) {
+        Ok(metadata) if !metadata.is_file() || metadata.len() != expected_size as u64 =>
+            return Err("SFNN2 checkpoint nn.bin has an invalid size".into()),
+        Ok(_) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, // Export failure must not lose the saved training state.
+        Err(error) => return Err(format!("SFNN2 nn.bin: {error}")),
+    }
+    let identity = input_identity(args)?;
+    let sidecar_progress = progress_fingerprint(&dir.join("progress.bin"))?;
+    if sidecar_progress != (identity.progress_size, identity.progress_hash)
+        || saved_epoch_superbatches(dir, epoch).is_none_or(|count| superbatch == 0 || superbatch > count)
+    {
+        return Err("SFNN2 checkpoint progress.bin or epoch length does not match".into());
+    }
+    let state = sfnn2_checkpoint::Checkpoint::load(&dir.join("state.bin"))
+        .map_err(|e| format!("SFNN2 checkpoint state: {e}"))?;
+    let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor)
+        .map_err(|_| "SFNN2 checkpoint input identity is missing or invalid".to_string())?;
+    let cursor = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
+    let sidecar_cursor = read_dataloader_pos_file(&dir.join("dataloader_pos.txt"))?;
+    let log_text = std::fs::read_to_string(dir.join("learn.log")).map_err(|e| format!("SFNN2 learn.log: {e}"))?;
+    let last_row = log_text.lines().skip(1).filter(|line| !line.trim().is_empty()).last()
+        .ok_or("SFNN2 checkpoint learn.log has no data row")?;
+    let fields = split_log_csv_row(last_row);
+    let recorded_positions = fields.get(11).and_then(|value| value.parse::<u64>().ok());
+    let recorded_batch = fields.get(3).and_then(|value| value.parse::<usize>().ok());
+    let saved_batches = std::fs::read_to_string(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH))
+        .ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)
+        .ok_or("SFNN2 checkpoint superbatch length is missing or invalid")?;
+    let expected_positions = state.optimizer_step.checked_mul(state.shape.batch as u64)
+        .ok_or("SFNN2 checkpoint position count overflow")?;
+    if state.epoch != epoch as u64 || state.superbatch != superbatch as u64
+        || state.shape.batch != args.batch_size || state.shape.active != arch.feature().max_active()
+        || state.shape.rows != arch.rows() + 1629
+        || state.shape.width != sfnn2_file::FT_WIDTH || state.shape.stacks != arch.stacks()
+        || state.snapshot.weights.len() != 10
+        || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 })
+        || cursor != sidecar_cursor || saved.identity != identity
+        || recorded_positions != Some(expected_positions) || recorded_batch != Some(saved_batches)
+    {
+        return Err("SFNN2 checkpoint state, position or input identity does not match its sidecars".into());
+    }
+    Ok(state)
+}
+
 fn print_reference_validation(step: u64, v: ReferenceValidation) {
     let percent = |x: Option<f64>| x.map_or_else(|| "n/a".to_string(), |v| format!("{:.4}%", 100.0 * v));
     println!(
@@ -776,6 +965,150 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbered_checkpoint_log_keeps_float_and_quantized_metrics_distinct() {
+        let args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--batch-size", "16",
+        ]).unwrap();
+        let log = CudaCppCheckpointLog {
+            epoch: 2, superbatch: 3, curr_batch: 4, prior_positions: 32, train_steps: 4,
+            test_metrics: Some(TestMetrics { accuracy: 0.62, loss: 0.68 }),
+            lr_start: 0.001, lr_end: 0.0005,
+            dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 },
+        };
+        let row = sfnn2_learn_log_row(&args, log, Some(TestMetrics { accuracy: 0.61, loss: 0.67 }));
+        let fields = split_log_csv_row(row.trim_end());
+        assert_eq!(fields.len(), 13);
+        assert_eq!(&fields[1..8], &["2", "3", "4", "0.620000", "0.680000", "0.610000", "0.670000"]);
+        assert_eq!(fields[11], "96");
+    }
+    #[test]
+    fn numbered_checkpoint_rejects_wrong_position_before_creating_output() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-invalid-{}-{nonce}", std::process::id()));
+        let args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--output", root.to_str().unwrap(),
+        ]).unwrap();
+        let reference = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher: "missing.bin".into(), progress_bin: "missing-progress.bin".into(),
+            steps: 1, batch_size: 1, lr: 0.001, device: 0, seed: 1,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: None, test_positions: 1024, validation_every: 0,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+        };
+        let state = sfnn2_checkpoint::Checkpoint {
+            shape: sfnn2_checkpoint::Shape { batch: 1, active: 1, rows: 1, width: 2, stacks: 1 },
+            epoch: 1, superbatch: 2, optimizer_step: 1, teacher_cursor: vec![],
+            snapshot: sfnn2_runner::Snapshot { weights: vec![], optimizer: vec![], ft_factorizer: None },
+        };
+        let log = CudaCppCheckpointLog {
+            epoch: 1, superbatch: 3, curr_batch: 1, prior_positions: 0, train_steps: 1,
+            test_metrics: None, lr_start: 0.001, lr_end: 0.001,
+            dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 },
+        };
+        let error = write_numbered_checkpoint(&args, &reference, &state, log, None, |_| panic!("must not export"))
+            .unwrap_err();
+        assert!(error.contains("position"));
+        assert!(!root.exists());
+    }
+    #[test]
+    #[ignore = "requires BULLETOU_SFNN2_CHECKPOINT, BULLETOU_SFNN2_TEACHER, BULLETOU_SFNN2_PROGRESS; writes ~1.3 GiB"]
+    fn actual_numbered_checkpoint_exports_and_resumes() {
+        let source = PathBuf::from(std::env::var("BULLETOU_SFNN2_CHECKPOINT").unwrap());
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let state = sfnn2_checkpoint::Checkpoint::load(&source).unwrap();
+        let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor).unwrap();
+        let cursor = sfnn2_cursor::decode(&saved.cursor).unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-numbered-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root_text = root.to_str().unwrap();
+        let progress_text = progress.to_str().unwrap();
+        let batch_text = state.shape.batch.to_string();
+        let sb_positions = (state.optimizer_step * state.shape.batch as u64).to_string();
+        let args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", progress_text, "--batch-size", &batch_text,
+            "--positions-per-superbatch", &sb_positions,
+            "--output", root_text, "--superbatches", "5", "--max-epochs", "1",
+        ]).unwrap();
+        let reference_args = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher: teacher.clone(), progress_bin: progress,
+            steps: 1, batch_size: state.shape.batch, lr: 0.001, device: 0, seed: 1,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: None, test_positions: 1024, validation_every: 0,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+        };
+        let log = CudaCppCheckpointLog {
+            epoch: state.epoch as usize, superbatch: state.superbatch as usize,
+            curr_batch: state.optimizer_step as usize, prior_positions: 0,
+            train_steps: state.optimizer_step as usize, test_metrics: None,
+            lr_start: 0.001, lr_end: 0.001, dataloader_pos: cursor,
+        };
+        let wrong_log = CudaCppCheckpointLog { superbatch: log.superbatch + 1, ..log };
+        let quantized = Some(TestMetrics { accuracy: 0.576172, loss: 0.71572676 });
+        assert!(write_numbered_checkpoint(&args, &reference_args, &state, wrong_log, quantized, |_| Ok(())).is_err());
+        let dir = write_numbered_checkpoint(&args, &reference_args, &state, log, quantized, |path| {
+            let mut weights = state.snapshot.weights.clone();
+            clip_export_ft(&mut weights[0], sfnn2_file::FT_ROWS, 1629, sfnn2_file::FT_WIDTH, sfnn2_file::FT_ROWS)?;
+            export_nn_bin(path, &weights, ReferenceArch::Halfka)
+        }).unwrap();
+        assert!(is_complete_checkpoint_dir(&dir));
+        assert_eq!(std::fs::metadata(dir.join("nn.bin")).unwrap().len(), sfnn2_file::FILE_BYTES as u64);
+        assert!(std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap().contains("0.576172,0.715727"));
+        assert!(std::fs::read_to_string(dir.join("learn.log")).unwrap().contains("0.576172,0.715727"));
+        assert!(write_numbered_checkpoint(&args, &reference_args, &state, log, quantized, |_| Ok(())).is_err());
+        let failing_root = root.join("failure-case");
+        let mut failing_args = args.clone();
+        failing_args.output = Some(failing_root.clone());
+        let error = write_numbered_checkpoint(&failing_args, &reference_args, &state, log, None,
+            |_| Err("simulated export I/O failure".into())).unwrap_err();
+        let failed_export_dir = failing_root.join(format!("{:04}-{:04}sb", log.epoch, log.superbatch));
+        assert!(error.contains("checkpoint state saved"));
+        assert!(is_complete_checkpoint_dir(&failed_export_dir));
+        assert!(!failed_export_dir.join("nn.bin").exists());
+        assert!(std::fs::read_to_string(failing_root.join(SUMMARY_LEARN_LOG_NAME)).unwrap().contains("0001-0001sb"));
+        let sidecar_path = dir.join("progress.bin");
+        let progress_bytes = std::fs::read(&sidecar_path).unwrap();
+        let mut damaged = progress_bytes.clone();
+        damaged[0] ^= 1;
+        std::fs::write(&sidecar_path, damaged).unwrap();
+        assert!(load_numbered_checkpoint(&dir, &reference_args).unwrap_err().contains("progress.bin"));
+        std::fs::write(&sidecar_path, progress_bytes).unwrap();
+        drop(state);
+        let failed_export_state = load_numbered_checkpoint(&failed_export_dir, &reference_args).unwrap();
+        assert_eq!(failed_export_state.superbatch, log.superbatch as u64);
+        drop(failed_export_state);
+        let nn_path = dir.join("nn.bin");
+        let saved_nn = dir.join("nn.bin.saved-for-test");
+        std::fs::rename(&nn_path, &saved_nn).unwrap();
+        std::fs::write(&nn_path, b"truncated").unwrap();
+        assert!(load_numbered_checkpoint(&dir, &reference_args).unwrap_err().contains("invalid size"));
+        std::fs::remove_file(&nn_path).unwrap();
+        // An export error may leave a valid state without nn.bin; it must remain resumable.
+        let restored = load_numbered_checkpoint(&dir, &reference_args).unwrap();
+        assert_eq!((restored.epoch, restored.superbatch, restored.optimizer_step),
+            (log.epoch as u64, log.superbatch as u64, log.train_steps as u64));
+        drop(restored);
+        std::fs::rename(&saved_nn, &nn_path).unwrap();
+        let cursor_path = dir.join("dataloader_pos.txt");
+        let cursor_text = std::fs::read_to_string(&cursor_path).unwrap();
+        std::fs::write(&cursor_path, format!("{},{}\n", cursor.byte_offset + 1, cursor.plies)).unwrap();
+        assert!(load_numbered_checkpoint(&dir, &reference_args).unwrap_err().contains("position"));
+        std::fs::write(&cursor_path, cursor_text).unwrap();
+        let mut original = reference_args.clone();
+        original.resume_from = Some(source);
+        let expected = run(&original).unwrap();
+        let mut copied = reference_args;
+        copied.resume_from = Some(dir.join("state.bin"));
+        let resumed = run(&copied).unwrap();
+        assert!((expected.first_loss - resumed.first_loss).abs() < 1e-7);
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn scheduled_runner_rejects_incompatible_checkpoint_before_allocating() {
         let ctx = Context::new(0).unwrap();
