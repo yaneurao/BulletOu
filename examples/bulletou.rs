@@ -4452,7 +4452,7 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
                 _ => unreachable!(),
             }};
         }
-        assign!(superbatches, save_rate, sfnn_l1_revive_lr_suppress_sb, sfnn_l1_revive, sfnn_l2_revive, ft_factorizer, sfnn_bn_affine_lr_multiplier, sfnn_bn_qat, sfnn_bn_qat_freeze_stats, sfnn_ft_saturation_penalty, sfnn_ft_saturation_rate, sfnn_ft_saturation_patience,
+        assign!(superbatches, save_rate, all_optim, sfnn_l1_revive_lr_suppress_sb, sfnn_l1_revive, sfnn_l2_revive, ft_factorizer, sfnn_bn_affine_lr_multiplier, sfnn_bn_qat, sfnn_bn_qat_freeze_stats, sfnn_ft_saturation_penalty, sfnn_ft_saturation_rate, sfnn_ft_saturation_patience,
             sfnn_l1_revive_contribution_threshold, sfnn_l2_revive_contribution_threshold, sfnn_ft_revive, sfnn_ft_revive_contribution_threshold, sfnn_ft_revive_saturation_threshold, sfnn_ft_revive_batches,
             lr, lr_min, batches_per_update, sfnn_gptq, sfnn_qat_l1, sfnn_qat_ft, sfnn_ft_fp16, sfnn_ft_fp16_grad, sfnn_ft_fp16_act, sfnn_ft_fp16_moments, sfnn_qat_l2, sfnn_qat_l3, sfnn_freeze_l1, sfnn_l2_l3_center, sfnn_l1_center, sfnn_l1_effective_weight_clip,
             sfnn_ft_lr_mult, sfnn_l2_lr_mult, sfnn_l2_bias_lr_mult, sfnn_l3_lr_mult,
@@ -5905,6 +5905,9 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) && self.sfnn_ft_fp16 {
+            return Err("SFNN2 FT FP16/all_optim is not supported yet".into());
+        }
         if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_mixed && self.sfnn_qat_ft) {
             return Err("CYF mixed FT QAT is not yet supported; omit --sfnn-qat-ft".into());
         }

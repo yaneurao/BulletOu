@@ -229,6 +229,46 @@ fn make_sfnn2_runner(
     Ok(runner)
 }
 
+fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdateParams, String> {
+    if !args.optimizer_weight_decay.is_finite() || args.optimizer_weight_decay < 0.0 {
+        return Err("SFNN2 RAdam weight decay must be finite and non-negative".into());
+    }
+    let defaults = RAdamUpdateParams::default();
+    let params = RAdamUpdateParams {
+        step, learning_rate: lr, decay: args.optimizer_weight_decay,
+        beta1: args.optimizer_beta1.unwrap_or(defaults.beta1),
+        beta2: args.optimizer_beta2.unwrap_or(defaults.beta2),
+        epsilon: args.optimizer_epsilon.unwrap_or(defaults.epsilon),
+        ..defaults
+    };
+    params.validate().map_err(|e| format!("SFNN2 RAdam settings: {e}"))?;
+    Ok(params)
+}
+
+fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), String> {
+    let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
+    let incompatible = at.all_optim || !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
+        || at.sfnn_ft_fp16 || at.sfnn_ft_fp16_grad || at.sfnn_ft_fp16_act || at.sfnn_ft_fp16_moments
+        || at.batches_per_update != 1 || at.optimizer_weight_clip.is_some()
+        || [at.sfnn_ft_lr_mult, at.sfnn_l1_lr_mult, at.sfnn_l2_lr_mult, at.sfnn_l2_bias_lr_mult, at.sfnn_l3_lr_mult]
+            .into_iter().any(|v| v != 1.0)
+        || at.sfnn_freeze_l1 || at.sfnn_l1_initial_lr_suppress_sb != 0
+        || at.sfnn_l1_revive || at.sfnn_l2_revive || at.sfnn_ft_revive || at.sfnn_gptq
+        || at.sfnn_norm_loss_strength != 0.0 || at.sfnn_saturation_penalty != 0.0
+        || at.sfnn_l1_center || at.sfnn_l2_l3_center;
+    if incompatible { return Err(format!("unsupported SFNN2 scheduled settings at epoch {epoch}")); }
+    scheduled_radam_params(&at, 1, at.lr)?;
+    Ok(())
+}
+
+fn clip_scheduled_epoch_end(args: &Args, epoch: usize, superbatch: usize,
+    runner: &sfnn2_runner::Runner, ctx: &Context) -> Result<(), String> {
+    if superbatch == configured_epoch_superbatches(args, epoch) {
+        runner.clip_ft(ctx).map_err(|e| format!("SFNN2 epoch-end FT clip: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Limited scheduled path used to verify the production scheduler and native
 /// checkpoint integration. It is intentionally not dispatched from the CLI.
 #[allow(dead_code)]
@@ -267,6 +307,13 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let schedule = cuda_cpp_run_schedule(args)?;
     if schedule.chunks.iter().any(|c| c.batches_per_update != 1) {
         return Err("SFNN2 scheduled test requires one batch per update".into());
+    }
+    let mut checked_epoch = None;
+    for chunk in &schedule.chunks {
+        if checked_epoch != Some(chunk.epoch) {
+            check_scheduled_epoch_settings(args, chunk.epoch)?;
+            checked_epoch = Some(chunk.epoch);
+        }
     }
     if args.test_teacher.is_none() && schedule.chunks.iter().any(|c| c.run_validation || c.run_quantized_validation) {
         return Err("SFNN2 validation teacher missing".into());
@@ -320,7 +367,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let epoch_args = args_at_epoch(args, position.epoch)?;
         let lr = schedule.lr_for_step(&epoch_args, step - 1, identity_args.batch_size);
         let params = RangerUpdateParams {
-            radam: RAdamUpdateParams { step: prior_steps + step as u64, learning_rate: lr, ..Default::default() },
+            radam: scheduled_radam_params(&epoch_args, prior_steps + step as u64, lr)?,
             lookahead_period: u64::MAX, ..Default::default()
         };
         let r = runner.as_ref().unwrap();
@@ -330,6 +377,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
         if let Some(chunk) = schedule.chunks.iter().find(|c| c.cumulative_steps == step) {
+            // Match SFNN2's Stockfish-style FT clipping schedule. Clip the live
+            // model before both checkpointing and validation, including when
+            // the end of an epoch is not a checkpoint boundary.
+            clip_scheduled_epoch_end(args, chunk.epoch, chunk.superbatch, r, &ctx)?;
             let cursor = sample.dataloader_pos.unwrap_or(bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 });
             let log = CudaCppCheckpointLog {
                 epoch: chunk.epoch, superbatch: chunk.superbatch, curr_batch: chunk.batches_per_superbatch,
@@ -1209,6 +1260,48 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn scheduled_ft_clip_only_runs_at_epoch_end() {
+        let args = Args::try_parse_from(["bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--superbatches", "2"]).unwrap();
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![1.0; 4];
+        let ft_bias = vec![0.0; 4];
+        let l1 = vec![0.0; 64];
+        let l1_bias = vec![0.0; 16];
+        let l2 = vec![0.0; 1024];
+        let l2_bias = vec![0.0; 32];
+        let output = vec![0.0; 96];
+        let output_bias = vec![0.0];
+        let runner = sfnn2_runner::Runner::new(&ctx, 1, 1, 1, 4, 1, sfnn2_runner::InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }).unwrap();
+        clip_scheduled_epoch_end(&args, 1, 1, &runner, &ctx).unwrap();
+        assert_eq!(runner.download_weights(&ctx).unwrap()[0], ft);
+        clip_scheduled_epoch_end(&args, 1, 2, &runner, &ctx).unwrap();
+        assert!(runner.download_weights(&ctx).unwrap()[0].iter().all(|v| *v == 127.0 / 256.0));
+    }
+    #[test]
+    fn scheduled_radam_settings_and_future_epoch_safety_are_checked() {
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--optimizer", "radam", "--optimizer-beta1", "0.8", "--optimizer-beta2", "0.98",
+            "--optimizer-epsilon", "0.00001", "--optimizer-weight-decay", "0.02",
+        ]).unwrap();
+        let p = scheduled_radam_params(&args, 7, 0.0005).unwrap();
+        assert_eq!((p.step, p.learning_rate, p.beta1, p.beta2, p.epsilon, p.decay),
+            (7, 0.0005, 0.8, 0.98, 0.00001, 0.02));
+        check_scheduled_epoch_settings(&args, 1).unwrap();
+        args.epoch_settings_json = Some(r#"{"all_optim":{"epoch1":false,"epoch2":true}}"#.into());
+        check_scheduled_epoch_settings(&args, 1).unwrap();
+        assert!(check_scheduled_epoch_settings(&args, 2).unwrap_err().contains("epoch 2"));
+        args.epoch_settings_json = Some(r#"{"sfnn_l2_lr_mult":{"epoch1":1.0,"epoch2":0.5}}"#.into());
+        assert!(check_scheduled_epoch_settings(&args, 2).unwrap_err().contains("epoch 2"));
+        args.optimizer_beta1 = Some(1.0);
+        assert!(scheduled_radam_params(&args, 1, 0.001).is_err());
+    }
     #[test]
     fn unsaved_validation_summary_keeps_float_and_quantized_results_separate() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();

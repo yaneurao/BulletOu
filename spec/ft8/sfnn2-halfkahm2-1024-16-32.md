@@ -60,6 +60,8 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 
 通常の設定ファイル・grid search、本番checkpoint、all_optimと高速な更新経路は未対応。
 
+内部のスケジュール試験経路では、各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。未対応の層別lr倍率やall_optimなどが将来のepochに指定された場合は、試験開始前にエラーにする。
+
 通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。これはスケジュール計算の検証であり、SFNN2学習ループ・通常checkpointへの接続ではない。接続完了まで通常学習・grid・workerからのSFNN2実行は明示的に拒否する。
 
 番号付きcheckpointの保存・読み込み用内部処理を追加した。stateと教師位置を先に保存し、nn.binの出力だけが失敗した場合もstateから再開できる。読み込み時はepoch・superbatch・教師位置・局面数・progress.binを照合する。現時点ではbatchごとに1回更新する条件のみを受け付け、通常学習ループからはまだ呼ばれない。
