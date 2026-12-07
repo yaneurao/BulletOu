@@ -4,7 +4,7 @@
 
 BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・QAT・ディスク保存・復元テストは成功したが、既存CLI・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。FT factorizer付き参照ランナーの更新・clip・書き出しを小規模に確認したが、本番の学習経路やcheckpointへの接続は未完了。
 
-独立した `sfnn2-reference` サブコマンドで実教師の少数バッチを試せる。これはFT/L1 factorizer・QAT・RAdam・lambda=1.0の固定条件で、progress.binを明示する参照実行である。`--checkpoint-out` で参照checkpoint、さらに `--nn-bin-out` でnn.binを新規保存できる。途中保存ではFTをclipせずcheckpointを先に保存し、nn.bin書き出し時に限りFTのコピーをclipし、学習中の重みは変更しない。出力済みファイルは上書きしない。`--resume-from` はこのコマンド専用のcheckpointを、同じ教師一覧・progress.bin・batchサイズ・lr・seedで再開する。入力照合には教師ファイルの正規化パス・サイズ・更新時刻とprogress.bin内容のハッシュを用いる。教師ファイル内容全体の同一性を保証するものではない。入力識別情報のない古い参照checkpointは再開を拒否する。参照checkpointのepoch・superbatchは固定の仮値で、通常の学習継続には使用できない。all_optim、通常の設定ファイルやgrid searchには未対応。指定archは本仕様の構成と、別仕様の [CYF_ThreatFull_NEE_CYF_EK構成](sfnn2-cyf-threatfull-nee-cyf-ek.md) を受け付ける。実教師の異なる2バッチで起動と更新を確認したが、バッチごとのlossを直接比較して学習の良否は判定できない。
+独立した `sfnn2-reference` サブコマンドで実教師の少数バッチを試せる。これはFT/L1 factorizer・QAT・RAdam・lambda=1.0の固定条件で、progress.binを明示する参照実行である。`--checkpoint-out` で参照checkpoint、さらに `--nn-bin-out` でnn.binを新規保存できる。途中保存ではFTをclipせずcheckpointを先に保存し、nn.bin書き出し時に限りFTのコピーをclipし、学習中の重みは変更しない。出力済みファイルは上書きしない。`--resume-from` はこのコマンド専用のcheckpointを、同じ教師一覧・progress.bin・batchサイズ・lr・seedで再開する。入力照合には教師ファイルの正規化パス・サイズ・更新時刻とprogress.bin内容のハッシュを用いる。教師ファイル内容全体の同一性を保証するものではない。入力識別情報のない古い参照checkpointは再開を拒否する。参照checkpointのepoch・superbatchは固定の仮値で、通常の学習継続には使用できない。all_optimには未対応。通常の設定ファイルとgrid searchは後述の限定条件で利用できる。指定archは本仕様の構成と、別仕様の [CYF_ThreatFull_NEE_CYF_EK構成](sfnn2-cyf-threatfull-nee-cyf-ek.md) を受け付ける。実教師の異なる2バッチで起動と更新を確認したが、バッチごとのlossを直接比較して学習の良否は判定できない。
 
 `--test-teacher` と `--test-positions` で、検証教師の固定先頭局面を使った検証ができる。既定は実行終了時のみで、`--validation-every N` を指定すると累積N stepごとと実行終了時に検証する。`--checkpoint-every N --checkpoint-dir DIR` は累積N stepごとに `DIR/stepNNNNNNNNNNNN.state` を新規保存する。同時に検証する場合はcheckpointを先に保存する。最終stepに `--checkpoint-out` も指定された場合は、同じstepの定期checkpointの代わりにそのパスへ保存する。既存ファイルや一時ファイルとの衝突は学習前に拒否する。実教師でstep 2保存後にstep 3へ再開する試験を行った。
 
@@ -54,21 +54,74 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 
 やねうら王 76753689 を指定arch・AVX2でビルドし、BulletOuの sfnn2-reference でRAdam・batch 1024を128ミニバッチ学習したnn.bin（76,341,113 bytes）とprogress.binを読み込ませた。isready は readyok を返し、初期局面と 7g7f 3c3d 後の局面を評価できた。
 
-同一のnn.binとprogress.binについて、検証教師の先頭4,096局面から31局面おきに128局面を選び、BulletOuの整数参照計算とやねうら王のevalコマンドの手番側・internal unitsを比較した。evalが値を返した115局面はすべて一致し、王手中でevalが値を返さない13局面は対象外。128局面には15種類のbucketが含まれていた。全bucket・全局面での一致を保証するものではない。
+同一のnn.binとprogress.binについて、検証教師の先頭4,096局面から31局面おきに128局面を選び、BulletOuの整数参照計算とやねうら王のevalコマンドの手番側・internal unitsを比較した。evalが値を返した115局面はすべて一致し、王手中でevalが値を返さない13局面は対象外。128局面には15種類のbucketが含まれていた。通常CLIで学習し、epoch 2へ再開して保存したnn.binについても、同じ128局面で115/115一致した。全bucket・全局面での一致を保証するものではない。
 
 固定検証1024局面ではstep 32のacc 48.2422%、qacc 50.1953%、loss 0.69462788、qloss 0.69388159から、step 128のacc 57.3242%、qacc 57.6172%、loss 0.71593656、qloss 0.71572676となった。精度は上がったがlossは悪化しており、通常規模の収束は未検証。128はミニバッチ数であり、superbatch数ではない。
 
-内部経路の教師読み込みはbuffer_mb、threads、loader_threads、batch_queue_sizeを反映する。checkpoint再開時の順序を保証できるまで教師shuffleは拒否する。圧縮教師のqueue深度2以上も再開位置の検証が済むまで拒否する。通常の設定ファイル・grid search、本番checkpoint、all_optimと高速な更新経路は未対応。スケジュールのbatch位置検索は二分探索とし、内部試験経路ではepoch設定の再解析をepoch切替時に限定する。学習全体の速度改善幅は未計測。
+教師読み込みはbuffer_mb、threads、loader_threads、batch_queue_sizeを反映する。checkpoint再開時の順序を保証できるまで教師shuffleは拒否する。圧縮教師のqueue深度2以上も再開位置の検証が済むまで拒否する。通常の設定ファイル・grid searchは限定条件で対応した。all_optimと高速な更新経路は未対応。スケジュールのbatch位置検索は二分探索とし、epoch設定の再解析をepoch切替時に限定する。学習全体の速度改善幅は未計測。
+
+通常CLIのSFNN2学習は、cuda-cpp、RAdam、BCE、lambda=1、QAT有効、FT factorizer有効、L1 shared factorizer、batches_per_update=1、教師shuffle無効に限定する。設定ファイル内の未対応キーはfalseやnullでも拒否する。初期状態の移行、SGD、all_optim、BN、revive、GPTQ、圧縮教師の先読み、workerは未対応。再開には`--resume`を明示し、既存の出力先へ新規学習を上書きしない。通常CLIとgrid searchのrelease版で、実教師を使った短い保存・次epochへの再開を確認した。
+
+通常CLIの最小設定例（パスは使用環境に合わせて変更する）:
+
+```json
+{
+  "backend": "cuda-cpp",
+  "arch": "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+  "teacher": "D:/teacher",
+  "test_teacher": "D:/test.hcpe",
+  "sfnn_progress_bin": "D:/progress.bin",
+  "output": "D:/snapshots/sfnn2-test",
+  "optimizer": "radam",
+  "loss_bce_with_logits": true,
+  "wrm_in_offset": 0,
+  "lambda": 1.0,
+  "teacher_shuffle_buffer_sbs": 0,
+  "batch_size": 65536,
+  "positions_per_superbatch": 40000000,
+  "superbatches": 1296,
+  "max_epochs": 2,
+  "save_rate": 324,
+  "validation_rate": 1,
+  "quantized_validation_rate": 1,
+  "lr": 0.0008,
+  "lr_min": 0.00005
+}
+```
+
+`bulletou.exe --settings-file 設定ファイル`で開始し、再開時は`--resume`を追加する。未対応キーは学習前にエラーになるため、従来SFNN用設定をそのまま流用せず、必要な対応を確認する。QATとSFNN2固有のclipは常に有効で、従来SFNNのQAT個別指定は受け付けない。
+
+RTX 4090で通常CLIから実教師を使った4sb試験（batch 65,536、39,976,960局面/sb、RAdam、固定lr 0.0008、FT lr倍率0.5、lambda=1、教師shuffleなし、検証1,024局面）の結果。BCE教師targetのoffsetは既定の270、scaleは380、予測側は600/340。これはoffset=0の設定との比較ではない。各行はそのsb時点の検証値。
+
+| sb | train秒 | acc | qacc | loss | qloss |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 91.7 | 0.589844 | 0.593750 | 0.71006768 | 0.70588713 |
+| 2 | 91.8 | 0.611328 | 0.608398 | 0.72337528 | 0.71613196 |
+| 3 | 91.9 | 0.605469 | 0.619141 | 0.71909076 | 0.70780344 |
+| 4 | 91.9 | 0.615234 | 0.628906 | 0.73956680 | 0.72413267 |
+
+acc/qaccは上昇したが、4sb目のloss/qlossは1sb目より高い。検証1,024局面の短い試験であり、収束や通常規模の学習成功は未確認。学習速度とlossの動きは引き続き調査する。
+
+同じ学習条件で教師targetのoffsetを0にし、検証を先頭65,536局面に増やした試験:
+
+| sb | train秒 | acc | qacc | loss | qloss |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 91.5 | 0.583249 | 0.583902 | 0.73031169 | 0.72671368 |
+| 2 | 91.6 | 0.586824 | 0.586871 | 0.74044620 | 0.72857634 |
+| 3 | 91.6 | 0.596244 | 0.597006 | 0.75370227 | 0.73181105 |
+| 4 | 91.6 | 0.604545 | 0.603737 | 0.75080776 | 0.72924571 |
+
+4sb目のlossとqlossは1sb目より高く、原因は未特定。QATを無効にした小型モデルでは、BCE更新のFT・L1・L2・出力層とL1共有factorizerについて、RAdamの初回更新と数値微分が一致した。QATのFT・denseの既存境界／勾配テストも通るが、これらは実規模学習のloss上昇を説明するものではない。
 
 内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。L1は共有factorizer（係数1）に限り、none・axis・pair、係数変更、count gate、factorizerのepoch切替は試験開始前に拒否する。all_optimなど未対応の設定が将来のepochに指定された場合もエラーにする。
 
-通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。これはスケジュール計算の検証であり、SFNN2学習ループ・通常checkpointへの接続ではない。接続完了まで通常学習・grid・workerからのSFNN2実行は明示的に拒否する。
+通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。通常CLIとgrid searchからSFNN2の学習ループと番号付きcheckpointを使用できる。workerはまだ対応していない。
 
-番号付きcheckpointの保存・読み込み用内部処理を追加した。stateと教師位置を先に保存し、nn.binの出力だけが失敗した場合もstateから再開できる。読み込み時はepoch・superbatch・教師位置・局面数・progress.binを照合する。現時点ではbatchごとに1回更新する条件のみを受け付け、通常学習ループからはまだ呼ばれない。
+番号付きcheckpointの保存・読み込み用処理を追加した。stateと教師位置を先に保存し、nn.binの出力だけが失敗した場合もstateから再開できる。読み込み時はepoch・superbatch・教師位置・局面数・progress.binを照合する。現時点ではbatchごとに1回更新する条件のみを受け付け、通常CLIからも利用する。
 
-参照checkpointの入力識別情報には固定lrが含まれる。通常のlrスケジュールに接続する際は、途中のlrを識別情報の固定lrとして保存しないよう扱う必要がある。自動resumeの設定照合も通常経路にはまだ接続していない。
+参照checkpointの入力識別情報には開始lrが含まれる。途中のlrを識別情報の固定lrとして保存しない。通常CLIでは明示的なresumeを使い、入力識別情報とcheckpointを照合する。
 
-限定された内部試験経路では、既存スケジューラーに従ってRAdam更新し、番号付きcheckpointからepochをまたいで再開できる。実教師・batch 16・1 batch/superbatchの試験で、再開後のlossと検証17局面のacc・qacc・loss・qlossが連続実行と一致した。checkpointを先に保存し、その後で検証とCSV更新を行う。検証と保存の間隔は別々に指定でき、保存しない検証回もsummaryに記録する。各superbatchの最終batchで現在のbase lr、累計局面数、wall時間、batch学習処理時間、その時間に基づく局面処理速度を表示する。保存後に進んだ分を再開するときは元のsummaryをバックアップして未保存分の行を取り除く。実教師の試験では、2 sbで保存後の3 sb目を再開して、lossと4指標の一致を確認した。score_drop_abs以上の局面は教師batchでは損失の重みを0にし、検証集計から除外する。再開時にも保存済みの条件と照合する。現状はbatchごとに1回更新する内部試験に限り、勾配蓄積、all_optimや通常CLIには未対応であり、通常の学習用途には公開していない。
+限定された内部試験経路では、既存スケジューラーに従ってRAdam更新し、番号付きcheckpointからepochをまたいで再開できる。実教師・batch 16・1 batch/superbatchの試験で、再開後のlossと検証17局面のacc・qacc・loss・qlossが連続実行と一致した。checkpointを先に保存し、その後で検証とCSV更新を行う。検証と保存の間隔は別々に指定でき、保存しない検証回もsummaryに記録する。各superbatchの最終batchで現在のbase lr、累計局面数、wall時間、batch学習処理時間、その時間に基づく局面処理速度を表示する。保存後に進んだ分を再開するときは元のsummaryをバックアップして未保存分の行を取り除く。実教師の試験では、2 sbで保存後の3 sb目を再開して、lossと4指標の一致を確認した。score_drop_abs以上の局面は教師batchでは損失の重みを0にし、検証集計から除外する。再開時にも保存済みの条件と照合する。現状はbatchごとに1回更新する内部試験に限り、勾配蓄積とall_optimには未対応。
 
 参照経路でbatch 65,536、RAdam、lr 0.001、QAT、lambda 1.0の64ミニバッチ（4,194,304局面）を実行した。先頭batchで採取した重みのうち、16 batch後にはL1のbucket重みと共通重みは変化していなかったが、64 batch後にはそれぞれ16,096/16,384、16,224/16,384が変化した。FT・L2・出力層の採取した重みにも変化を確認した。これは採取範囲での比較であり、全体の更新率ではない。また、batchごとの教師局面は異なり、この試験では固定検証指標を測っていないため、収束を示すものではない。
 

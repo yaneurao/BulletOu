@@ -336,6 +336,74 @@ fn validate_sfnn2_prefetch(format: DataFormat, queue_depth: usize) -> Result<(),
     Ok(())
 }
 
+/// Only explicitly supported options may reach the normal SFNN2 entry point.
+/// Inspect the settings object as well: false/null values are otherwise lost
+/// during expansion and could silently select the reference runner's defaults.
+pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), String> {
+    const ALLOWED: &[&str] = &[
+        "settings-file", "arch", "backend", "teacher", "test-teacher", "test-positions", "test-sample", "test-seed",
+        "output", "output-folder", "tag", "resume", "superbatches", "max-epochs", "positions-per-superbatch",
+        "batch-size", "batches-per-update", "save-rate", "save-epoch-end", "validation-rate", "quantized-validation-rate",
+        "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "optimizer",
+        "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "optimizer-weight-decay", "lambda",
+        "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
+        "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "sfnn-ft-lr-mult", "sfnn-l1-lr-mult",
+        "sfnn-l2-lr-mult", "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
+        "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "teacher-shuffle-buffer-sbs",
+        "teacher-shuffle-buffer-batches", "teacher-shuffle-seed", "sfnn-ft-factorizer", "ft-factorizer",
+        "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
+        "all-optim", "sfnn-ft-fp16", "sfnn-ft-fp16-grad", "sfnn-ft-fp16-act", "sfnn-ft-fp16-moments",
+        "epoch-settings-json",
+    ];
+    for item in raw.iter().skip(1) {
+        let value = item.to_string_lossy();
+        if let Some(flag) = value.strip_prefix("--") {
+            let name = flag.split('=').next().unwrap_or(flag);
+            if !ALLOWED.contains(&name) { return Err(format!("SFNN2 does not support option --{name} yet")); }
+        }
+    }
+    if let Some(path) = &args.settings_file {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        for key in value.as_object().ok_or("settings must be an object")?.keys() {
+            let name = key.replace('_', "-");
+            if !ALLOWED.contains(&name.as_str()) { return Err(format!("SFNN2 does not support setting {key} yet")); }
+        }
+    }
+    if let Some(json) = &args.epoch_settings_json {
+        let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "sfnn_ft_lr_mult",
+            "sfnn_l1_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k"];
+        if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
+            return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
+        }
+    }
+    if args.backend != BackendKind::CudaCpp || args.optimizer != OptimizerKind::RAdam
+        || !args.loss_bce_with_logits || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
+        || args.all_optim || args.sfnn_ft_fp16 || args.sfnn_ft_fp16_grad || args.sfnn_ft_fp16_act || args.sfnn_ft_fp16_moments
+        || args.superbatches.is_none() || args.max_epochs.is_none() {
+        return Err("SFNN2 requires cuda-cpp, RAdam, BCE, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
+    }
+    Ok(())
+}
+
+pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), String> {
+    validate_cli_options(args, raw)?;
+    let mut args = args.clone();
+    if args.resume.is_none() { args.resume = Some(false); }
+    let identity = ReferenceArgs {
+        arch: args.train_arch().ok_or("SFNN2 architecture missing")?.cli_name(),
+        teacher: args.teacher.clone(), progress_bin: args.sfnn_progress_bin.clone().ok_or("SFNN2 requires sfnn_progress_bin")?,
+        steps: 1, batch_size: effective_batch_size(&args), lr: args.lr, device: args.cuda_cpp_device, seed: 1,
+        score_drop_abs: args.score_drop_abs, checkpoint_out: None, nn_bin_out: None, resume_from: None,
+        test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
+        trace_updates: false,
+    };
+    eprintln!("  SFNN2: RAdam, QAT enabled, shared L1 factorizer; all_optim is unavailable");
+    run_scheduled_batches(&args, &identity)?;
+    Ok(())
+}
+
 /// Limited scheduled path used to verify the production scheduler and native
 /// checkpoint integration. It is intentionally not dispatched from the CLI.
 #[allow(dead_code)]
@@ -1381,6 +1449,34 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normal_sfnn2_cli_requires_supported_options_and_bce() {
+        let raw: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "missing.bin", "--backend", "cuda-cpp",
+            "--arch", sfnn2_file::ARCH, "--superbatches", "1", "--max-epochs", "1",
+            "--optimizer", "radam", "--loss-bce-with-logits", "--wrm-in-offset", "0"]
+            .into_iter().map(Into::into).collect();
+        let args = Args::try_parse_from(raw.clone()).unwrap();
+        validate_cli_options(&args, &raw).unwrap();
+        let mut invalid = raw.clone();
+        invalid.push("--sfnn-bn-ft".into());
+        assert!(validate_cli_options(&args, &invalid).unwrap_err().contains("sfnn-bn-ft"));
+        let mut other = args.clone();
+        other.loss_bce_with_logits = false;
+        assert!(validate_cli_options(&other, &raw).is_err());
+        other.loss_bce_with_logits = true;
+        other.epoch_settings_json = Some(r#"{"sfnn_ft_fp16":{"epoch1":false,"epoch2":true}}"#.into());
+        assert!(validate_cli_options(&other, &raw).unwrap_err().contains("sfnn_ft_fp16"));
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-sfnn2-cli-options-{}-{nonce}.json", std::process::id()));
+        other.epoch_settings_json = None;
+        other.settings_file = Some(path.clone());
+        std::fs::write(&path, r#"{"all_optim":false}"#).unwrap();
+        validate_cli_options(&other, &raw).unwrap();
+        std::fs::write(&path, r#"{"sfnn_bn_ft":false}"#).unwrap();
+        assert!(validate_cli_options(&other, &raw).unwrap_err().contains("sfnn_bn_ft"));
+        assert!(path.is_absolute() && path.starts_with(std::env::temp_dir()));
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn scheduled_sfnn2_effective_clip_with_epoch_settings_does_not_use_legacy_arch() {
         let mut args = Args::try_parse_from([

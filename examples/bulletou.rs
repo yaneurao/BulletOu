@@ -5880,7 +5880,7 @@ impl Args {
 
     fn ensure_sfnn2_training_connected(&self) -> Result<(), String> {
         if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
-            return Err("SFNN2 normal settings/grid/worker training is not connected yet; use sfnn2-reference for experiments".into());
+            return Err("SFNN2 worker and legacy training are not connected yet; use the normal settings CLI for the supported SFNN2 configuration".into());
         }
         Ok(())
     }
@@ -13603,9 +13603,24 @@ fn main() {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
-    let mut args = Args::parse_from(raw_args);
-    // SFNN2 has a distinct network and checkpoint format. Until its normal
-    // scheduler is connected, never dispatch it to the legacy SFNN trainer.
+    let mut args = Args::parse_from(raw_args.clone());
+    if matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
+        #[cfg(feature = "cuda-cpp-backend")]
+        {
+            if let Err(error) = sfnn2_reference_train::run_cli(&args, &raw_args) {
+                eprintln!("error: {error}");
+                std::process::exit(2);
+            }
+        }
+        #[cfg(not(feature = "cuda-cpp-backend"))]
+        {
+            eprintln!("error: SFNN2 requires building with --features cuda-cpp-backend");
+            std::process::exit(2);
+        }
+        return;
+    }
+    // SFNN2 has its own network and checkpoint format; never dispatch it to
+    // the legacy SFNN trainer.
     if let Err(error) = args.ensure_sfnn2_training_connected() {
         eprintln!("error: {error}");
         std::process::exit(2);
