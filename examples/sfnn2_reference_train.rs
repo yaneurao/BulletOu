@@ -481,11 +481,13 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     };
     if let Some(nn_path) = &args.nn_bin_out {
         let path = args.checkpoint_out.as_ref().ok_or("nn.bin requires a checkpoint")?;
-        // Mid-epoch master weights were saved unchanged; clip only for final export.
-        r.clip_ft(&ctx).map_err(|e| format!("checkpoint saved at {}; FT export clip failed: {e}", path.display()))?;
-        let export_weights = r
+        // Keep the live training state unchanged, including between scheduled saves.
+        let mut export_weights = r
             .download_weights(&ctx)
             .map_err(|e| format!("checkpoint saved at {}; export readback failed: {e}", path.display()))?;
+        clip_export_ft(&mut export_weights[0], reference_arch.rows(), 1629, sfnn2_file::FT_WIDTH,
+            if reference_arch == ReferenceArch::Cyf { sfnn2_file::FT_ROWS } else { reference_arch.rows() })
+            .map_err(|e| format!("checkpoint saved at {}; FT export clip failed: {e}", path.display()))?;
         export_nn_bin(nn_path, &export_weights, reference_arch)
             .map_err(|e| format!("checkpoint saved at {}; nn.bin export failed: {e}", path.display()))?;
         println!("[sfnn2-reference] nn.bin saved: {}", nn_path.display());
@@ -499,6 +501,28 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         validation_history,
         trace,
     })
+}
+
+/// Project effective FT weights on a detached export copy. The factorizer is
+/// applied only to piece rows; virtual rows and the live model are unchanged.
+fn clip_export_ft(ft: &mut [f32], physical: usize, virtual_rows: usize, width: usize, factorized_rows: usize) -> Result<(), String> {
+    let rows = physical.checked_add(virtual_rows).ok_or("FT export shape overflow")?;
+    if virtual_rows == 0 || width == 0 || factorized_rows > physical || rows.checked_mul(width) != Some(ft.len()) {
+        return Err("invalid FT export shape".into());
+    }
+    let limit = 127.0 / 256.0;
+    for row in 0..physical {
+        for col in 0..width {
+            let i = row * width + col;
+            let shared = if row < factorized_rows { ft[(physical + row % virtual_rows) * width + col] } else { 0.0 };
+            let effective = ft[i] + shared;
+            if !effective.is_finite() || !shared.is_finite() {
+                return Err("non-finite FT export weight".into());
+            }
+            ft[i] = effective.clamp(-limit, limit) - shared;
+        }
+    }
+    Ok(())
 }
 
 fn make_update_probes(
@@ -753,6 +777,39 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_clip_preserves_live_weights_and_only_factors_piece_rows() {
+        let live = vec![0.7, -0.7, 0.45, -0.45, 0.8, -0.8, 0.1, -0.1];
+        let mut export = live.clone();
+        clip_export_ft(&mut export, 3, 1, 2, 2).unwrap();
+        let limit = 127.0 / 256.0;
+        for row in 0..3 {
+            for col in 0..2 {
+                let shared = if row < 2 { live[6 + col] } else { 0.0 };
+                assert!(((export[row * 2 + col] + shared) - (live[row * 2 + col] + shared).clamp(-limit, limit)).abs() < 1e-6);
+            }
+        }
+        assert_eq!(&export[6..], &live[6..]);
+        assert_eq!(live, vec![0.7, -0.7, 0.45, -0.45, 0.8, -0.8, 0.1, -0.1]);
+        assert!(clip_export_ft(&mut export, 3, 1, 2, 4).is_err());
+        export[0] = f32::NAN;
+        assert!(clip_export_ft(&mut export, 3, 1, 2, 2).is_err());
+    }
+    #[test]
+    fn export_clip_matches_gpu_for_halfka_and_cyf() {
+        let ctx = Context::new(0).unwrap();
+        for (physical, factored) in [(4, 4), (sfnn2_file::CYF_FT_ROWS, sfnn2_file::FT_ROWS)] {
+            let width = 2;
+            let virtual_rows = 3;
+            let mut host = (0..(physical + virtual_rows) * width)
+                .map(|i| ((i % 401) as f32 - 200.0) / 200.0)
+                .collect::<Vec<_>>();
+            let gpu = bulletou_cuda_cpp::F32Buffer::from_host(&ctx, &host).unwrap();
+            sfnn2_ft::clip_effective(&ctx, &gpu, physical, virtual_rows, width, 1.0).unwrap();
+            clip_export_ft(&mut host, physical, virtual_rows, width, factored).unwrap();
+            assert_eq!(host, gpu.download(&ctx).unwrap());
+        }
+    }
     #[test]
     #[ignore = "requires BULLETOU_SFNN2_NN, BULLETOU_SFNN2_PROGRESS and BULLETOU_SFNN2_TEST_TEACHER"]
     fn engine_parity_teacher_positions() {
