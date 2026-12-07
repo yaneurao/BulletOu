@@ -209,7 +209,7 @@ mod tests {
                     0 => 0, 1 => (i % 2) as i32, _ => ((i*i + 3*i) % 7 < 3) as i32,
                 }).collect();
                 if invalid { bucket_values[batch / 2] = -1; }
-                let upstream: Vec<f32> = (0..batch).map(|i| (i as f32 % 9.0 - 4.0) / 17.0).collect();
+                let upstream: Vec<f32> = (0..batch).map(|i| if pattern == 0 && batch == 33 { 0.0 } else { (i as f32 % 9.0 - 4.0) / 17.0 }).collect();
                 let x = f(&inputs); let buckets = I32Buffer::from_host(&ctx, &bucket_values).unwrap();
                 let up = f(&upstream); let out = F32Buffer::new(&ctx, batch).unwrap();
                 let gx = F32Buffer::new(&ctx, batch * 4).unwrap();

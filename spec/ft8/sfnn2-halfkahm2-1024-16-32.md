@@ -175,6 +175,8 @@ bucketごとの勾配集約を逐次加算から木構造の加算に変更し�
 
 FT backwardで0の勾配に対するatomic加算を省略して試した。RTX 4090、RAdam、lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面の各1回の試験で、4sb目のtrain時間は51.8秒から51.3秒、qaccは0.603970から0.604126、qlossは0.72975897から0.72686596だった。QAT・factorizer・飽和境界を含むCUDAテスト28件は通過したが、速度差が小さく安定した改善と判断できないため、試作は採用していない。加算順序が変わる短期の検証値から長期品質は判断できない。
 
+L1のunitごとに、warp全体の勾配が0なら重み勾配の計算を省略する方法をQAT経路で試した。RTX 4090、RAdam、lambda=1、batch 65,536、39,976,960局面/sb、検証65,536局面の各1回の試験で、4sb目のtrain時間は51.8秒から51.6秒、qaccは0.603970から0.605773、qlossは0.72975897から0.72682924だった。CUDAテスト28件と0勾配の直接照合は通過したが、速度差が小さく安定した改善と判断できないため試作は採用していない。0勾配ケースのテストは残した。短期の検証値から長期品質は判断できない。
+
 内部のスケジュール試験経路では、BCE指定時に教師確率のWRM offset・scale・epsilonと予測側のnnue2score / in_scalingを学習・検証に反映し、BCEの誤差重みも学習に適用する。BCEを指定しない内部参照試験は従来のscore / 400、出力倍率1のBCEであり、通常の非BCE学習への対応を意味しない。各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。L1は共有factorizer（係数1）に限り、none・axis・pair、係数変更、count gate、factorizerのepoch切替は試験開始前に拒否する。all_optimなど未対応の設定が将来のepochに指定された場合もエラーにする。
 
 通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。通常CLIとgrid searchからSFNN2の学習ループと番号付きcheckpointを使用できる。workerはまだ対応していない。
