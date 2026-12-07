@@ -27753,25 +27753,22 @@ impl CudaCppRunSchedule {
         if seen_steps == 0 {
             return None;
         }
-        for chunk in &self.chunks {
-            let batches_per_superbatch = chunk.batches_per_superbatch.max(1);
-            let chunk_start = chunk.cumulative_steps.saturating_sub(chunk.steps);
-            if seen_steps <= chunk_start || seen_steps > chunk.cumulative_steps {
-                continue;
-            }
-            let offset = seen_steps - chunk_start - 1;
-            let superbatch_count = chunk.steps.div_ceil(batches_per_superbatch);
-            let first_superbatch = chunk.superbatch.saturating_sub(superbatch_count).saturating_add(1);
-            return Some(CudaCppScheduleProgress {
-                epoch: chunk.epoch,
-                superbatch: first_superbatch + offset / batches_per_superbatch,
-                superbatches_per_epoch: self.epoch_superbatches(chunk.epoch),
-                batch_in_superbatch: offset % batches_per_superbatch + 1,
-                batches_per_superbatch,
-                batches_per_update: chunk.batches_per_update.max(1),
-            });
-        }
-        None
+        let index = self.chunks.partition_point(|chunk| chunk.cumulative_steps < seen_steps);
+        let chunk = self.chunks.get(index)?;
+        let batches_per_superbatch = chunk.batches_per_superbatch.max(1);
+        let chunk_start = chunk.cumulative_steps.saturating_sub(chunk.steps);
+        if seen_steps <= chunk_start { return None; }
+        let offset = seen_steps - chunk_start - 1;
+        let superbatch_count = chunk.steps.div_ceil(batches_per_superbatch);
+        let first_superbatch = chunk.superbatch.saturating_sub(superbatch_count).saturating_add(1);
+        Some(CudaCppScheduleProgress {
+            epoch: chunk.epoch,
+            superbatch: first_superbatch + offset / batches_per_superbatch,
+            superbatches_per_epoch: self.epoch_superbatches(chunk.epoch),
+            batch_in_superbatch: offset % batches_per_superbatch + 1,
+            batches_per_superbatch,
+            batches_per_update: chunk.batches_per_update.max(1),
+        })
     }
 }
 
@@ -30778,6 +30775,26 @@ mod tests {
             "lr": {"epoch1": 0.001, "epoch2": 0.0005}
         }).to_string());
         let schedule = super::cuda_cpp_run_schedule(&args).unwrap();
+        // Compare every batch and both out-of-range boundaries against the
+        // original linear search, including variable epoch/chunk lengths.
+        for step in 0..=schedule.total_steps + 1 {
+            let expected = if step == 0 { None } else {
+                schedule.chunks.iter().find_map(|chunk| {
+                    let start = chunk.cumulative_steps.saturating_sub(chunk.steps);
+                    if step <= start || step > chunk.cumulative_steps { return None; }
+                    let n = chunk.batches_per_superbatch.max(1);
+                    let offset = step - start - 1;
+                    let first = chunk.superbatch.saturating_sub(chunk.steps.div_ceil(n)).saturating_add(1);
+                    Some(super::CudaCppScheduleProgress {
+                        epoch: chunk.epoch, superbatch: first + offset / n,
+                        superbatches_per_epoch: schedule.epoch_superbatches(chunk.epoch),
+                        batch_in_superbatch: offset % n + 1, batches_per_superbatch: n,
+                        batches_per_update: chunk.batches_per_update.max(1),
+                    })
+                })
+            };
+            assert_eq!(schedule.progress_for_step(step), expected, "step {step}");
+        }
         let saves = schedule.chunks.iter().filter(|c| c.save_checkpoint)
             .map(|c| (c.epoch, c.superbatch)).collect::<Vec<_>>();
         assert_eq!(saves, vec![(1, 2), (1, 4), (2, 3)]);

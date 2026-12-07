@@ -58,7 +58,7 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 
 固定検証1024局面ではstep 32のacc 48.2422%、qacc 50.1953%、loss 0.69462788、qloss 0.69388159から、step 128のacc 57.3242%、qacc 57.6172%、loss 0.71593656、qloss 0.71572676となった。精度は上がったがlossは悪化しており、通常規模の収束は未検証。128はミニバッチ数であり、superbatch数ではない。
 
-通常の設定ファイル・grid search、本番checkpoint、all_optimと高速な更新経路は未対応。
+通常の設定ファイル・grid search、本番checkpoint、all_optimと高速な更新経路は未対応。スケジュールのbatch位置検索は二分探索とし、内部試験経路ではepoch設定の再解析をepoch切替時に限定する。学習全体の速度改善幅は未計測。
 
 内部のスケジュール試験経路では、各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。all_optimなど未対応の設定が将来のepochに指定された場合は、試験開始前にエラーにする。
 

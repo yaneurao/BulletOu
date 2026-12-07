@@ -371,6 +371,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut runner = None;
     let mut losses = Vec::new();
     let mut last_saved = previous;
+    let mut cached_epoch_args: Option<(usize, Args)> = None;
+    let mut next_chunk = 0usize;
     let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, schedule.total_steps, |sample| {
         let b = sample.batch;
         if runner.is_none() {
@@ -379,20 +381,24 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         let step = losses.len() + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
-        let epoch_args = args_at_epoch(args, position.epoch)?;
-        let lr = schedule.lr_for_step(&epoch_args, step - 1, identity_args.batch_size);
+        if cached_epoch_args.as_ref().is_none_or(|(epoch, _)| *epoch != position.epoch) {
+            cached_epoch_args = Some((position.epoch, args_at_epoch(args, position.epoch)?));
+        }
+        let epoch_args = &cached_epoch_args.as_ref().unwrap().1;
+        let lr = schedule.lr_for_step(epoch_args, step - 1, identity_args.batch_size);
         let params = RangerUpdateParams {
-            radam: scheduled_radam_params(&epoch_args, prior_steps + step as u64, lr)?,
+            radam: scheduled_radam_params(epoch_args, prior_steps + step as u64, lr)?,
             lookahead_period: u64::MAX, ..Default::default()
         };
         let r = runner.as_ref().unwrap();
         let loss = r.step_with_qat_and_lrs(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
-        }, params, ScalarLossKind::BceWithLogits, 1.0, true, scheduled_layer_lrs(&epoch_args))
+        }, params, ScalarLossKind::BceWithLogits, 1.0, true, scheduled_layer_lrs(epoch_args))
             .map_err(|e| e.to_string())?.mean;
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
-        if let Some(chunk) = schedule.chunks.iter().find(|c| c.cumulative_steps == step) {
+        if let Some(chunk) = schedule.chunks.get(next_chunk).filter(|c| c.cumulative_steps == step) {
+            next_chunk += 1;
             // Match SFNN2's Stockfish-style FT clipping schedule. Clip the live
             // model before both checkpointing and validation, including when
             // the end of an epoch is not a checkpoint boundary.
@@ -401,7 +407,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             let log = CudaCppCheckpointLog {
                 epoch: chunk.epoch, superbatch: chunk.superbatch, curr_batch: chunk.batches_per_superbatch,
                 prior_positions: schedule.prior_positions, train_steps: step, test_metrics: None,
-                lr_start: schedule.lr_for_step(&epoch_args, step - chunk.batches_per_superbatch, identity_args.batch_size),
+                lr_start: schedule.lr_for_step(epoch_args, step - chunk.batches_per_superbatch, identity_args.batch_size),
                 lr_end: lr, dataloader_pos: cursor,
             };
             let dir = if chunk.save_checkpoint {
