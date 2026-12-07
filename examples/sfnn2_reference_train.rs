@@ -258,6 +258,31 @@ fn scheduled_layer_lrs(args: &Args) -> sfnn2_runner::LayerLrMultipliers {
         l2: args.sfnn_l2_lr_mult, l2_bias: args.sfnn_l2_bias_lr_mult, output: args.sfnn_l3_lr_mult }
 }
 
+#[derive(Clone, Copy)]
+enum ReferenceLoss {
+    Legacy,
+    Bce { target: bulletou_lib::value::WinRateModelTargetParams, output_inv_scale: f32 },
+}
+
+fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
+    if !args.loss_bce_with_logits {
+        if args.bce_error_weight_k != 0.0 { return Err("BCE error weighting requires BCE".into()); }
+        return Ok(ReferenceLoss::Legacy);
+    }
+    validate_bce_options(true, args.wrm_in_offset, args.loss_pow_exp)?;
+    validate_bce_error_weight(args.bce_error_weight_k, true)?;
+    let target = bulletou_lib::value::WinRateModelTargetParams::with_epsilon(
+        args.wrm_target_offset, args.wrm_target_scaling, args.wrm_target_epsilon)
+        .ok_or("invalid SFNN2 BCE teacher target parameters")?;
+    let output_inv_scale = args.wrm_nnue2score / args.wrm_in_scaling;
+    if !args.wrm_nnue2score.is_finite() || args.wrm_nnue2score <= 0.0
+        || !args.wrm_in_scaling.is_finite() || args.wrm_in_scaling <= 0.0
+        || !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
+        return Err("invalid SFNN2 BCE output scaling".into());
+    }
+    Ok(ReferenceLoss::Bce { target, output_inv_scale })
+}
+
 fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), String> {
     let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
     let incompatible = at.all_optim || !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
@@ -272,6 +297,7 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
         || at.sfnn_l1_center || at.sfnn_l2_l3_center;
     if incompatible { return Err(format!("unsupported SFNN2 scheduled settings at epoch {epoch}")); }
     scheduled_radam_params(&at, 1, at.lr)?;
+    scheduled_loss(&at)?;
     Ok(())
 }
 
@@ -355,6 +381,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let queue_depth = cuda_cpp_effective_batch_queue_size(args);
     validate_sfnn2_prefetch(format, queue_depth)?;
     let progress = read_sfnn_progress_params_from_progress_bin(&identity_args.progress_bin)?;
+    let loss_config = scheduled_loss(args)?;
     let layerstack = arch.layerstack()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
         let path = path.to_str().ok_or("SFNN2 validation path is not valid UTF-8")?;
@@ -375,7 +402,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         dataloader_resume_pos: cursor, layerstack_bucket: layerstack.bucket_kind(),
         buffer_mb: args.buffer_mb, loader_threads: cuda_cpp_effective_loader_threads(args),
         threads: cuda_cpp_effective_teacher_threads(args), queue_depth,
-        lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
+        lambda: 1.0, scale: 400.0,
+        win_rate_model: matches!(loss_config, ReferenceLoss::Bce { .. }),
+        wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target },
         hard_progress_params: Some(progress), score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: identity_args.seed, profile_prepare: false,
     };
@@ -408,9 +437,13 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             lookahead_period: u64::MAX, ..Default::default()
         };
         let r = runner.as_ref().unwrap();
+        let (loss_kind, output_inv_scale) = match loss_config {
+            ReferenceLoss::Legacy => (ScalarLossKind::BceWithLogits, 1.0),
+            ReferenceLoss::Bce { output_inv_scale, .. } => (cuda_cpp_scalar_loss_kind(epoch_args), output_inv_scale),
+        };
         let loss = r.step_with_qat_and_lrs(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
-        }, params, ScalarLossKind::BceWithLogits, 1.0, true, scheduled_layer_lrs(epoch_args))
+        }, params, loss_kind, output_inv_scale, true, scheduled_layer_lrs(epoch_args))
             .map_err(|e| e.to_string())?.mean;
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
@@ -443,7 +476,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             if chunk.run_validation || chunk.run_quantized_validation {
                 let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
                 let metrics = validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
-                    layerstack, arch.feature(), positions, config.hard_progress_params.as_ref())
+                    layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config)
                     .map_err(|e| format!("SFNN2 validation failed: {e}"))?;
                 print_sfnn2_scheduled_validation(chunk.epoch, chunk.superbatch, metrics,
                     chunk.run_validation, chunk.run_quantized_validation);
@@ -688,6 +721,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
                     reference_arch.feature(),
                     positions,
                     config.hard_progress_params.as_ref(),
+                    ReferenceLoss::Legacy,
                 )?;
                 print_reference_validation(step, v);
                 validation = Some(v);
@@ -1171,6 +1205,7 @@ fn reference_metrics(
     quantized: &[f32],
     scores: &[i16],
     outcomes: &[i8],
+    loss_config: ReferenceLoss,
 ) -> Result<ReferenceValidation, String> {
     let n = scores.len();
     if n == 0 || float.len() != n || quantized.len() != n || outcomes.len() != n {
@@ -1185,9 +1220,12 @@ fn reference_metrics(
         if !float[i].is_finite() || !quantized[i].is_finite() {
             return Err(format!("non-finite validation output at position {i}"));
         }
-        let target = 1.0 / (1.0 + (-(f32::from(scores[i]) / 400.0)).exp());
-        loss += f64::from(bulletou_lib::validate::bce_with_logits(float[i], target));
-        qloss += f64::from(bulletou_lib::validate::bce_with_logits(quantized[i], target));
+        let (target, scale) = match loss_config {
+            ReferenceLoss::Legacy => (1.0 / (1.0 + (-(f32::from(scores[i]) / 400.0)).exp()), 1.0),
+            ReferenceLoss::Bce { target, output_inv_scale } => (target.probability(f32::from(scores[i])), output_inv_scale),
+        };
+        loss += f64::from(bulletou_lib::validate::bce_with_logits(float[i] * scale, target));
+        qloss += f64::from(bulletou_lib::validate::bce_with_logits(quantized[i] * scale, target));
         if outcomes[i] != 0 {
             decisive += 1;
             let truth = outcomes[i] > 0;
@@ -1224,6 +1262,7 @@ fn validate_reference(
     feature: CudaCppSfnnFeatureKind,
     positions: &[bulletou_lib::shogi::PackedSfenValue],
     progress: Option<&ShogiSfnnProgressQ16Params>,
+    loss_config: ReferenceLoss,
 ) -> Result<ReferenceValidation, String> {
     let mut float = Vec::with_capacity(positions.len());
     let mut quantized = Vec::with_capacity(positions.len());
@@ -1251,7 +1290,7 @@ fn validate_reference(
     }
     let scores: Vec<i16> = positions.iter().map(|p| p.score()).collect();
     let outcomes: Vec<i8> = positions.iter().map(|p| p.game_result()).collect();
-    reference_metrics(&float, &quantized, &scores, &outcomes)
+    reference_metrics(&float, &quantized, &scores, &outcomes, loss_config)
 }
 
 fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
@@ -1308,6 +1347,50 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduled_bce_uses_configured_teacher_and_output_scaling() {
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--loss-bce-with-logits", "--wrm-nnue2score", "600", "--wrm-in-offset", "0", "--wrm-in-scaling", "340",
+            "--wrm-target-offset", "80", "--wrm-target-scaling", "380", "--wrm-target-epsilon", "0.02",
+            "--bce-error-weight-k", "0.5",
+        ]).unwrap();
+        let mode = scheduled_loss(&args).unwrap();
+        let v = reference_metrics(&[0.4], &[-0.3], &[200], &[1], mode).unwrap();
+        let target = 0.02 + 0.96 * (0.5 * (1.0 + 1.0 / (1.0 + (-120.0f32 / 380.0).exp())
+            - 1.0 / (1.0 + (280.0f32 / 380.0).exp())));
+        let bce = |logit: f32| (1.0 + logit.exp()).ln() - target * logit;
+        assert!((v.loss - f64::from(bce(0.4 * 600.0 / 340.0))).abs() < 1e-6);
+        assert!((v.quantized_loss - f64::from(bce(-0.3 * 600.0 / 340.0))).abs() < 1e-6);
+        assert!(matches!(cuda_cpp_scalar_loss_kind(&args), ScalarLossKind::BceErrorWeighted { k } if k == 0.5));
+        args.wrm_in_scaling = 0.0;
+        assert!(scheduled_loss(&args).is_err());
+    }
+    #[test]
+    #[ignore = "requires CUDA device"]
+    fn scheduled_bce_gpu_loss_matches_teacher_probability_and_logits() {
+        let args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--loss-bce-with-logits", "--wrm-nnue2score", "600", "--wrm-in-offset", "0",
+            "--wrm-in-scaling", "340", "--wrm-target-offset", "80", "--wrm-target-scaling", "380",
+            "--wrm-target-epsilon", "0.02",
+        ]).unwrap();
+        let ReferenceLoss::Bce { target, output_inv_scale } = scheduled_loss(&args).unwrap() else { panic!("expected BCE") };
+        let ctx = Context::new(0).unwrap();
+        let runner = sfnn2_runner::Runner::new(&ctx, 1, 1, 1, 4, 1, sfnn2_runner::InitialWeights {
+            ft: &[0.1; 4], ft_bias: &[0.2; 4], l1: &[0.01; 64], l1_bias: &[0.15; 16],
+            l2: &[0.02; 1024], l2_bias: &[0.1; 32], output: &[0.01; 96], output_bias: &[0.1],
+        }).unwrap();
+        let expected_target = [target.probability(200.0)];
+        let batch = || sfnn2_runner::Batch { stm: &[0], nstm: &[0], buckets: &[0],
+            targets: &expected_target, entry_weights: &[1.0] };
+        let prediction = runner.forward(&ctx, batch(), true).unwrap()[0];
+        let expected = bulletou_lib::validate::bce_with_logits(prediction * output_inv_scale, expected_target[0]);
+        let params = RangerUpdateParams { radam: RAdamUpdateParams { learning_rate: 0.0, ..Default::default() },
+            lookahead_period: u64::MAX, ..Default::default() };
+        let actual = runner.step_with_qat(&ctx, batch(), params, cuda_cpp_scalar_loss_kind(&args), output_inv_scale, true).unwrap();
+        assert!((actual.mean - expected).abs() < 1e-6, "GPU={} CPU={expected}", actual.mean);
+    }
     #[test]
     fn scheduled_prefetch_requires_fixed_record_teacher() {
         for format in [DataFormat::Hcpe, DataFormat::Psv] { assert!(validate_sfnn2_prefetch(format, 3).is_ok()); }
@@ -1599,6 +1682,9 @@ mod tests {
             "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
             "--loader-threads", "2", "--batch-queue-size", "3",
             "--resume", "false", "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
+            "--loss-bce-with-logits", "--wrm-nnue2score", "600", "--wrm-in-offset", "0", "--wrm-in-scaling", "340",
+            "--wrm-target-offset", "80", "--wrm-target-scaling", "380", "--wrm-target-epsilon", "0.02",
+            "--bce-error-weight-k", "0.5",
             "--sfnn-ft-lr-mult", "0.5", "--sfnn-l1-lr-mult", "0.7", "--sfnn-l2-lr-mult", "0.8",
             "--sfnn-l2-bias-lr-mult", "0.6", "--sfnn-l3-lr-mult", "0.9",
             "--test-teacher", &test_teacher, "--test-positions", "17", "--test-sample", "sequential",
@@ -1894,16 +1980,16 @@ mod tests {
     }
     #[test]
     fn validation_counts_draws_and_uses_engine_truncation() {
-        let v = reference_metrics(&[1.0, -1.0, 0.0], &[-0.001, -1.0, 0.0], &[400, -400, 0], &[1, -1, 0]).unwrap();
+        let v = reference_metrics(&[1.0, -1.0, 0.0], &[-0.001, -1.0, 0.0], &[400, -400, 0], &[1, -1, 0], ReferenceLoss::Legacy).unwrap();
         assert_eq!(v.positions, 3);
         assert_eq!(v.decisive, 2);
         assert_eq!(v.accuracy, Some(1.0));
         assert_eq!(v.quantized_accuracy, Some(1.0)); // -0.001 * 600 truncates to zero
         assert!(v.loss.is_finite() && v.quantized_loss.is_finite());
-        let only_draws = reference_metrics(&[0.0], &[0.0], &[0], &[0]).unwrap();
+        let only_draws = reference_metrics(&[0.0], &[0.0], &[0], &[0], ReferenceLoss::Legacy).unwrap();
         assert_eq!(only_draws.accuracy, None);
         assert!((only_draws.loss - f64::from(std::f32::consts::LN_2)).abs() < 1e-7);
-        assert!(reference_metrics(&[f32::NAN], &[0.0], &[0], &[0]).is_err());
+        assert!(reference_metrics(&[f32::NAN], &[0.0], &[0], &[0], ReferenceLoss::Legacy).is_err());
     }
     #[test]
     fn input_identity_detects_file_and_setting_changes() {
