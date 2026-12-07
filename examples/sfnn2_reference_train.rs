@@ -234,14 +234,14 @@ fn make_sfnn2_runner(
 #[allow(dead_code)]
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
     let arch = ReferenceArch::parse(&identity_args.arch)?;
-    if args.resume.is_none() || args.cuda_cpp_train_steps.is_some() || args.test_teacher.is_some()
+    if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
         || args.initial_state.is_some() || args.initial_dataloader_pos.is_some() || args.transfer_radam_momentum
         || args.optimizer != OptimizerKind::RAdam || args.lambda != 1.0 || args.batches_per_update != 1
         || args.all_optim || !args.ft_factorizer || args.ft_factorizer_alpha != 1.0
         || args.sfnn_ft_fp16 || args.sfnn_ft_fp16_grad || args.sfnn_ft_fp16_act || args.sfnn_ft_fp16_moments
         || args.teacher != identity_args.teacher || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
         || effective_batch_size(args) != identity_args.batch_size || args.lr.to_bits() != identity_args.lr.to_bits()
-        || identity_args.batch_size == 0 || identity_args.batch_size > 65_536
+        || identity_args.batch_size == 0 || identity_args.batch_size > 65_536 || args.score_drop_abs != 0
         || args.train_arch().is_none_or(|a| !a.cli_name().eq_ignore_ascii_case(&identity_args.arch))
     {
         return Err("unsupported SFNN2 scheduled test settings".into());
@@ -265,8 +265,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)
     }).transpose()?;
     let schedule = cuda_cpp_run_schedule(args)?;
-    if schedule.chunks.iter().any(|c| c.batches_per_update != 1 || c.run_validation || c.run_quantized_validation) {
-        return Err("SFNN2 scheduled test does not support gradient accumulation or validation".into());
+    if schedule.chunks.iter().any(|c| c.batches_per_update != 1) {
+        return Err("SFNN2 scheduled test requires one batch per update".into());
+    }
+    if args.test_teacher.is_none() && schedule.chunks.iter().any(|c| c.run_validation || c.run_quantized_validation) {
+        return Err("SFNN2 validation teacher missing".into());
     }
     if schedule.prior_positions % identity_args.batch_size != 0
         || u64::try_from(schedule.prior_positions / identity_args.batch_size).ok() != Some(prior_steps) {
@@ -276,6 +279,18 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let identity = input_identity(identity_args)?;
     let progress = read_sfnn_progress_params_from_progress_bin(&identity_args.progress_bin)?;
     let layerstack = arch.layerstack()?;
+    let validation_positions = if let Some(path) = &args.test_teacher {
+        let path = path.to_str().ok_or("SFNN2 validation path is not valid UTF-8")?;
+        let positions = match args.test_positions.and_then(ValidationPositionCount::limit) {
+            None => read_all_teacher_positions(path),
+            Some(n) => match args.test_sample {
+                TestSampleMode::Random => read_random_teacher_positions(path, n, args.test_seed),
+                TestSampleMode::Sequential => read_teacher_positions_prefix(path, n),
+            },
+        }.map_err(|e| format!("SFNN2 validation teacher: {e}"))?;
+        if positions.is_empty() { return Err("SFNN2 validation teacher has no positions".into()); }
+        Some(positions)
+    } else { None };
     let config = SfnnTeacherBatchConfig {
         teacher: &identity_args.teacher, batch_size: identity_args.batch_size,
         batch_index: usize::try_from(prior_steps).map_err(|_| "SFNN2 batch index overflow")?,
@@ -286,9 +301,15 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         teacher_shuffle_seed: identity_args.seed, profile_prepare: false,
     };
     let ctx = Context::new(identity_args.device).map_err(|e| e.to_string())?;
+    if let Some(state) = restored.as_ref() {
+        let _lock = lock_summary_for_update(&output).map_err(|e| format!("summary lock: {e}"))?;
+        truncate_summary_log_after_checkpoint(&output, (state.epoch as usize, state.superbatch as usize))
+            .map_err(|e| format!("SFNN2 summary rollback: {e}"))?;
+    }
     let mut runner = None;
     let mut losses = Vec::new();
-    for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, schedule.total_steps, |sample| {
+    let mut last_saved = previous;
+    let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, schedule.total_steps, |sample| {
         let b = sample.batch;
         if runner.is_none() {
             runner = Some(make_sfnn2_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
@@ -308,23 +329,47 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }, params, ScalarLossKind::BceWithLogits, 1.0, true).map_err(|e| e.to_string())?.mean;
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
-        if let Some(chunk) = schedule.chunks.iter().find(|c| c.cumulative_steps == step && c.save_checkpoint) {
-            let cursor = sample.dataloader_pos.ok_or("SFNN2 teacher cursor missing at checkpoint")?;
-            let state = make_checkpoint(identity_args, arch, &identity, r, &ctx, b.layout.max_active, cursor,
-                chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
+        if let Some(chunk) = schedule.chunks.iter().find(|c| c.cumulative_steps == step) {
+            let cursor = sample.dataloader_pos.unwrap_or(bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 });
             let log = CudaCppCheckpointLog {
                 epoch: chunk.epoch, superbatch: chunk.superbatch, curr_batch: chunk.batches_per_superbatch,
                 prior_positions: schedule.prior_positions, train_steps: step, test_metrics: None,
-                lr_start: chunk.lr_start, lr_end: chunk.lr_end, dataloader_pos: cursor,
+                lr_start: schedule.lr_for_step(&epoch_args, step - chunk.batches_per_superbatch, identity_args.batch_size),
+                lr_end: lr, dataloader_pos: cursor,
             };
-            write_numbered_checkpoint(args, identity_args, &state, log, None, |path| {
-                let mut weights = state.snapshot.weights.clone();
-                clip_export_ft(&mut weights[0], arch.rows(), 1629, sfnn2_file::FT_WIDTH,
-                    if arch == ReferenceArch::Cyf { sfnn2_file::FT_ROWS } else { arch.rows() })?;
-                export_nn_bin(path, &weights, arch)
-            })?;
+            let dir = if chunk.save_checkpoint {
+                let cursor = sample.dataloader_pos.ok_or("SFNN2 teacher cursor missing at checkpoint")?;
+                let state = make_checkpoint(identity_args, arch, &identity, r, &ctx, b.layout.max_active, cursor,
+                    chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
+                let dir = write_numbered_checkpoint(args, identity_args, &state, log, None, |path| {
+                    let mut weights = state.snapshot.weights.clone();
+                    clip_export_ft(&mut weights[0], arch.rows(), 1629, sfnn2_file::FT_WIDTH,
+                        if arch == ReferenceArch::Cyf { sfnn2_file::FT_ROWS } else { arch.rows() })?;
+                    export_nn_bin(path, &weights, arch)
+                })?;
+                last_saved = Some(dir.clone());
+                Some(dir)
+            } else { None };
+            if chunk.run_validation || chunk.run_quantized_validation {
+                let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
+                let metrics = validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                    layerstack, arch.feature(), positions, config.hard_progress_params.as_ref())
+                    .map_err(|e| format!("SFNN2 validation failed: {e}"))?;
+                print_sfnn2_scheduled_validation(chunk.epoch, chunk.superbatch, metrics,
+                    chunk.run_validation, chunk.run_quantized_validation);
+                if let Some(dir) = dir {
+                    update_sfnn2_checkpoint_metrics(&dir, &output, chunk.epoch, chunk.superbatch, metrics,
+                        chunk.run_validation, chunk.run_quantized_validation)?;
+                } else {
+                    append_sfnn2_validation_summary(args, log, metrics, chunk.run_validation, chunk.run_quantized_validation)?;
+                }
+            }
         }
         Ok(())
+    });
+    result.map_err(|e| match &last_saved {
+        Some(path) => format!("last checkpoint saved at {}; {e}", path.display()),
+        None => e,
     })?;
     if losses.len() != schedule.total_steps { return Err("SFNN2 teacher ended before the scheduled steps".into()); }
     Ok(losses)
@@ -939,6 +984,97 @@ fn print_reference_validation(step: u64, v: ReferenceValidation) {
     );
 }
 
+fn print_sfnn2_scheduled_validation(epoch: usize, sb: usize, v: ReferenceValidation, float: bool, quantized: bool) {
+    let accuracy = |x: Option<f64>| x.map_or_else(|| "n/a".to_string(), |n| format!("{n:.7}"));
+    if float {
+        println!("[valid] epoch {epoch} sb {sb} test_value_accuracy={} test_value_loss={:.8}", accuracy(v.accuracy), v.loss);
+    }
+    if quantized {
+        println!("[qvalid] epoch {epoch} sb {sb} quantized_value_accuracy={} quantized_value_loss={:.8}", accuracy(v.quantized_accuracy), v.quantized_loss);
+    }
+}
+
+fn append_sfnn2_validation_summary(args: &Args, log: CudaCppCheckpointLog, metrics: ReferenceValidation,
+    float: bool, quantized: bool) -> Result<(), String> {
+    use std::io::Write;
+    if !metrics.loss.is_finite() || !metrics.quantized_loss.is_finite()
+        || [metrics.accuracy, metrics.quantized_accuracy].into_iter().flatten()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+        return Err("invalid SFNN2 validation metrics".into());
+    }
+    let row = sfnn2_learn_log_row(args, log, None);
+    let mut fields = split_log_csv_row(row.trim_end()).iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let accuracy = |x: Option<f64>| x.map_or_else(|| "-".to_string(), |v| format!("{v:.6}"));
+    if float { fields[4] = accuracy(metrics.accuracy); fields[5] = format!("{:.8}", metrics.loss); }
+    if quantized { fields[6] = accuracy(metrics.quantized_accuracy); fields[7] = format!("{:.8}", metrics.quantized_loss); }
+    fields.remove(3);
+    fields.push(csv_escape(&resolve_test_teacher_for_summary(Some(args))));
+    fields.push(args.batches_per_update.to_string());
+    fields.extend((0..5).map(|_| String::new()));
+    fields.push("-".to_string());
+    let output = args.output_dir();
+    std::fs::create_dir_all(&output).map_err(|e| e.to_string())?;
+    let _lock = lock_summary_for_update(&output).map_err(|e| format!("summary lock: {e}"))?;
+    let path = output.join(SUMMARY_LEARN_LOG_NAME);
+    let exists = ensure_summary_log_schema(&path).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| e.to_string())?;
+    if !exists { writeln!(file, "{SUMMARY_LEARN_LOG_HEADER}").map_err(|e| e.to_string())?; }
+    writeln!(file, "{}", fields.join(",")).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn update_sfnn2_checkpoint_metrics(
+    checkpoint: &Path, output: &Path, epoch: usize, superbatch: usize, metrics: ReferenceValidation,
+    update_float: bool, update_quantized: bool,
+) -> Result<(), String> {
+    if !update_float && !update_quantized { return Ok(()); }
+    if !metrics.loss.is_finite() || !metrics.quantized_loss.is_finite()
+        || [metrics.accuracy, metrics.quantized_accuracy].into_iter().flatten()
+            .any(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+    {
+        return Err("invalid SFNN2 validation metrics".into());
+    }
+    let accuracy = |value: Option<f64>| value.map_or_else(|| "-".to_string(), |v| format!("{v:.6}"));
+    let checkpoint_name = checkpoint.file_name().and_then(|n| n.to_str()).ok_or("invalid checkpoint name")?;
+    let rewrite = |text: &str, header: &str, is_summary: bool| -> Result<String, String> {
+        let mut lines = text.lines().map(str::to_string).collect::<Vec<_>>();
+        if lines.first().map(String::as_str) != Some(header) { return Err("unexpected validation log header".into()); }
+        let mut updated = false;
+        for line in lines.iter_mut().skip(1).rev() {
+            let mut fields = split_log_csv_row(line).iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let expected_count = header.split(',').count();
+            if fields.len() != expected_count { return Err("invalid validation log row".into()); }
+            if fields[1].parse::<usize>().ok() != Some(epoch) || fields[2].parse::<usize>().ok() != Some(superbatch) {
+                continue;
+            }
+            if is_summary && fields.last().map(String::as_str) != Some(checkpoint_name) { continue; }
+            let index = if is_summary { 3 } else { 4 };
+            if update_float {
+                fields[index] = accuracy(metrics.accuracy);
+                fields[index + 1] = format!("{:.8}", metrics.loss);
+            }
+            if update_quantized {
+                fields[index + 2] = accuracy(metrics.quantized_accuracy);
+                fields[index + 3] = format!("{:.8}", metrics.quantized_loss);
+            }
+            *line = fields.join(",");
+            updated = true;
+            break;
+        }
+        if !updated { return Err("matching checkpoint validation row not found".into()); }
+        Ok(format!("{}\n", lines.join("\n")))
+    };
+    let learn = checkpoint.join("learn.log");
+    let old = std::fs::read_to_string(&learn).map_err(|e| format!("{}: {e}", learn.display()))?;
+    let updated = rewrite(&old, LEARN_LOG_HEADER, false)?;
+    atomic_replace_file(&learn, updated.as_bytes()).map_err(|e| format!("{}: {e}", learn.display()))?;
+    let _lock = lock_summary_for_update(output).map_err(|e| format!("summary lock: {e}"))?;
+    let summary = output.join(SUMMARY_LEARN_LOG_NAME);
+    let old = std::fs::read_to_string(&summary).map_err(|e| format!("{}: {e}", summary.display()))?;
+    let updated = rewrite(&old, SUMMARY_LEARN_LOG_HEADER, true)?;
+    atomic_replace_file(&summary, updated.as_bytes()).map_err(|e| format!("{}: {e}", summary.display()))?;
+    Ok(())
+}
+
 fn reference_metrics(
     float: &[f32],
     quantized: &[f32],
@@ -1074,6 +1210,66 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 mod tests {
     use super::*;
     #[test]
+    fn unsaved_validation_summary_keeps_float_and_quantized_results_separate() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-val-boundary-{}-{nonce}", std::process::id()));
+        let args = Args::try_parse_from([
+            "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", "missing-progress.bin", "--batch-size", "16", "--score-drop-abs", "0",
+            "--output", root.to_str().unwrap(), "--resume", "false", "--optimizer", "radam", "--lr", "0.001",
+            "--superbatches", "2", "--max-epochs", "1", "--save-rate", "2", "--validation-rate", "1",
+            "--test-teacher", "missing-validation.bin",
+        ]).unwrap();
+        let log = CudaCppCheckpointLog {
+            epoch: 1, superbatch: 1, curr_batch: 1, prior_positions: 0, train_steps: 1,
+            test_metrics: None, lr_start: 0.001, lr_end: 0.001,
+            dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 },
+        };
+        let metrics = ReferenceValidation { positions: 17, decisive: 17, accuracy: Some(0.6),
+            quantized_accuracy: Some(0.5), loss: 0.7, quantized_loss: 0.8 };
+        append_sfnn2_validation_summary(&args, log, metrics, true, false).unwrap();
+        append_sfnn2_validation_summary(&args, log, metrics, false, true).unwrap();
+        let content = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        let rows: Vec<_> = content.lines().skip(1).map(split_log_csv_row).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 20);
+        assert_eq!(&rows[0][3..7], &["0.600000", "0.70000000", "-", "-"]);
+        assert_eq!(&rows[1][3..7], &["-", "-", "0.500000", "0.80000000"]);
+        assert_eq!(rows[0][19], "-");
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn checkpoint_metric_updates_preserve_csv_and_saved_state_on_failure() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-metrics-{}-{nonce}", std::process::id()));
+        let checkpoint = root.join("0001-0002sb");
+        std::fs::create_dir_all(&checkpoint).unwrap();
+        std::fs::write(checkpoint.join("state.bin"), b"saved state").unwrap();
+        std::fs::write(checkpoint.join("learn.log"), format!(
+            "{LEARN_LOG_HEADER}\neval,1,2,3,-,-,-,-,0.001,0.001,1,100,\"a,b\"\n"
+        )).unwrap();
+        let row = ["eval", "1", "2", "-", "-", "-", "-", "0.001", "0.001", "1", "100",
+            "\"a,b\"", "-", "1", "", "", "", "", "", "0001-0002sb"].join(",");
+        std::fs::write(root.join(SUMMARY_LEARN_LOG_NAME), format!("{SUMMARY_LEARN_LOG_HEADER}\n{row}\n")).unwrap();
+        let metrics = ReferenceValidation {
+            positions: 17, decisive: 0, accuracy: None, quantized_accuracy: None,
+            loss: 0.7, quantized_loss: 0.8,
+        };
+        update_sfnn2_checkpoint_metrics(&checkpoint, &root, 1, 2, metrics, true, true).unwrap();
+        for (path, index) in [(checkpoint.join("learn.log"), 4), (root.join(SUMMARY_LEARN_LOG_NAME), 3)] {
+            let content = std::fs::read_to_string(path).unwrap();
+            let fields = split_log_csv_row(content.lines().nth(1).unwrap());
+            assert_eq!(&fields[index..index + 4], &["-", "0.70000000", "-", "0.80000000"]);
+            assert!(content.contains("\"a,b\""));
+        }
+        std::fs::write(root.join(SUMMARY_LEARN_LOG_NAME), b"bad header\n").unwrap();
+        assert!(update_sfnn2_checkpoint_metrics(&checkpoint, &root, 1, 2, metrics, true, true).is_err());
+        assert_eq!(std::fs::read(checkpoint.join("state.bin")).unwrap(), b"saved state");
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn scheduled_fresh_run_rejects_existing_summary_before_opening_teacher() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("bulletou-sfnn2-existing-{}-{nonce}", std::process::id()));
@@ -1083,6 +1279,7 @@ mod tests {
         let args = Args::try_parse_from([
             "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
             "--sfnn-progress-bin", "missing-progress.bin", "--batch-size", "16",
+            "--score-drop-abs", "0",
             "--output", root.to_str().unwrap(), "--resume", "false", "--optimizer", "radam",
             "--lr", "0.001", "--superbatches", "1", "--max-epochs", "1",
         ]).unwrap();
@@ -1103,6 +1300,7 @@ mod tests {
     fn actual_scheduled_training_saves_and_resumes_across_epochs() {
         let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
         let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let test_teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("bulletou-sfnn2-scheduled-{}-{nonce}", std::process::id()));
         let mut args = Args::try_parse_from([
@@ -1111,12 +1309,14 @@ mod tests {
             "--positions-per-superbatch", "16", "--superbatches", "1", "--max-epochs", "1",
             "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
             "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
+            "--test-teacher", &test_teacher, "--test-positions", "17", "--test-sample", "sequential",
+            "--score-drop-abs", "0", "--validation-rate", "1", "--quantized-validation-rate", "1",
         ]).unwrap();
         let identity = ReferenceArgs {
             arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress,
             steps: 2, batch_size: 16, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
-            test_teacher: None, test_positions: 1024, validation_every: 0,
+            test_teacher: Some(test_teacher), test_positions: 17, validation_every: 0,
             checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
         };
         let first = run_scheduled_batches(&args, &identity).unwrap();
@@ -1132,6 +1332,64 @@ mod tests {
         assert!((resumed[0] - continuous.last_loss).abs() < 1e-7);
         let summary = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
         assert!(summary.contains("0001-0001sb") && summary.contains("0002-0001sb"));
+        let final_line = summary.lines().find(|line| line.contains("0002-0001sb")).unwrap();
+        let fields = split_log_csv_row(final_line);
+        let expected = continuous.validation.unwrap();
+        for (index, value) in [(3, expected.accuracy.unwrap()), (4, expected.loss),
+            (5, expected.quantized_accuracy.unwrap()), (6, expected.quantized_loss)] {
+            assert!((fields[index].parse::<f64>().unwrap() - value).abs() < 1e-6);
+        }
+        let learn = std::fs::read_to_string(root.join("0002-0001sb").join("learn.log")).unwrap();
+        let fields = split_log_csv_row(learn.lines().nth(1).unwrap());
+        for (index, value) in [(4, expected.accuracy.unwrap()), (5, expected.loss),
+            (6, expected.quantized_accuracy.unwrap()), (7, expected.quantized_loss)] {
+            assert!((fields[index].parse::<f64>().unwrap() - value).abs() < 1e-6);
+        }
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "requires SFNN2 teacher, validation teacher and progress environment variables; writes ~1.3 GiB"]
+    fn actual_scheduled_validation_between_saves_rolls_back_on_resume() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let test_teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-rollback-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "16",
+            "--positions-per-superbatch", "16", "--superbatches", "3", "--max-epochs", "1",
+            "--save-rate", "2", "--save-epoch-end", "false", "--output", root.to_str().unwrap(),
+            "--resume", "false", "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
+            "--test-teacher", &test_teacher, "--test-positions", "17", "--test-sample", "sequential",
+            "--score-drop-abs", "0", "--validation-rate", "1", "--quantized-validation-rate", "1",
+        ]).unwrap();
+        let identity = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress,
+            steps: 3, batch_size: 16, lr: 0.001, device: 0, seed: 1,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: Some(test_teacher), test_positions: 17, validation_every: 0,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+        };
+        let first = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(first.len(), 3);
+        assert!(is_complete_checkpoint_dir(&root.join("0001-0002sb")));
+        let before = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        let before_rows: Vec<_> = before.lines().skip(1).map(split_log_csv_row).collect();
+        assert_eq!(before_rows.len(), 3);
+        assert_eq!(before_rows[0][19], "-");
+        assert_eq!(before_rows[1][19], "0001-0002sb");
+        assert_eq!(before_rows[2][19], "-");
+        args.resume = Some(true);
+        let resumed = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert!((resumed[0] - first[2]).abs() < 1e-7);
+        let after = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        let after_rows: Vec<_> = after.lines().skip(1).map(split_log_csv_row).collect();
+        assert_eq!(after_rows.len(), 3);
+        assert_eq!(&after_rows[2][1..7], &before_rows[2][1..7]);
+        assert!(std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains("before-rollback")));
         assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
         std::fs::remove_dir_all(root).unwrap();
     }
