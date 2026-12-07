@@ -15,6 +15,20 @@ __device__ __forceinline__ int sfnn2_qbias(float x, double scale) {
     return static_cast<int>(__double2ll_rn(q));
 }
 
+// Every lane updates the same shared-L1 parameter at each loop iteration.
+// Reduce a complete warp before its atomic update. Partial/divergent warps
+// retain the original per-lane path so no inactive lane participates.
+__device__ __forceinline__ void sfnn2_shared_atomic_add(float* address, float value) {
+    const unsigned mask = __activemask();
+    if (mask == 0xffffffffu) {
+        for (int offset = 16; offset > 0; offset >>= 1)
+            value += __shfl_down_sync(mask, value, offset);
+        if ((threadIdx.x & 31) == 0) atomicAdd(address, value);
+    } else {
+        atomicAdd(address, value);
+    }
+}
+
 __global__ void sfnn2_dense_reference_kernel(
     const float* x, const int* buckets, const float* w1, const float* b1,
     const float* w2, const float* b2, const float* w3, const float* b3,
@@ -97,11 +111,11 @@ __global__ void sfnn2_dense_reference_kernel(
               + (v>0.0f && v<127.0f/128.0f ? da1[16+i] : 0.0f)
               + (i==14 ? g : i==15 ? -g : 0.0f);
         atomicAdd(gb1+b*16+i, d1[i]);
-        if (gshared_b) atomicAdd(gshared_b+i, d1[i]);
+        if (gshared_b) sfnn2_shared_atomic_add(gshared_b+i, d1[i]);
         for (size_t j = 0; j < inputs; ++j) {
             const float grad=d1[i]*x[sample*inputs+j];
             atomicAdd(gw1+(b*16+i)*inputs+j, grad);
-            if (gshared_w) atomicAdd(gshared_w+i*inputs+j, grad);
+            if (gshared_w) sfnn2_shared_atomic_add(gshared_w+i*inputs+j, grad);
         }
     }
     for (size_t j = 0; j < inputs; ++j) {

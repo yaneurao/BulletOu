@@ -166,6 +166,48 @@ pub fn forward_backward_shared(
 mod tests {
     use super::*;
     #[test]
+    fn shared_warp_reduction_matches_bucket_gradients_for_full_and_partial_warps() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let w1 = f(&[0.1; 128]); let b1 = f(&[0.1; 32]);
+        let w2 = f(&[0.01; 2048]); let b2 = f(&[0.1; 64]);
+        let w3 = f(&[0.05; 192]); let b3 = f(&[0.0; 2]);
+        let shared_w = f(&[0.125; 64]); let shared_b = f(&[0.05; 16]);
+        for batch in [31, 32, 33, 64, 65, 128, 129] {
+            for invalid in [false, true] {
+                let inputs: Vec<f32> = (0..batch * 4).map(|i| (1 + i % 7) as f32 / 32.0).collect();
+                let mut bucket_values: Vec<i32> = (0..batch).map(|i| (i % 2) as i32).collect();
+                if invalid { bucket_values[batch / 2] = -1; }
+                let upstream: Vec<f32> = (0..batch).map(|i| (i as f32 % 9.0 - 4.0) / 17.0).collect();
+                let x = f(&inputs); let buckets = I32Buffer::from_host(&ctx, &bucket_values).unwrap();
+                let up = f(&upstream); let out = F32Buffer::new(&ctx, batch).unwrap();
+                let gx = F32Buffer::new(&ctx, batch * 4).unwrap();
+                let gw1 = F32Buffer::new(&ctx, 128).unwrap(); let gb1 = F32Buffer::new(&ctx, 32).unwrap();
+                let gw2 = F32Buffer::new(&ctx, 2048).unwrap(); let gb2 = F32Buffer::new(&ctx, 64).unwrap();
+                let gw3 = F32Buffer::new(&ctx, 192).unwrap(); let gb3 = F32Buffer::new(&ctx, 2).unwrap();
+                let sgw = F32Buffer::new(&ctx, 64).unwrap(); let sgb = F32Buffer::new(&ctx, 16).unwrap();
+                for qat in [false, true] {
+                    forward_backward_shared(&ctx, &x, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2,
+                        b2: &b2, w3: &w3, b3: &b3 }, &out,
+                        Some(Gradients { upstream: &up, input: &gx, w1: &gw1, b1: &gb1,
+                            w2: &gw2, b2: &gb2, w3: &gw3, b3: &gb3 }),
+                        batch, 4, 2, qat, Some(SharedL1 { weights: &shared_w, bias: &shared_b,
+                            gradients: Some(SharedL1Gradients { weights: &sgw, bias: &sgb }) })).unwrap();
+                    let bucket_w = gw1.download(&ctx).unwrap(); let shared = sgw.download(&ctx).unwrap();
+                    let bucket_b = gb1.download(&ctx).unwrap(); let shared_bias = sgb.download(&ctx).unwrap();
+                    for i in 0..64 {
+                        assert!((shared[i] - bucket_w[i] - bucket_w[64+i]).abs() < 2e-5,
+                            "batch={batch}, invalid={invalid}, qat={qat}, weight={i}");
+                    }
+                    for i in 0..16 {
+                        assert!((shared_bias[i] - bucket_b[i] - bucket_b[16+i]).abs() < 2e-5,
+                            "batch={batch}, invalid={invalid}, qat={qat}, bias={i}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn shared_l1_matches_folded_forward_gradients_and_clip() {
         let ctx = Context::new(0).unwrap();
         let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();

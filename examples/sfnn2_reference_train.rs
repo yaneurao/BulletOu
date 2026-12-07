@@ -1853,8 +1853,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bulletou-sfnn2-scheduled-{}-{nonce}", std::process::id()));
         let mut args = Args::try_parse_from([
             "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH,
-            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "16",
-            "--positions-per-superbatch", "16", "--superbatches", "1", "--max-epochs", "1",
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
+            "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
             "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
             "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
             "--loader-threads", "2", "--batch-queue-size", "3",
@@ -1864,7 +1864,7 @@ mod tests {
         ]).unwrap();
         let identity = ReferenceArgs {
             arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress,
-            steps: 2, batch_size: 16, lr: 0.001, device: 0, seed: 1,
+            steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: Some(test_teacher), test_positions: 17, validation_every: 0,
             checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
