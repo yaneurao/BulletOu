@@ -72,6 +72,9 @@ pub(super) struct ReferenceArgs {
     device: i32,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// Exclude teacher positions whose absolute score reaches this value; 0 disables filtering.
+    #[arg(long, default_value_t = 0)]
+    score_drop_abs: u16,
     /// Fresh reference checkpoint path. Existing files are never overwritten.
     #[arg(long)]
     checkpoint_out: Option<PathBuf>,
@@ -117,9 +120,13 @@ struct ReferenceIdentity {
     batch_size: usize,
     lr_bits: u32,
     seed: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    score_drop_abs: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     arch: Option<String>,
 }
+
+fn is_zero_u16(value: &u16) -> bool { *value == 0 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SavedCursor {
@@ -155,6 +162,7 @@ fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
         batch_size: args.batch_size,
         lr_bits: args.lr.to_bits(),
         seed: args.seed,
+        score_drop_abs: args.score_drop_abs,
         arch: if args.arch.eq_ignore_ascii_case(CYF_ARCH) { Some(CYF_ARCH.into()) } else { None },
     })
 }
@@ -281,7 +289,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         || args.sfnn_ft_fp16 || args.sfnn_ft_fp16_grad || args.sfnn_ft_fp16_act || args.sfnn_ft_fp16_moments
         || args.teacher != identity_args.teacher || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
         || effective_batch_size(args) != identity_args.batch_size || args.lr.to_bits() != identity_args.lr.to_bits()
-        || identity_args.batch_size == 0 || identity_args.batch_size > 65_536 || args.score_drop_abs != 0
+        || identity_args.batch_size == 0 || identity_args.batch_size > 65_536 || args.score_drop_abs != identity_args.score_drop_abs
         || args.train_arch().is_none_or(|a| !a.cli_name().eq_ignore_ascii_case(&identity_args.arch))
     {
         return Err("unsupported SFNN2 scheduled test settings".into());
@@ -328,13 +336,14 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let layerstack = arch.layerstack()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
         let path = path.to_str().ok_or("SFNN2 validation path is not valid UTF-8")?;
-        let positions = match args.test_positions.and_then(ValidationPositionCount::limit) {
+        let mut positions = match args.test_positions.and_then(ValidationPositionCount::limit) {
             None => read_all_teacher_positions(path),
             Some(n) => match args.test_sample {
                 TestSampleMode::Random => read_random_teacher_positions(path, n, args.test_seed),
                 TestSampleMode::Sequential => read_teacher_positions_prefix(path, n),
             },
         }.map_err(|e| format!("SFNN2 validation teacher: {e}"))?;
+        filter_validation_scores(&mut positions, args.score_drop_abs);
         if positions.is_empty() { return Err("SFNN2 validation teacher has no positions".into()); }
         Some(positions)
     } else { None };
@@ -344,7 +353,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         dataloader_resume_pos: cursor, layerstack_bucket: layerstack.bucket_kind(),
         buffer_mb: 16, loader_threads: 1, threads: 1, queue_depth: 1,
         lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
-        hard_progress_params: Some(progress), score_drop_abs: None, teacher_shuffle_buffer_batches: 0,
+        hard_progress_params: Some(progress), score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: identity_args.seed, profile_prepare: false,
     };
     let ctx = Context::new(identity_args.device).map_err(|e| e.to_string())?;
@@ -530,8 +539,9 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     let progress = read_sfnn_progress_params_from_progress_bin(&args.progress_bin)?;
     let layerstack = reference_arch.layerstack()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
-        let positions = read_teacher_positions_prefix(path, args.test_positions)
+        let mut positions = read_teacher_positions_prefix(path, args.test_positions)
             .map_err(|e| format!("validation teacher {path}: {e}"))?;
+        filter_validation_scores(&mut positions, args.score_drop_abs);
         if positions.is_empty() {
             return Err("validation teacher has no positions".into());
         }
@@ -554,7 +564,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         win_rate_model: false,
         wrm_target: Default::default(),
         hard_progress_params: Some(progress),
-        score_drop_abs: None,
+        score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: args.seed,
         profile_prepare: false,
@@ -1167,6 +1177,14 @@ fn reference_metrics(
     })
 }
 
+fn score_is_included(score: i16, cap: u16) -> bool {
+    cap == 0 || score.unsigned_abs() < cap
+}
+
+fn filter_validation_scores(positions: &mut Vec<bulletou_lib::shogi::PackedSfenValue>, cap: u16) {
+    if cap != 0 { positions.retain(|p| score_is_included(p.score(), cap)); }
+}
+
 fn validate_reference(
     runner: &sfnn2_runner::Runner,
     ctx: &Context,
@@ -1260,6 +1278,64 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn score_filter_handles_boundary_and_i16_min() {
+        assert!(score_is_included(i16::MIN, 0));
+        assert!(score_is_included(31999, 32000));
+        assert!(score_is_included(-31999, 32000));
+        assert!(!score_is_included(32000, 32000));
+        assert!(!score_is_included(-32000, 32000));
+        assert!(!score_is_included(i16::MIN, 32000));
+        let mut positions = [0i16, 31999, -32000, i16::MIN].into_iter().map(|score| {
+            let mut p = bulletou_lib::shogi::PackedSfenValue::default();
+            p.as_bytes_mut()[32..34].copy_from_slice(&score.to_le_bytes());
+            p
+        }).collect::<Vec<_>>();
+        filter_validation_scores(&mut positions, 32000);
+        assert_eq!(positions.iter().map(|p| p.score()).collect::<Vec<_>>(), vec![0, 31999]);
+    }
+    #[test]
+    #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS"]
+    fn actual_teacher_batch_zero_weights_scores_at_limit() {
+        use std::io::Read;
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-sfnn2-score-{}-{nonce}.hcpe", std::process::id()));
+        let mut rec = [0u8; 38];
+        std::fs::File::open(teacher).unwrap().read_exact(&mut rec).unwrap();
+        let mut data = Vec::new();
+        for i in 0..64 {
+            let score = if i % 2 == 0 { 0i16 } else { 32000i16 };
+            rec[32..34].copy_from_slice(&score.to_le_bytes());
+            data.extend_from_slice(&rec);
+        }
+        std::fs::write(&path, data).unwrap();
+        let teacher = path.to_str().unwrap();
+        let config = SfnnTeacherBatchConfig {
+            teacher, batch_size: 16, batch_index: 0, dataloader_resume_pos: None,
+            layerstack_bucket: ReferenceArch::Halfka.layerstack().unwrap().bucket_kind(),
+            buffer_mb: 16, loader_threads: 1, threads: 1, queue_depth: 1,
+            lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
+            hard_progress_params: Some(read_sfnn_progress_params_from_progress_bin(&progress).unwrap()),
+            score_drop_abs: Some(32000), teacher_shuffle_buffer_batches: 0,
+            teacher_shuffle_seed: 1, profile_prepare: false,
+        };
+        let mut seen = 0;
+        for_each_cuda_cpp_sfnn_teacher_batch(ReferenceArch::Halfka.feature(), &config, 1, |sample| {
+            assert_eq!(sample.batch.targets.len(), 16);
+            assert_eq!(sample.batch.weights.iter().filter(|&&v| v == 0.0).count(), 8);
+            for (&target, &weight) in sample.batch.targets.iter().zip(&sample.batch.weights) {
+                if weight == 0.0 { assert!(target > 0.99); }
+                else { assert_eq!(weight, 1.0); assert!((target - 0.5).abs() < 1e-6); }
+            }
+            seen += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, 1);
+        assert!(path.is_absolute() && path.starts_with(std::env::temp_dir()));
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     #[ignore = "requires CUDA device"]
     fn scheduled_ft_clip_only_runs_at_epoch_end() {
@@ -1381,7 +1457,7 @@ mod tests {
             steps: 1, batch_size: 16, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 1024, validation_every: 0,
-            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
         };
         assert!(run_scheduled_batches(&args, &identity).unwrap_err().contains("existing checkpoints or summary"));
         assert_eq!(std::fs::read(&summary).unwrap(), b"keep existing summary");
@@ -1403,14 +1479,14 @@ mod tests {
             "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
             "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
             "--test-teacher", &test_teacher, "--test-positions", "17", "--test-sample", "sequential",
-            "--score-drop-abs", "0", "--validation-rate", "1", "--quantized-validation-rate", "1",
+            "--score-drop-abs", "32000", "--validation-rate", "1", "--quantized-validation-rate", "1",
         ]).unwrap();
         let identity = ReferenceArgs {
             arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress,
             steps: 2, batch_size: 16, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: Some(test_teacher), test_positions: 17, validation_every: 0,
-            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
         };
         let first = run_scheduled_batches(&args, &identity).unwrap();
         assert_eq!(first.len(), 1);
@@ -1463,7 +1539,7 @@ mod tests {
             steps: 3, batch_size: 16, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: Some(test_teacher), test_positions: 17, validation_every: 0,
-            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
         };
         let first = run_scheduled_batches(&args, &identity).unwrap();
         assert_eq!(first.len(), 3);
@@ -1517,7 +1593,7 @@ mod tests {
             steps: 1, batch_size: 1, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 1024, validation_every: 0,
-            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
         };
         let state = sfnn2_checkpoint::Checkpoint {
             shape: sfnn2_checkpoint::Shape { batch: 1, active: 1, rows: 1, width: 2, stacks: 1 },
@@ -1561,7 +1637,7 @@ mod tests {
             steps: 1, batch_size: state.shape.batch, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 1024, validation_every: 0,
-            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
         };
         let log = CudaCppCheckpointLog {
             epoch: state.epoch as usize, superbatch: state.superbatch as usize,
@@ -1664,7 +1740,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: true,
+            trace_updates: true, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 64);
@@ -1784,9 +1860,12 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: false,
+            trace_updates: false, score_drop_abs: 0,
         };
         let before = input_identity(&args).unwrap();
+        args.score_drop_abs = 32000;
+        assert_ne!(before, input_identity(&args).unwrap());
+        args.score_drop_abs = 0;
         args.batch_size = 32;
         assert_ne!(before, input_identity(&args).unwrap());
         args.batch_size = 16;
@@ -1820,7 +1899,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: false,
+            trace_updates: false, score_drop_abs: 0,
         };
         assert!(run(&args).unwrap_err().contains("already exists"));
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
@@ -1895,7 +1974,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 2,
             checkpoint_dir: Some(dir.clone()),
-            trace_updates: false,
+            trace_updates: false, score_drop_abs: 0,
         };
         assert!(run(&args).unwrap_err().contains("periodic checkpoint already exists"));
         assert_eq!(std::fs::read(&checkpoint).unwrap(), b"keep");
@@ -1927,7 +2006,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: false,
+            trace_updates: false, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 2);
@@ -1944,7 +2023,7 @@ mod tests {
             steps: 2, batch_size: 16, lr: 0.001, device: 0, seed: 1,
             checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 1024, validation_every: 0,
-            checkpoint_every: 0, checkpoint_dir: None, trace_updates: true,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: true, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 2);
@@ -1974,7 +2053,7 @@ mod tests {
             validation_every: 1,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: false,
+            trace_updates: false, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         let valid = report.validation.unwrap();
@@ -2008,7 +2087,7 @@ mod tests {
             validation_every: 1,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: true,
+            trace_updates: true, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.validation_steps, vec![1, 2]);
@@ -2151,7 +2230,7 @@ mod tests {
             validation_every: 1,
             checkpoint_every: 2,
             checkpoint_dir: Some(dir.clone()),
-            trace_updates: false,
+            trace_updates: false, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.validation_steps, vec![1, 2]);
@@ -2192,7 +2271,7 @@ mod tests {
             validation_every: 0,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: false,
+            trace_updates: false, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 1);
@@ -2253,7 +2332,7 @@ mod tests {
             validation_every: 32,
             checkpoint_every: 0,
             checkpoint_dir: None,
-            trace_updates: true,
+            trace_updates: true, score_drop_abs: 0,
         };
         let report = run(&args).unwrap();
         assert_eq!(report.validation_steps, vec![32, 64, 96, 128]);
