@@ -253,13 +253,19 @@ fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdate
     Ok(params)
 }
 
+fn scheduled_layer_lrs(args: &Args) -> sfnn2_runner::LayerLrMultipliers {
+    sfnn2_runner::LayerLrMultipliers { ft: args.sfnn_ft_lr_mult, l1: args.sfnn_l1_lr_mult,
+        l2: args.sfnn_l2_lr_mult, l2_bias: args.sfnn_l2_bias_lr_mult, output: args.sfnn_l3_lr_mult }
+}
+
 fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), String> {
     let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
     let incompatible = at.all_optim || !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
         || at.sfnn_ft_fp16 || at.sfnn_ft_fp16_grad || at.sfnn_ft_fp16_act || at.sfnn_ft_fp16_moments
         || at.batches_per_update != 1 || at.optimizer_weight_clip.is_some()
         || [at.sfnn_ft_lr_mult, at.sfnn_l1_lr_mult, at.sfnn_l2_lr_mult, at.sfnn_l2_bias_lr_mult, at.sfnn_l3_lr_mult]
-            .into_iter().any(|v| v != 1.0)
+            .into_iter().any(|v| !v.is_finite() || v < 0.0)
+        || !(at.sfnn_l2_lr_mult * at.sfnn_l2_bias_lr_mult).is_finite()
         || at.sfnn_freeze_l1 || at.sfnn_l1_initial_lr_suppress_sb != 0
         || at.sfnn_l1_revive || at.sfnn_l2_revive || at.sfnn_ft_revive || at.sfnn_gptq
         || at.sfnn_norm_loss_strength != 0.0 || at.sfnn_saturation_penalty != 0.0
@@ -380,9 +386,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             lookahead_period: u64::MAX, ..Default::default()
         };
         let r = runner.as_ref().unwrap();
-        let loss = r.step_with_qat(&ctx, sfnn2_runner::Batch {
+        let loss = r.step_with_qat_and_lrs(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
-        }, params, ScalarLossKind::BceWithLogits, 1.0, true).map_err(|e| e.to_string())?.mean;
+        }, params, ScalarLossKind::BceWithLogits, 1.0, true, scheduled_layer_lrs(&epoch_args))
+            .map_err(|e| e.to_string())?.mean;
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
         if let Some(chunk) = schedule.chunks.iter().find(|c| c.cumulative_steps == step) {
@@ -1374,7 +1381,12 @@ mod tests {
         check_scheduled_epoch_settings(&args, 1).unwrap();
         assert!(check_scheduled_epoch_settings(&args, 2).unwrap_err().contains("epoch 2"));
         args.epoch_settings_json = Some(r#"{"sfnn_l2_lr_mult":{"epoch1":1.0,"epoch2":0.5}}"#.into());
-        assert!(check_scheduled_epoch_settings(&args, 2).unwrap_err().contains("epoch 2"));
+        check_scheduled_epoch_settings(&args, 2).unwrap();
+        assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 1).unwrap()).l2, 1.0);
+        assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 2).unwrap()).l2, 0.5);
+        args.epoch_settings_json = None;
+        args.sfnn_l2_lr_mult = -0.5;
+        assert!(check_scheduled_epoch_settings(&args, 2).is_err());
         args.optimizer_beta1 = Some(1.0);
         assert!(scheduled_radam_params(&args, 1, 0.001).is_err());
     }
@@ -1531,6 +1543,8 @@ mod tests {
             "--positions-per-superbatch", "16", "--superbatches", "3", "--max-epochs", "1",
             "--save-rate", "2", "--save-epoch-end", "false", "--output", root.to_str().unwrap(),
             "--resume", "false", "--optimizer", "radam", "--lr", "0.001", "--lr-min", "0.0001",
+            "--sfnn-ft-lr-mult", "0.5", "--sfnn-l1-lr-mult", "0.7", "--sfnn-l2-lr-mult", "0.8",
+            "--sfnn-l2-bias-lr-mult", "0.6", "--sfnn-l3-lr-mult", "0.9",
             "--test-teacher", &test_teacher, "--test-positions", "17", "--test-sample", "sequential",
             "--score-drop-abs", "0", "--validation-rate", "1", "--quantized-validation-rate", "1",
         ]).unwrap();

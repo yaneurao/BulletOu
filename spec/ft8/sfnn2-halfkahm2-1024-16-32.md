@@ -60,7 +60,7 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 
 通常の設定ファイル・grid search、本番checkpoint、all_optimと高速な更新経路は未対応。
 
-内部のスケジュール試験経路では、各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。未対応の層別lr倍率やall_optimなどが将来のepochに指定された場合は、試験開始前にエラーにする。
+内部のスケジュール試験経路では、各epochの最後の更新後、checkpoint保存と検証に先立って実効FT重みをclipする。RAdamのbeta1、beta2、epsilon、weight decayは指定値を使用する。FT・L1・L2・L2 bias・出力層のlr倍率を適用し、L1倍率は共有factorizerにも適用する。L2 biasの実際の倍率はL2倍率とbias追加倍率の積となる。各groupの更新量と倍率の比例をCUDAの小型モデルで確認し、異なる倍率を設定した実教師試験でもcheckpoint再開後のlossと検証値が一致した。all_optimなど未対応の設定が将来のepochに指定された場合は、試験開始前にエラーにする。
 
 通常設定のarch解析では、SFNN2を従来SFNNと別の種類として認識する。既存スケジューラーについて、epochごとのsuperbatch数・save-rate・lr、保存位置に基づく再開位置、およびepoch 0のウォームアップをSFNN2のarch指定で単体テストした。これはスケジュール計算の検証であり、SFNN2学習ループ・通常checkpointへの接続ではない。接続完了まで通常学習・grid・workerからのSFNN2実行は明示的に拒否する。
 

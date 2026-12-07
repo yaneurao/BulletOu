@@ -21,6 +21,21 @@ pub struct Batch<'a> {
     pub entry_weights: &'a [f32],
 }
 
+/// Learning-rate multipliers for each SFNN2 parameter group. L2 bias uses
+/// `l2 * l2_bias`, matching the ordinary SFNN trainer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerLrMultipliers {
+    pub ft: f32,
+    pub l1: f32,
+    pub l2: f32,
+    pub l2_bias: f32,
+    pub output: f32,
+}
+
+impl Default for LayerLrMultipliers {
+    fn default() -> Self { Self { ft: 1.0, l1: 1.0, l2: 1.0, l2_bias: 1.0, output: 1.0 } }
+}
+
 /// In-memory reference snapshot. Checkpoint persistence and data-loader state
 /// are deliberately not implied by this type.
 #[derive(Debug, Clone, PartialEq)]
@@ -252,9 +267,25 @@ impl Runner {
         output_inv_scale: f32,
         qat: bool,
     ) -> Result<ScalarLossReadback> {
+        self.step_with_qat_and_lrs(ctx, batch, params, kind, output_inv_scale, qat, LayerLrMultipliers::default())
+    }
+
+    pub fn step_with_qat_and_lrs(
+        &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
+        kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers,
+    ) -> Result<ScalarLossReadback> {
         self.validate_batch(&batch)?;
         params.validate()?;
+        if [lrs.ft, lrs.l1, lrs.l2, lrs.l2_bias, lrs.output].into_iter().any(|v| !v.is_finite() || v < 0.0) {
+            return Err(CudaCppError::message("invalid SFNN2 layer learning-rate multiplier"));
+        }
         let mut group_params = vec![params; self.weights.len()];
+        let multipliers = [lrs.ft, lrs.ft, lrs.l1, lrs.l1, lrs.l2, lrs.l2 * lrs.l2_bias,
+            lrs.output, lrs.output, lrs.l1, lrs.l1];
+        for (p, multiplier) in group_params.iter_mut().zip(multipliers) {
+            p.radam.learning_rate *= multiplier;
+            p.validate()?;
+        }
         for (i, limit) in [(2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
             if i == 2 && self.weights.len() == 10 {
                 continue;
@@ -462,6 +493,50 @@ mod tests {
     #[test]
     fn shared_l1_float_trains_and_resumes() {
         train_and_resume(false, true);
+    }
+
+    #[test]
+    fn layer_lr_multipliers_scale_updates_including_shared_and_bias() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![0.1, 0.05, 0.15, 0.05, 0.2, 0.1, 0.05, 0.1];
+        let ft_bias = vec![0.2, 0.3, 0.25, 0.2];
+        let l1 = vec![0.01; 64];
+        let mut l1_bias = vec![0.15; 16];
+        l1_bias[14] = 0.2; l1_bias[15] = 0.1;
+        let l2 = vec![0.02; 1024];
+        let l2_bias = vec![0.1; 32];
+        let output = vec![0.01; 96];
+        let output_bias = vec![0.0];
+        let runner = Runner::new(&ctx, 1, 2, 2, 4, 1, InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }).unwrap().with_shared_l1(&ctx, &[0.02; 64], &[0.01; 16]).unwrap();
+        let batch = || Batch { stm: &[0, 1], nstm: &[1, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+        let p = RangerUpdateParams { radam: RAdamUpdateParams { learning_rate: 0.05, ..Default::default() },
+            lookahead_period: u64::MAX, ..Default::default() };
+        let original = runner.snapshot(&ctx).unwrap();
+        runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, false).unwrap();
+        let baseline = runner.snapshot(&ctx).unwrap();
+        runner.restore(&ctx, &original).unwrap();
+        let lrs = LayerLrMultipliers { ft: 0.5, l1: 0.25, l2: 0.4, l2_bias: 0.5, output: 0.75 };
+        runner.step_with_qat_and_lrs(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, false, lrs).unwrap();
+        let scaled = runner.snapshot(&ctx).unwrap();
+        for (group, factor) in [(0, 0.5), (1, 0.5), (2, 0.25), (3, 0.25), (4, 0.4), (5, 0.2),
+            (6, 0.75), (7, 0.75), (8, 0.25), (9, 0.25)] {
+            let mut changed = 0;
+            for ((&a, &b), &c) in original.weights[group].iter().zip(&baseline.weights[group]).zip(&scaled.weights[group]) {
+                let delta = b - a;
+                if delta.abs() > 1e-8 {
+                    changed += 1;
+                    assert!(((c - a) - factor * delta).abs() < 1e-7, "group {group}: {a} {b} {c}");
+                }
+            }
+            assert!(changed > 0, "no observable update in group {group}");
+        }
+        let before = runner.snapshot(&ctx).unwrap();
+        let invalid = LayerLrMultipliers { l2_bias: f32::NAN, ..lrs };
+        assert!(runner.step_with_qat_and_lrs(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, false, invalid).is_err());
+        assert_eq!(runner.snapshot(&ctx).unwrap(), before);
     }
 
     #[test]
