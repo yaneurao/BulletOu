@@ -2333,17 +2333,36 @@ mod tests {
     #[ignore = "requires BULLETOU_SFNN2_NN, BULLETOU_SFNN2_PROGRESS and BULLETOU_SFNN2_TEST_TEACHER"]
     fn engine_parity_teacher_positions() {
         use bulletou_lib::sfnn2_reference::{integer_forward, integer_ft};
-        let net = sfnn2_file::Network::read(std::io::BufReader::new(
-            std::fs::File::open(std::env::var("BULLETOU_SFNN2_NN").unwrap()).unwrap(),
-        )).unwrap();
+        let cyf = std::env::var_os("BULLETOU_SFNN2_CYF").is_some();
+        let reader = std::io::BufReader::new(std::fs::File::open(std::env::var("BULLETOU_SFNN2_NN").unwrap()).unwrap());
+        let mut net = if cyf { sfnn2_file::CyfNetwork::read(reader).unwrap().inner }
+            else { sfnn2_file::Network::read(reader).unwrap() };
+        if let Some(path) = std::env::var_os("BULLETOU_SFNN2_SYNTHETIC_OUT") {
+            assert!(cyf, "synthetic parity fixture currently requires CYF");
+            let mut state = 0x517cc1b727220a95u64;
+            let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+            for value in &mut net.ft_weights { *value = (next() % 17) as i8 - 8; }
+            net.ft_bias.fill(128);
+            for bucket in &mut net.buckets {
+                for v in &mut bucket.w1 { *v = (next() % 63) as i8 - 31; }
+                for v in &mut bucket.w2 { *v = (next() % 63) as i8 - 31; }
+                for v in &mut bucket.w3 { *v = (next() % 63) as i8 - 31; }
+                for v in &mut bucket.b1 { *v = (next() % 4097) as i32 - 2048; }
+                for v in &mut bucket.b2 { *v = (next() % 2049) as i32 - 1024; }
+                bucket.b3 = (next() % 2049) as i32 - 1024;
+            }
+            let network = sfnn2_file::CyfNetwork { inner: net };
+            let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).unwrap();
+            network.write(std::io::BufWriter::new(file)).unwrap();
+            net = network.inner;
+        }
         let progress = read_sfnn_progress_params_from_progress_bin(
             Path::new(&std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap()),
         ).unwrap();
         let candidates = read_teacher_positions_prefix(&std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap(), 4096).unwrap();
         let positions = candidates.into_iter().step_by(31).take(128).collect::<Vec<_>>();
-        let b = build_sfnn_validation_fast_batch(
-            ReferenceArch::Halfka.feature(), ReferenceArch::Halfka.layerstack().unwrap(), &positions, Some(&progress),
-        ).unwrap();
+        let arch = if cyf { ReferenceArch::Cyf } else { ReferenceArch::Halfka };
+        let b = build_sfnn_validation_fast_batch(arch.feature(), arch.layerstack().unwrap(), &positions, Some(&progress)).unwrap();
         for (i, pos) in positions.iter().enumerate() {
             let start = i * b.layout.max_active;
             let end = start + b.layout.max_active;

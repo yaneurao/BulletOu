@@ -1,8 +1,8 @@
 # SFNN2_halfkahm2_1024_16_32_k3k3_progress8 実装仕様
 
-状態: **実装中・未検証**。この文書の整数演算とファイル形式を両実装の共通仕様とする。既存SFNN_FT8とは互換ではない。実装済み・利用可能を意味しない。
+状態: **限定条件で実装・検証済み**。この文書の整数演算とファイル形式を両実装の共通仕様とする。既存SFNN_FT8とは互換ではない。通常CLIの対応条件と未対応機能は後述する。
 
-BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、[参照ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。参照ランナー単体の小規模RAdam学習・QAT・ディスク保存・復元テストは成功したが、既存CLI・本番checkpoint・自動書き出しへの接続と、やねうら王との相互検証は未完了。FT factorizer付き参照ランナーの更新・clip・書き出しを小規模に確認したが、本番の学習経路やcheckpointへの接続は未完了。
+BulletOu側には[独立したnn.bin読書き](../../crates/bulletou_lib/src/sfnn2_file.rs)、[整数参照計算](../../crates/bulletou_lib/src/sfnn2_reference.rs)、[学習ランナー](../../crates/cuda_cpp/src/sfnn2_runner.rs)がある。通常CLI・checkpoint・自動書き出しに接続済みで、限定条件で保存・再開とやねうら王の評価値を照合した。具体的な検証範囲と制限は後述する。
 
 独立した `sfnn2-reference` サブコマンドで実教師の少数バッチを試せる。これはFT/L1 factorizer・QAT・RAdam・lambda=1.0の固定条件で、progress.binを明示する参照実行である。`--checkpoint-out` で参照checkpoint、さらに `--nn-bin-out` でnn.binを新規保存できる。途中保存ではFTをclipせずcheckpointを先に保存し、nn.bin書き出し時に限りFTのコピーをclipし、学習中の重みは変更しない。出力済みファイルは上書きしない。`--resume-from` はこのコマンド専用のcheckpointを、同じ教師一覧・progress.bin・batchサイズ・lr・seedで再開する。入力照合には教師ファイルの正規化パス・サイズ・更新時刻とprogress.bin内容のハッシュを用いる。教師ファイル内容全体の同一性を保証するものではない。入力識別情報のない古い参照checkpointは再開を拒否する。参照checkpointのepoch・superbatchは固定の仮値で、通常の学習継続には使用できない。all_optimには未対応。通常の設定ファイルとgrid searchは後述の限定条件で利用できる。指定archは本仕様の構成と、別仕様の [CYF_ThreatFull_NEE_CYF_EK構成](sfnn2-cyf-threatfull-nee-cyf-ek.md) を受け付ける。実教師の異なる2バッチで起動と更新を確認したが、バッチごとのlossを直接比較して学習の良否は判定できない。
 
