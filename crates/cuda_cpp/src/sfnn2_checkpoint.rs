@@ -139,8 +139,8 @@ impl Checkpoint {
         if self.snapshot.weights.len() == 10 && self.snapshot.optimizer.len() == 10 {
             lengths.extend([16 * self.shape.width, 16]);
         }
-        if self.epoch == 0
-            || self.superbatch == 0
+        // Epoch zero is the production scheduler's independent warmup epoch.
+        if self.superbatch == 0
             || self.optimizer_step == 0
             || self.teacher_cursor.len() > MAX_CURSOR
             || !matches!(self.snapshot.weights.len(), 8 | 10)
@@ -291,5 +291,33 @@ impl Checkpoint {
 
     pub fn load(path: &Path) -> io::Result<Self> {
         Self::read_from(BufReader::new(fs::File::open(path)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warmup_epoch_zero_checkpoint_roundtrips_and_rejects_invalid_progress() {
+        let shape = Shape { batch: 1, active: 1, rows: 1, width: 2, stacks: 1 };
+        let lengths = shape.lengths().unwrap();
+        let weights = lengths.iter().map(|&n| vec![0.25; n]).collect::<Vec<_>>();
+        let optimizer = lengths.iter().map(|&n| RangerParamStateReadback {
+            momentum: vec![0.5; n], velocity: vec![0.125; n], slow_params: vec![0.25; n],
+        }).collect();
+        let mut checkpoint = Checkpoint {
+            shape, epoch: 0, superbatch: 3, optimizer_step: 7,
+            teacher_cursor: vec![1, 2, 3],
+            snapshot: Snapshot { weights, optimizer, ft_factorizer: None },
+        };
+        let mut data = Vec::new();
+        checkpoint.write_to(&mut data).unwrap();
+        assert_eq!(Checkpoint::read_from(data.as_slice()).unwrap(), checkpoint);
+        checkpoint.superbatch = 0;
+        assert!(checkpoint.write_to(Vec::new()).is_err());
+        checkpoint.superbatch = 3;
+        checkpoint.optimizer_step = 0;
+        assert!(checkpoint.write_to(Vec::new()).is_err());
     }
 }
