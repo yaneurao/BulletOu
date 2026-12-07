@@ -540,6 +540,48 @@ mod tests {
     }
 
     #[test]
+    fn full_bce_update_follows_numerical_gradient_in_each_layer() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![0.10, 0.05, 0.15, 0.05, 0.20, 0.10, 0.05, 0.10, 0.03, 0.02, 0.04, 0.03];
+        let ft_bias = vec![0.2, 0.3, 0.25, 0.2];
+        let l1 = vec![0.01; 64];
+        let mut l1_bias = vec![0.15; 16]; l1_bias[14] = 0.2; l1_bias[15] = 0.1;
+        let l2 = vec![0.02; 1024]; let l2_bias = vec![0.1; 32];
+        let output = vec![0.01; 96]; let output_bias = vec![0.0];
+        let factorizer = sfnn2_ft::Factorizer { base: 2, virtual_rows: 1, alpha: 0.5 };
+        let runner = Runner::new_with_factorizer(&ctx, 1, 2, 3, 4, 1, InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }, Some(factorizer)).unwrap().with_shared_l1(&ctx, &[0.02; 64], &[0.01; 16]).unwrap();
+        let batch = || Batch { stm: &[0, 1], nstm: &[1, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+        let original = runner.snapshot(&ctx).unwrap();
+        let lr = 0.05f32;
+        let scale = 600.0f32 / 340.0;
+        let params = RangerUpdateParams { radam: RAdamUpdateParams { learning_rate: lr, ..Default::default() },
+            lookahead_period: u64::MAX, ..Default::default() };
+        runner.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, scale, false).unwrap();
+        let updated = runner.snapshot(&ctx).unwrap();
+        let eps = 0.02f32;
+        for group in 0..original.weights.len() {
+            let index = (0..original.weights[group].len()).max_by(|&a, &b| {
+                let diff = |i: usize| (updated.weights[group][i] - original.weights[group][i]).abs();
+                diff(a).total_cmp(&diff(b))
+            }).unwrap();
+            let analytic = (original.weights[group][index] - updated.weights[group][index]) / lr;
+            assert!(analytic.abs() > 1e-7, "group {group} has no observable update");
+            let eval = |delta: f32| {
+                let mut state = original.clone(); state.weights[group][index] += delta;
+                runner.restore(&ctx, &state).unwrap();
+                let y = runner.forward(&ctx, batch(), false).unwrap()[0] as f64 * f64::from(scale);
+                (1.0 + y.exp()).ln() - 0.8 * y
+            };
+            let numeric = (eval(eps) - eval(-eps)) / (2.0 * f64::from(eps));
+            assert!((f64::from(analytic) - numeric).abs() < 2e-5 + 0.03 * numeric.abs(),
+                "group {group}, index {index}: analytic={analytic}, numerical={numeric}");
+        }
+    }
+
+    #[test]
     fn factorized_runner_updates_both_rows_and_clips_only_effective_ft() {
         train_factorized_and_resume(false);
     }
