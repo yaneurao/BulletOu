@@ -2,6 +2,8 @@
 use super::*;
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_transpose_ft(ctx: *mut ffi::BulletOuCudaCppContext, input: *mut ffi::BulletOuCudaCppF32Buffer,
+        output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, width: usize) -> i32;
     fn bulletou_sfnn2_prepare_l1(ctx: *mut ffi::BulletOuCudaCppContext, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         shared: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer, inputs: usize, stacks: usize) -> i32;
     fn bulletou_sfnn2_l1_clip_shared(
@@ -40,6 +42,7 @@ unsafe extern "C" {
         gshared_b: *mut ffi::BulletOuCudaCppF32Buffer,
         cache: *mut ffi::BulletOuCudaCppF32Buffer,
         quant_w1: *mut ffi::BulletOuCudaCppF32Buffer,
+        transposed: i32,
     ) -> i32;
 }
 
@@ -152,6 +155,18 @@ pub(crate) fn forward_backward_shared_prepared(
     output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
     stacks: usize, qat: bool, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>,
 ) -> Result<()> {
+    forward_backward_shared_prepared_layout(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks, qat, shared, cache, quant_w1, false)
+}
+
+pub(crate) fn transpose_ft(ctx: &Context, input: &F32Buffer, output: &F32Buffer, batch: usize, width: usize) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_transpose_ft(ctx.as_ptr(), input.as_ptr(), output.as_ptr(), batch, width) })
+}
+
+pub(crate) fn forward_backward_shared_prepared_layout(
+    ctx: &Context, input: &F32Buffer, buckets: &I32Buffer, weights: Weights<'_>,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
+    stacks: usize, qat: bool, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
+) -> Result<()> {
     if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
         return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
     }
@@ -187,6 +202,7 @@ pub(crate) fn forward_backward_shared_prepared(
             ptr(shared.as_ref().and_then(|s| s.gradients.as_ref()).map(|g| g.bias)),
             ptr(cache),
             ptr(quant_w1),
+            i32::from(transposed),
         )
     })
 }
@@ -305,6 +321,26 @@ mod tests {
                         for (i, (&actual, &reference)) in buffer.download(&ctx).unwrap().iter().zip(expected).enumerate() {
                             assert!((actual.is_nan() && reference.is_nan()) || (actual-reference).abs() < 2e-5,
                                 "batch={batch}, invalid={invalid}, qat={qat}, group={group}, i={i}, {actual} != {reference}");
+                        }
+                    }
+                    let transposed = F32Buffer::new(&ctx, batch * 4).unwrap();
+                    transpose_ft(&ctx, &x, &transposed, batch, 4).unwrap();
+                    let actual_x = transposed.download(&ctx).unwrap();
+                    for sample in 0..batch { for j in 0..4 { assert_eq!(actual_x[j*batch+sample], inputs[sample*4+j]); } }
+                    forward_backward_shared_prepared_layout(&ctx, &transposed, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2,
+                        b2: &b2, w3: &w3, b3: &b3 }, &out, None, batch, 4, 2, qat,
+                        Some(SharedL1 { weights: &shared_w, bias: &shared_b, gradients: None }), Some(&cache), qat.then_some(&quant_w1), true).unwrap();
+                    forward_backward_shared_prepared_layout(&ctx, &transposed, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2,
+                        b2: &b2, w3: &w3, b3: &b3 }, &out,
+                        Some(Gradients { upstream: &up, input: &gx, w1: &gw1, b1: &gb1,
+                            w2: &gw2, b2: &gb2, w3: &gw3, b3: &gb3 }), batch, 4, 2, qat,
+                        Some(SharedL1 { weights: &shared_w, bias: &shared_b,
+                            gradients: Some(SharedL1Gradients { weights: &sgw, bias: &sgb }) }), Some(&cache), qat.then_some(&quant_w1), true).unwrap();
+                    for (group, (buffer, expected)) in [&out, &gx, &gw1, &gb1, &gw2, &gb2, &gw3, &gb3, &sgw, &sgb]
+                        .into_iter().zip(baseline.iter()).enumerate() {
+                        for (i, (&actual, &reference)) in buffer.download(&ctx).unwrap().iter().zip(expected).enumerate() {
+                            assert!((actual.is_nan() && reference.is_nan()) || (actual-reference).abs() < 2e-5,
+                                "transpose batch={batch}, invalid={invalid}, qat={qat}, group={group}, i={i}, {actual} != {reference}");
                         }
                     }
                     if batch == 65 && invalid && qat && pattern != 2 {

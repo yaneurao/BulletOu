@@ -81,6 +81,7 @@ pub struct Runner {
     optimizer: Vec<RefCell<RangerParamState>>,
     ft_half_moments: RefCell<Option<FtHalfMoments>>,
     ft_half_gradients: Cell<bool>,
+    transpose_ft: bool,
     ft_half_counts: Cell<[u64; 2]>,
     gradients: Vec<F32Buffer>,
     ft_out: F32Buffer,
@@ -185,6 +186,7 @@ impl Runner {
             optimizer,
             ft_half_moments: RefCell::new(None),
             ft_half_gradients: Cell::new(false),
+            transpose_ft: batch == 65_536 && width == 1024,
             ft_half_counts: Cell::new([0; 2]),
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,
@@ -382,12 +384,22 @@ impl Runner {
             qat.then_some(&self.ft_cache),
             qat.then_some(&self.quant_ft),
         )?;
+        let transpose = qat && self.transpose_ft;
+        if transpose {
+            // The forward output is no longer needed after transposition. Reuse
+            // the upstream buffer for dense input and write its gradient into
+            // ft_out. QAT FT backward reads cached activations, and may safely
+            // read its upstream gradient from the same buffer as `output`.
+            sfnn2_dense::transpose_ft(ctx, &self.ft_out, &self.ft_upstream, self.batch, self.width)?;
+        }
+        let dense_input = if transpose { &self.ft_upstream } else { &self.ft_out };
+        let ft_gradient = if transpose { &self.ft_out } else { &self.ft_upstream };
         if qat {
             sfnn2_dense::prepare_l1(ctx, &self.weights[2], self.weights.get(8), &self.quant_l1, self.width, self.stacks)?;
         }
-        sfnn2_dense::forward_backward_shared_prepared(
+        sfnn2_dense::forward_backward_shared_prepared_layout(
             ctx,
-            &self.ft_out,
+            dense_input,
             &self.buckets,
             self.dense_weights(),
             &self.dense_out,
@@ -399,6 +411,7 @@ impl Runner {
             self.shared_l1(false),
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
+            transpose,
         )?;
         scalar_loss_device_from_buffers(
             ctx,
@@ -410,15 +423,15 @@ impl Runner {
             &self.entry,
             &self.loss,
         )?;
-        sfnn2_dense::forward_backward_shared_prepared(
+        sfnn2_dense::forward_backward_shared_prepared_layout(
             ctx,
-            &self.ft_out,
+            dense_input,
             &self.buckets,
             self.dense_weights(),
             &self.dense_out,
             Some(sfnn2_dense::Gradients {
                 upstream: &self.loss.mean_output_gradients,
-                input: &self.ft_upstream,
+                input: ft_gradient,
                 w1: &self.gradients[2],
                 b1: &self.gradients[3],
                 w2: &self.gradients[4],
@@ -433,6 +446,7 @@ impl Runner {
             self.shared_l1(true),
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
+            transpose,
         )?;
         sfnn2_ft::forward_backward_factorized_with_half_grad(
             ctx,
@@ -442,7 +456,7 @@ impl Runner {
             &self.weights[1],
             &self.ft_out,
             Some(sfnn2_ft::Gradients {
-                upstream: &self.ft_upstream,
+                upstream: ft_gradient,
                 weights: &self.gradients[0],
                 bias: &self.gradients[1],
             }),
@@ -620,6 +634,37 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transposed_qat_update_matches_original_without_extra_ft_buffer() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![0.03; 16]; let ft_bias = vec![0.2; 4];
+        let l1 = vec![0.02; 128]; let l1_bias = vec![0.1; 32];
+        let l2 = vec![0.01; 2048]; let l2_bias = vec![0.1; 64];
+        let output = vec![0.02; 192]; let output_bias = vec![0.0; 2];
+        let create = || Runner::new(&ctx, 33, 2, 4, 4, 2, InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias, l2: &l2, l2_bias: &l2_bias,
+            output: &output, output_bias: &output_bias,
+        }).unwrap().with_shared_l1(&ctx, &[0.01;64], &[0.01;16]).unwrap();
+        let mut ordinary = create(); ordinary.transpose_ft = false;
+        let mut transposed = create(); transposed.transpose_ft = true;
+        let stm: Vec<i32> = (0..66).map(|i| (i % 4) as i32).collect();
+        let nstm: Vec<i32> = (0..66).map(|i| ((i + 1) % 4) as i32).collect();
+        let buckets: Vec<i32> = (0..33).map(|i| (i % 2) as i32).collect();
+        let targets: Vec<f32> = (0..33).map(|i| if i % 3 == 0 { 0.2 } else { 0.8 }).collect();
+        let weights = [1.0;33];
+        let batch = || Batch { stm: &stm, nstm: &nstm, buckets: &buckets, targets: &targets, entry_weights: &weights };
+        let params = RangerUpdateParams { radam: RAdamUpdateParams { learning_rate: 0.001, step: 1, ..Default::default() },
+            lookahead_period: u64::MAX, ..Default::default() };
+        let a = ordinary.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        let b = transposed.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        assert!((a.mean - b.mean).abs() < 1e-7);
+        let a = ordinary.snapshot(&ctx).unwrap(); let b = transposed.snapshot(&ctx).unwrap();
+        for (group, (left, right)) in a.weights.iter().zip(&b.weights).enumerate() {
+            for (i, (x, y)) in left.iter().zip(right).enumerate() {
+                assert!((x-y).abs() < 1e-6, "group={group} index={i}: {x} != {y}");
+            }
+        }
+    }
     #[test]
     fn quantized_saturation_counts_real_positions_and_matches_forward() {
         let ctx = Context::new(0).unwrap();

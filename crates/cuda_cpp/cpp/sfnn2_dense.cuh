@@ -51,7 +51,7 @@ __global__ void sfnn2_dense_reference_kernel(
     const float* upstream, float* output, float* gx, float* gw1, float* gb1,
     float* gw2, float* gb2, float* gw3, float* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
-    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1) {
+    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed) {
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     if (cache && !upstream) cache[sample*145+144] = NAN;
@@ -79,13 +79,13 @@ __global__ void sfnn2_dense_reference_kernel(
             float v = b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f);
             if (qat) {
                 int64_t sum=sfnn2_qbias(v,16384.0);
-                for (size_t j=0;j<inputs;++j) sum += (quant_w1 ? static_cast<int>(quant_w1[(b*16+i)*inputs+j]) : sfnn2_qweight(w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f)) * __float2int_rn(x[sample*inputs+j]*128.0f);
+                for (size_t j=0;j<inputs;++j) sum += (quant_w1 ? static_cast<int>(quant_w1[(b*16+i)*inputs+j]) : sfnn2_qweight(w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f)) * __float2int_rn(x[transposed ? j*batch+sample : sample*inputs+j]*128.0f);
                 if (sum<INT_MIN || sum>INT_MAX) {output[sample]=NAN;return;}
                 q1[i]=static_cast<int>(sum); v=static_cast<float>(sum)/16384.0f;
                 qa1[i]=static_cast<int>(min(int64_t{127},(sum*sum)>>21)); qa1[16+i]=min(127,max(0,q1[i]>>7));
                 a1[i]=qa1[i]/128.0f; a1[16+i]=qa1[16+i]/128.0f;
             } else {
-                for (size_t j = 0; j < inputs; ++j) v += (w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f)) * x[sample*inputs+j];
+                for (size_t j = 0; j < inputs; ++j) v += (w1[(b*16+i)*inputs+j] + (shared_w ? shared_w[i*inputs+j] : 0.0f)) * x[transposed ? j*batch+sample : sample*inputs+j];
                 a1[i] = sfnn2_s(v); a1[16+i] = sfnn2_c(v);
             }
             h1[i] = v;
@@ -154,7 +154,7 @@ __global__ void sfnn2_dense_reference_kernel(
         sfnn2_bucket_atomic_add(gb1+b*16+i, d1[i], bucket_peers);
         if (gshared_b) sfnn2_shared_atomic_add(gshared_b+i, d1[i]);
         for (size_t j = 0; j < inputs; ++j) {
-            const float grad=d1[i]*x[sample*inputs+j];
+            const float grad=d1[i]*x[transposed ? j*batch+sample : sample*inputs+j];
             sfnn2_bucket_atomic_add(gw1+(b*16+i)*inputs+j, grad, bucket_peers);
             if (gshared_w) sfnn2_shared_atomic_add(gshared_w+i*inputs+j, grad);
         }
@@ -175,7 +175,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     BulletOuCudaCppF32Buffer* gb2, BulletOuCudaCppF32Buffer* gw3, BulletOuCudaCppF32Buffer* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
     BulletOuCudaCppF32Buffer* shared_w, BulletOuCudaCppF32Buffer* shared_b,
-    BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_w1) {
+    BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_w1, int transposed) {
     if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 1024 || !stacks || stacks > 4096)
         return fail_message("invalid SFNN2 reference shape");
     if (validate_buffer(ctx,x,batch*inputs,"SFNN2 x") || validate_i32_buffer(ctx,buckets,batch,"SFNN2 buckets") ||
@@ -201,8 +201,33 @@ extern "C" int bulletou_sfnn2_dense_reference(
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr,
         gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr,
         batch,inputs,stacks,qat,shared_w?shared_w->ptr:nullptr,shared_b?shared_b->ptr:nullptr,
-        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr);
+        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr,transposed);
     return check_kernel_launch("SFNN2 dense reference");
+}
+
+__global__ void sfnn2_transpose_ft_kernel(const float* in, float* out, size_t batch, size_t width) {
+    __shared__ float tile[32][33];
+    const size_t tile_x = blockIdx.x % ((width + 31) / 32), tile_y = blockIdx.x / ((width + 31) / 32);
+    const size_t x = tile_x * 32 + threadIdx.x;
+    const size_t y = tile_y * 32 + threadIdx.y;
+    for (int j = 0; j < 32; j += 8)
+        if (x < width && y+j < batch) tile[threadIdx.y+j][threadIdx.x] = in[(y+j)*width+x];
+    __syncthreads();
+    const size_t ox = tile_y * 32 + threadIdx.x;
+    const size_t oy = tile_x * 32 + threadIdx.y;
+    for (int j = 0; j < 32; j += 8)
+        if (ox < batch && oy+j < width) out[(oy+j)*batch+ox] = tile[threadIdx.x][threadIdx.y+j];
+}
+
+extern "C" int bulletou_sfnn2_transpose_ft(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* in, BulletOuCudaCppF32Buffer* out, size_t batch, size_t width) {
+    if (!ctx || !batch || batch > 16777216 || !width || width > 1024)
+        return fail_message("invalid SFNN2 FT transpose shape");
+    if (validate_buffer(ctx,in,batch*width,"SFNN2 FT transpose input") ||
+        validate_buffer(ctx,out,batch*width,"SFNN2 FT transpose output") || set_context_device(ctx)) return -1;
+    const dim3 block(32,8), grid(((width+31)/32)*((batch+31)/32));
+    sfnn2_transpose_ft_kernel<<<grid,block,0,ctx->stream>>>(in->ptr,out->ptr,batch,width);
+    return check_kernel_launch("SFNN2 FT transpose");
 }
 
 // Prepare the effective QAT weights once per update rather than once per position.
