@@ -198,13 +198,16 @@ mod tests {
     fn shared_warp_reduction_matches_bucket_gradients_for_full_and_partial_warps() {
         let ctx = Context::new(0).unwrap();
         let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
-        let w1 = f(&[0.1; 128]); let b1 = f(&[0.1; 32]);
+        let w1_values: Vec<f32> = (0..128).map(|i| if i < 4 || i % 3 != 0 { 0.1 } else { -0.4 }).collect();
+        let w1 = f(&w1_values); let b1 = f(&[0.1; 32]);
         let w2 = f(&[0.01; 2048]); let b2 = f(&[0.1; 64]);
         let w3 = f(&[0.05; 192]); let b3 = f(&[0.0; 2]);
         let shared_w = f(&[0.125; 64]); let shared_b = f(&[0.05; 16]);
         for batch in [31, 32, 33, 64, 65, 128, 129] {
             for (invalid, pattern) in [(false, 0), (false, 1), (false, 2), (true, 0), (true, 1), (true, 2)] {
-                let inputs: Vec<f32> = (0..batch * 4).map(|i| (1 + i % 7) as f32 / 32.0).collect();
+                let inputs: Vec<f32> = (0..batch * 4).map(|i| if pattern == 2 {
+                    [-1.5, -1.0, 0.0, 127.0/128.0, 1.0, 1.5, 0.5][i % 7]
+                } else { (1 + i % 7) as f32 / 32.0 }).collect();
                 let mut bucket_values: Vec<i32> = (0..batch).map(|i| match pattern {
                     0 => 0, 1 => (i % 2) as i32, _ => ((i*i + 3*i) % 7 < 3) as i32,
                 }).collect();
@@ -304,7 +307,7 @@ mod tests {
                                 "batch={batch}, invalid={invalid}, qat={qat}, group={group}, i={i}, {actual} != {reference}");
                         }
                     }
-                    if batch == 65 && invalid && qat {
+                    if batch == 65 && invalid && qat && pattern != 2 {
                         // Reuse a populated cache and force integer overflow in
                         // forward: backward must not consume the previous values.
                         let overflow_b1 = f(&[1.0e10; 32]);
