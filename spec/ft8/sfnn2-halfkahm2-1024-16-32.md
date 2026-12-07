@@ -253,6 +253,8 @@ raw    = b3 + dot(W3, concat(v1, v2)) + z1[14] - z1[15]
 
 ## 量子化と学習用重み
 
+通常CLIのSFNN2学習では `"optimizer": "radam"` または `"optimizer": "adamw"` を指定できる。AdamWは1次・2次momentのバイアス補正と、勾配更新から独立したweight decayを使用する。`optimizer_beta1`、`optimizer_beta2`、`optimizer_epsilon`、`optimizer_weight_decay` と各層のlr倍率を適用する。FT momentのFP16化も利用できる。optimizer名はcheckpointに保存し、異なるoptimizerでのresumeは拒否する。名前が保存されていない従来checkpointはRAdamとして扱う。
+
 factorizer合成後の実効重みに倍率を掛け、最も近い整数へ丸める。ちょうど半分は偶数側に丸める（Stockfish/PyTorch `round`）。i8重みは対称範囲−127〜127、i16 biasは−32767〜32767、i32 biasは−2147483647〜2147483647。NaN・無限大と範囲外は書き出しエラーとし、黙ってclipしたnn.binを保存しない。学習中の重みclip・QATは別の設定であり、この書き出し検査と区別する。
 
 | 層 | 重み型 | 重み倍率 | bias型 | bias倍率 |

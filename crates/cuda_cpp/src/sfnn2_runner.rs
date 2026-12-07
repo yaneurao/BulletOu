@@ -332,10 +332,18 @@ impl Runner {
         &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers,
     ) -> Result<ScalarLossReadback> {
+        self.step_with_qat_lrs_optimizer(ctx, batch, params, kind, output_inv_scale, qat, lrs, false)
+    }
+
+    /// Select AdamW while retaining the same FP32/FP16 moment storage as RAdam.
+    pub fn step_with_qat_lrs_optimizer(
+        &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
+        kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
+    ) -> Result<ScalarLossReadback> {
         self.validate_batch(&batch)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
-            return Err(CudaCppError::message("SFNN2 FP16 FT moments currently support RAdam only"));
+            return Err(CudaCppError::message("SFNN2 FP16 FT moments do not support SGD"));
         }
         if [lrs.ft, lrs.l1, lrs.l2, lrs.l2_bias, lrs.output].into_iter().any(|v| !v.is_finite() || v < 0.0) {
             return Err(CudaCppError::message("invalid SFNN2 layer learning-rate multiplier"));
@@ -475,7 +483,7 @@ impl Runner {
         for i in 0..self.weights.len() {
             let s = self.optimizer[i].borrow();
             let half = self.ft_half_moments.borrow();
-            ranger_update_device_with_half_moments(
+            ranger_update_device_with_half_moments_mode(
                 ctx,
                 group_params[i],
                 RangerDeviceStateMut {
@@ -486,6 +494,7 @@ impl Runner {
                     slow_params: &s.slow_params,
                 },
                 if i == 0 { half.as_ref() } else { None },
+                adamw,
             )?;
         }
         if self.weights.len() == 10 {
@@ -636,6 +645,42 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adamw_snapshot_resume_matches_continuous_updates() {
+        let ctx = Context::new(0).unwrap();
+        let ft = [0.1; 8]; let ft_bias = [0.2; 4];
+        let l1 = [0.01; 64]; let l1_bias = [0.15; 16];
+        let l2 = [0.02; 1024]; let l2_bias = [0.1; 32];
+        let output = [0.01; 96]; let output_bias = [0.0];
+        let create = || Runner::new(&ctx, 1, 1, 2, 4, 1, InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }).unwrap().with_shared_l1(&ctx, &[0.02; 64], &[0.01; 16]).unwrap();
+        let batch = || Batch { stm: &[0], nstm: &[1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+        for half in [false, true] {
+            let continuous = create();
+            continuous.set_ft_half_moments(&ctx, half).unwrap();
+            let step = |runner: &Runner, n| {
+                let p = RangerUpdateParams { radam: RAdamUpdateParams { step: n, learning_rate: 0.001,
+                    decay: 0.02, ..Default::default() }, lookahead_period: u64::MAX, ..Default::default() };
+                runner.step_with_qat_lrs_optimizer(&ctx, batch(), p, ScalarLossKind::BceWithLogits,
+                    1.0, true, LayerLrMultipliers::default(), true).unwrap();
+            };
+            for n in 1..=3 { step(&continuous, n); }
+            let saved = continuous.snapshot(&ctx).unwrap();
+            let resumed = create();
+            resumed.restore(&ctx, &saved).unwrap();
+            resumed.set_ft_half_moments(&ctx, half).unwrap();
+            for n in 4..=6 { step(&continuous, n); step(&resumed, n); }
+            let a = continuous.snapshot(&ctx).unwrap();
+            let b = resumed.snapshot(&ctx).unwrap();
+            for (group, (x, y)) in a.weights.iter().zip(&b.weights).enumerate() {
+                for (index, (&x, &y)) in x.iter().zip(y).enumerate() {
+                    assert!((x-y).abs() < 1e-6, "half={half} group={group} index={index}: {x} != {y}");
+                }
+            }
+        }
+    }
     #[test]
     fn transposed_qat_update_matches_original_without_extra_ft_buffer() {
         let ctx = Context::new(0).unwrap();

@@ -9550,6 +9550,24 @@ impl RAdamUpdateParams {
         }
         Ok(RAdamStepScale { step_size, use_denom })
     }
+
+    /// Express bias-corrected AdamW using the existing uncorrected-moment kernel.
+    /// The returned epsilon and decay account for that kernel's scaled step.
+    fn adamw_kernel_params(self) -> Result<(RAdamStepScale, f32, f32)> {
+        self.validate()?;
+        let t = self.step as f64;
+        let correction1 = 1.0 - (self.beta1 as f64).powf(t);
+        let correction2_sqrt = (1.0 - (self.beta2 as f64).powf(t)).sqrt();
+        let scale = correction2_sqrt / correction1;
+        let epsilon = self.epsilon as f64 * correction2_sqrt;
+        let decay = self.decay as f64 / scale;
+        if !scale.is_finite() || scale <= 0.0 || !epsilon.is_finite() || epsilon <= 0.0
+            || !decay.is_finite() || scale > f32::MAX as f64 || decay.abs() > f32::MAX as f64
+            || (epsilon as f32) == 0.0 {
+            return Err(CudaCppError::message("AdamW kernel parameters are out of range"));
+        }
+        Ok((RAdamStepScale { step_size: scale as f32, use_denom: true }, epsilon as f32, decay as f32))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -9786,7 +9804,15 @@ pub fn ranger_update_device(ctx: &Context, params: RangerUpdateParams, state: Ra
 
 fn ranger_update_device_with_half_moments(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>) -> Result<()> {
+    ranger_update_device_with_half_moments_mode(ctx, params, state, half, false)
+}
+
+fn ranger_update_device_with_half_moments_mode(ctx: &Context, params: RangerUpdateParams,
+    state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool) -> Result<()> {
     params.validate()?;
+    if adamw && (params.sgd_momentum.is_some() || params.tatara_sgd || params.norm_loss_strength != 0.0) {
+        return Err(CudaCppError::message("AdamW is incompatible with SGD and norm loss"));
+    }
     let len = if half.is_some() && params.sgd_momentum.is_none() && !params.tatara_sgd {
         let len = state.gradients.len();
         expect_len("RAdam weights", len, state.weights.len())?;
@@ -9807,8 +9833,10 @@ fn ranger_update_device_with_half_moments(ctx: &Context, params: RangerUpdatePar
             state.weights.as_ptr(), state.momentum.as_ptr(), state.velocity.as_ptr(),
             half.map_or(std::ptr::null_mut(), |h| h.raw.as_ptr())) });
     }
-    let scale = params.update_scale()?;
-    let do_lookahead = params.should_lookahead()?;
+    let (scale, epsilon, decay) = if adamw {
+        params.radam.adamw_kernel_params()?
+    } else { (params.update_scale()?, params.radam.epsilon, params.kernel_decay()) };
+    let do_lookahead = !adamw && params.should_lookahead()?;
 
     // SAFETY: backend validates device ownership and lengths.
     check(unsafe {
@@ -9821,10 +9849,10 @@ fn ranger_update_device_with_half_moments(ctx: &Context, params: RangerUpdatePar
             params.radam.learning_rate,
             scale.step_size,
             i32::from(scale.use_denom),
-            params.kernel_decay(),
+            decay,
             params.kernel_beta1(),
             params.kernel_beta2(),
-            params.radam.epsilon,
+            epsilon,
             params.radam.min_weight,
             params.radam.max_weight,
             i32::from(do_lookahead),
@@ -13791,6 +13819,52 @@ mod tests {
             / (1.0 - 0.9f32.powf(t));
         assert!((step6.step_size - expected).abs() < 1e-6);
         assert!(RAdamUpdateParams { n_sma_threshold: 0.0, ..Default::default() }.step_scale().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA-capable NVIDIA GPU"]
+    fn adamw_matches_bias_corrected_reference_with_fp32_and_fp16_moments() {
+        let ctx = Context::new(0).unwrap();
+        for half_mode in [false, true] {
+            let mut expected = [0.4f32, -0.8, 0.1, 0.0];
+            let w = F32Buffer::from_host(&ctx, &expected).unwrap();
+            let g = F32Buffer::new(&ctx, expected.len()).unwrap();
+            let state = RangerParamState::from_host_weights(&ctx, &expected).unwrap();
+            let half = half_mode.then(|| FtHalfMoments::new(&ctx, &state, false).unwrap());
+            let mut m = [0.0f32; 4];
+            let mut v = [0.0f32; 4];
+            for step in 1..=12 {
+                let grad = [0.007f32, -0.001, step as f32 * 0.0002, -0.003];
+                g.upload(&ctx, &grad).unwrap();
+                let p = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.005,
+                    gradient_factor: 0.5, decay: 0.2, epsilon: 0.0001, ..Default::default() },
+                    lookahead_period: 2, ..Default::default() };
+                ranger_update_device_with_half_moments_mode(&ctx, p, RangerDeviceStateMut {
+                    gradients: &g, weights: &w, momentum: &state.momentum,
+                    velocity: &state.velocity, slow_params: &state.slow_params,
+                }, half.as_ref(), true).unwrap();
+                let b1 = p.radam.beta1;
+                let b2 = p.radam.beta2;
+                let c1 = 1.0 - b1.powf(step as f32);
+                let c2 = 1.0 - b2.powf(step as f32);
+                for i in 0..4 {
+                    let grad = 0.5 * grad[i];
+                    m[i] = b1 * m[i] + (1.0 - b1) * grad;
+                    v[i] = b2 * v[i] + (1.0 - b2) * grad * grad;
+                    expected[i] = expected[i] * (1.0 - 0.005 * 0.2)
+                        - 0.005 * (m[i] / c1) / ((v[i] / c2).sqrt() + 0.0001);
+                }
+                if let Some(half) = &half {
+                    half.decode(&ctx, &state).unwrap();
+                    m.copy_from_slice(&state.momentum.download(&ctx).unwrap());
+                    v.copy_from_slice(&state.velocity.download(&ctx).unwrap());
+                }
+            }
+            for (actual, reference) in w.download(&ctx).unwrap().iter().zip(expected) {
+                assert!((actual - reference).abs() < 2e-5, "half={half_mode}: {actual} != {reference}");
+            }
+            assert!(g.download(&ctx).unwrap().iter().all(|&x| x == 0.0));
+        }
     }
 
     #[test]

@@ -3634,6 +3634,7 @@ enum OptimizerKind {
     Ranger,
     Sgd,
     RAdam,
+    AdamW,
     #[value(name = "tatara-sgd")]
     TataraSgd,
 }
@@ -3644,6 +3645,7 @@ impl OptimizerKind {
             OptimizerKind::Ranger => "ranger",
             OptimizerKind::Sgd => "sgd",
             OptimizerKind::RAdam => "radam",
+            OptimizerKind::AdamW => "adamw",
             OptimizerKind::TataraSgd => "tatara-sgd",
         }
     }
@@ -5905,6 +5907,9 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.optimizer == OptimizerKind::AdamW && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
+            return Err("AdamW is currently supported only for SFNN2".into());
+        }
         if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_)))
             && (self.sfnn_bn_ft || self.sfnn_bn_l1 || self.sfnn_bn_l2 || self.sfnn_bn_qat
                 || self.sfnn_l1_center || self.sfnn_l2_l3_center) {
@@ -26733,7 +26738,7 @@ fn write_cuda_cpp_sfnn_weights_bin(
     let l2_revival_record = [weights.l2_revival_flags as f32];
     let revival_rng_record = weights.revival_rng.encode();
     let completed_steps_record = [completed_steps as f32];
-    let optimizer_kind_record = [match optimizer { OptimizerKind::Ranger => 0.0, OptimizerKind::Sgd => 1.0, OptimizerKind::TataraSgd => 2.0, OptimizerKind::RAdam => 3.0 }];
+    let optimizer_kind_record = [match optimizer { OptimizerKind::Ranger => 0.0, OptimizerKind::Sgd => 1.0, OptimizerKind::TataraSgd => 2.0, OptimizerKind::RAdam => 3.0, OptimizerKind::AdamW => 4.0 }];
     let optimizer_steps_record = [optimizer_steps as f32];
     let completed_steps_exact = encode_sfnn_exact_step(completed_steps);
     let optimizer_steps_exact = encode_sfnn_exact_step(optimizer_steps);

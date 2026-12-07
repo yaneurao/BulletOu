@@ -379,10 +379,10 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
         }
     }
-    if args.backend != BackendKind::CudaCpp || args.optimizer != OptimizerKind::RAdam
+    if args.backend != BackendKind::CudaCpp || !matches!(args.optimizer, OptimizerKind::RAdam | OptimizerKind::AdamW)
         || !args.loss_bce_with_logits || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
         || args.superbatches.is_none() || args.max_epochs.is_none() {
-        return Err("SFNN2 requires cuda-cpp, RAdam, BCE, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
+        return Err("SFNN2 requires cuda-cpp, RAdam or AdamW, BCE, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
     }
     Ok(())
 }
@@ -399,7 +399,7 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
         test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
         trace_updates: false,
     };
-    eprintln!("  SFNN2: RAdam, Stockfish-style fake quantization, shared L1 factorizer; qvalid uses integer inference");
+    eprintln!("  SFNN2: {}, Stockfish-style fake quantization, shared L1 factorizer; qvalid uses integer inference", args.optimizer.cli_name());
     run_scheduled_batches(&args, &identity)?;
     Ok(())
 }
@@ -412,7 +412,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     validate_sfnn2_factorizer_settings(args)?;
     if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
         || args.initial_state.is_some() || args.initial_dataloader_pos.is_some() || args.transfer_radam_momentum
-        || args.optimizer != OptimizerKind::RAdam || args.lambda != 1.0 || args.batches_per_update != 1
+        || !matches!(args.optimizer, OptimizerKind::RAdam | OptimizerKind::AdamW) || args.lambda != 1.0 || args.batches_per_update != 1
         || !args.ft_factorizer || args.ft_factorizer_alpha != 1.0
         || args.teacher != identity_args.teacher || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
         || effective_batch_size(args) != identity_args.batch_size || args.lr.to_bits() != identity_args.lr.to_bits()
@@ -432,6 +432,15 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         None
     };
     let mut restored = if let Some(path) = previous.as_ref() {
+        let optimizer_path = path.join("sfnn2-optimizer.txt");
+        let saved_optimizer = match std::fs::read_to_string(&optimizer_path) {
+            Ok(value) => value.trim().to_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "radam".to_owned(),
+            Err(e) => return Err(format!("{}: {e}", optimizer_path.display())),
+        };
+        if saved_optimizer != args.optimizer.cli_name() {
+            return Err(format!("SFNN2 checkpoint optimizer is {saved_optimizer}, requested {}; changing optimizer on resume is not supported", args.optimizer.cli_name()));
+        }
         Some(load_numbered_checkpoint(path, identity_args)?)
     } else { None };
     let prior_steps = restored.as_ref().map_or(0, |state| state.optimizer_step);
@@ -539,9 +548,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             ReferenceLoss::Bce { output_inv_scale, .. } => (cuda_cpp_scalar_loss_kind(epoch_args), output_inv_scale),
         };
         let train_started = std::time::Instant::now();
-        let loss = r.step_with_qat_and_lrs(&ctx, sfnn2_runner::Batch {
+        let loss = r.step_with_qat_lrs_optimizer(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
-        }, params, loss_kind, output_inv_scale, true, scheduled_layer_lrs(epoch_args))
+        }, params, loss_kind, output_inv_scale, true, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW)
             .map_err(|e| e.to_string())?.mean;
         train_elapsed += train_started.elapsed();
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
@@ -1125,6 +1134,8 @@ fn write_numbered_checkpoint(
             .map_err(|e| format!("failed to save SFNN2 teacher cursor: {e}"))?;
         std::fs::write(tmp.join("teacher.txt"), format!("{}\n", args.teacher))
             .map_err(|e| format!("failed to save SFNN2 teacher name: {e}"))?;
+        std::fs::write(tmp.join("sfnn2-optimizer.txt"), format!("{}\n", args.optimizer.cli_name()))
+            .map_err(|e| format!("failed to save SFNN2 optimizer identity: {e}"))?;
         std::fs::write(tmp.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME),
             format!("{}\n", configured_epoch_superbatches(args, log.epoch)))
             .map_err(|e| format!("failed to save SFNN2 epoch length: {e}"))?;
@@ -1543,6 +1554,13 @@ mod tests {
             .into_iter().map(Into::into).collect();
         let args = Args::try_parse_from(raw.clone()).unwrap();
         validate_cli_options(&args, &raw).unwrap();
+        let mut adam_raw = raw.clone();
+        let name = adam_raw.iter().position(|s| s == "radam").unwrap();
+        adam_raw[name] = "adamw".into();
+        let adam = Args::try_parse_from(adam_raw.clone()).unwrap();
+        assert_eq!(adam.optimizer, OptimizerKind::AdamW);
+        validate_cli_options(&adam, &adam_raw).unwrap();
+        check_scheduled_epoch_settings(&adam, 1).unwrap();
         let mut invalid = raw.clone();
         invalid.push("--sfnn-bn-ft".into());
         assert!(validate_cli_options(&args, &invalid).unwrap_err().contains("sfnn-bn-ft"));
@@ -1878,6 +1896,42 @@ mod tests {
         assert!(run_scheduled_batches(&args, &identity).unwrap_err().contains("existing checkpoints or summary"));
         assert_eq!(std::fs::read(&summary).unwrap(), b"keep existing summary");
         assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; writes ~2.5 GiB"]
+    fn actual_adamw_saves_and_resumes_without_optimizer_mismatch() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-adamw-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
+            "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
+            "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
+            "--loader-threads", "2", "--batch-queue-size", "1",
+            "--optimizer", "adamw", "--lr", "0.001", "--lr-min", "0.0001", "--score-drop-abs", "0",
+        ]).unwrap();
+        let identity = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress,
+            steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: None, test_positions: 17, validation_every: 0,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
+        };
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        let checkpoint = root.join("0001-0001sb");
+        assert_eq!(std::fs::read_to_string(checkpoint.join("sfnn2-optimizer.txt")).unwrap().trim(), "adamw");
+        args.resume = Some(true);
+        args.max_epochs = Some(2);
+        args.optimizer = OptimizerKind::RAdam;
+        assert!(run_scheduled_batches(&args, &identity).unwrap_err().contains("checkpoint optimizer is adamw"));
+        args.optimizer = OptimizerKind::AdamW;
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        assert!(is_complete_checkpoint_dir(&root.join("0002-0001sb")));
+        assert!(root.starts_with(std::env::temp_dir()));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
