@@ -187,6 +187,42 @@ struct Probe {
     before: Vec<f32>,
 }
 
+/// Construct the same runner for a fresh run or a scheduled resume.
+fn make_sfnn2_runner(
+    ctx: &Context, arch: ReferenceArch, batch: usize, active: usize, seed: u64,
+    state: Option<&sfnn2_checkpoint::Checkpoint>,
+) -> Result<sfnn2_runner::Runner, String> {
+    let factorizer = sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 };
+    let fresh;
+    let groups = if let Some(state) = state {
+        if state.shape.batch != batch || state.shape.active != active
+            || state.shape.rows != arch.rows() + 1629 || state.shape.width != sfnn2_file::FT_WIDTH
+            || state.shape.stacks != arch.stacks() || state.snapshot.weights.len() != 10
+            || state.snapshot.ft_factorizer != Some(factorizer)
+        {
+            return Err("SFNN2 checkpoint architecture, factorizer or batch layout differs".into());
+        }
+        &state.snapshot.weights
+    } else {
+        fresh = sfnn2_init::InitialModel::new(sfnn2_init::Shape {
+            physical_rows: arch.rows(), virtual_rows: 1629, width: sfnn2_file::FT_WIDTH,
+            stacks: arch.stacks(), shared_l1: true,
+        }, seed).map_err(str::to_owned)?.groups;
+        &fresh
+    };
+    let init = sfnn2_runner::InitialWeights {
+        ft: &groups[0], ft_bias: &groups[1], l1: &groups[2], l1_bias: &groups[3],
+        l2: &groups[4], l2_bias: &groups[5], output: &groups[6], output_bias: &groups[7],
+    };
+    let runner = sfnn2_runner::Runner::new_with_factorizer(ctx, batch, active, arch.rows() + 1629,
+        sfnn2_file::FT_WIDTH, arch.stacks(), init, Some(factorizer)).map_err(|e| e.to_string())?
+        .with_shared_l1(ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
+    if let Some(state) = state {
+        runner.restore(ctx, &state.snapshot).map_err(|e| e.to_string())?;
+    }
+    Ok(runner)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReferenceValidation {
     pub positions: usize,
@@ -332,53 +368,9 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         let cursor = sample.dataloader_pos;
         let b = sample.batch;
         if runner.is_none() {
-            let fresh_groups;
-            let groups = if let Some((state, _)) = restored.as_ref() {
-                if state.shape.active != b.layout.max_active || state.shape.batch != b.layout.batch_size {
-                    return Err("reference checkpoint batch layout differs from teacher".into());
-                }
-                &state.snapshot.weights
-            } else {
-                fresh_groups = sfnn2_init::InitialModel::new(
-                    sfnn2_init::Shape {
-                        physical_rows: reference_arch.rows(),
-                        virtual_rows: 1629,
-                        width: sfnn2_file::FT_WIDTH,
-                        stacks: reference_arch.stacks(),
-                        shared_l1: true,
-                    },
-                    args.seed,
-                )
-                .map_err(str::to_owned)?
-                .groups;
-                &fresh_groups
-            };
-            let init = sfnn2_runner::InitialWeights {
-                ft: &groups[0],
-                ft_bias: &groups[1],
-                l1: &groups[2],
-                l1_bias: &groups[3],
-                l2: &groups[4],
-                l2_bias: &groups[5],
-                output: &groups[6],
-                output_bias: &groups[7],
-            };
-            let r = sfnn2_runner::Runner::new_with_factorizer(
-                &ctx,
-                b.layout.batch_size,
-                b.layout.max_active,
-                reference_arch.rows() + 1629,
-                sfnn2_file::FT_WIDTH,
-                reference_arch.stacks(),
-                init,
-                Some(sfnn2_ft::Factorizer { base: reference_arch.rows(), virtual_rows: 1629, alpha: 1.0 }),
-            )
-            .map_err(|e| e.to_string())?;
-            let r = r.with_shared_l1(&ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
-            if let Some((state, _)) = restored.take() {
-                r.restore(&ctx, &state.snapshot).map_err(|e| e.to_string())?;
-            }
-            runner = Some(r);
+            let state = restored.take().map(|(state, _)| state);
+            runner = Some(make_sfnn2_runner(&ctx, reference_arch, b.layout.batch_size, b.layout.max_active,
+                args.seed, state.as_ref())?);
         }
         if args.trace_updates && probes.is_none() {
             probes = Some(make_update_probes(runner.as_ref().unwrap(), &ctx, &b, reference_arch)?);
@@ -785,6 +777,20 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 mod tests {
     use super::*;
     #[test]
+    fn scheduled_runner_rejects_incompatible_checkpoint_before_allocating() {
+        let ctx = Context::new(0).unwrap();
+        let state = sfnn2_checkpoint::Checkpoint {
+            shape: sfnn2_checkpoint::Shape { batch: 16, active: 40, rows: 1, width: 2, stacks: 1 },
+            epoch: 0, superbatch: 1, optimizer_step: 1, teacher_cursor: vec![],
+            snapshot: sfnn2_runner::Snapshot { weights: vec![], optimizer: vec![], ft_factorizer: None },
+        };
+        let error = match make_sfnn2_runner(&ctx, ReferenceArch::Halfka, 16, 40, 1, Some(&state)) {
+            Ok(_) => panic!("incompatible checkpoint accepted"),
+            Err(error) => error,
+        };
+        assert!(error.contains("checkpoint architecture"));
+    }
+    #[test]
     #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; runs 64 65536-position batches"]
     fn actual_full_size_reference_batch() {
         let args = ReferenceArgs {
@@ -1072,6 +1078,26 @@ mod tests {
         let report = run(&args).unwrap();
         assert_eq!(report.steps, 2);
         assert!(report.first_loss.is_finite() && report.last_loss.is_finite());
+    }
+
+    #[test]
+    #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS"]
+    fn actual_cyf_runner_uses_the_same_initialization_path() {
+        let args = ReferenceArgs {
+            arch: CYF_ARCH.into(),
+            teacher: std::env::var("BULLETOU_SFNN2_TEACHER").unwrap(),
+            progress_bin: std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap().into(),
+            steps: 2, batch_size: 16, lr: 0.001, device: 0, seed: 1,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: None, test_positions: 1024, validation_every: 0,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: true,
+        };
+        let report = run(&args).unwrap();
+        assert_eq!(report.steps, 2);
+        assert!(report.last_loss.is_finite());
+        for name in ["FT-piece", "FT-threat", "FT-CYF_EK"] {
+            assert!(report.trace.iter().any(|group| group.name == name && group.changed > 0), "{name}");
+        }
     }
 
     #[test]
