@@ -1,6 +1,7 @@
-//! Correctness-first SFNN2 reference runner; not wired to BulletOu CLI.
-//! Mixed precision, production resume and acceleration are not implemented.
+//! SFNN2 CUDA runner used by the supported training and reference paths.
+//! Optional FP16 FT moments are experimental and do not implement all_optim.
 use super::*;
+use std::cell::{Cell, RefCell};
 
 pub struct InitialWeights<'a> {
     pub ft: &'a [f32],
@@ -61,6 +62,8 @@ pub struct Runner {
     entry: F32Buffer,
     weights: Vec<F32Buffer>,
     optimizer: Vec<RangerParamState>,
+    ft_half_moments: RefCell<Option<FtHalfMoments>>,
+    ft_half_counts: Cell<[u64; 2]>,
     gradients: Vec<F32Buffer>,
     ft_out: F32Buffer,
     ft_cache: F32Buffer,
@@ -162,6 +165,8 @@ impl Runner {
             entry: F32Buffer::new(ctx, batch)?,
             weights,
             optimizer,
+            ft_half_moments: RefCell::new(None),
+            ft_half_counts: Cell::new([0; 2]),
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,
             ft_cache: F32Buffer::new(ctx, (batch * width + 1) / 2)?,
@@ -284,6 +289,9 @@ impl Runner {
     ) -> Result<ScalarLossReadback> {
         self.validate_batch(&batch)?;
         params.validate()?;
+        if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
+            return Err(CudaCppError::message("SFNN2 FP16 FT moments currently support RAdam only"));
+        }
         if [lrs.ft, lrs.l1, lrs.l2, lrs.l2_bias, lrs.output].into_iter().any(|v| !v.is_finite() || v < 0.0) {
             return Err(CudaCppError::message("invalid SFNN2 layer learning-rate multiplier"));
         }
@@ -407,7 +415,8 @@ impl Runner {
         )?;
         for i in 0..self.weights.len() {
             let s = &self.optimizer[i];
-            ranger_update_device(
+            let half = self.ft_half_moments.borrow();
+            ranger_update_device_with_half_moments(
                 ctx,
                 group_params[i],
                 RangerDeviceStateMut {
@@ -417,6 +426,7 @@ impl Runner {
                     velocity: &s.velocity,
                     slow_params: &s.slow_params,
                 },
+                if i == 0 { half.as_ref() } else { None },
             )?;
         }
         if self.weights.len() == 10 {
@@ -448,7 +458,37 @@ impl Runner {
         sfnn2_ft::probe(ctx, &self.ft_out, offsets)
     }
 
+    /// Experimental FP16 FT optimizer moments. This does not enable all_optim.
+    pub fn set_ft_half_moments(&self, ctx: &Context, enabled: bool) -> Result<()> {
+        let mut half = self.ft_half_moments.borrow_mut();
+        if enabled && half.is_none() {
+            if self.weights[0].len() % 4 != 0 {
+                return Err(CudaCppError::message("SFNN2 FP16 FT moments require a length divisible by four"));
+            }
+            *half = Some(FtHalfMoments::new(ctx, &self.optimizer[0], false)?);
+        } else if !enabled {
+            if let Some(state) = half.as_ref() {
+                state.decode(ctx, &self.optimizer[0])?;
+                let counts = state.take_counts(ctx)?;
+                let previous = self.ft_half_counts.get();
+                self.ft_half_counts.set([previous[0].saturating_add(counts[0]), previous[1].saturating_add(counts[1])]);
+            }
+            *half = None;
+        }
+        Ok(())
+    }
+
+    /// Read and reset the clipped and NaN FP16 moment counters.
+    pub fn take_ft_half_moment_counts(&self, ctx: &Context) -> Result<[u64; 2]> {
+        let current = match self.ft_half_moments.borrow().as_ref() {
+            Some(state) => state.take_counts(ctx)?, None => [0; 2],
+        };
+        let previous = self.ft_half_counts.replace([0; 2]);
+        Ok([previous[0].saturating_add(current[0]), previous[1].saturating_add(current[1])])
+    }
+
     pub fn snapshot(&self, ctx: &Context) -> Result<Snapshot> {
+        if let Some(half) = self.ft_half_moments.borrow().as_ref() { half.decode(ctx, &self.optimizer[0])?; }
         Ok(Snapshot {
             weights: self.download_weights(ctx)?,
             optimizer: self.optimizer.iter().map(|s| s.download(ctx)).collect::<Result<Vec<_>>>()?,
@@ -481,6 +521,8 @@ impl Runner {
                 return Err(CudaCppError::message(format!("invalid SFNN2 reference snapshot group {i}")));
             }
         }
+        let half_enabled = self.ft_half_moments.borrow().is_some();
+        if half_enabled { self.set_ft_half_moments(ctx, false)?; }
         for i in 0..self.weights.len() {
             self.weights[i].upload(ctx, &snapshot.weights[i])?;
             let o = &snapshot.optimizer[i];
@@ -490,6 +532,7 @@ impl Runner {
                 RangerParamHostState { momentum: &o.momentum, velocity: &o.velocity, slow_params: &o.slow_params },
             )?;
         }
+        if half_enabled { self.set_ft_half_moments(ctx, true)?; }
         Ok(())
     }
 }
@@ -497,6 +540,73 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn half_ft_moments_toggle_and_restore_continue_training() {
+        let ctx = Context::new(0).unwrap();
+        let ft = vec![0.1, 0.05, 0.15, 0.05, 0.2, 0.1, 0.05, 0.1, 0.01, -0.02, 0.01, -0.02];
+        let ft_bias = vec![0.2, 0.3, 0.25, 0.2];
+        let l1 = vec![0.01; 64]; let l1_bias = vec![0.15; 16];
+        let l2 = vec![0.02; 1024]; let l2_bias = vec![0.1; 32];
+        let output = vec![0.01; 96]; let output_bias = vec![0.0];
+        let runner = Runner::new_with_factorizer(&ctx, 1, 2, 3, 4, 1, InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias, l2: &l2,
+            l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }, Some(sfnn2_ft::Factorizer { base: 2, virtual_rows: 1, alpha: 0.5 })).unwrap()
+            .with_shared_l1(&ctx, &[0.02; 64], &[0.01; 16]).unwrap();
+        let batch = || Batch { stm: &[0, 1], nstm: &[1, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+        let mut p = RangerUpdateParams { radam: RAdamUpdateParams { learning_rate: 0.001, step: 1, ..Default::default() },
+            lookahead_period: u64::MAX, ..Default::default() };
+        runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        let fp32 = runner.snapshot(&ctx).unwrap();
+        runner.set_ft_half_moments(&ctx, true).unwrap();
+        for step in 2..=6 {
+            p.radam.step = step;
+            runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        }
+        let saved = runner.snapshot(&ctx).unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-sfnn2-half-moments-{}-{nonce}.bin", std::process::id()));
+        let checkpoint = crate::sfnn2_checkpoint::Checkpoint {
+            shape: crate::sfnn2_checkpoint::Shape { batch: 1, active: 2, rows: 3, width: 4, stacks: 1 },
+            epoch: 1, superbatch: 1, optimizer_step: 6, teacher_cursor: vec![1, 2, 3], snapshot: saved.clone(),
+        };
+        checkpoint.save_new(&path).unwrap();
+        let loaded = crate::sfnn2_checkpoint::Checkpoint::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.snapshot, saved);
+        assert_ne!(saved.weights[0], fp32.weights[0]);
+        assert!(saved.optimizer[0].momentum.iter().any(|&x| x != 0.0));
+        let mut invalid = saved.clone(); invalid.optimizer[0].momentum[0] = f32::NAN;
+        assert!(runner.restore(&ctx, &invalid).is_err());
+        assert_eq!(runner.snapshot(&ctx).unwrap(), saved);
+        p.radam.step = 7;
+        runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        let expected = runner.snapshot(&ctx).unwrap();
+        runner.restore(&ctx, &loaded.snapshot).unwrap();
+        runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
+        runner.set_ft_half_moments(&ctx, false).unwrap();
+        assert_eq!(runner.snapshot(&ctx).unwrap(), expected);
+        p.radam.step = 8;
+        runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, true).unwrap();
+        let after_fp32 = runner.snapshot(&ctx).unwrap();
+        runner.set_ft_half_moments(&ctx, true).unwrap();
+        assert_eq!(runner.snapshot(&ctx).unwrap().weights, after_fp32.weights);
+        assert_eq!(runner.take_ft_half_moment_counts(&ctx).unwrap()[1], 0);
+        let before_sgd = runner.snapshot(&ctx).unwrap();
+        let mut sgd = p; sgd.sgd_momentum = Some(0.9);
+        assert!(runner.step_with_qat(&ctx, batch(), sgd, ScalarLossKind::BceWithLogits, 1.0, true).is_err());
+        assert_eq!(runner.snapshot(&ctx).unwrap(), before_sgd);
+        runner.set_ft_half_moments(&ctx, false).unwrap();
+        let mut overflowing = runner.snapshot(&ctx).unwrap();
+        overflowing.optimizer[0].momentum[0] = 1.0;
+        runner.restore(&ctx, &overflowing).unwrap();
+        runner.set_ft_half_moments(&ctx, true).unwrap();
+        runner.set_ft_half_moments(&ctx, false).unwrap();
+        assert!(runner.take_ft_half_moment_counts(&ctx).unwrap()[0] >= 1);
+        assert_eq!(runner.take_ft_half_moment_counts(&ctx).unwrap(), [0, 0]);
+        assert!(runner.snapshot(&ctx).unwrap().optimizer[0].momentum[0] < 1.0);
+    }
     #[test]
     fn runner_trains_and_rejects_invalid_batch_without_updating() {
         train_and_resume(false, false);
