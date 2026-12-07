@@ -203,9 +203,11 @@ mod tests {
         let w3 = f(&[0.05; 192]); let b3 = f(&[0.0; 2]);
         let shared_w = f(&[0.125; 64]); let shared_b = f(&[0.05; 16]);
         for batch in [31, 32, 33, 64, 65, 128, 129] {
-            for invalid in [false, true] {
+            for (invalid, pattern) in [(false, 0), (false, 1), (false, 2), (true, 0), (true, 1), (true, 2)] {
                 let inputs: Vec<f32> = (0..batch * 4).map(|i| (1 + i % 7) as f32 / 32.0).collect();
-                let mut bucket_values: Vec<i32> = (0..batch).map(|i| (i % 2) as i32).collect();
+                let mut bucket_values: Vec<i32> = (0..batch).map(|i| match pattern {
+                    0 => 0, 1 => (i % 2) as i32, _ => ((i*i + 3*i) % 7 < 3) as i32,
+                }).collect();
                 if invalid { bucket_values[batch / 2] = -1; }
                 let upstream: Vec<f32> = (0..batch).map(|i| (i as f32 % 9.0 - 4.0) / 17.0).collect();
                 let x = f(&inputs); let buckets = I32Buffer::from_host(&ctx, &bucket_values).unwrap();
