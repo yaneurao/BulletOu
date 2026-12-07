@@ -258,6 +258,23 @@ fn scheduled_layer_lrs(args: &Args) -> sfnn2_runner::LayerLrMultipliers {
         l2: args.sfnn_l2_lr_mult, l2_bias: args.sfnn_l2_bias_lr_mult, output: args.sfnn_l3_lr_mult }
 }
 
+fn validate_sfnn2_factorizer_settings(args: &Args) -> Result<(), String> {
+    if args.sfnn_factorized == Some(false)
+        || args.sfnn_factorizer.is_some_and(|spec| spec != SfnnFactorizerSpec::SHARED)
+        || args.sfnn_factorizer_alpha.is_some_and(|alpha| !alpha.is_default())
+        || args.sfnn_factorizer_residual_decay != 0.0 || args.sfnn_bucket_counts.is_some() {
+        return Err("SFNN2 scheduled training currently requires L1 shared factorizer with coefficient 1 and no bucket-count gates".into());
+    }
+    if let Some(json) = &args.epoch_settings_json {
+        let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)
+            .map_err(|e| format!("invalid epoch settings: {e}"))?;
+        if settings.contains_key("sfnn_l1_factorizer") {
+            return Err("SFNN2 scheduled L1 factorizer changes are not supported yet".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum ReferenceLoss {
     Legacy,
@@ -284,6 +301,7 @@ fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
 }
 
 fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), String> {
+    validate_sfnn2_factorizer_settings(args)?;
     let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
     let incompatible = at.all_optim || !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
         || at.sfnn_ft_fp16 || at.sfnn_ft_fp16_grad || at.sfnn_ft_fp16_act || at.sfnn_ft_fp16_moments
@@ -294,6 +312,8 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
         || at.sfnn_freeze_l1 || at.sfnn_l1_initial_lr_suppress_sb != 0
         || at.sfnn_l1_revive || at.sfnn_l2_revive || at.sfnn_ft_revive || at.sfnn_gptq
         || at.sfnn_norm_loss_strength != 0.0 || at.sfnn_saturation_penalty != 0.0
+        || at.sfnn_ft_saturation_penalty != 0.0 || at.sfnn_update_scope != SfnnUpdateScopeArg::All
+        || at.sfnn_bn_ft || at.sfnn_bn_l1 || at.sfnn_bn_l2 || at.sfnn_bn_qat
         || at.sfnn_l1_center || at.sfnn_l2_l3_center;
     if incompatible { return Err(format!("unsupported SFNN2 scheduled settings at epoch {epoch}")); }
     scheduled_radam_params(&at, 1, at.lr)?;
@@ -321,6 +341,7 @@ fn validate_sfnn2_prefetch(format: DataFormat, queue_depth: usize) -> Result<(),
 #[allow(dead_code)]
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
     let arch = ReferenceArch::parse(&identity_args.arch)?;
+    validate_sfnn2_factorizer_settings(args)?;
     if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
         || args.initial_state.is_some() || args.initial_dataloader_pos.is_some() || args.transfer_radam_momentum
         || args.optimizer != OptimizerKind::RAdam || args.lambda != 1.0 || args.batches_per_update != 1
@@ -1347,6 +1368,26 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduled_factorizer_rejects_configuration_that_would_be_ignored() {
+        let args = Args::try_parse_from(["bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH]).unwrap();
+        assert!(validate_sfnn2_factorizer_settings(&args).is_ok());
+        let mut shared = args.clone();
+        shared.sfnn_factorizer = Some(SfnnFactorizerSpec::SHARED);
+        assert!(validate_sfnn2_factorizer_settings(&shared).is_ok());
+        let mut pair = args.clone();
+        pair.sfnn_factorizer = Some(SfnnFactorizerSpec::PAIR);
+        assert!(validate_sfnn2_factorizer_settings(&pair).unwrap_err().contains("shared"));
+        let mut none = args.clone();
+        none.sfnn_factorized = Some(false);
+        assert!(validate_sfnn2_factorizer_settings(&none).is_err());
+        let mut alpha = args.clone();
+        alpha.sfnn_factorizer_alpha = Some(SfnnFactorizerAlphaSpec { shared: 0.5, ..SfnnFactorizerAlphaSpec::ONE });
+        assert!(validate_sfnn2_factorizer_settings(&alpha).is_err());
+        let mut scheduled = args;
+        scheduled.epoch_settings_json = Some(r#"{"sfnn_l1_factorizer":{"epoch1":"shared","epoch3":"pair"}}"#.into());
+        assert!(validate_sfnn2_factorizer_settings(&scheduled).unwrap_err().contains("changes"));
+    }
     #[test]
     fn scheduled_bce_uses_configured_teacher_and_output_scaling() {
         let mut args = Args::try_parse_from([
