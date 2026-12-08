@@ -110,6 +110,39 @@ __global__ void sfnn2_ft_pregrad_kernel(const float* upstream, const float* outp
     pre[unit + half] = sfnn_scaled_half_gradient(dy, scale, counts);
 }
 
+// Four positions share a tile of 64 channels. Reduce their bias gradients
+// before updating global memory; weight gradients keep per-position rounding.
+__global__ void sfnn2_ft_pregrad_bias_tile(const float* upstream, const float* output,
+    const unsigned short* cache, __half* first, __half* second, float* gb,
+    size_t batch, size_t width, unsigned long long* counts) {
+    __shared__ float sx[4][64], sy[4][64];
+    const unsigned slot = threadIdx.x / 64, u = threadIdx.x % 64;
+    const size_t tiles = width / 64;
+    const size_t sample = (static_cast<size_t>(blockIdx.x) / tiles) * 4 + slot;
+    const size_t column = (static_cast<size_t>(blockIdx.x) % tiles) * 64 + u;
+    const size_t half = width / 2, unit = column % half;
+    float dx = 0.0f, dy = 0.0f;
+    if (sample < batch) {
+        const size_t t = sample * width + column;
+        const unsigned packed = cache[t];
+        const int x = packed & 255, y = packed >> 8;
+        const float g = upstream[t];
+        const bool valid = !isnan(output[t]);
+        dx = valid && x > 0 && x < 255 ? g * (y / 256.0f) : 0.0f;
+        dy = valid && y > 0 && y < 255 ? g * (x / 256.0f) : 0.0f;
+        __half* pre = (column < half ? first : second) + sample * width;
+        const float scale = 16384.0f * static_cast<float>(batch);
+        pre[unit] = sfnn_scaled_half_gradient(dx, scale, counts);
+        pre[unit + half] = sfnn_scaled_half_gradient(dy, scale, counts);
+    }
+    sx[slot][u] = dx; sy[slot][u] = dy;
+    __syncthreads();
+    if (slot == 0) {
+        atomicAdd(gb + unit, (sx[0][u] + sx[1][u]) + (sx[2][u] + sx[3][u]));
+        atomicAdd(gb + unit + half, (sy[0][u] + sy[1][u]) + (sy[2][u] + sy[3][u]));
+    }
+}
+
 __global__ void sfnn2_ft_virtual_grad_kernel(float* gradients, size_t base, size_t virtual_rows,
     size_t width, float alpha) {
     const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -153,8 +186,14 @@ extern "C" int bulletou_sfnn2_ft_reference(
         if (prepare_sfnn_ft_half_gradients(ctx, n)) return -1;
         __half* first = ctx->sfnn_ft_half_grads;
         __half* second = first + n;
-        sfnn2_ft_pregrad_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,output->ptr,
-            reinterpret_cast<unsigned short*>(cache->ptr),first,second,gb->ptr,batch,width,ctx->sfnn_ft_half_grad_clipped);
+        if (std::getenv("BULLETOU_SFNN2_FT_BIAS_REFERENCE") == nullptr) {
+            const size_t tile_blocks = ((batch + 3) / 4) * (width / 64);
+            sfnn2_ft_pregrad_bias_tile<<<static_cast<unsigned>(tile_blocks),256,0,ctx->stream>>>(upstream->ptr,output->ptr,
+                reinterpret_cast<unsigned short*>(cache->ptr),first,second,gb->ptr,batch,width,ctx->sfnn_ft_half_grad_clipped);
+        } else {
+            sfnn2_ft_pregrad_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,output->ptr,
+                reinterpret_cast<unsigned short*>(cache->ptr),first,second,gb->ptr,batch,width,ctx->sfnn_ft_half_grad_clipped);
+        }
         if (check_kernel_launch("SFNN2 FT pregrad") ||
             launch_sfnn_inverse_index_for_perspective(ctx,stm->ptr,nullptr,gw->ptr,batch,active,base,width,1,first,1.0f/(16384.0f*batch)) ||
             launch_sfnn_inverse_index_for_perspective(ctx,nstm->ptr,nullptr,gw->ptr,batch,active,base,width,1,second,1.0f/(16384.0f*batch))) return -1;

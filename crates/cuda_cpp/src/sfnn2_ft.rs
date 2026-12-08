@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn inverse_index_half_gradients_match_reference_with_factorizer() {
         let ctx = Context::new(0).unwrap();
-        let (batch, width, base, virtual_rows, active) = (1024, 1024, 73_305, 1_629, 3);
+        let (batch, width, base, virtual_rows, active) = (1025, 1024, 73_305, 1_629, 3);
         let rows = base + virtual_rows;
         let mut stm = Vec::with_capacity(batch * active);
         let mut nstm = Vec::with_capacity(batch * active);
