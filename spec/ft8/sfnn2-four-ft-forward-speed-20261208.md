@@ -24,3 +24,7 @@ SFNN2のfake quantization付きFT forwardで、隣接する4 unitを同じスレ
 ## 検証
 
 範囲外重み・NaN・無効特徴・factorizerを含む入力でFT幅1024、1536、2048、2304の出力とキャッシュを参照経路と比較し一致を確認。CYF追加特徴の範囲外重みにfactorizerを加えないテストも実施。SFNN2関連CUDAテスト50件、releaseビルド、環境変数なしのFT2048・2304でのtrue／false各1 batchの学習・検証も成功した。
+
+## 採用しなかった8 unit版
+
+8 unitで特徴を共有する試作は出力・キャッシュの照合テストに成功したが、同一バイナリの実教師データ・RAdam・lambda=1・39,976,960局面/sbの4 sb目では、FT2048・all_optim=trueが4 unit 31.7秒／8 unit 32.7秒、FT2304・all_optim=falseが4 unit 39.9秒／8 unit 40.6秒で遅くなったため取り消した。各1回の測定。
