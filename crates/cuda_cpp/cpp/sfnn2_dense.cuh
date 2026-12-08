@@ -53,7 +53,7 @@ __global__ void sfnn2_dense_reference_kernel(
     const float* upstream, float* output, float* gx, float* gw1, float* gb1,
     float* gw2, float* gb2, float* gw3, float* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
-    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1) {
+    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1, bool tiled_gx) {
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     if (cache && !upstream) cache[sample*145+144] = NAN;
@@ -185,7 +185,7 @@ __global__ void sfnn2_dense_reference_kernel(
             if (gshared_w) sfnn2_shared_atomic_add(gshared_w+i*inputs+j, grad);
         }
     }
-    for (size_t j = 0; j < inputs; ++j) {
+    if (!tiled_gx) for (size_t j = 0; j < inputs; ++j) {
         float v = 0.0f;
         for (size_t i = 0; i < 16; ++i) {
             const size_t index=(b*16+i)*inputs+j;
@@ -194,6 +194,40 @@ __global__ void sfnn2_dense_reference_kernel(
         }
         gx[sample*inputs+j] = v;
     }
+}
+
+// Compute dL/dFT for 16 positions and 32 input channels per block. L1
+// weights are shared by all positions in the same bucket.
+__global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed char* quant,
+    const float* cache, const int* offsets, const int* positions, const int* tiles,
+    float* gx, size_t inputs) {
+    __shared__ float ws[16][33], ds[16][17];
+    __shared__ int samples[16];
+    const int bucket = tiles[2*blockIdx.y];
+    if (bucket < 0) return;
+    const int start = tiles[2*blockIdx.y+1];
+    const unsigned tid = threadIdx.x, row = tid / 32, col = tid % 32;
+    if (tid < 16) samples[tid] = start + static_cast<int>(tid) < offsets[bucket+1] ? positions[start+tid] : -1;
+    __syncthreads();
+    const size_t j = static_cast<size_t>(blockIdx.x)*32+col;
+    const size_t wi = (static_cast<size_t>(bucket)*16+row)*inputs+j;
+    const int q = j < inputs ? quant[wi] : 0;
+    ws[row][col] = q == -128 ? sfnn2_weight(weights[wi],128.0f,2) : q/128.0f;
+    if (tid < 256) {
+        const unsigned sample_slot = tid / 16, unit = tid % 16;
+        const int sample = samples[sample_slot];
+        ds[sample_slot][unit] = sample >= 0 && isfinite(cache[static_cast<size_t>(sample)*145+144])
+            ? cache[static_cast<size_t>(sample)*145+unit] : 0.0f;
+    }
+    __syncthreads();
+    const int sample = samples[row];
+    if (sample < 0 || j >= inputs) return;
+    float value = 0.0f;
+    if (isfinite(cache[static_cast<size_t>(sample)*145+144])) {
+        #pragma unroll
+        for (unsigned i=0; i<16; ++i) value += ds[row][i]*ws[i][col];
+    }
+    gx[static_cast<size_t>(sample)*inputs+j] = value;
 }
 
 // Matrix product for one bucket: all 16 units reuse a tile of 32 inputs
@@ -263,18 +297,32 @@ extern "C" int bulletou_sfnn2_dense_reference(
     if (block_count_1d(batch,128,&blocks,"SFNN2 dense reference")) return -1;
     const bool tiled_l1 = upstream && cache && qat == 2 && transposed && !shared_w && !gshared_w &&
         inputs == 1024 && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
+    const bool tiled_gx = tiled_l1 && quant_w1 && (batch+15)/16+stacks <= 65535 &&
+        std::getenv("BULLETOU_SFNN2_GX_REFERENCE") == nullptr;
     sfnn2_dense_reference_kernel<<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr,
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr,
         gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr,
         batch,inputs,stacks,qat,shared_w?shared_w->ptr:nullptr,shared_b?shared_b->ptr:nullptr,
-        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr,transposed,tiled_l1);
+        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr,transposed,tiled_l1,tiled_gx);
     if (check_kernel_launch("SFNN2 dense reference")) return -1;
     if (tiled_l1) {
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
         const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks));
         sfnn2_l1_grad_tiled<<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
             ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
-        return check_kernel_launch("SFNN2 tiled L1 gradients");
+        if (check_kernel_launch("SFNN2 tiled L1 gradients")) return -1;
+        if (tiled_gx) {
+            const size_t max_tiles = (batch+15)/16 + stacks;
+            if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*max_tiles,"SFNN2 gx bucket tiles")) return -1;
+            if (cudaMemsetAsync(ctx->dense_qat_bucket_tiles,0xff,2*max_tiles*sizeof(int),ctx->stream) != cudaSuccess)
+                return fail_message("SFNN2 gx bucket tiles reset failed");
+            dense_qat_make_bucket_tiles<<<1,1,0,ctx->stream>>>(ctx->sfnn_inverse_offsets,ctx->dense_qat_bucket_tiles,stacks);
+            const dim3 gx_grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(max_tiles));
+            sfnn2_l1_input_grad_tiled<<<gx_grid,512,0,ctx->stream>>>(w1->ptr,reinterpret_cast<const signed char*>(quant_w1->ptr),
+                cache->ptr,ctx->sfnn_inverse_offsets,ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,gx->ptr,inputs);
+            return check_kernel_launch("SFNN2 tiled L1 input gradients");
+        }
+        return 0;
     }
     return 0;
 }

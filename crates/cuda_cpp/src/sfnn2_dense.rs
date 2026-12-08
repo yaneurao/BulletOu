@@ -242,7 +242,9 @@ mod tests {
         let x = f(&host_x);
         let buckets: Vec<i32> = (0..batch).map(|i| if i % 101 == 0 { -1 } else if i % 7 == 0 { 1 } else { 0 }).collect();
         let buckets = I32Buffer::from_host(&ctx, &buckets).unwrap();
-        let w1 = f(&(0..stacks*16*inputs).map(|i| ((i % 11) as f32 - 5.0) / 256.0).collect::<Vec<_>>());
+        let mut w1_host: Vec<f32> = (0..stacks*16*inputs).map(|i| ((i % 11) as f32 - 5.0) / 256.0).collect();
+        w1_host[0] = 2.1;
+        let w1 = f(&w1_host);
         let b1 = f(&vec![0.1; stacks*16]);
         let w2 = f(&vec![0.03; stacks*32*32]);
         let b2 = f(&vec![0.04; stacks*32]);
@@ -251,6 +253,8 @@ mod tests {
         let upstream = f(&(0..batch).map(|i| ((i % 13) as f32 - 6.0) / 128.0).collect::<Vec<_>>());
         let output = F32Buffer::new(&ctx, batch).unwrap();
         let cache = F32Buffer::new(&ctx, batch * 145).unwrap();
+        let quant = F32Buffer::new(&ctx, (stacks*16*inputs+3)/4).unwrap();
+        prepare_l1_mode(&ctx, &w1, None, &quant, inputs, stacks, true).unwrap();
         let make_grads = || [batch*inputs, stacks*16*inputs, stacks*16, stacks*32*32,
             stacks*32, stacks*96, stacks].map(|n| F32Buffer::new(&ctx,n).unwrap());
         let fast = make_grads();
@@ -259,7 +263,7 @@ mod tests {
             &ctx, &x, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
             &output, grads.map(|g| Gradients { upstream: &upstream, input: &g[0], w1: &g[1], b1: &g[2],
                 w2: &g[3], b2: &g[4], w3: &g[5], b3: &g[6] }),
-            batch, inputs, stacks, 2, None, cached, None, true).unwrap();
+            batch, inputs, stacks, 2, None, cached, Some(&quant), true).unwrap();
         run(None, Some(&cache));
         run(Some(&fast), Some(&cache));
         run(Some(&reference), None);
