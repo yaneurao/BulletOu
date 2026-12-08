@@ -238,6 +238,62 @@ pub(crate) fn forward_backward_factorized_mode(
 mod tests {
     use super::*;
     #[test]
+    fn paired_fake_forward_matches_reference_including_out_of_range() {
+        let ctx = Context::new(0).unwrap();
+        for width in [12usize, 1024, 1536, 2048, 2304] {
+            let batch=3; let active=3; let base=4; let virtual_rows=2; let rows=base+virtual_rows;
+            let stm=I32Buffer::from_host(&ctx,&[0,1,-1, 2,3,-1, 0,4,-1]).unwrap();
+            let nstm=I32Buffer::from_host(&ctx,&[1,2,-1, 0,3,-1, 0,2,-1]).unwrap();
+            let mut host: Vec<f32>=(0..rows*width).map(|i| ((i%31) as f32-15.0)/256.0).collect();
+            host[0]=0.75; host[width/2+1]=-0.75; host[width+3]=f32::NAN;
+            let weights=F32Buffer::from_host(&ctx,&host).unwrap();
+            let bias=F32Buffer::from_host(&ctx,&(0..width).map(|i| (i%5) as f32/8.0).collect::<Vec<_>>()).unwrap();
+            let out_fast=F32Buffer::new(&ctx,batch*width).unwrap(); let out_ref=F32Buffer::new(&ctx,batch*width).unwrap();
+            let cache_fast=F32Buffer::new(&ctx,batch*width/2).unwrap(); let cache_ref=F32Buffer::new(&ctx,batch*width/2).unwrap();
+            let quant=F32Buffer::new(&ctx,(base*width+3)/4).unwrap();
+            let factor=Some(Factorizer {base,virtual_rows,alpha:0.5});
+            prepare_ft_mode(&ctx,&weights,&quant,rows,width,factor,true).unwrap();
+            for (output,cache,q) in [(&out_fast,&cache_fast,Some(&quant)),(&out_ref,&cache_ref,None)] {
+                forward_backward_factorized_mode(&ctx,&stm,&nstm,&weights,&bias,output,None,batch,active,
+                    rows,width,2,factor,Some(cache),q,false).unwrap();
+            }
+            let a=out_fast.download(&ctx).unwrap(); let b=out_ref.download(&ctx).unwrap();
+            let ca=cache_fast.download(&ctx).unwrap(); let cb=cache_ref.download(&ctx).unwrap();
+            for i in 0..a.len() {
+                assert!((a[i].is_nan() && b[i].is_nan()) || a[i]==b[i],"width={width} index={i} fast={} ref={}",a[i],b[i]);
+                if i%2==0 && a[i].is_finite() && a[i+1].is_finite() {
+                    assert_eq!(ca[i/2].to_bits(),cb[i/2].to_bits(),"cache width={width} index={i}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn paired_fake_forward_cyf_extra_fallback_skips_factorizer() {
+        let ctx=Context::new(0).unwrap();
+        let (batch,active,width,base,virtual_rows)=(1,2,12,74_601,1_629);
+        let rows=base+virtual_rows;
+        let stm=I32Buffer::from_host(&ctx,&[0,73_306]).unwrap();
+        let nstm=I32Buffer::from_host(&ctx,&[-1,-1]).unwrap();
+        let mut host=vec![0.0;rows*width];
+        host[73_306*width]=0.75;
+        host[(base+73_306%virtual_rows)*width]=0.25;
+        let weights=F32Buffer::from_host(&ctx,&host).unwrap();
+        let mut biases=vec![0.25;width]; biases[0]=-0.375;
+        let bias=F32Buffer::from_host(&ctx,&biases).unwrap();
+        let fast=F32Buffer::new(&ctx,batch*width).unwrap(); let reference=F32Buffer::new(&ctx,batch*width).unwrap();
+        let fc=F32Buffer::new(&ctx,batch*width/2).unwrap(); let rc=F32Buffer::new(&ctx,batch*width/2).unwrap();
+        let quant=F32Buffer::new(&ctx,(base*width+3)/4).unwrap();
+        let factor=Some(Factorizer {base,virtual_rows,alpha:1.0});
+        prepare_ft_mode(&ctx,&weights,&quant,rows,width,factor,true).unwrap();
+        for (out,cache,q) in [(&fast,&fc,Some(&quant)),(&reference,&rc,None)] {
+            forward_backward_factorized_mode(&ctx,&stm,&nstm,&weights,&bias,out,None,batch,active,rows,width,2,
+                factor,Some(cache),q,false).unwrap();
+        }
+        assert_eq!(fast.download(&ctx).unwrap(),reference.download(&ctx).unwrap());
+        assert_eq!(fc.download(&ctx).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            rc.download(&ctx).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+    }
+    #[test]
     fn inverse_index_half_gradients_match_reference_with_factorizer() {
         let ctx = Context::new(0).unwrap();
         for width in [1024, 1536, 2048, 2304] {

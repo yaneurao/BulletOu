@@ -88,6 +88,59 @@ __global__ void sfnn2_ft_reference_kernel(
     }
 }
 
+// Two adjacent channels share each sparse-feature lookup. Fake quantization
+// still falls back to the unfused FP32 weight whenever either member of an
+// individual pair is outside the int8 cache range.
+__global__ void sfnn2_ft_fake_forward_pair(const int* stm, const int* nstm,
+    const float* weights, const float* bias, float* output, unsigned short* cache,
+    const signed char* quant, size_t batch, size_t active, size_t rows, size_t width,
+    size_t base, size_t virtual_rows, float alpha) {
+    const size_t t=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (t>=batch*(width/2)) return;
+    const size_t sample=t/(width/2), column=(t%(width/2))*2, half=width/2, unit=column%half;
+    const int* indices=(column>=half ? nstm : stm)+sample*active;
+    float x[2],y[2];
+    #pragma unroll
+    for (int k=0;k<2;++k) {
+        x[k]=nearbyintf(bias[unit+k]*256.0f)/256.0f;
+        y[k]=nearbyintf(bias[unit+k+half]*256.0f)/256.0f;
+    }
+    for (size_t j=0;j<active;++j) {
+        const int row=indices[j];
+        if (row<0) continue;
+        if (static_cast<size_t>(row)>=(virtual_rows ? base : rows)) {
+            output[sample*width+column]=NAN; output[sample*width+column+1]=NAN; return;
+        }
+        const size_t offset=static_cast<size_t>(row)*width+unit;
+        const unsigned qx=*reinterpret_cast<const unsigned short*>(quant+offset);
+        const unsigned qy=*reinterpret_cast<const unsigned short*>(quant+offset+half);
+        #pragma unroll
+        for (int k=0;k<2;++k) {
+            const int a=static_cast<signed char>(qx>>(8*k)), b=static_cast<signed char>(qy>>(8*k));
+            if (a!=-128 && b!=-128) { x[k]+=a/256.0f; y[k]+=b/256.0f; }
+            else {
+                float wx=weights[offset+k], wy=weights[offset+k+half];
+                if (virtual_rows && (!sfnn_cyf_extra_base(base) || static_cast<size_t>(row)<SFNN_HALFKA_HM2_BASE_INPUT_SIZE)) {
+                    const size_t v=(base+static_cast<size_t>(row)%virtual_rows)*width+unit+k;
+                    wx=__fadd_rn(wx,__fmul_rn(alpha,weights[v]));
+                    wy=__fadd_rn(wy,__fmul_rn(alpha,weights[v+half]));
+                }
+                x[k]+=nearbyintf(wx*256.0f)/256.0f;
+                y[k]+=nearbyintf(wy*256.0f)/256.0f;
+            }
+        }
+    }
+    constexpr float cap=255.0f/256.0f;
+    #pragma unroll
+    for (int k=0;k<2;++k) {
+        const size_t out=sample*width+column+k;
+        if (!isfinite(x[k]) || !isfinite(y[k])) { output[out]=NAN; continue; }
+        const float cx=fminf(cap,fmaxf(0.0f,x[k])), cy=fminf(cap,fmaxf(0.0f,y[k]));
+        output[out]=floorf(cx*cy*128.0f+1e-5f)/128.0f;
+        cache[out]=static_cast<unsigned short>(__float2int_rn(cx*256.0f) | (__float2int_rn(cy*256.0f)<<8));
+    }
+}
+
 // Prepare one gradient vector per position and perspective. The existing
 // feature-to-position inverse index then gathers each physical row once.
 __global__ void sfnn2_ft_pregrad_kernel(const float* upstream, const float* output,
@@ -205,6 +258,15 @@ extern "C" int bulletou_sfnn2_ft_reference(
     }
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
+    if (!upstream && cache && quant_ft && qat == 2 && width % 4 == 0 &&
+        std::getenv("BULLETOU_SFNN2_FT_FORWARD_REFERENCE") == nullptr) {
+        int pair_blocks=0;
+        if (block_count_1d(batch*(width/2),256,&pair_blocks,"SFNN2 FT pair forward")) return -1;
+        sfnn2_ft_fake_forward_pair<<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
+            output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),reinterpret_cast<const signed char*>(quant_ft->ptr),
+            batch,active,rows,width,base,virtual_rows,alpha);
+        return check_kernel_launch("SFNN2 FT pair forward");
+    }
     if (upstream && cache && qat == 2 && sfnn_hm2_or_cyf_base(base) &&
         virtual_rows && (width == 1024 || width == 1536 || width == 2048 || width == 2304) && batch >= 1024 &&
         std::getenv("BULLETOU_SFNN2_FT_REFERENCE") == nullptr) {
