@@ -710,10 +710,15 @@ pub struct WinRateModelTargetParams {
     pub scaling: f32,
     /// Compress the teacher probability towards 0.5 (not the prediction).
     pub epsilon: f32,
+    /// Optional Stockfish mate/tablebase score remapping before WRM conversion.
+    pub mate_remap: Option<StockfishMateRemap>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StockfishMateRemap { pub base: f32, pub scale: f32, pub decay: f32 }
+
 impl WinRateModelTargetParams {
-    pub const DEFAULT: Self = Self { offset: DEFAULT_WRM_TARGET_OFFSET, scaling: DEFAULT_WRM_TARGET_SCALING, epsilon: 0.0 };
+    pub const DEFAULT: Self = Self { offset: DEFAULT_WRM_TARGET_OFFSET, scaling: DEFAULT_WRM_TARGET_SCALING, epsilon: 0.0, mate_remap: None };
 
     pub fn new(offset: f32, scaling: f32) -> Option<Self> {
         Self::with_epsilon(offset, scaling, 0.0)
@@ -722,10 +727,16 @@ impl WinRateModelTargetParams {
     pub fn with_epsilon(offset: f32, scaling: f32, epsilon: f32) -> Option<Self> {
         (offset.is_finite() && scaling.is_finite() && scaling > 0.0
             && epsilon.is_finite() && (0.0..0.5).contains(&epsilon))
-            .then_some(Self { offset, scaling, epsilon })
+            .then_some(Self { offset, scaling, epsilon, mate_remap: None })
     }
 
     pub fn probability(self, score: f32) -> f32 {
+        let score = if let Some(remap) = self.mate_remap {
+            if score.abs() >= 31755.0 {
+                let mapped = remap.base + remap.decay.powf((32000.0 - score.abs()).max(0.0)) * remap.scale;
+                if score < 0.0 { -mapped } else { mapped }
+            } else { score }
+        } else { score };
         let p = (score - self.offset) / self.scaling;
         let pm = (-score - self.offset) / self.scaling;
         let probability = 0.5 * (1.0 + sigmoid(p) - sigmoid(pm));

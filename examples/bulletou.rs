@@ -6718,7 +6718,7 @@ fn parse_wrm_target_epsilon(raw: &str) -> Result<f32, String> {
 }
 
 fn effective_wrm_target_params(args: &Args) -> bulletou_lib::value::WinRateModelTargetParams {
-    bulletou_lib::value::WinRateModelTargetParams { offset: args.wrm_target_offset, scaling: args.wrm_target_scaling, epsilon: args.wrm_target_epsilon }
+    bulletou_lib::value::WinRateModelTargetParams { offset: args.wrm_target_offset, scaling: args.wrm_target_scaling, epsilon: args.wrm_target_epsilon, mate_remap: None }
 }
 
 fn effective_scale(args: &Args) -> f32 {
@@ -7804,7 +7804,7 @@ fn quantized_effective_win_rate_model(args: &QuantizedTestArgs) -> bool {
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn quantized_wrm_target_params(args: &QuantizedTestArgs) -> bulletou_lib::value::WinRateModelTargetParams {
-    bulletou_lib::value::WinRateModelTargetParams { offset: args.wrm_target_offset, scaling: args.wrm_target_scaling, epsilon: args.wrm_target_epsilon }
+    bulletou_lib::value::WinRateModelTargetParams { offset: args.wrm_target_offset, scaling: args.wrm_target_scaling, epsilon: args.wrm_target_epsilon, mate_remap: None }
 }
 
 #[cfg(feature = "cuda-cpp-backend")]

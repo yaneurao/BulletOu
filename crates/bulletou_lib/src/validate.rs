@@ -838,7 +838,7 @@ mod tests {
 
     #[test]
     fn bce_validation_matches_teacher_transform_and_blend() {
-        let target = WinRateModelTargetParams { offset: 135.0, scaling: 380.0, epsilon: 0.05 };
+        let target = WinRateModelTargetParams { offset: 135.0, scaling: 380.0, epsilon: 0.05, mate_remap: None };
         let outputs = [-1.0, 0.0, 1.0];
         let scores = [-300, 100, 500];
         let results = [-1, 0, 1];

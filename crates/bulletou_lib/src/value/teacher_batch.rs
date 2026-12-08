@@ -1635,7 +1635,8 @@ fn validate_sfnn_config(config: &SfnnTeacherBatchConfig<'_>) -> Result<(), Teach
 }
 
 fn validate_wrm_target(enabled: bool, params: WinRateModelTargetParams) -> Result<(), TeacherBatchError> {
-    if enabled && WinRateModelTargetParams::with_epsilon(params.offset, params.scaling, params.epsilon).is_none() {
+    if enabled && (WinRateModelTargetParams::with_epsilon(params.offset, params.scaling, params.epsilon).is_none()
+        || params.mate_remap.is_some_and(|r| !r.base.is_finite() || !r.scale.is_finite() || !r.decay.is_finite() || r.decay < 0.0)) {
         return Err(TeacherBatchError::invalid_input(format!(
             "WRM target parameters must be finite, scaling > 0, 0 <= epsilon < 0.5 (offset={}, scaling={}, epsilon={})",
             params.offset, params.scaling, params.epsilon
