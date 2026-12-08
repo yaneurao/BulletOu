@@ -30,6 +30,8 @@ pub mod sfnn2_reference;
 pub mod sfnn2_cursor;
 /// Stockfish-style initialization for the experimental SFNN2 trainer.
 pub mod sfnn2_init;
+/// Reference implementation of the Stockfish 2026 value loss.
+pub mod stockfish_2026_loss;
 /// SFNN2 v1 inference file interchange.
 pub mod sfnn2_file;
 
