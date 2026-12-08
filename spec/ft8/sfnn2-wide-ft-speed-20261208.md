@@ -25,3 +25,5 @@ all_optim=falseの旧FT atomic経路との同一バイナリ比較では、FT102
 各幅でFP16・FP32 FT勾配、L1勾配を旧経路と比較。HalfKA 1536・2048・2304で実学習のcheckpoint保存と次epoch再開、CYF 1536でも保存・再開を確認。CYF 1536のall_optim=falseは1 batchの学習と検証を確認した。FT1536のtrue→false→trueを同一プロセスで実行し、別途falseからtrueでの再開も確認した。HalfKA 1536・2048・2304とCYF 1536で、実学習後のnn.binについてBulletOuの整数評価とやねうら王のevalを115局面照合し、すべて一致した。各13局面は王手中のため比較対象外。CYFの大きな幅の4 sb速度は未測定。
 
 FT1024の8局面bias集約は4 sb目21.3秒、同じバイナリの4局面版は21.4秒で、差が小さいため採用していない。
+
+追加試作: FP16 optimizerでも、勾配・momentum・velocityが正のゼロで、zero decayかつ重みが有限・正常・clip範囲内など厳密な条件を満たす要素の更新を省略した。ゼロ・負のゼロ・非有限値・範囲外重み・decayありを含む比較で重み・optimizer状態・警告件数は一致したが、実教師データ・RAdam・lambda=1・batch 65536・39,976,960局面/sbの同一バイナリ4 sb目はFT1024・trueが従来17.4秒／試作17.3秒、FT2304・trueが従来29.1秒／試作29.2秒で差が小さく、試作を取り消した。各1回の測定。
