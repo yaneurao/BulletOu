@@ -13,6 +13,10 @@ const CHECKPOINT_BATCHES_PER_SUPERBATCH: &str = "sfnn2-batches-per-superbatch.tx
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReferenceArch {
     Halfka,
+    HalfkaK5,
+    HalfkaK5Ft1536,
+    HalfkaK5Ft2048,
+    HalfkaK5Ft2304,
     Cyf,
     Halfka1536,
     Halfka2048,
@@ -26,7 +30,7 @@ impl ReferenceArch {
         if s.eq_ignore_ascii_case(OLD_CYF_ARCH) {
             Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
         } else {
-            for arch in [Self::Halfka,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
+            for arch in [Self::Halfka,Self::HalfkaK5,Self::HalfkaK5Ft1536,Self::HalfkaK5Ft2048,Self::HalfkaK5Ft2304,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
                 Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304] {
                 if s.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
             }
@@ -34,13 +38,14 @@ impl ReferenceArch {
         }
     }
     fn width(self) -> usize {
-        match self { Self::Halfka | Self::Cyf => 1024, Self::Halfka1536 | Self::Cyf1536 => 1536,
-            Self::Halfka2048 | Self::Cyf2048 => 2048, Self::Halfka2304 | Self::Cyf2304 => 2304 }
+        match self { Self::Halfka | Self::HalfkaK5 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::Cyf1536 => 1536,
+            Self::Halfka2048 | Self::HalfkaK5Ft2048 | Self::Cyf2048 => 2048, Self::Halfka2304 | Self::HalfkaK5Ft2304 | Self::Cyf2304 => 2304 }
     }
+    fn is_k5(self) -> bool { matches!(self, Self::HalfkaK5 | Self::HalfkaK5Ft1536 | Self::HalfkaK5Ft2048 | Self::HalfkaK5Ft2304) }
     fn is_cyf(self) -> bool { matches!(self, Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304) }
     fn name(self) -> String {
         if self.is_cyf() { format!("SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
-        else { format!("SFNN2_HALFKAHM2_{}_16_32_K3K3_PROGRESS8",self.width()) }
+        else { format!("SFNN2_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k5() { "K5K5" } else { "K3K3" }) }
     }
     fn feature(self) -> CudaCppSfnnFeatureKind {
         if self.is_cyf() { CudaCppSfnnFeatureKind::Halfka2hmCyf } else { CudaCppSfnnFeatureKind::Halfka2hm }
@@ -49,10 +54,10 @@ impl ReferenceArch {
         self.feature().base_input_size()
     }
     fn stacks(self) -> usize {
-        if self.is_cyf() { 8 } else { 72 }
+        if self.is_cyf() { 8 } else if self.is_k5() { 200 } else { 72 }
     }
     fn layerstack(self) -> Result<LayerStackMode, String> {
-        parse_sfnn_layerstack_spec(if self.is_cyf() { "progress8" } else { "k3k3_progress8" }, "SFNN2")
+        parse_sfnn_layerstack_spec(if self.is_cyf() { "progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
     }
 }
 
@@ -229,7 +234,7 @@ fn make_sfnn2_runner(
             stacks: arch.stacks(), shared_l1: true,
         }, seed).map_err(str::to_owned)?.groups;
         if pair {
-            let axes = if !arch.is_cyf() { 86 } else { 8 };
+            let axes = if arch.is_cyf() { 8 } else if arch.is_k5() { 218 } else { 86 };
             initial.push(vec![0.0; axes * 16 * arch.width()]);
             initial.push(vec![0.0; axes * 16]);
         }
@@ -1659,14 +1664,15 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
         return Err("SFNN2 reference expects FT and L1 factorizers".into());
     }
     let fold = |residual: &[f32], shared: &[f32], axis: &[f32], stride: usize| -> Result<Vec<f32>, String> {
-        let stacks = arch.stacks(); let axes = if stacks == 72 { 86 } else { 8 };
+        let stacks = arch.stacks(); let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else { 8 };
         if residual.len() != stacks*stride || shared.len() != stride || axis.len() != axes*stride {
             return Err("invalid SFNN2 pair L1 export shape".into());
         }
         let mut out = vec![0.0; residual.len()];
         for b in 0..stacks {
             let p = b % 8; let king = b / 8;
-            let terms = if stacks == 72 { vec![king/3, 3+king%3, 6+p*9+king, 78+p] } else { vec![p] };
+            let terms = if stacks == 72 { vec![king/3, 3+king%3, 6+p*9+king, 78+p] }
+                else if stacks == 200 { vec![king/5, 5+king%5, 10+p*25+king, 210+p] } else { vec![p] };
             for i in 0..stride {
                 let mut factor = shared[i];
                 for &a in &terms { factor += axis[a*stride+i]; }
@@ -2144,6 +2150,43 @@ mod tests {
         assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
         let summary = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
         assert!(summary.contains("0001-0001sb") && summary.contains("0002-0001sb"));
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires BULLETOU_SFNN2_TEACHER, BULLETOU_SFNN2_PROGRESS and BULLETOU_SFNN2_TEST_TEACHER; writes temporary checkpoints"]
+    fn k5_sfnn2_pair_training_checkpoint_and_resume() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let test_teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let name = "SFNN2_halfkahm2_1024_16_32_k5k5_progress8";
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-k5-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", name, "--loss", "stockfish-2026",
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
+            "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
+            "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
+            "--loader-threads", "2", "--batch-queue-size", "1", "--optimizer", "radam",
+            "--lr", "0.001", "--lr-min", "0.0001", "--test-teacher", &test_teacher,
+            "--test-positions", "17", "--test-sample", "sequential", "--validation-rate", "1",
+            "--quantized-validation-rate", "1", "--sfnn-l1-factorizer", "pair",
+        ]).unwrap();
+        let identity = ReferenceArgs {
+            arch: name.into(), teacher, progress_bin: progress, steps: 2, batch_size: 32,
+            lr: 0.001, device: 0, seed: 1, checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: Some(test_teacher), test_positions: 17, validation_every: 0,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
+        };
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        let checkpoint = root.join("0001-0001sb");
+        assert!(is_complete_checkpoint_dir(&checkpoint));
+        assert!(checkpoint.join("nn.bin").is_file());
+        args.resume = Some(true); args.max_epochs = Some(2);
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        assert!(is_complete_checkpoint_dir(&root.join("0002-0001sb")));
         assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2710,6 +2753,18 @@ mod tests {
             println!("SFNN2_PARITY {i} {packed} {score} bucket={} raw={raw}", b.buckets[i]);
         }
     }
+    #[test]
+    fn k5_sfnn2_architectures_use_200_stacks() {
+        for width in [1024, 1536, 2048, 2304] {
+            let name = format!("SFNN2_halfkahm2_{width}_16_32_k5k5_progress8");
+            assert!(matches!(name.parse::<TrainArch>().unwrap(), TrainArch::Sfnn2(_)));
+            let arch = ReferenceArch::parse(&name).unwrap();
+            assert_eq!(arch.width(), width);
+            assert_eq!(arch.stacks(), 200);
+            assert_eq!(arch.layerstack().unwrap().factorizer_king_axis_dim(), 5);
+        }
+    }
+
     #[test]
     fn cyf_arch_has_explicit_cyf_ek_and_correct_shape() {
         let arch = ReferenceArch::parse("SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8").unwrap();

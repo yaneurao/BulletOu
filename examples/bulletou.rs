@@ -380,6 +380,7 @@ impl LayerStackMode {
                 match king {
                     ShogiSfnnKingBucketKind::None => {}
                     ShogiSfnnKingBucketKind::KingRank9 => parts.push("k3k3"),
+                    ShogiSfnnKingBucketKind::KingRank25 => parts.push("k5k5"),
                     ShogiSfnnKingBucketKind::KingRank81 => parts.push("k9k9"),
                     ShogiSfnnKingBucketKind::King9ZoneByKing9Zone => parts.push("k9k9z"),
                     ShogiSfnnKingBucketKind::King13ZoneByKing13Zone => parts.push("k13k13z"),
@@ -552,6 +553,7 @@ fn parse_sfnn_layerstack_spec(raw: &str, arch: &str) -> Result<LayerStackMode, S
     let normalized = raw
         .to_ascii_lowercase()
         .replace("king3_by_king3", "k3k3")
+        .replace("king5_by_king5", "k5k5")
         .replace("king9_by_king9", "k9k9")
         .replace("king9z_by_king9z", "k9k9z")
         .replace("king9zone_by_king9zone", "k9k9z")
@@ -582,12 +584,13 @@ fn parse_sfnn_layerstack_spec(raw: &str, arch: &str) -> Result<LayerStackMode, S
                     _ => unreachable!(),
                 };
             }
-            "k3k3" | "k9k9" | "k9k9z" | "k13k13z" | "k21k21" | "k21k21z" | "k29k29" => {
+            "k3k3" | "k5k5" | "k9k9" | "k9k9z" | "k13k13z" | "k21k21" | "k21k21z" | "k29k29" => {
                 if king != ShogiSfnnKingBucketKind::None {
                     return Err(format!("invalid arch `{arch}`: duplicate SFNN king bucket token in `{raw}`"));
                 }
                 king = match token {
                     "k3k3" => ShogiSfnnKingBucketKind::KingRank9,
+                    "k5k5" => ShogiSfnnKingBucketKind::KingRank25,
                     "k9k9" => ShogiSfnnKingBucketKind::KingRank81,
                     "k9k9z" => ShogiSfnnKingBucketKind::King9ZoneByKing9Zone,
                     "k13k13z" => ShogiSfnnKingBucketKind::King13ZoneByKing13Zone,
@@ -943,7 +946,23 @@ impl std::fmt::Display for NnueArch {
     }
 }
 
-const SFNN_LAYERSTACK_EXPECTED: &str = "[hand4|hand16|hand64|hand64z|hand256|hand1024] [k3k3|k9k9|k9k9z|k13k13z|k21k21|k21k21z|k29k29] [progress2|progress3|progress4|progress8|progress16|progress32]";
+const SFNN_LAYERSTACK_EXPECTED: &str = "[hand4|hand16|hand64|hand64z|hand256|hand1024] [k3k3|k5k5|k9k9|k9k9z|k13k13z|k21k21|k21k21z|k29k29] [progress2|progress3|progress4|progress8|progress16|progress32]";
+
+#[cfg(test)]
+#[test]
+fn k5k5_architecture_and_factorizer_dimensions() {
+    for (name, expected, buckets) in [
+        ("SFNN_halfkahm2_1024_15_64_k5k5", "SFNN_halfkahm2_1024_15_64_k5k5", 25),
+        ("SFNN_halfkahm2_1024_15_64_k5k5_progress8", "SFNN_halfkahm2_1024_15_64_k5k5_progress8", 200),
+        ("SFNN_halfkahm2_1024_15_64_hand4_k5k5_progress2", "SFNN_halfkahm2_1024_15_64_hand4_k5k5_progress2", 200),
+    ] {
+        let arch: NnueArch = name.parse().unwrap();
+        assert_eq!(arch.cli_name(), expected);
+        let layer = arch.layerstack.unwrap();
+        assert_eq!(layer.num_stacks(), buckets);
+        assert_eq!(layer.factorizer_king_axis_dim(), 5);
+    }
+}
 #[cfg(feature = "cuda-cpp-backend")]
 #[path = "sfnn2_reference_train.rs"]
 mod sfnn2_reference_train;
@@ -1119,6 +1138,10 @@ enum TrainArch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sfnn2Arch {
     Halfkahm2,
+    Halfkahm2K5,
+    Halfkahm2K5Ft1536,
+    Halfkahm2K5Ft2048,
+    Halfkahm2K5Ft2304,
     CyfThreatNeeCyfEk,
     Halfkahm2Ft1536,
     Halfkahm2Ft2048,
@@ -1132,6 +1155,10 @@ impl Sfnn2Arch {
     fn cli_name(self) -> &'static str {
         match self {
             Self::Halfkahm2 => "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            Self::Halfkahm2K5 => "SFNN2_halfkahm2_1024_16_32_k5k5_progress8",
+            Self::Halfkahm2K5Ft1536 => "SFNN2_halfkahm2_1536_16_32_k5k5_progress8",
+            Self::Halfkahm2K5Ft2048 => "SFNN2_halfkahm2_2048_16_32_k5k5_progress8",
+            Self::Halfkahm2K5Ft2304 => "SFNN2_halfkahm2_2304_16_32_k5k5_progress8",
             Self::CyfThreatNeeCyfEk => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8",
             Self::Halfkahm2Ft1536 => "SFNN2_halfkahm2_1536_16_32_k3k3_progress8",
             Self::Halfkahm2Ft2048 => "SFNN2_halfkahm2_2048_16_32_k3k3_progress8",
@@ -1186,7 +1213,7 @@ impl std::str::FromStr for TrainArch {
         if s.eq_ignore_ascii_case("KPP_KKPT") || s.eq_ignore_ascii_case("KPP-KKPT") {
             return Ok(Self::KppKkpt);
         }
-        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
+        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::Halfkahm2K5, Sfnn2Arch::Halfkahm2K5Ft1536, Sfnn2Arch::Halfkahm2K5Ft2048, Sfnn2Arch::Halfkahm2K5Ft2304, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
             Sfnn2Arch::Halfkahm2Ft2048, Sfnn2Arch::Halfkahm2Ft2304, Sfnn2Arch::CyfFt1536,
             Sfnn2Arch::CyfFt2048, Sfnn2Arch::CyfFt2304] {
             if s.eq_ignore_ascii_case(arch.cli_name()) {
