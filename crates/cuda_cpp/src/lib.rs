@@ -2574,6 +2574,8 @@ pub enum ScalarLossKind {
     BceErrorWeighted { k: f32 },
     SigmoidPow { pow_exp: f32 },
     WinRateModel { pow_exp: f32, in_offset_over_scaling: f32 },
+    /// Stockfish 2026 WRM loss with its default asymmetry and uniform sample weights.
+    Stockfish2026 { pow_exp: f32, in_offset_over_scaling: f32 },
 }
 
 impl ScalarLossKind {
@@ -2582,6 +2584,7 @@ impl ScalarLossKind {
             Self::BceWithLogits | Self::BceErrorWeighted { .. } => 2,
             Self::SigmoidPow { .. } => 0,
             Self::WinRateModel { .. } => 1,
+            Self::Stockfish2026 { .. } => 3,
         }
     }
 
@@ -2590,6 +2593,7 @@ impl ScalarLossKind {
             Self::BceWithLogits | Self::BceErrorWeighted { .. } => 2.0,
             Self::SigmoidPow { pow_exp } => pow_exp,
             Self::WinRateModel { pow_exp, .. } => pow_exp,
+            Self::Stockfish2026 { pow_exp, .. } => pow_exp,
         }
     }
 
@@ -2599,6 +2603,7 @@ impl ScalarLossKind {
             Self::BceErrorWeighted { k } => k,
             Self::SigmoidPow { .. } => 0.0,
             Self::WinRateModel { in_offset_over_scaling, .. } => in_offset_over_scaling,
+            Self::Stockfish2026 { in_offset_over_scaling, .. } => in_offset_over_scaling,
         }
     }
 }
@@ -14154,6 +14159,28 @@ mod tests {
         let out = nnue_forward_host(0, batch, weights).unwrap();
 
         assert_close_slice("nnue", &out, &[1.208, 1.1195], 1.0e-5);
+    }
+
+    #[test]
+    fn stockfish_2026_gpu_matches_pytorch_loss_and_gradient() {
+        let outputs = [-800.0_f32 / 600.0, 800.0 / 600.0, 0.0, 50.0 / 600.0];
+        let scores = [100.0_f32, -100.0, 8000.0, 4000.0 + 4000.0 * 0.85_f32.powf(245.0)];
+        let targets = scores.map(|s| {
+            let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+            0.5 * (1.0 + sigmoid((s - 289.1258344152218_f32) / 379.98724077106635_f32)
+                - sigmoid((-s - 289.1258344152218_f32) / 379.98724077106635_f32))
+        });
+        let weights = [1.0; 4];
+        let batch = ScalarLossHostBatch { outputs: &outputs, targets: &targets, entry_weights: &weights };
+        let kind = ScalarLossKind::Stockfish2026 { pow_exp: 2.4340402395048404_f32,
+            in_offset_over_scaling: 285.2706341467852_f32 / 295.6539508488627_f32 };
+        let result = scalar_loss_host(0, kind, 600.0 / 295.6539508488627_f32, batch).unwrap();
+        let expected = [0.15910218453421757_f32, 0.19548391053740188, 0.18504650003540357, 0.15606890368604737];
+        let expected_gradient = [-0.00021064562749636121_f32, 0.000258813737354672, -0.0006087056028258466, -0.0005490244540965719];
+        for i in 0..4 {
+            assert_close("Stockfish loss", result.per_sample[i], expected[i], 1e-6);
+            assert_close("Stockfish gradient", result.mean_output_gradients[i], expected_gradient[i] * 600.0 / 4.0, 1e-6);
+        }
     }
 
     #[test]

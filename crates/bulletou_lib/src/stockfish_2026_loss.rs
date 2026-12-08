@@ -73,4 +73,37 @@ mod tests {
             assert!(loss.is_finite() && weight == 1.0 && (grad-finite).abs() < 1e-9);
         }
     }
+
+    #[test]
+    fn matches_stockfish_pytorch_float64() {
+        // Evaluated by calculate_sf_loss from the pinned nnue-pytorch commit,
+        // including autograd and the two boundaries of the tablebase remap.
+        let p = Params::default();
+        for (net, teacher, expected, expected_grad) in [
+            (-800.0, 100.0, 0.15910218453421757, -0.00021064562749636121),
+            (800.0, -100.0, 0.19548391053740188, 0.000258813737354672),
+            (0.0, 32000.0, 0.18504650003540357, -0.0006087056028258466),
+            (50.0, 31755.0, 0.15606890368604737, -0.0005490244540965719),
+        ] {
+            let (loss, grad, _) = p.sample(net, teacher);
+            // PyTorch promotes the boolean asymmetry mask through float32.
+            assert!((loss - expected).abs() < 1e-8, "{net} {teacher}: {loss} vs {expected}");
+            assert!((grad - expected_grad).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn teacher_probability_matches_loader_with_mate_remapping() {
+        let p = Params::default();
+        let target = crate::value::WinRateModelTargetParams {
+            offset: p.out_offset as f32, scaling: p.out_scaling as f32, epsilon: 0.0,
+            mate_remap: Some(crate::value::StockfishMateRemap {
+                base: p.tb_remap_base as f32, scale: p.tb_remap_scale as f32, decay: p.tb_remap_decay as f32,
+            }),
+        };
+        for score in [-32000.0_f32, -31755.0, -100.0, 0.0, 100.0, 31754.0, 31755.0, 32000.0] {
+            let expected = Params::probability(p.remap_score(score as f64), p.out_offset, p.out_scaling);
+            assert!((target.probability(score) as f64 - expected).abs() < 1e-6);
+        }
+    }
 }

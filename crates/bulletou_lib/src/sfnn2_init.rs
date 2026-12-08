@@ -82,6 +82,24 @@ impl InitialModel {
 mod tests {
     use super::*;
     #[test]
+    fn initial_distributions_follow_stockfish_uniform_fan_in() {
+        let shape = Shape { physical_rows: 4096, virtual_rows: 16, width: 128, stacks: 2, shared_l1: true };
+        let model = InitialModel::new(shape, 314159).unwrap();
+        // nn.Linear's default uniform distribution has variance bound^2/3.
+        for (values, bound) in [
+            (&model.groups[0][..shape.physical_rows * shape.width], 1.0 / (shape.physical_rows as f32).sqrt()),
+            (&model.groups[2][..16 * shape.width], 1.0 / (shape.width as f32).sqrt()),
+            (&model.groups[4][..32 * 32], 1.0 / 32.0_f32.sqrt()),
+        ] {
+            let mean = values.iter().map(|&v| v as f64).sum::<f64>() / values.len() as f64;
+            let variance = values.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / values.len() as f64;
+            assert!(values.iter().all(|v| v.abs() <= bound));
+            assert!((variance / ((bound as f64).powi(2) / 3.0) - 1.0).abs() < 0.12);
+        }
+        assert!(model.groups[0][shape.physical_rows * shape.width..].iter().all(|&v| v == 0.0));
+        assert!(model.groups[8].iter().chain(&model.groups[9]).all(|&v| v == 0.0));
+    }
+    #[test]
     fn initialized_units_vary_but_buckets_and_shared_parameters_match() {
         let shape = Shape { physical_rows: 5, virtual_rows: 2, width: 4, stacks: 3, shared_l1: true };
         let a = InitialModel::new(shape, 42).unwrap();

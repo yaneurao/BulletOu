@@ -2850,6 +2850,7 @@ __global__ void loss_win_rate_model_reduce_kernel(
     float loss_pow_exp,
     float wrm_output_scale,
     float wrm_in_offset_over_scaling,
+    float qp_asymmetry,
     size_t batch) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= batch) {
@@ -2867,6 +2868,9 @@ __global__ void loss_win_rate_model_reduce_kernel(
     float qm_prime = qm * (1.0f - qm);
     float prediction_gradient = 0.5f * wrm_output_scale * (q_prime + qm_prime);
     float loss_gradient = abs_error == 0.0f ? 0.0f : loss_pow_exp * sign_f32(error) * powf(abs_error, loss_pow_exp - 1.0f);
+    const float asym = error > 0.0f ? 1.0f + qp_asymmetry : 1.0f;
+    loss *= asym;
+    loss_gradient *= asym;
     per_sample[idx] = entry_weights[idx] * loss;
     mean_output_gradients[idx] = entry_weights[idx] * loss_gradient * prediction_gradient / static_cast<float>(batch);
 }
@@ -8922,13 +8926,13 @@ int validate_scalar_loss(size_t batch, int kind, float loss_pow_exp, float loss_
     if (batch == 0) {
         return fail_message("scalar loss batch size must be greater than zero");
     }
-    if (kind != 0 && kind != 1 && kind != 2) {
-        return fail_message("scalar loss kind must be 0 (sigmoid-pow), 1 (win-rate-model), or 2 (BCE with logits)");
+    if (kind != 0 && kind != 1 && kind != 2 && kind != 3) {
+        return fail_message("invalid scalar loss kind");
     }
     if (!(std::isfinite(loss_pow_exp) && loss_pow_exp >= 1.0f)) {
         return fail_message("loss_pow_exp must be finite and >= 1");
     }
-    if (kind == 1 && !std::isfinite(loss_param)) {
+    if ((kind == 1 || kind == 3) && !std::isfinite(loss_param)) {
         return fail_message("WRM loss parameter must be finite");
     }
     if (kind == 2 && !(std::isfinite(loss_param) && loss_param >= 0.0f)) {
@@ -9001,6 +9005,7 @@ int launch_scalar_loss_kernels(
             loss_pow_exp,
             output_inv_scale,
             loss_param,
+            kind == 3 ? 0.22866886710086187f : 0.0f,
             batch);
         if (check_kernel_launch("loss_win_rate_model_reduce_kernel launch") != 0) {
             return -1;
