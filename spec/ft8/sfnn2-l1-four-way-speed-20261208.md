@@ -2,7 +2,7 @@
 
 L1重み勾配はbucketごとに局面を集約する。局面数が65以上のbucketを最大4つに分け、それぞれの部分和をatomic加算する。64局面以下は分割しない。勾配バッファは事前にゼロ初期化する。加算順序やatomicの実行順は従来と異なる。
 
-標準適用はSFNN2のfake quantization、転置入力、shared L1なし、FT1024・1536・2048・2304、batch 65536以上。より小さいbatchは従来の分割条件を維持する。pair factorizerは合成済み重みを対象とする。`BULLETOU_SFNN2_L1_SPLIT=1`は2分割、`BULLETOU_SFNN2_L1_SPLIT_REFERENCE=1`は分割なし、`BULLETOU_SFNN2_L1_SPLIT_FOUR=1`は4分割を選択する。
+この実験後、batch 65536以上のFT1024・1536・2304では[8分割](sfnn2-l1-eight-way-speed-20261208.md)を標準に変更した。FT2048では引き続き4分割が標準。対象はSFNN2のfake quantization、転置入力、shared L1なし。小さいbatchは従来の分割条件を維持する。pair factorizerは合成済み重みを対象とする。`BULLETOU_SFNN2_L1_SPLIT=1`は2分割、`BULLETOU_SFNN2_L1_SPLIT_REFERENCE=1`は分割なし、`BULLETOU_SFNN2_L1_SPLIT_FOUR=1`は4分割を選択する。
 
 ## 速度と学習指標
 
