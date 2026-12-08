@@ -77,7 +77,7 @@ __global__ void sfnn2_dense_reference_kernel(
     const float* upstream, float* output, float* gx, float* gw1, float* gb1,
     float* gw2, float* gb2, float* gw3, float* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
-    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1, bool tiled_gx) {
+    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1, bool tiled_gx, bool reuse_input) {
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     if (cache && !upstream) cache[sample*145+144] = NAN;
@@ -101,7 +101,27 @@ __global__ void sfnn2_dense_reference_kernel(
         for (size_t i = 0; i < 32; ++i) { a1[i] = c[16+i]; h2[i] = c[48+i]; }
         for (size_t i = 0; i < 64; ++i) a2[i] = c[80+i];
     } else {
-        for (size_t i = 0; i < 16; ++i) {
+        if (qat == 2 && reuse_input) {
+            #pragma unroll
+            for (size_t i = 0; i < 16; ++i)
+                h1[i] = nearbyintf((b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f))*16384.0f)/16384.0f;
+            for (size_t j = 0; j < inputs; ++j) {
+                const float input = x[transposed ? j*batch+sample : sample*inputs+j];
+                #pragma unroll
+                for (size_t i = 0; i < 16; ++i) {
+                    const size_t index=(b*16+i)*inputs+j;
+                    const int q = quant_w1 ? quant_w1[index] : -128;
+                    const float w = q == -128 ? sfnn2_weight(w1[index] + (shared_w ? shared_w[i*inputs+j] : 0.0f),128.0f,2) : q/128.0f;
+                    h1[i] += w * input;
+                }
+            }
+            #pragma unroll
+            for (size_t i = 0; i < 16; ++i) {
+                const float v = h1[i];
+                if (!isfinite(v)) { output[sample]=NAN; return; }
+                a1[i] = sfnn2_fake_clip(v*v); a1[16+i] = sfnn2_fake_clip(v);
+            }
+        } else for (size_t i = 0; i < 16; ++i) {
             float v = b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f);
             if (qat == 2) {
                 v = nearbyintf(v*16384.0f)/16384.0f;
@@ -338,7 +358,10 @@ extern "C" int bulletou_sfnn2_dense_reference(
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr,
         gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr,
         batch,inputs,stacks,qat,shared_w?shared_w->ptr:nullptr,shared_b?shared_b->ptr:nullptr,
-        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr,transposed,tiled_l1,tiled_gx);
+        upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr,transposed,tiled_l1,tiled_gx,
+        std::getenv("BULLETOU_SFNN2_L1_REUSE_INPUT") != nullptr ||
+        (qat == 2 && transposed && (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) &&
+         std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr));
     if (check_kernel_launch("SFNN2 dense reference")) return -1;
     if (tiled_l1) {
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;

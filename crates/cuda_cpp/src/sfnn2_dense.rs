@@ -232,6 +232,60 @@ pub(crate) fn forward_backward_shared_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Isolate the environment-controlled kernels in separate processes, so the
+    // comparison is safe even when the test harness runs tests concurrently.
+    #[test]
+    fn reuse_input_forward_matches_reference() {
+        let run = |reuse: bool| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "sfnn2_dense::tests::reuse_input_forward_fixture", "--ignored", "--nocapture"])
+                .env("BULLETOU_SFNN2_L1_REUSE_REFERENCE", "1");
+            if reuse { command.env("BULLETOU_SFNN2_L1_REUSE_INPUT", "1"); }
+            else { command.env_remove("BULLETOU_SFNN2_L1_REUSE_INPUT"); }
+            let result = command.output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            let text = String::from_utf8(result.stdout).unwrap();
+            text.lines().find_map(|line| line.split_once("DENSE_BITS:").map(|(_, bits)| bits.to_owned())).unwrap()
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    #[ignore = "fixture invoked in isolated processes by reuse_input_forward_matches_reference"]
+    fn reuse_input_forward_fixture() {
+        let ctx = Context::new(0).unwrap();
+        let mut bits = Vec::new();
+        for inputs in [1024, 1536, 2048, 2304] {
+            let (batch, stacks) = (3, 2);
+            let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+            let mut x_host: Vec<f32> = (0..batch*inputs).map(|i| (i % 101) as f32 / 128.0).collect();
+            x_host[batch*3+1] = f32::NAN;
+            let x = f(&x_host);
+            let buckets = I32Buffer::from_host(&ctx, &[0, 1, -1]).unwrap();
+            let mut w1_host: Vec<f32> = (0..stacks*16*inputs).map(|i| ((i % 23) as f32-11.0)/256.0).collect();
+            w1_host[2] = 1.5;
+            let w1=f(&w1_host); let b1=f(&vec![0.1;stacks*16]);
+            let w2=f(&vec![0.03;stacks*32*32]); let b2=f(&vec![0.04;stacks*32]);
+            let w3=f(&vec![0.02;stacks*96]); let b3=f(&vec![0.0;stacks]);
+            let shared_w=f(&vec![0.01;16*inputs]); let shared_b=f(&vec![0.02;16]);
+            for use_shared in [false, true] {
+                let quant=F32Buffer::new(&ctx,(stacks*16*inputs+3)/4).unwrap();
+                prepare_l1_mode(&ctx,&w1,use_shared.then_some(&shared_w),&quant,inputs,stacks,true).unwrap();
+                for use_quant in [false, true] {
+                    let out=F32Buffer::new(&ctx,batch).unwrap();
+                    let cache=F32Buffer::new(&ctx,batch*145).unwrap(); cache.fill(&ctx,0.0).unwrap();
+                    forward_backward_shared_mode(&ctx,&x,&buckets,
+                        Weights {w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3},
+                        &out,None,batch,inputs,stacks,2,
+                        use_shared.then_some(SharedL1 { weights:&shared_w,bias:&shared_b,gradients:None }),
+                        Some(&cache),use_quant.then_some(&quant),true).unwrap();
+                    bits.extend(out.download(&ctx).unwrap().into_iter().map(f32::to_bits));
+                    bits.extend(cache.download(&ctx).unwrap().into_iter().map(f32::to_bits));
+                }
+            }
+        }
+        println!("DENSE_BITS:{}", bits.iter().map(|v| format!("{v:08x}")).collect::<String>());
+    }
     #[test]
     fn tiled_l1_gradients_match_reference_with_irregular_buckets() {
         let ctx = Context::new(0).unwrap();
