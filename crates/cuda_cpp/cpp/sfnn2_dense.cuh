@@ -343,7 +343,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     if (tiled_l1) {
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
         const bool split_l1 = std::getenv("BULLETOU_SFNN2_L1_SPLIT") != nullptr ||
-            (inputs == 2304 && std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
+            ((inputs == 2048 || inputs == 2304) && std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
         const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),split_l1 ? 2 : 1);
         if (split_l1)
             sfnn2_l1_grad_tiled<true><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
