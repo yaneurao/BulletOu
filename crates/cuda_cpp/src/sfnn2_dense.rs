@@ -265,8 +265,10 @@ mod tests {
             let mut w1_host: Vec<f32> = (0..stacks*16*inputs).map(|i| ((i % 23) as f32-11.0)/256.0).collect();
             w1_host[2] = 1.5;
             let w1=f(&w1_host); let b1=f(&vec![0.1;stacks*16]);
-            let w2=f(&vec![0.03;stacks*32*32]); let b2=f(&vec![0.04;stacks*32]);
-            let w3=f(&vec![0.02;stacks*96]); let b3=f(&vec![0.0;stacks]);
+            let mut w2_host=vec![0.03;stacks*32*32]; w2_host[0]=2.5; w2_host[1]=-2.5;
+            let mut w3_host=vec![0.02;stacks*96]; w3_host[0]=1.5; w3_host[1]=-1.5;
+            let w2=f(&w2_host); let b2=f(&vec![0.04;stacks*32]);
+            let w3=f(&w3_host); let b3=f(&vec![0.0;stacks]);
             let shared_w=f(&vec![0.01;16*inputs]); let shared_b=f(&vec![0.02;16]);
             for use_shared in [false, true] {
                 let quant=F32Buffer::new(&ctx,(stacks*16*inputs+3)/4).unwrap();
@@ -281,6 +283,22 @@ mod tests {
                         Some(&cache),use_quant.then_some(&quant),true).unwrap();
                     bits.extend(out.download(&ctx).unwrap().into_iter().map(f32::to_bits));
                     bits.extend(cache.download(&ctx).unwrap().into_iter().map(f32::to_bits));
+                    let upstream=f(&[0.25,-0.5,0.75]);
+                    let grads=[batch*inputs,stacks*16*inputs,stacks*16,stacks*32*32,stacks*32,stacks*96,stacks]
+                        .map(|n| F32Buffer::new(&ctx,n).unwrap());
+                    let shared_gw=F32Buffer::new(&ctx,16*inputs).unwrap(); let shared_gb=F32Buffer::new(&ctx,16).unwrap();
+                    forward_backward_shared_mode(&ctx,&x,&buckets,
+                        Weights {w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3}, &out,
+                        Some(Gradients {upstream:&upstream,input:&grads[0],w1:&grads[1],b1:&grads[2],
+                            w2:&grads[3],b2:&grads[4],w3:&grads[5],b3:&grads[6]}), batch,inputs,stacks,2,
+                        use_shared.then_some(SharedL1 {weights:&shared_w,bias:&shared_b,
+                            gradients:Some(SharedL1Gradients {weights:&shared_gw,bias:&shared_gb})}),
+                        Some(&cache),use_quant.then_some(&quant),true).unwrap();
+                    for grad in &grads { bits.extend(grad.download(&ctx).unwrap().into_iter().map(f32::to_bits)); }
+                    if use_shared {
+                        bits.extend(shared_gw.download(&ctx).unwrap().into_iter().map(f32::to_bits));
+                        bits.extend(shared_gb.download(&ctx).unwrap().into_iter().map(f32::to_bits));
+                    }
                 }
             }
         }
