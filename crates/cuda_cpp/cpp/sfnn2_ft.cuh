@@ -88,20 +88,21 @@ __global__ void sfnn2_ft_reference_kernel(
     }
 }
 
-// Two adjacent channels share each sparse-feature lookup. Fake quantization
+// Adjacent channels share each sparse-feature lookup. Fake quantization
 // still falls back to the unfused FP32 weight whenever either member of an
 // individual pair is outside the int8 cache range.
+template<int Units>
 __global__ void sfnn2_ft_fake_forward_pair(const int* stm, const int* nstm,
     const float* weights, const float* bias, float* output, unsigned short* cache,
     const signed char* quant, size_t batch, size_t active, size_t rows, size_t width,
     size_t base, size_t virtual_rows, float alpha) {
     const size_t t=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
-    if (t>=batch*(width/2)) return;
-    const size_t sample=t/(width/2), column=(t%(width/2))*2, half=width/2, unit=column%half;
+    if (t>=batch*(width/Units)) return;
+    const size_t sample=t/(width/Units), column=(t%(width/Units))*Units, half=width/2, unit=column%half;
     const int* indices=(column>=half ? nstm : stm)+sample*active;
-    float x[2],y[2];
+    float x[Units],y[Units];
     #pragma unroll
-    for (int k=0;k<2;++k) {
+    for (int k=0;k<Units;++k) {
         x[k]=nearbyintf(bias[unit+k]*256.0f)/256.0f;
         y[k]=nearbyintf(bias[unit+k+half]*256.0f)/256.0f;
     }
@@ -109,13 +110,14 @@ __global__ void sfnn2_ft_fake_forward_pair(const int* stm, const int* nstm,
         const int row=indices[j];
         if (row<0) continue;
         if (static_cast<size_t>(row)>=(virtual_rows ? base : rows)) {
-            output[sample*width+column]=NAN; output[sample*width+column+1]=NAN; return;
+            for (int k=0;k<Units;++k) output[sample*width+column+k]=NAN;
+            return;
         }
         const size_t offset=static_cast<size_t>(row)*width+unit;
-        const unsigned qx=*reinterpret_cast<const unsigned short*>(quant+offset);
-        const unsigned qy=*reinterpret_cast<const unsigned short*>(quant+offset+half);
+        const unsigned qx=Units == 4 ? *reinterpret_cast<const unsigned*>(quant+offset) : *reinterpret_cast<const unsigned short*>(quant+offset);
+        const unsigned qy=Units == 4 ? *reinterpret_cast<const unsigned*>(quant+offset+half) : *reinterpret_cast<const unsigned short*>(quant+offset+half);
         #pragma unroll
-        for (int k=0;k<2;++k) {
+        for (int k=0;k<Units;++k) {
             const int a=static_cast<signed char>(qx>>(8*k)), b=static_cast<signed char>(qy>>(8*k));
             if (a!=-128 && b!=-128) { x[k]+=a/256.0f; y[k]+=b/256.0f; }
             else {
@@ -132,7 +134,7 @@ __global__ void sfnn2_ft_fake_forward_pair(const int* stm, const int* nstm,
     }
     constexpr float cap=255.0f/256.0f;
     #pragma unroll
-    for (int k=0;k<2;++k) {
+    for (int k=0;k<Units;++k) {
         const size_t out=sample*width+column+k;
         if (!isfinite(x[k]) || !isfinite(y[k])) { output[out]=NAN; continue; }
         const float cx=fminf(cap,fmaxf(0.0f,x[k])), cy=fminf(cap,fmaxf(0.0f,y[k]));
@@ -261,10 +263,18 @@ extern "C" int bulletou_sfnn2_ft_reference(
     if (!upstream && cache && quant_ft && qat == 2 && width % 4 == 0 &&
         std::getenv("BULLETOU_SFNN2_FT_FORWARD_REFERENCE") == nullptr) {
         int pair_blocks=0;
-        if (block_count_1d(batch*(width/2),256,&pair_blocks,"SFNN2 FT pair forward")) return -1;
-        sfnn2_ft_fake_forward_pair<<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
-            output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),reinterpret_cast<const signed char*>(quant_ft->ptr),
-            batch,active,rows,width,base,virtual_rows,alpha);
+        const bool four = width % 8 == 0 &&
+            (std::getenv("BULLETOU_SFNN2_FT_FORWARD_FOUR") != nullptr ||
+             ((width == 2048 || width == 2304) && std::getenv("BULLETOU_SFNN2_FT_FORWARD_FOUR_REFERENCE") == nullptr));
+        if (block_count_1d(batch*(width/(four ? 4 : 2)),256,&pair_blocks,"SFNN2 FT pair forward")) return -1;
+        if (four)
+            sfnn2_ft_fake_forward_pair<4><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
+                output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),reinterpret_cast<const signed char*>(quant_ft->ptr),
+                batch,active,rows,width,base,virtual_rows,alpha);
+        else
+            sfnn2_ft_fake_forward_pair<2><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
+                output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),reinterpret_cast<const signed char*>(quant_ft->ptr),
+                batch,active,rows,width,base,virtual_rows,alpha);
         return check_kernel_launch("SFNN2 FT pair forward");
     }
     if (upstream && cache && qat == 2 && sfnn_hm2_or_cyf_base(base) &&

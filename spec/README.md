@@ -16,6 +16,7 @@
 - [SFNN2 L1 input-gradient speed (2026-12-08)](ft8/sfnn2-input-gradient-speed-20261208.md)
 - [SFNN2 wide FT support and speed (2026-12-08)](ft8/sfnn2-wide-ft-speed-20261208.md)
 - [SFNN2 paired FT forward speed (2026-12-08)](ft8/sfnn2-paired-ft-forward-speed-20261208.md)
+- [SFNN2 four-unit FT forward speed (2026-12-08)](ft8/sfnn2-four-ft-forward-speed-20261208.md)
 - [SFNN2 loss reduction speed (2026-12-08)](ft8/sfnn2-loss-reduction-speed-20261208.md)
 - [SFNN2 L1 split speed (2026-12-08)](ft8/sfnn2-l1-split-speed-20261208.md)
 - [SFNN2 CYF ThreatFull NEE CYF_EK 仕様](ft8/sfnn2-cyf-threatfull-nee-cyf-ek.md) — 入力行、nn.bin形式、参照学習の検証とやねうら王向け引き継ぎ。

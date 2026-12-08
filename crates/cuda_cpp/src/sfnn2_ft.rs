@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn paired_fake_forward_cyf_extra_fallback_skips_factorizer() {
         let ctx=Context::new(0).unwrap();
-        let (batch,active,width,base,virtual_rows)=(1,2,12,74_601,1_629);
+        let (batch,active,width,base,virtual_rows)=(1,2,16,74_601,1_629);
         let rows=base+virtual_rows;
         let stm=I32Buffer::from_host(&ctx,&[0,73_306]).unwrap();
         let nstm=I32Buffer::from_host(&ctx,&[-1,-1]).unwrap();
