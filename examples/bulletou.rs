@@ -4216,6 +4216,7 @@ fn bulletou_settings_json_value_to_args(
         return Err(format!("{} has invalid option key `{key}`", path.display()));
     }
     let normalized = key.replace('_', "-");
+    if normalized == "optimizer-weight-decay" { return Err("optimizer_weight_decay was removed; use ft_weight_decay, virtual_ft_weight_decay, dense_weight_decay and factorized_weight_decay".into()); }
     if matches!(normalized.as_str(), "sfnn-ft-lr-mult" | "sfnn-l1-lr-mult" | "sfnn-l2-lr-mult") {
         return Err(format!("{key} was removed; use ft_bucket_lr_mult and threat_lr_mult for FT feature groups"));
     }
@@ -4352,7 +4353,7 @@ const EPOCH_SETTING_KEYS: &[&str] = &[
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
     "lr", "lr_min", "batches_per_update", "sfnn_gptq", "sfnn_qat_l1", "sfnn_qat_ft", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_qat_l2", "sfnn_qat_l3", "sfnn_freeze_l1", "sfnn_l2_l3_center", "sfnn_l1_center", "sfnn_l1_effective_weight_clip",
     "sfnn_norm_loss_strength", "sfnn_saturation_penalty",
-    "sfnn_saturation_threshold", "optimizer_weight_clip", "optimizer_weight_decay",
+    "sfnn_saturation_threshold", "optimizer_weight_clip", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "bce_error_weight_k",
 ];
 
@@ -4509,7 +4510,7 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
             lr, lr_min, batches_per_update, sfnn_gptq, sfnn_qat_l1, sfnn_qat_ft, sfnn_ft_fp16, sfnn_ft_fp16_grad, sfnn_ft_fp16_act, sfnn_ft_fp16_moments, sfnn_qat_l2, sfnn_qat_l3, sfnn_freeze_l1, sfnn_l2_l3_center, sfnn_l1_center, sfnn_l1_effective_weight_clip,
             ft_bucket_lr_mult, threat_lr_mult, sfnn_l2_bias_lr_mult, sfnn_l3_lr_mult,
             sfnn_norm_loss_strength, sfnn_saturation_penalty,
-            sfnn_saturation_threshold, optimizer_weight_clip, optimizer_weight_decay, bce_error_weight_k);
+            sfnn_saturation_threshold, optimizer_weight_clip, ft_weight_decay, virtual_ft_weight_decay, dense_weight_decay, factorized_weight_decay, bce_error_weight_k);
     }
     resolved.apply_all_optim();
     if matches!(resolved.optimizer, OptimizerKind::Sgd | OptimizerKind::TataraSgd) && (resolved.sfnn_norm_loss_strength != 0.0 || resolved.sfnn_l1_center ||
@@ -4536,6 +4537,9 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
     if !resolved.lr.is_finite() || !resolved.lr_min.is_finite() || resolved.lr <= 0.0
         || resolved.lr_min <= 0.0 || resolved.lr_min > resolved.lr || resolved.batches_per_update == 0 {
         return Err(format!("invalid epoch {epoch} settings: require lr >= lr_min > 0 and batches_per_update > 0"));
+    }
+    for (name, value) in [("ft_weight_decay", resolved.ft_weight_decay), ("virtual_ft_weight_decay", resolved.virtual_ft_weight_decay), ("dense_weight_decay", resolved.dense_weight_decay), ("factorized_weight_decay", resolved.factorized_weight_decay)] {
+        if !value.is_finite() || value < 0.0 { return Err(format!("epoch {epoch}: {name} must be finite and non-negative")); }
     }
     if !resolved.optimizer_weight_decay.is_finite() || resolved.optimizer_weight_decay < 0.0 {
         return Err(format!("epoch {epoch}: optimizer_weight_decay must be finite and >= 0"));
@@ -5311,10 +5315,21 @@ struct Args {
     #[arg(long, default_value_t = 0.0, value_parser = parse_wrm_target_epsilon)]
     wrm_target_epsilon: f32,
 
-    /// Optimizer weight decay for the selected optimizer. Default follows
-    /// the tatara SFNN-1536 reference recipe.
-    #[arg(long, default_value = "0.0")]
+    #[arg(skip = 0.0)]
     optimizer_weight_decay: f32,
+
+    /// Weight decay for physical FT input features.
+    #[arg(long, default_value_t = 0.02)]
+    ft_weight_decay: f32,
+    /// Weight decay for FT factorizer shared features.
+    #[arg(long, default_value_t = 0.02)]
+    virtual_ft_weight_decay: f32,
+    /// Weight decay for dense bucket-specific weights (biases are excluded).
+    #[arg(long, default_value_t = 0.0)]
+    dense_weight_decay: f32,
+    /// Weight decay for dense factorizer weights (biases are excluded).
+    #[arg(long, default_value_t = 0.00004)]
+    factorized_weight_decay: f32,
 
     /// Override training weight clipping: 0 disables it; N > 0 clips all updated
     /// weights and biases to [-N, +N]. Omitted: tatara per-layer bounds for SFNN
@@ -6132,10 +6147,10 @@ impl Args {
                 static WARNING: std::sync::Once = std::sync::Once::new();
                 WARNING.call_once(|| eprintln!("  WARN: SFNN centering disables optimizer weight clipping; configured/default bounds are ignored while centering is enabled (effective optimizer_weight_clip=0)."));
             }
-            if self.optimizer_weight_decay != 0.0
+            if self.ft_weight_decay != 0.0 || self.virtual_ft_weight_decay != 0.0 || self.dense_weight_decay != 0.0 || self.factorized_weight_decay != 0.0
                 || self.sfnn_norm_loss_strength != 0.0 || self.sfnn_saturation_penalty != 0.0
                 || self.sfnn_factorizer_residual_decay != 0.0 {
-                return Err("SFNN centering requires --optimizer-weight-decay 0, --sfnn-norm-loss-strength 0, --sfnn-saturation-penalty 0 and --sfnn-factorizer-residual-decay 0".into());
+                return Err("SFNN centering requires all weight decay groups 0, --sfnn-norm-loss-strength 0, --sfnn-saturation-penalty 0 and --sfnn-factorizer-residual-decay 0".into());
             }
             let spec = effective_sfnn_factorizer_spec(self);
             if spec != SfnnFactorizerSpec::NONE && spec != SfnnFactorizerSpec::SHARED {
@@ -6401,6 +6416,9 @@ impl Args {
         }
         if !(self.sfnn_l1_lr_mult.is_finite() && self.sfnn_l1_lr_mult >= 0.0) {
             return Err(format!("--sfnn-l1-lr-mult must be finite and non-negative (got {})", self.sfnn_l1_lr_mult));
+        }
+        for (name, value) in [("ft-weight-decay", self.ft_weight_decay), ("virtual-ft-weight-decay", self.virtual_ft_weight_decay), ("dense-weight-decay", self.dense_weight_decay), ("factorized-weight-decay", self.factorized_weight_decay)] {
+            if !value.is_finite() || value < 0.0 { return Err(format!("--{name} must be finite and non-negative")); }
         }
         for (name, value) in [("ft-bucket-lr-mult", self.ft_bucket_lr_mult), ("threat-lr-mult", self.threat_lr_mult)] {
             if !value.is_finite() || value < 0.0 {
@@ -19010,8 +19028,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         ConsoleColor::BoldGreen,
     );
     if matches!(args.optimizer, OptimizerKind::Sgd | OptimizerKind::TataraSgd) {
-        print_startup_kv("optimizer", format!("{} with momentum={}, decoupled weight decay={}",
-            args.optimizer.cli_name(), args.optimizer_momentum, args.optimizer_weight_decay));
+        print_startup_kv("optimizer", format!("{} with momentum={}", args.optimizer.cli_name(), args.optimizer_momentum));
     } else if args.optimizer == OptimizerKind::RAdam {
         print_startup_kv("optimizer", "radam with beta1=0.9 and no Lookahead");
     }
@@ -19409,6 +19426,8 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     }
     print_startup_kv("SFNN FT LR", format!("bucket={} threat={} shared=1 bias=1",
         args.ft_bucket_lr_mult, args.threat_lr_mult));
+    print_startup_kv("SFNN weight decay", format!("ft={} virtual_ft={} dense={} factorized={} bias=0",
+        args.ft_weight_decay, args.virtual_ft_weight_decay, args.dense_weight_decay, args.factorized_weight_decay));
     if args.sfnn_ft_fp16 {
         print_startup_kv("SFNN FT precision", format!("FP16 forward weights; FP16 activations={}; scaled FP16 temporary gradients={}; scaled FP16 optimizer moments={}; FP32 master and validation (experimental)", args.sfnn_ft_fp16_act, args.sfnn_ft_fp16_grad, args.sfnn_ft_fp16_moments));
     }
@@ -28237,6 +28256,8 @@ fn cuda_cpp_sfnn_layer_lr_multipliers(
         Some(kind) => (kind.base_input_size(), 0),
     };
     let mut multipliers = bulletou_cuda_cpp::SfnnLayerLrMultipliers {
+        weight_decays: Some(bulletou_cuda_cpp::WeightDecayGroups { ft: args.ft_weight_decay, virtual_ft: args.virtual_ft_weight_decay, dense: args.dense_weight_decay, factorized: args.factorized_weight_decay }),
+        ft_physical_rows: feature.map_or(0, |f| f.base_input_size()),
         ft_bucket_lr_mult: args.ft_bucket_lr_mult,
         threat_lr_mult: args.threat_lr_mult,
         ft_bucket_rows: bucket_rows,
@@ -28946,6 +28967,10 @@ fn resume_signature_values(args: &Args) -> String {
         format!("wrm_target_scaling={:.9}", effective_wrm_target_params(args).scaling),
         format!("wrm_target_epsilon={:.9}", effective_wrm_target_params(args).epsilon),
         format!("optimizer_weight_decay={:.9}", args.optimizer_weight_decay),
+        format!("ft_weight_decay={:.9}", args.ft_weight_decay),
+        format!("virtual_ft_weight_decay={:.9}", args.virtual_ft_weight_decay),
+        format!("dense_weight_decay={:.9}", args.dense_weight_decay),
+        format!("factorized_weight_decay={:.9}", args.factorized_weight_decay),
         format!("optimizer_weight_clip={}", optimizer_weight_clip_signature(args)),
         format!(
             "optimizer_epsilon={}",
@@ -29336,6 +29361,12 @@ fn resume_signature_for_match(signature: &str) -> String {
     let signature = resume_signature_without_line(&signature, "sfnn_qat_l3=");
     let signature = resume_signature_without_line(&signature, "sfnn_bn_qat=");
     let signature = resume_signature_without_line(&signature, "sfnn_bn_affine_lr_multiplier=");
+    // Decay controls future updates and can change when resuming an existing checkpoint.
+    let signature = resume_signature_without_line(&signature, "optimizer_weight_decay=");
+    let signature = resume_signature_without_line(&signature, "ft_weight_decay=");
+    let signature = resume_signature_without_line(&signature, "virtual_ft_weight_decay=");
+    let signature = resume_signature_without_line(&signature, "dense_weight_decay=");
+    let signature = resume_signature_without_line(&signature, "factorized_weight_decay=");
     let signature = resume_signature_without_line(&signature, "sfnn_ft_lr_mult=");
     let signature = resume_signature_without_line(&signature, "ft_bucket_lr_mult=");
     let signature = resume_signature_without_line(&signature, "threat_lr_mult=");
@@ -32737,7 +32768,7 @@ mod tests {
                 "sfnn_saturation_penalty": {"epoch1": base.sfnn_saturation_penalty, "epoch11": 0.00001},
                 "sfnn_saturation_threshold": {"epoch1": base.sfnn_saturation_threshold, "epoch11": 0.9},
                 "optimizer_weight_clip": {"epoch1": base.optimizer_weight_clip, "epoch11": 1.0},
-                "optimizer_weight_decay": {"epoch1": base.optimizer_weight_decay, "epoch11": 0.01},
+                "ft_weight_decay": {"epoch1": base.ft_weight_decay, "epoch11": 0.01},
                 "bce_error_weight_k": {"epoch1": base.bce_error_weight_k, "epoch11": 2.0}
             }).to_string());
             // Check both an unexecuted future epoch and a future epoch in this run.
@@ -32758,7 +32789,7 @@ mod tests {
                     assert_eq!(active.sfnn_saturation_penalty, base.sfnn_saturation_penalty);
                     assert_eq!(active.sfnn_saturation_threshold, base.sfnn_saturation_threshold);
                     assert_eq!(active.optimizer_weight_clip, base.optimizer_weight_clip);
-                    assert_eq!(active.optimizer_weight_decay, base.optimizer_weight_decay);
+                    assert_eq!(active.ft_weight_decay, base.ft_weight_decay);
                 }
                 for step in 0..plain.total_steps {
                     let progress = plain.progress_for_step(step + 1).unwrap();
@@ -41088,6 +41119,7 @@ mod tests {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
             "--arch", "SFNN_halfka2_1024_8_64_progress8", "--sfnn-factorizer", "shared",
             "--superbatches", "1", "--max-epochs", "1"].map(Into::into).to_vec();
+        argv.extend(["--ft-weight-decay", "0", "--virtual-ft-weight-decay", "0", "--dense-weight-decay", "0", "--factorized-weight-decay", "0"].map(std::ffi::OsString::from));
         let mut base=Args::try_parse_from(argv.clone()).unwrap();
         assert!(!base.sfnn_l1_effective_weight_clip);
         bulletou_settings_json_value_to_args(std::path::Path::new("settings.json"),"sfnn_l1_effective_weight_clip",&serde_json::json!(true),&mut argv).unwrap();
@@ -41113,6 +41145,7 @@ mod tests {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
             "--arch", "SFNN_halfka2_1024_8_64_progress8", "--sfnn-factorizer", "shared",
             "--superbatches", "1", "--max-epochs", "1"].map(Into::into).to_vec();
+        argv.extend(["--ft-weight-decay", "0", "--virtual-ft-weight-decay", "0", "--dense-weight-decay", "0", "--factorized-weight-decay", "0"].map(std::ffi::OsString::from));
         let base=Args::try_parse_from(argv.clone()).unwrap();
         assert_eq!(base.sfnn_ft_saturation_penalty,0.0);
         assert_eq!(base.sfnn_ft_saturation_rate,0.2);
@@ -41139,6 +41172,7 @@ mod tests {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
             "--arch", "SFNN_halfka2_1024_8_64_progress8", "--sfnn-factorizer", "shared",
             "--superbatches", "1", "--max-epochs", "1"].map(Into::into).to_vec();
+        argv.extend(["--ft-weight-decay", "0", "--virtual-ft-weight-decay", "0", "--dense-weight-decay", "0", "--factorized-weight-decay", "0"].map(std::ffi::OsString::from));
         let base=Args::try_parse_from(argv.clone()).unwrap();
         assert!(!base.sfnn_l1_center);
         bulletou_settings_json_value_to_args(std::path::Path::new("settings.json"),"sfnn_l1_center",&serde_json::json!(true),&mut argv).unwrap();
@@ -41167,6 +41201,7 @@ mod tests {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
             "--arch", "SFNN_halfka2_1024_7_64_k3k3", "--sfnn-factorizer", "shared", "--optimizer-weight-clip", "0",
             "--superbatches", "1", "--max-epochs", "1"].map(Into::into).to_vec();
+        argv.extend(["--ft-weight-decay", "0", "--virtual-ft-weight-decay", "0", "--dense-weight-decay", "0", "--factorized-weight-decay", "0"].map(std::ffi::OsString::from));
         let base=Args::try_parse_from(argv.clone()).unwrap();
         assert!(!base.sfnn_l2_l3_center);
         let old=resume_signature_without_line(&resume_signature(&base),"sfnn_l2_l3_center=");
@@ -41413,6 +41448,23 @@ mod tests {
     }
 
     #[test]
+    fn grouped_weight_decay_defaults_schedule_and_legacy_rejection() {
+        let mut args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
+            "--arch", "SFNN_halfkahm2_1024_8_64_progress8", "--superbatches", "1", "--max-epochs", "2"]).unwrap();
+        assert_eq!([args.ft_weight_decay,args.virtual_ft_weight_decay,args.dense_weight_decay,args.factorized_weight_decay], [0.02,0.02,0.0,0.00004]);
+        args.epoch_settings_json=Some(serde_json::json!({"ft_weight_decay":{"epoch1":0.02,"epoch2":0.01},
+            "factorized_weight_decay":{"epoch1":0.00004,"epoch2":0.0}}).to_string());
+        let later=args_at_epoch(&args,2).unwrap();
+        assert_eq!(later.ft_weight_decay,0.01); assert_eq!(later.factorized_weight_decay,0.0);
+        let previous = resume_signature(&args).replace("optimizer_weight_decay=0.000000000", "optimizer_weight_decay=0.020000000");
+        assert!(resume_signature_matches(&previous, &args));
+        let mut argv = Vec::new();
+        assert!(bulletou_settings_json_value_to_args(Path::new("settings.json"),"optimizer_weight_decay",&serde_json::json!(0),&mut argv).is_err());
+        assert!(Args::try_parse_from(["bulletou","--teacher","/dev/null","--optimizer-weight-decay","0"]).is_err());
+        let mut invalid=later; invalid.epoch_settings_json=None; invalid.ft_weight_decay=-0.1; assert!(invalid.validate_backend_flags().is_err());
+    }
+
+    #[test]
     fn optimizer_flags_feed_params_and_resume_signature() {
         use clap::Parser as _;
 
@@ -41422,8 +41474,6 @@ mod tests {
             "NNUE_halfkp_256x2_32_32",
             "--teacher",
             "/dev/null",
-            "--optimizer-weight-decay",
-            "0.0",
             "--optimizer-epsilon",
             "0.0000001",
             "--optimizer-beta1",

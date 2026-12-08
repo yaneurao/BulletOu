@@ -89,7 +89,7 @@ epoch 3の最初のbatchより前に、共有FT重みを個別FT重みへfoldし
 | `sfnn_norm_loss_strength` | ノルム正則化係数 |
 | `sfnn_saturation_penalty`, `sfnn_saturation_threshold` | 飽和penaltyの係数・閾値 |
 | `optimizer_weight_clip` | 重みclip幅（0は無効） |
-| `optimizer_weight_decay` | weight decay係数 |
+| `ft_weight_decay`, `virtual_ft_weight_decay`, `dense_weight_decay`, `factorized_weight_decay` | weight decay係数 |
 | `bce_error_weight_k` | BCEの誤差重み付け係数（BCE有効時のみ） |
 
 未対応項目のオブジェクト指定はエラーです。arch、batch size、教師データ、FT以外のfactorizer構造、loss種類などは途中切替できません。worker/tuning、direct-step smoke、plateauにも未対応です。

@@ -56,7 +56,10 @@ GPU平均計算は列方向だけでなく行方向も並列化します。L1の
   "batches_per_update": 1,
   "sfnn_factorizer": "shared",
   "optimizer_weight_clip": 0,
-  "optimizer_weight_decay": 0,
+  "ft_weight_decay": 0,
+  "virtual_ft_weight_decay": 0,
+  "dense_weight_decay": 0,
+  "factorized_weight_decay": 0,
   "sfnn_norm_loss_strength": 0,
   "sfnn_saturation_penalty": 0,
   "sfnn_factorizer_residual_decay": 0

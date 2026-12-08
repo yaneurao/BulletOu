@@ -257,7 +257,7 @@ raw    = b3 + dot(W3, concat(v1, v2)) + z1[14] - z1[15]
 
 L1 factorizerは `shared` と `pair` に対応する。`k3k3_progress8` の `pair` はshared、2つの玉位置軸、玉位置対×進行度、進行度軸をbucket residualに加える。`progress8` のみの場合はsharedと進行度軸を加える。係数は1に限る。checkpointにはfactorizerとそのoptimizer状態を保存し、nn.binには実効重みを畳み込む。学習中にfactorizerを切り替えることは未対応で、指定した最終epoch以内に切替がある場合は学習開始前に拒否する。最終epochより後の切替指定は、実際にそのepochまで延長するまでは許容する。
 
-通常CLIのSFNN2学習では `"optimizer": "radam"` または `"optimizer": "adamw"` を指定できる。AdamWは1次・2次momentのバイアス補正と、勾配更新から独立したweight decayを使用する。`optimizer_beta1`、`optimizer_beta2`、`optimizer_epsilon`、`optimizer_weight_decay` と各層のlr倍率を適用する。FT momentのFP16化も利用できる。optimizer名はcheckpointに保存し、異なるoptimizerでのresumeは拒否する。名前が保存されていない従来checkpointはRAdamとして扱う。
+通常CLIのSFNN2学習では `"optimizer": "radam"` または `"optimizer": "adamw"` を指定できる。AdamWは1次・2次momentのバイアス補正と、勾配更新から独立したweight decayを使用する。`optimizer_beta1`、`optimizer_beta2`、`optimizer_epsilon`、`ft_weight_decay`?`virtual_ft_weight_decay`?`dense_weight_decay`?`factorized_weight_decay` と各層のlr倍率を適用する。FT momentのFP16化も利用できる。optimizer名はcheckpointに保存し、異なるoptimizerでのresumeは拒否する。名前が保存されていない従来checkpointはRAdamとして扱う。
 
 factorizer合成後の実効重みに倍率を掛け、最も近い整数へ丸める。ちょうど半分は偶数側に丸める（Stockfish/PyTorch `round`）。i8重みは対称範囲−127〜127、i16 biasは−32767〜32767、i32 biasは−2147483647〜2147483647。NaN・無限大と範囲外は書き出しエラーとし、黙ってclipしたnn.binを保存しない。学習中の重みclip・QATは別の設定であり、この書き出し検査と区別する。
 

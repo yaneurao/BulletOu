@@ -6434,6 +6434,29 @@ impl SfnnUpdateScope {
     }
 }
 
+/// Weight decay for Stockfish-style parameter groups.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeightDecayGroups {
+    pub ft: f32,
+    pub virtual_ft: f32,
+    pub dense: f32,
+    pub factorized: f32,
+}
+// The Ranger kernel multiplies decay by its bias-corrected step size.
+// Grouped decay uses the AdamW convention: weight *= 1 - lr * decay.
+fn grouped_decay_for_kernel(params: RangerUpdateParams, decay: f32, adamw: bool) -> f32 {
+    if adamw || params.sgd_momentum.is_some() { return decay; }
+    match params.update_scale() { Ok(scale) if scale.step_size > 0.0 => decay / scale.step_size, _ => decay }
+}
+impl WeightDecayGroups {
+    fn validate(self) -> Result<()> {
+        if [self.ft, self.virtual_ft, self.dense, self.factorized].into_iter().any(|v| !v.is_finite() || v < 0.0) {
+            return Err(CudaCppError::message("weight decay must be finite and non-negative"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SfnnLayerLrMultipliers {
     /// LR multiplier for BN gamma/beta only; zero freezes affine optimizer state too.
@@ -6450,6 +6473,8 @@ pub struct SfnnLayerLrMultipliers {
     pub norm_loss_strength: f32,
     pub ft_bucket_lr_mult: f32,
     pub threat_lr_mult: f32,
+    pub weight_decays: Option<WeightDecayGroups>,
+    pub ft_physical_rows: usize,
     /// Row boundaries for the bucketed and ThreatFull physical FT groups.
     pub ft_bucket_rows: usize,
     pub threat_rows: usize,
@@ -6489,6 +6514,8 @@ impl Default for SfnnLayerLrMultipliers {
             norm_loss_strength: 0.0,
             ft_bucket_lr_mult: 1.0,
             threat_lr_mult: 1.0,
+            weight_decays: None,
+            ft_physical_rows: 0,
             ft_bucket_rows: 0,
             threat_rows: 0,
             l0: 1.0,
@@ -6513,6 +6540,7 @@ impl Default for SfnnLayerLrMultipliers {
 
 impl SfnnLayerLrMultipliers {
     pub fn validate(self) -> Result<()> {
+        if let Some(decays) = self.weight_decays { decays.validate()?; }
         if self.qat_ft_i8 && !self.qat_ft {
             return Err(CudaCppError::message("FT8 QAT requires FT QAT enabled"));
         }
@@ -6577,12 +6605,27 @@ impl SfnnLayerLrMultipliers {
             .map(|(layer, kind)| self.param_multiplier(layer, kind) > 0.0)
     }
 
+    fn factorizer_clip_params(self, params: RangerUpdateParams, layer: SfnnUpdateLayer, kind: SfnnUpdateParamKind) -> RangerUpdateParams {
+        let mut result = self.clip_params(params, layer, kind);
+        if let Some(decays) = self.weight_decays {
+            result.radam.decay = if matches!(kind, SfnnUpdateParamKind::Weight) { grouped_decay_for_kernel(params, decays.factorized, false) } else { 0.0 };
+        }
+        result
+    }
+
     fn clip_params(
         self,
         mut params: RangerUpdateParams,
         layer: SfnnUpdateLayer,
         kind: SfnnUpdateParamKind,
     ) -> RangerUpdateParams {
+        if let Some(decays) = self.weight_decays {
+            params.radam.decay = match (layer, kind) {
+                (_, SfnnUpdateParamKind::Bias) => params.radam.decay,
+                (SfnnUpdateLayer::L0, _) => grouped_decay_for_kernel(params, decays.ft, false),
+                _ => params.radam.decay + grouped_decay_for_kernel(params, decays.dense, false),
+            };
+        }
         params.norm_loss_strength = if matches!((layer, kind), (SfnnUpdateLayer::L0, SfnnUpdateParamKind::Weight)) {
             0.0
         } else {
@@ -8753,27 +8796,33 @@ impl SfnnTrainStepRunner {
         }
         let l0w_params = lr_multipliers.clip_params(params, SfnnUpdateLayer::L0, SfnnUpdateParamKind::Weight);
         let split_ft = l0w_lr > 0.0 && ((lr_multipliers.ft_bucket_rows > 0 && lr_multipliers.ft_bucket_lr_mult != 1.0)
-            || (lr_multipliers.threat_rows > 0 && lr_multipliers.threat_lr_mult != 1.0));
+            || (lr_multipliers.threat_rows > 0 && lr_multipliers.threat_lr_mult != 1.0)
+            || lr_multipliers.weight_decays.is_some());
         if split_ft {
             let bucket_end = lr_multipliers.ft_bucket_rows;
             let threat_end = bucket_end.checked_add(lr_multipliers.threat_rows)
                 .ok_or_else(|| CudaCppError::message("FT learning-rate row boundary overflow"))?;
             if threat_end > self.shape.input_size { return Err(CudaCppError::message("FT learning-rate rows exceed input shape")); }
-            let ranges = [(0, bucket_end, lr_multipliers.ft_bucket_lr_mult),
-                (bucket_end, threat_end, lr_multipliers.threat_lr_mult), (threat_end, self.shape.input_size, 1.0)];
+            let physical_end = if lr_multipliers.weight_decays.is_some() { lr_multipliers.ft_physical_rows.min(self.shape.input_size) } else { self.shape.input_size };
+            if physical_end < threat_end { return Err(CudaCppError::message("FT physical boundary precedes feature ranges")); }
+            let decays = lr_multipliers.weight_decays;
+            let ranges = [(0, bucket_end, lr_multipliers.ft_bucket_lr_mult, decays.map(|d| d.ft)),
+                (bucket_end, threat_end, lr_multipliers.threat_lr_mult, decays.map(|d| d.ft)),
+                (threat_end, physical_end, 1.0, decays.map(|d| d.ft)),
+                (physical_end, self.shape.input_size, 1.0, decays.map(|d| d.virtual_ft))];
             let half = self.ft_half_moments.as_ref();
-            for (start, end, multiplier) in ranges {
+            for (start, end, multiplier, decay) in ranges {
                 if start == end { continue; }
                 let offset = start*self.shape.ft_size; let count = (end-start)*self.shape.ft_size;
                 if (count % 4 == 0 && offset % 4 != 0) ||
                     (half.is_some() && (params.sgd_momentum.is_none() || params.tatara_sgd) && (offset % 4 != 0 || count % 4 != 0)) {
                     return Err(CudaCppError::message("unaligned SFNN FT optimizer ranges"));
                 }
-                let mut p = l0w_params; p.radam.learning_rate *= l0w_lr * multiplier; p.validate()?;
+                let mut p = l0w_params; p.radam.learning_rate *= l0w_lr * multiplier; if let Some(d) = decay { p.radam.decay = grouped_decay_for_kernel(p, d, false); } p.validate()?;
             }
-            for (start, end, multiplier) in ranges {
+            for (start, end, multiplier, decay) in ranges {
                 if start == end { continue; }
-                let mut p = l0w_params; p.radam.learning_rate *= l0w_lr * multiplier;
+                let mut p = l0w_params; p.radam.learning_rate *= l0w_lr * multiplier; if let Some(d) = decay { p.radam.decay = grouped_decay_for_kernel(p, d, false); }
                 ranger_update_device_range(ctx, p, RangerDeviceStateMut {
                     gradients: &self.backward_workspace.l0w_gradients, weights: &self.weights.l0w,
                     momentum: &self.optimizer_states.l0w.momentum, velocity: &self.optimizer_states.l0w.velocity,
@@ -8835,7 +8884,7 @@ impl SfnnTrainStepRunner {
             (Some(l1fw), Some(l1fb), Some(l1fw_state), Some(l1fb_state)) if self.factorizer.shared => {
                 update_param_group_with_lr_multiplier(
                     ctx,
-                    factor_contribution_clip(lr_multipliers.clip_params(params, SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight), self.factorizer_alpha.shared),
+                    factor_contribution_clip(lr_multipliers.factorizer_clip_params(params, SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight), self.factorizer_alpha.shared),
                     &self.backward_workspace.l1fw_gradients,
                     l1fw,
                     l1fw_state,
@@ -8858,7 +8907,7 @@ impl SfnnTrainStepRunner {
             (Some(l1axw), Some(l1axb), Some(l1axw_state), Some(l1axb_state)) if self.factorizer.any_axis() => {
                 update_axis_group_with_lr_multiplier(
                     ctx,
-                    lr_multipliers.clip_params(params, SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight),
+                    lr_multipliers.factorizer_clip_params(params, SfnnUpdateLayer::L1, SfnnUpdateParamKind::Weight),
                     &self.backward_workspace.l1axw_gradients,
                     l1axw,
                     l1axw_state,
@@ -8910,7 +8959,7 @@ impl SfnnTrainStepRunner {
             (Some(l2fw), Some(l2fb), Some(l2fw_state), Some(l2fb_state)) if self.factorizer.shared => {
                 update_param_group_with_lr_multiplier(
                     ctx,
-                    lr_multipliers.clip_params(params, SfnnUpdateLayer::L2, SfnnUpdateParamKind::Weight),
+                    lr_multipliers.factorizer_clip_params(params, SfnnUpdateLayer::L2, SfnnUpdateParamKind::Weight),
                     &self.backward_workspace.l2fw_gradients,
                     l2fw,
                     l2fw_state,
@@ -8933,7 +8982,7 @@ impl SfnnTrainStepRunner {
             (Some(l2axw), Some(l2axb), Some(l2axw_state), Some(l2axb_state)) if self.factorizer.any_axis() => {
                 update_param_group_with_lr_multiplier(
                     ctx,
-                    lr_multipliers.clip_params(params, SfnnUpdateLayer::L2, SfnnUpdateParamKind::Weight),
+                    lr_multipliers.factorizer_clip_params(params, SfnnUpdateLayer::L2, SfnnUpdateParamKind::Weight),
                     &self.backward_workspace.l2axw_gradients,
                     l2axw,
                     l2axw_state,
@@ -8976,7 +9025,7 @@ impl SfnnTrainStepRunner {
             (Some(l3fw), Some(l3fb), Some(l3fw_state), Some(l3fb_state)) if self.factorizer.shared => {
                 update_param_group_with_lr_multiplier(
                     ctx,
-                    lr_multipliers.clip_params(params, SfnnUpdateLayer::L3, SfnnUpdateParamKind::Weight),
+                    lr_multipliers.factorizer_clip_params(params, SfnnUpdateLayer::L3, SfnnUpdateParamKind::Weight),
                     &self.backward_workspace.l3fw_gradients,
                     l3fw,
                     l3fw_state,
@@ -8999,7 +9048,7 @@ impl SfnnTrainStepRunner {
             (Some(l3axw), Some(l3axb), Some(l3axw_state), Some(l3axb_state)) if self.factorizer.any_axis() => {
                 update_param_group_with_lr_multiplier(
                     ctx,
-                    lr_multipliers.clip_params(params, SfnnUpdateLayer::L3, SfnnUpdateParamKind::Weight),
+                    lr_multipliers.factorizer_clip_params(params, SfnnUpdateLayer::L3, SfnnUpdateParamKind::Weight),
                     &self.backward_workspace.l3axw_gradients,
                     l3axw,
                     l3axw_state,
@@ -11368,6 +11417,63 @@ mod tests {
         assert!(states.l1fw.as_ref().unwrap().momentum.download(&ctx).unwrap().iter().all(|v| *v == 2.0));
         assert!(states.l1fb.as_ref().unwrap().momentum.download(&ctx).unwrap().iter().all(|v| *v == 0.5));
         assert!(runner.rescale_sgd_momentum_by_group(&ctx, [f32::NAN; 8]).is_err());
+    }
+
+    #[test]
+    fn grouped_decay_compensates_radam_step_scale() {
+        for step in [1, 2, 10, 100, 10_000] {
+            let mut p=RangerUpdateParams::default(); p.radam.step=step;
+            let scale=p.update_scale().unwrap().step_size;
+            let adjusted=grouped_decay_for_kernel(p, 0.02, false);
+            assert!((scale*adjusted-0.02).abs() < 1e-7);
+            assert_eq!(grouped_decay_for_kernel(p,0.02,true),0.02);
+            p.sgd_momentum=Some(0.9);
+            assert_eq!(grouped_decay_for_kernel(p,0.02,false),0.02);
+            p.tatara_sgd=true;
+            assert_eq!(grouped_decay_for_kernel(p,0.02,false),0.02);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn legacy_grouped_decay_preserves_bias_and_targets_factorizers() {
+        let ctx = Context::new(0).unwrap();
+        let shape = tiny_sfnn_shape();
+        for half in [false, true] {
+            for mode in 0..3 {
+                let mut base = SfnnTrainStepRunner::new(&ctx, tiny_sfnn_weights(shape), 1, 1).unwrap();
+                let mut actual = SfnnTrainStepRunner::new(&ctx, tiny_sfnn_weights(shape), 1, 1).unwrap();
+                for r in [&mut base, &mut actual] {
+                    r.ft_half_moments_enabled = half;
+                    r.backward_workspace.l0w_gradients.fill(&ctx, 0.25).unwrap();
+                    r.backward_workspace.l0b_gradients.fill(&ctx, 0.25).unwrap();
+                }
+                let mut p = RangerUpdateParams::default(); p.radam.learning_rate = 0.01;
+                if mode != 0 { p.sgd_momentum = Some(0.9); }
+                p.tatara_sgd = mode == 2;
+                let before_ft = base.weights.l0w.download(&ctx).unwrap();
+                let before_l1 = base.weights.l1w.download(&ctx).unwrap();
+                let before_shared = base.weights.l1fw.as_ref().unwrap().download(&ctx).unwrap();
+                let d = WeightDecayGroups { ft: 0.02, virtual_ft: 0.04, dense: 0.06, factorized: 0.08 };
+                let policy = SfnnLayerLrMultipliers { weight_decays: Some(d), ft_physical_rows: 2, ..Default::default() };
+                base.update_weights_with_lr_multipliers_and_dirty_buckets(&ctx, p, Default::default(), None).unwrap();
+                actual.update_weights_with_lr_multipliers_and_dirty_buckets(&ctx, p, policy, None).unwrap();
+                let rate = p.radam.learning_rate;
+                let pairs = [(base.weights.l0w.download(&ctx).unwrap(), actual.weights.l0w.download(&ctx).unwrap(), before_ft, 0usize),
+                    (base.weights.l1w.download(&ctx).unwrap(), actual.weights.l1w.download(&ctx).unwrap(), before_l1, 1usize),
+                    (base.weights.l1fw.as_ref().unwrap().download(&ctx).unwrap(), actual.weights.l1fw.as_ref().unwrap().download(&ctx).unwrap(), before_shared, 2usize)];
+                for (a,b,before,group) in pairs {
+                    for i in 0..a.len() {
+                        let decay = if group == 0 { if i < 8 { d.ft } else { d.virtual_ft } } else if group == 1 { d.dense } else { d.factorized };
+                        assert!((a[i]-b[i]-rate*decay*before[i]).abs() < 2e-6,
+                            "half={half} mode={mode} group={group} index={i}");
+                    }
+                }
+                assert_eq!(base.weights.l0b.download(&ctx).unwrap(), actual.weights.l0b.download(&ctx).unwrap());
+                assert_eq!(base.weights.l1b.download(&ctx).unwrap(), actual.weights.l1b.download(&ctx).unwrap());
+                assert_eq!(base.weights.l1fb.as_ref().unwrap().download(&ctx).unwrap(), actual.weights.l1fb.as_ref().unwrap().download(&ctx).unwrap());
+            }
+        }
     }
 
     #[test]

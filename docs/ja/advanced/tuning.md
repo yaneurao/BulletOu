@@ -103,7 +103,10 @@ WRM教師勝率を0/1から内側へ圧縮する `--wrm-target-epsilon`（既定
 | `--sfnn-saturation-penalty` | fold後のL1/L2/L3重みがi8の端に張り付くのを抑える追加ペナルティ | 0.0 |
 | `--sfnn-saturation-threshold` | 飽和ペナルティをかけ始めるi8量子化値 | 127.0 |
 | `--optimizer` | optimizer | `ranger` |
-| `--optimizer-weight-decay` | weight decay | 0.0 |
+| `--ft-weight-decay` | FT weight decay | 0.02 |
+| `--virtual-ft-weight-decay` | FT factorizer weight decay | 0.02 |
+| `--dense-weight-decay` | 後段のweight decay | 0.0 |
+| `--factorized-weight-decay` | 後段factorizerのweight decay | 0.00004 |
 | `--optimizer-weight-clip` | 重み制限の上書き。`0` は全層で無効、正数 `N` は全更新対象を `[-N, +N]` に制限 | SFNNはtataraと同じ層別制限。それ以外は無効 |
 | `--optimizer-epsilon` / `--optimizer-beta1` / `--optimizer-beta2` | optimizerの詳細パラメータ | 省略 |
 

@@ -274,7 +274,8 @@ fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdate
 fn scheduled_layer_lrs(args: &Args) -> sfnn2_runner::LayerLrMultipliers {
     sfnn2_runner::LayerLrMultipliers { ft: args.sfnn_ft_lr_mult, l1: args.sfnn_l1_lr_mult,
         l2: args.sfnn_l2_lr_mult, l2_bias: args.sfnn_l2_bias_lr_mult, output: args.sfnn_l3_lr_mult,
-        ft_bucket: args.ft_bucket_lr_mult, threat: args.threat_lr_mult }
+        ft_bucket: args.ft_bucket_lr_mult, threat: args.threat_lr_mult,
+        weight_decays: Some(bulletou_cuda_cpp::WeightDecayGroups { ft: args.ft_weight_decay, virtual_ft: args.virtual_ft_weight_decay, dense: args.dense_weight_decay, factorized: args.factorized_weight_decay }) }
 }
 
 fn sfnn2_pair_setting(args: &Args) -> Result<bool, String> {
@@ -404,7 +405,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "output", "output-folder", "tag", "resume", "superbatches", "max-epochs", "positions-per-superbatch",
         "batch-size", "batches-per-update", "save-rate", "save-epoch-end", "validation-rate", "quantized-validation-rate",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "optimizer",
-        "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "optimizer-weight-decay", "lambda",
+        "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
         "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
@@ -438,7 +439,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "ft_bucket_lr_mult",
-            "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
+            "threat_lr_mult", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
             "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
@@ -611,6 +612,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             eprintln!("  SFNN2 epoch {}: Stockfish-style fake quantization for training; exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
                 position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
             eprintln!("  SFNN2 FT LR multipliers: bucket={} threat={} shared=1 bias=1", at.ft_bucket_lr_mult, at.threat_lr_mult);
+            eprintln!("  SFNN2 weight decay: ft={} virtual_ft={} dense={} factorized={} bias=0", at.ft_weight_decay, at.virtual_ft_weight_decay, at.dense_weight_decay, at.factorized_weight_decay);
             cached_epoch_args = Some((position.epoch, at));
         }
         let epoch_args = &cached_epoch_args.as_ref().unwrap().1;
@@ -2005,11 +2007,13 @@ mod tests {
         let mut args = Args::try_parse_from([
             "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
             "--optimizer", "radam", "--optimizer-beta1", "0.8", "--optimizer-beta2", "0.98",
-            "--optimizer-epsilon", "0.00001", "--optimizer-weight-decay", "0.02",
+            "--optimizer-epsilon", "0.00001",
         ]).unwrap();
+        args.optimizer_weight_decay = 0.02;
         let p = scheduled_radam_params(&args, 7, 0.0005).unwrap();
         assert_eq!((p.step, p.learning_rate, p.beta1, p.beta2, p.epsilon, p.decay),
             (7, 0.0005, 0.8, 0.98, 0.00001, 0.02));
+        args.optimizer_weight_decay = 0.0;
         check_scheduled_epoch_settings(&args, 1).unwrap();
         args.epoch_settings_json = Some(r#"{"all_optim":{"epoch1":false,"epoch2":true}}"#.into());
         check_scheduled_epoch_settings(&args, 1).unwrap();

@@ -69,7 +69,7 @@ Grid search accepts the schedule in its common JSON. Remove any explicit `--grid
 | `sfnn_norm_loss_strength` | Norm regularization strength |
 | `sfnn_saturation_penalty`, `sfnn_saturation_threshold` | Saturation penalty strength and threshold |
 | `optimizer_weight_clip` | Weight clip width (0 disables) |
-| `optimizer_weight_decay` | Weight decay strength |
+| `ft_weight_decay`, `virtual_ft_weight_decay`, `dense_weight_decay`, `factorized_weight_decay` | Weight decay strength |
 | `bce_error_weight_k` | BCE error weighting (requires BCE) |
 
 Unsupported maps fail explicitly. Architecture, batch size, teacher, non-FT factorizer structure and loss type cannot be scheduled. Worker/tuning, direct-step smoke and plateau are not supported.

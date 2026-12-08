@@ -103,7 +103,10 @@ Fuller option table:
 | `--sfnn-saturation-penalty` | Extra penalty for folded L1/L2/L3 weights that reach the i8 edge | 0.0 |
 | `--sfnn-saturation-threshold` | Quantized i8 value where the saturation penalty starts | 127.0 |
 | `--optimizer` | Optimizer | `ranger` |
-| `--optimizer-weight-decay` | Weight decay | 0.0 |
+| `--ft-weight-decay` | Physical FT weight decay | 0.02 |
+| `--virtual-ft-weight-decay` | FT factorizer weight decay | 0.02 |
+| `--dense-weight-decay` | Dense weight decay | 0.0 |
+| `--factorized-weight-decay` | Dense factorizer weight decay | 0.00004 |
 | `--optimizer-weight-clip` | Override weight clipping: `0` disables it everywhere; positive `N` limits all updated tensors to `[-N, +N]` | Tatara per-layer bounds for SFNN; off otherwise |
 | `--optimizer-epsilon` / `--optimizer-beta1` / `--optimizer-beta2` | Fine-grained optimizer coefficients | omitted |
 

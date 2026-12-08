@@ -55,6 +55,7 @@ COMMON_COLUMNS = (
     "sfnn_gptq", "sfnn_gptq_calibration_teacher", "sfnn_gptq_calibration_positions",
     "sfnn_init", "sfnn_init_l1_glorot", "sfnn_init_l1_shared_zero",
     "sfnn_init_ft_glorot", "sfnn_init_ft_shared_zero", "sfnn_init_l2_glorot", "sfnn_init_l3_glorot",
+    "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
@@ -223,7 +224,7 @@ EPOCH_SETTING_KEYS = {
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
     "lr", "lr_min", "batches_per_update", "sfnn_gptq", "sfnn_qat_l1", "sfnn_qat_ft", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_qat_l2", "sfnn_qat_l3", "sfnn_freeze_l1", "sfnn_l2_l3_center", "sfnn_l1_center", "sfnn_l1_effective_weight_clip",
     "sfnn_norm_loss_strength", "sfnn_saturation_penalty",
-    "sfnn_saturation_threshold", "optimizer_weight_clip", "optimizer_weight_decay",
+    "sfnn_saturation_threshold", "optimizer_weight_clip", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "bce_error_weight_k",
 }
 
@@ -235,6 +236,7 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
         "sfnn_l1_revive_zero", "sfnn_l2_revive_zero",
         "sfnn_l1_revive_threshold", "sfnn_l2_revive_threshold",
         "sfnn_l1_revive_zero_threshold", "sfnn_l2_revive_zero_threshold",
+        "optimizer_weight_decay",
     }
     settings = canonical_factorizer_names(settings)
     epoch = max(1, epoch)  # Warmup epoch 0 inherits epoch 1 controls.
@@ -287,6 +289,8 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
 
 def check_settings(settings: dict) -> None:
     for key in settings:
+        if key.replace("-", "_") == "optimizer_weight_decay":
+            raise ValueError("optimizer_weight_decay was removed; use group-specific weight decay settings")
         if key.replace("-", "_") in {"sfnn_ft_lr_mult", "sfnn_l1_lr_mult", "sfnn_l2_lr_mult"}:
             raise ValueError(f"{key} was removed; use ft_bucket_lr_mult and threat_lr_mult for FT feature groups")
         if key.replace("-", "_") in {"sfnn_l1_revive_zero", "sfnn_l2_revive_zero",
@@ -342,6 +346,9 @@ def check_settings(settings: dict) -> None:
     for key in ("lr", "lr_min", "wrm_target_scaling", "wrm_in_scaling", "wrm_nnue2score"):
         if key in settings and (type(settings[key]) not in (float, int) or settings[key] <= 0):
             raise ValueError(f"{key} must be positive")
+    for key in ("ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay"):
+        if key in settings and (type(settings[key]) not in (float, int) or not math.isfinite(settings[key]) or settings[key] < 0):
+            raise ValueError(f"{key} must be finite and nonnegative")
     for key in ("ft_bucket_lr_mult", "threat_lr_mult"):
         if key in settings and (type(settings[key]) not in (float, int) or not math.isfinite(settings[key]) or settings[key] < 0):
             raise ValueError(f"{key} must be finite and nonnegative")
