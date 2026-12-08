@@ -427,13 +427,22 @@ impl Runner {
         if qat {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
         }
-        sfnn2_ft::forward_backward_factorized_mode(
+        let transpose = qat && self.transpose_ft;
+        let fused_transpose = transpose && self.width % 128 == 0
+            && (std::env::var_os("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE").is_some()
+                || [
+                    "BULLETOU_SFNN2_FT_FUSED_TRANSPOSE_REFERENCE",
+                    "BULLETOU_SFNN2_FT_FORWARD_REFERENCE",
+                    "BULLETOU_SFNN2_FT_FORWARD_FOUR_REFERENCE",
+                    "BULLETOU_SFNN2_FT_FORWARD_FOUR",
+                ].iter().all(|name| std::env::var_os(name).is_none()));
+        sfnn2_ft::forward_backward_factorized_layout(
             ctx,
             &self.stm,
             &self.nstm,
             &self.weights[0],
             &self.weights[1],
-            &self.ft_out,
+            if fused_transpose { &self.ft_upstream } else { &self.ft_out },
             None,
             self.batch,
             self.active,
@@ -444,9 +453,9 @@ impl Runner {
             qat.then_some(&self.ft_cache),
             qat.then_some(&self.quant_ft),
             false,
+            fused_transpose,
         )?;
-        let transpose = qat && self.transpose_ft;
-        if transpose {
+        if transpose && !fused_transpose {
             // The forward output is no longer needed after transposition. Reuse
             // the upstream buffer for dense input and write its gradient into
             // ft_out. QAT FT backward reads cached activations, and may safely
@@ -716,6 +725,53 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fused_transpose_training_matches_reference() {
+        let run = |fused: bool| {
+            let mut command=std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact","sfnn2_runner::tests::fused_transpose_training_fixture","--ignored","--nocapture"]);
+            command.env_remove("BULLETOU_SFNN2_FT_FORWARD_REFERENCE");
+            if fused {
+                command.env("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE","1");
+                command.env_remove("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE_REFERENCE");
+            } else {
+                command.env_remove("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE");
+                command.env("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE_REFERENCE","1");
+            }
+            let result=command.output().unwrap();
+            assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+            let text=String::from_utf8(result.stdout).unwrap();
+            text.lines().find_map(|line|line.split_once("TRAIN_BITS:").map(|(_,bits)|bits.to_owned())).unwrap()
+        };
+        assert_eq!(run(false),run(true));
+    }
+    #[test]
+    #[ignore = "fixture invoked by fused_transpose_training_matches_reference"]
+    fn fused_transpose_training_fixture() {
+        let ctx=Context::new(0).unwrap(); let width=128;
+        let ft:Vec<f32>=(0..4*width).map(|i|((i%13) as f32-6.0)/256.0).collect();
+        let bias=vec![0.25;width]; let l1=vec![0.01;16*width]; let b1=vec![0.1;16];
+        let l2=vec![0.02;1024]; let b2=vec![0.1;32]; let out=vec![0.01;96]; let b3=[0.0];
+        let mut bits=Vec::new();
+        for half in [false,true] {
+            let mut runner=Runner::new_with_factorizer(&ctx,1,2,4,width,1,InitialWeights {
+                ft:&ft,ft_bias:&bias,l1:&l1,l1_bias:&b1,l2:&l2,l2_bias:&b2,output:&out,output_bias:&b3,
+            },Some(sfnn2_ft::Factorizer {base:3,virtual_rows:1,alpha:0.5})).unwrap();
+            runner.transpose_ft=true; runner.set_ft_half_moments(&ctx,half).unwrap(); runner.set_ft_half_gradients(half);
+            for step in 1..=2 {
+                let params=RangerUpdateParams {radam:RAdamUpdateParams {step,learning_rate:0.001,..Default::default()},
+                    lookahead_period:u64::MAX,..Default::default()};
+                let batch=Batch {stm:&[0,1],nstm:&[1,2],buckets:&[0],targets:&[0.8],entry_weights:&[1.0]};
+                bits.push(runner.step_with_qat(&ctx,batch,params,ScalarLossKind::BceWithLogits,1.0,true).unwrap().mean.to_bits());
+            }
+            let snap=runner.snapshot(&ctx).unwrap();
+            for group in snap.weights { bits.extend(group.into_iter().map(f32::to_bits)); }
+            for state in snap.optimizer { for group in [state.momentum,state.velocity,state.slow_params] {
+                bits.extend(group.into_iter().map(f32::to_bits));
+            }}
+        }
+        println!("TRAIN_BITS:{}",bits.iter().map(|v|format!("{v:08x}")).collect::<String>());
+    }
     #[test]
     fn parallel_loss_sum_handles_irregular_batches_and_nonfinite_values() {
         let ctx = Context::new(0).unwrap();

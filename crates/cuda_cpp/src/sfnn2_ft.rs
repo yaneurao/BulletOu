@@ -42,6 +42,7 @@ unsafe extern "C" {
         cache: *mut ffi::BulletOuCudaCppF32Buffer,
         quant_ft: *mut ffi::BulletOuCudaCppF32Buffer,
         half_grad: i32,
+        output_transposed: i32,
     ) -> i32;
 }
 
@@ -202,6 +203,16 @@ pub(crate) fn forward_backward_factorized_mode(
     rows: usize, width: usize, qat_mode: i32, factorizer: Option<Factorizer>, cache: Option<&F32Buffer>,
     quant_ft: Option<&F32Buffer>, half_grad: bool,
 ) -> Result<()> {
+    forward_backward_factorized_layout(ctx,stm,nstm,weights,bias,output,gradients,batch,active,rows,width,
+        qat_mode,factorizer,cache,quant_ft,half_grad,false)
+}
+
+pub(crate) fn forward_backward_factorized_layout(
+    ctx: &Context, stm: &I32Buffer, nstm: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, active: usize,
+    rows: usize, width: usize, qat_mode: i32, factorizer: Option<Factorizer>, cache: Option<&F32Buffer>,
+    quant_ft: Option<&F32Buffer>, half_grad: bool, output_transposed: bool,
+) -> Result<()> {
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     let f = factorizer.unwrap_or(Factorizer { base: 0, virtual_rows: 0, alpha: 0.0 });
     if factorizer.is_some() && (f.virtual_rows == 0 || f.base.checked_add(f.virtual_rows) != Some(rows)) {
@@ -230,6 +241,7 @@ pub(crate) fn forward_backward_factorized_mode(
             ptr(cache),
             ptr(quant_ft),
             i32::from(half_grad),
+            i32::from(output_transposed),
         )
     })
 }
@@ -237,6 +249,43 @@ pub(crate) fn forward_backward_factorized_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fused_transposed_forward_matches_forward_and_transpose() {
+        let ctx=Context::new(0).unwrap();
+        for width in [128usize,1024,1536,2048,2304] {
+            let (batch,active,base,virtual_rows)=(19,3,4,2);
+            for factorized in [false,true] {
+                let rows=base+virtual_rows;
+                let mut stm=Vec::new(); let mut nstm=Vec::new();
+                for sample in 0..batch {
+                    stm.extend_from_slice(&[0,if sample%5==0 { rows as i32 } else {1},-1]);
+                    nstm.extend_from_slice(&[2,if sample%3==0 {3} else {-1},-1]);
+                }
+                let stm=I32Buffer::from_host(&ctx,&stm).unwrap(); let nstm=I32Buffer::from_host(&ctx,&nstm).unwrap();
+                let mut host:Vec<f32>=(0..rows*width).map(|i| ((i%31) as f32-15.0)/256.0).collect();
+                host[0]=0.75; host[width/2+1]=-0.75; host[width+3]=f32::NAN;
+                let weights=F32Buffer::from_host(&ctx,&host).unwrap();
+                let bias=F32Buffer::from_host(&ctx,&(0..width).map(|i| (i%5) as f32/8.0).collect::<Vec<_>>()).unwrap();
+                let normal=F32Buffer::new(&ctx,batch*width).unwrap(); let fused=F32Buffer::new(&ctx,batch*width).unwrap();
+                let nc=F32Buffer::new(&ctx,batch*width/2).unwrap(); nc.fill(&ctx,0.0).unwrap();
+                let fc=F32Buffer::new(&ctx,batch*width/2).unwrap(); fc.fill(&ctx,0.0).unwrap();
+                let factor=factorized.then_some(Factorizer {base,virtual_rows,alpha:0.5});
+                let quant=F32Buffer::new(&ctx,((if factorized {base} else {rows})*width+3)/4).unwrap();
+                prepare_ft_mode(&ctx,&weights,&quant,rows,width,factor,true).unwrap();
+                forward_backward_factorized_layout(&ctx,&stm,&nstm,&weights,&bias,&normal,None,batch,active,rows,width,
+                    2,factor,Some(&nc),Some(&quant),false,false).unwrap();
+                forward_backward_factorized_layout(&ctx,&stm,&nstm,&weights,&bias,&fused,None,batch,active,rows,width,
+                    2,factor,Some(&fc),Some(&quant),false,true).unwrap();
+                let a=normal.download(&ctx).unwrap(); let b=fused.download(&ctx).unwrap();
+                for s in 0..batch { for j in 0..width {
+                    let (x,y)=(a[s*width+j],b[j*batch+s]);
+                    assert!((x.is_nan() && y.is_nan()) || x.to_bits()==y.to_bits(),"width={width} sample={s} unit={j}: {x} != {y}");
+                }}
+                assert_eq!(nc.download(&ctx).unwrap().iter().map(|v|v.to_bits()).collect::<Vec<_>>(),
+                    fc.download(&ctx).unwrap().iter().map(|v|v.to_bits()).collect::<Vec<_>>());
+            }
+        }
+    }
     #[test]
     fn paired_fake_forward_matches_reference_including_out_of_range() {
         let ctx = Context::new(0).unwrap();
@@ -270,7 +319,7 @@ mod tests {
     #[test]
     fn paired_fake_forward_cyf_extra_fallback_skips_factorizer() {
         let ctx=Context::new(0).unwrap();
-        let (batch,active,width,base,virtual_rows)=(1,2,16,74_601,1_629);
+        let (batch,active,width,base,virtual_rows)=(1,2,128,74_601,1_629);
         let rows=base+virtual_rows;
         let stm=I32Buffer::from_host(&ctx,&[0,73_306]).unwrap();
         let nstm=I32Buffer::from_host(&ctx,&[-1,-1]).unwrap();
@@ -292,6 +341,12 @@ mod tests {
         assert_eq!(fast.download(&ctx).unwrap(),reference.download(&ctx).unwrap());
         assert_eq!(fc.download(&ctx).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
             rc.download(&ctx).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        let transposed=F32Buffer::new(&ctx,batch*width).unwrap(); let tc=F32Buffer::new(&ctx,batch*width/2).unwrap();
+        forward_backward_factorized_layout(&ctx,&stm,&nstm,&weights,&bias,&transposed,None,batch,active,rows,width,2,
+            factor,Some(&tc),Some(&quant),false,true).unwrap();
+        assert_eq!(transposed.download(&ctx).unwrap(),reference.download(&ctx).unwrap());
+        assert_eq!(tc.download(&ctx).unwrap().iter().map(|x|x.to_bits()).collect::<Vec<_>>(),
+            rc.download(&ctx).unwrap().iter().map(|x|x.to_bits()).collect::<Vec<_>>());
     }
     #[test]
     fn inverse_index_half_gradients_match_reference_with_factorizer() {

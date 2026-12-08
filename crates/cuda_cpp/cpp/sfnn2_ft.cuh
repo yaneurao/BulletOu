@@ -143,6 +143,70 @@ __global__ void sfnn2_ft_fake_forward_pair(const int* stm, const int* nstm,
     }
 }
 
+// Compute a 16-position by 64-channel tile, then transpose its output through
+// shared memory. The activation cache remains in position-major order.
+__global__ void sfnn2_ft_fake_forward_transposed(const int* stm, const int* nstm,
+    const float* weights, const float* bias, float* output, unsigned short* cache,
+    const signed char* quant, size_t batch, size_t active, size_t rows, size_t width,
+    size_t base, size_t virtual_rows, float alpha) {
+    __shared__ float tile[16][65];
+    const size_t tiles=width/64, sample_base=(static_cast<size_t>(blockIdx.x)/tiles)*16;
+    const size_t column_base=(static_cast<size_t>(blockIdx.x)%tiles)*64;
+    const unsigned lane=threadIdx.x, slot=lane/16, quad=lane%16;
+    const size_t sample=sample_base+slot, column=column_base+quad*4, half=width/2, unit=column%half;
+    float x[4]={}, y[4]={};
+    bool valid=sample<batch;
+    if (valid) {
+        #pragma unroll
+        for (int k=0;k<4;++k) {
+            x[k]=nearbyintf(bias[unit+k]*256.0f)/256.0f;
+            y[k]=nearbyintf(bias[unit+k+half]*256.0f)/256.0f;
+        }
+        const int* indices=(column>=half ? nstm : stm)+sample*active;
+        for (size_t j=0;j<active;++j) {
+            const int row=indices[j];
+            if (row<0) continue;
+            if (static_cast<size_t>(row)>=(virtual_rows ? base : rows)) { valid=false; break; }
+            const size_t offset=static_cast<size_t>(row)*width+unit;
+            const unsigned qx=*reinterpret_cast<const unsigned*>(quant+offset);
+            const unsigned qy=*reinterpret_cast<const unsigned*>(quant+offset+half);
+            #pragma unroll
+            for (int k=0;k<4;++k) {
+                const int a=static_cast<signed char>(qx>>(8*k)), b=static_cast<signed char>(qy>>(8*k));
+                if (a!=-128 && b!=-128) { x[k]+=a/256.0f; y[k]+=b/256.0f; }
+                else {
+                    float wx=weights[offset+k], wy=weights[offset+k+half];
+                    if (virtual_rows && (!sfnn_cyf_extra_base(base) || static_cast<size_t>(row)<SFNN_HALFKA_HM2_BASE_INPUT_SIZE)) {
+                        const size_t v=(base+static_cast<size_t>(row)%virtual_rows)*width+unit+k;
+                        wx=__fadd_rn(wx,__fmul_rn(alpha,weights[v]));
+                        wy=__fadd_rn(wy,__fmul_rn(alpha,weights[v+half]));
+                    }
+                    x[k]+=nearbyintf(wx*256.0f)/256.0f;
+                    y[k]+=nearbyintf(wy*256.0f)/256.0f;
+                }
+            }
+        }
+    }
+    constexpr float cap=255.0f/256.0f;
+    #pragma unroll
+    for (int k=0;k<4;++k) {
+        float value=NAN;
+        if (valid && isfinite(x[k]) && isfinite(y[k])) {
+            const float cx=fminf(cap,fmaxf(0.0f,x[k])), cy=fminf(cap,fmaxf(0.0f,y[k]));
+            value=floorf(cx*cy*128.0f+1e-5f)/128.0f;
+            cache[sample*width+column+k]=static_cast<unsigned short>(__float2int_rn(cx*256.0f) | (__float2int_rn(cy*256.0f)<<8));
+        }
+        tile[slot][quad*4+k]=value;
+    }
+    __syncthreads();
+    const unsigned out_slot=lane%16, out_quad=lane/16;
+    if (sample_base+out_slot<batch) {
+        #pragma unroll
+        for (int k=0;k<4;++k)
+            output[(column_base+out_quad*4+k)*batch+sample_base+out_slot]=tile[out_slot][out_quad*4+k];
+    }
+}
+
 // Prepare one gradient vector per position and perspective. The existing
 // feature-to-position inverse index then gathers each physical row once.
 __global__ void sfnn2_ft_pregrad_kernel(const float* upstream, const float* output,
@@ -240,7 +304,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* gw, BulletOuCudaCppF32Buffer* gb,
     size_t batch, size_t active, size_t rows, size_t width, int qat,
-    size_t base, size_t virtual_rows, float alpha, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_ft, int half_grad) {
+    size_t base, size_t virtual_rows, float alpha, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_ft, int half_grad, int output_transposed) {
     if (!ctx || !batch || batch > 16777216 || !active || active > 4096 || !rows || rows > 1000000 ||
         !width || width > 4096 || width % 2 || !isfinite(alpha) || alpha < 0.0f ||
         (virtual_rows && (!base || base > rows || virtual_rows != rows-base)) ||
@@ -260,6 +324,16 @@ extern "C" int bulletou_sfnn2_ft_reference(
     }
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
+    if (output_transposed) {
+        if (upstream || !cache || !quant_ft || qat != 2 || width%128 != 0)
+            return fail_message("invalid SFNN2 transposed FT forward configuration");
+        const size_t tile_blocks=((batch+15)/16)*(width/64);
+        if (tile_blocks>static_cast<size_t>(INT_MAX)) return fail_message("SFNN2 transposed FT grid too large");
+        sfnn2_ft_fake_forward_transposed<<<static_cast<unsigned>(tile_blocks),256,0,ctx->stream>>>(stm->ptr,nstm->ptr,
+            weights->ptr,bias->ptr,output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),
+            reinterpret_cast<const signed char*>(quant_ft->ptr),batch,active,rows,width,base,virtual_rows,alpha);
+        return check_kernel_launch("SFNN2 transposed FT forward");
+    }
     if (!upstream && cache && quant_ft && qat == 2 && width % 4 == 0 &&
         std::getenv("BULLETOU_SFNN2_FT_FORWARD_REFERENCE") == nullptr) {
         int pair_blocks=0;
