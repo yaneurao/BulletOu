@@ -48,6 +48,10 @@ pub struct SaturationCounts {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerLrMultipliers {
     pub ft: f32,
+    /// Multiplier for the factorized physical HalfKA rows only.
+    pub ft_bucket: f32,
+    /// Multiplier for CYF ThreatFull rows only.
+    pub threat: f32,
     pub l1: f32,
     pub l2: f32,
     pub l2_bias: f32,
@@ -55,7 +59,7 @@ pub struct LayerLrMultipliers {
 }
 
 impl Default for LayerLrMultipliers {
-    fn default() -> Self { Self { ft: 1.0, l1: 1.0, l2: 1.0, l2_bias: 1.0, output: 1.0 } }
+    fn default() -> Self { Self { ft: 1.0, ft_bucket: 1.0, threat: 1.0, l1: 1.0, l2: 1.0, l2_bias: 1.0, output: 1.0 } }
 }
 
 /// In-memory reference snapshot. Checkpoint persistence and data-loader state
@@ -396,7 +400,7 @@ impl Runner {
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
             return Err(CudaCppError::message("SFNN2 FP16 FT moments do not support SGD"));
         }
-        if [lrs.ft, lrs.l1, lrs.l2, lrs.l2_bias, lrs.output].into_iter().any(|v| !v.is_finite() || v < 0.0) {
+        if [lrs.ft, lrs.ft_bucket, lrs.threat, lrs.l1, lrs.l2, lrs.l2_bias, lrs.output].into_iter().any(|v| !v.is_finite() || v < 0.0) {
             return Err(CudaCppError::message("invalid SFNN2 layer learning-rate multiplier"));
         }
         let mut group_params = vec![params; self.weights.len()];
@@ -555,6 +559,32 @@ impl Runner {
         for i in 0..self.weights.len() {
             let s = self.optimizer[i].borrow();
             let half = self.ft_half_moments.borrow();
+            if i == 0 && (lrs.ft_bucket != 1.0 || lrs.threat != 1.0) {
+                let base = self.factorizer.map_or(self.rows, |f| f.base);
+                let factorized_end = if base == 291_321 { 73_305 } else { base };
+                let threat_end = if base == 291_321 { 290_025 } else { factorized_end };
+                let bucket_mult = lrs.ft_bucket;
+                let ranges = [(0, factorized_end, bucket_mult),
+                    (factorized_end, threat_end, lrs.threat), (threat_end, self.rows, 1.0)];
+                for (start, end, multiplier) in ranges {
+                    if start == end { continue; }
+                    let offset = start * self.width; let count = (end-start) * self.width;
+                    if (count % 4 == 0 && offset % 4 != 0)
+                        || (half.is_some() && (offset % 4 != 0 || count % 4 != 0)) {
+                        return Err(CudaCppError::message("unaligned SFNN2 FT optimizer ranges"));
+                    }
+                    let mut p = group_params[i]; p.radam.learning_rate *= multiplier; p.validate()?;
+                }
+                for (start, end, multiplier) in ranges {
+                    if start == end { continue; }
+                    let mut p = group_params[i]; p.radam.learning_rate *= multiplier;
+                    ranger_update_device_range(ctx, p, RangerDeviceStateMut {
+                        gradients: &self.gradients[i], weights: &self.weights[i], momentum: &s.momentum,
+                        velocity: &s.velocity, slow_params: &s.slow_params,
+                    }, half.as_ref(), adamw, start * self.width, (end-start) * self.width)?;
+                }
+                continue;
+            }
             ranger_update_device_with_half_moments_mode(
                 ctx,
                 group_params[i],
@@ -1122,7 +1152,7 @@ mod tests {
         runner.step_with_qat(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, false).unwrap();
         let baseline = runner.snapshot(&ctx).unwrap();
         runner.restore(&ctx, &original).unwrap();
-        let lrs = LayerLrMultipliers { ft: 0.5, l1: 0.25, l2: 0.4, l2_bias: 0.5, output: 0.75 };
+        let lrs = LayerLrMultipliers { ft: 0.5, l1: 0.25, l2: 0.4, l2_bias: 0.5, output: 0.75, ..Default::default() };
         runner.step_with_qat_and_lrs(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, false, lrs).unwrap();
         let scaled = runner.snapshot(&ctx).unwrap();
         for (group, factor) in [(0, 0.5), (1, 0.5), (2, 0.25), (3, 0.25), (4, 0.4), (5, 0.2),
@@ -1141,6 +1171,81 @@ mod tests {
         let invalid = LayerLrMultipliers { l2_bias: f32::NAN, ..lrs };
         assert!(runner.step_with_qat_and_lrs(&ctx, batch(), p, ScalarLossKind::BceWithLogits, 1.0, false, invalid).is_err());
         assert_eq!(runner.snapshot(&ctx).unwrap(), before);
+    }
+
+    #[test]
+    fn factorized_ft_bucket_lr_scales_only_physical_weights() {
+        let ctx = Context::new(0).unwrap();
+        for half in [false, true] {
+            for adamw in [false, true] {
+                let ft = vec![0.10, 0.05, 0.15, 0.05, 0.20, 0.10, 0.05, 0.10, 0.03, 0.02, 0.04, 0.03];
+                let mut l1_bias = vec![0.15; 16]; l1_bias[14] = 0.2; l1_bias[15] = 0.1;
+                let runner = Runner::new_with_factorizer(&ctx, 1, 2, 3, 4, 1, InitialWeights {
+                    ft: &ft, ft_bias: &[0.2, 0.3, 0.25, 0.2], l1: &[0.01; 64], l1_bias: &l1_bias,
+                    l2: &[0.02; 1024], l2_bias: &[0.1; 32], output: &[0.01; 96], output_bias: &[0.0],
+                }, Some(sfnn2_ft::Factorizer { base: 2, virtual_rows: 1, alpha: 1.0 })).unwrap();
+                runner.set_ft_half_moments(&ctx, half).unwrap();
+                let batch = || Batch { stm: &[0, 1], nstm: &[1, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+                let p = RangerUpdateParams { radam: RAdamUpdateParams { learning_rate: 0.05, ..Default::default() },
+                    lookahead_period: u64::MAX, ..Default::default() };
+                let before = runner.snapshot(&ctx).unwrap();
+                runner.step_with_qat_lrs_optimizer(&ctx, batch(), p, ScalarLossKind::BceWithLogits,
+                    1.0, false, LayerLrMultipliers::default(), adamw).unwrap();
+                let reference = runner.snapshot(&ctx).unwrap();
+                runner.restore(&ctx, &before).unwrap();
+                runner.step_with_qat_lrs_optimizer(&ctx, batch(), p, ScalarLossKind::BceWithLogits,
+                    1.0, false, LayerLrMultipliers { ft_bucket: 0.25, ..Default::default() }, adamw).unwrap();
+                let actual = runner.snapshot(&ctx).unwrap();
+                let mut changed = 0;
+                for i in 0..8 {
+                    let delta = reference.weights[0][i] - before.weights[0][i];
+                    if delta.abs() > 1e-8 { changed += 1; }
+                    assert!((actual.weights[0][i] - before.weights[0][i] - 0.25*delta).abs() < 1e-7);
+                }
+                assert!(changed > 0);
+                assert_eq!(&actual.weights[0][8..], &reference.weights[0][8..]);
+                assert_eq!(actual.weights[1], reference.weights[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn cyf_ft_learning_rates_apply_to_correct_feature_ranges() {
+        let ctx = Context::new(0).unwrap();
+        let base = 291_321usize;
+        let rows = base + 1_629;
+        let ft = vec![0.02; rows * 4];
+        let mut l1_bias = vec![0.15; 16]; l1_bias[14] = 0.2; l1_bias[15] = 0.1;
+        for half in [false, true] {
+            let runner = Runner::new_with_factorizer(&ctx, 1, 3, rows, 4, 1, InitialWeights {
+                ft: &ft, ft_bias: &[0.2, 0.3, 0.25, 0.2], l1: &[0.01; 64], l1_bias: &l1_bias,
+                l2: &[0.02; 1024], l2_bias: &[0.1; 32], output: &[0.01; 96], output_bias: &[0.0],
+            }, Some(sfnn2_ft::Factorizer { base, virtual_rows: 1_629, alpha: 1.0 })).unwrap();
+            runner.set_ft_half_moments(&ctx, half).unwrap();
+            let batch = || Batch { stm: &[0, 73_305, 290_025], nstm: &[1, 73_306, 290_026],
+                buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+            let p = RangerUpdateParams { radam: RAdamUpdateParams { learning_rate: 0.05, ..Default::default() },
+                lookahead_period: u64::MAX, ..Default::default() };
+            let before = runner.snapshot(&ctx).unwrap();
+            runner.step_with_qat_lrs_optimizer(&ctx, batch(), p, ScalarLossKind::BceWithLogits,
+                1.0, false, LayerLrMultipliers::default(), false).unwrap();
+            let reference = runner.snapshot(&ctx).unwrap();
+            runner.restore(&ctx, &before).unwrap();
+            runner.step_with_qat_lrs_optimizer(&ctx, batch(), p, ScalarLossKind::BceWithLogits,
+                1.0, false, LayerLrMultipliers { ft_bucket: 0.25, threat: 0.5, ..Default::default() }, false).unwrap();
+            let actual = runner.snapshot(&ctx).unwrap();
+            for (row, ratio) in [(0,0.25), (73_305,0.5), (290_025,1.0), (base,1.0)] {
+                let mut changed = false;
+                for i in row*4..row*4+4 {
+                    let delta = reference.weights[0][i] - before.weights[0][i];
+                    changed |= delta.abs() > 1e-8;
+                    assert!((actual.weights[0][i] - before.weights[0][i] - ratio*delta).abs() < 1e-7,
+                        "half={half} row={row} offset={i}");
+                }
+                assert!(changed, "half={half} row={row} did not update");
+            }
+            assert_eq!(actual.weights[1], reference.weights[1]);
+        }
     }
 
     #[test]

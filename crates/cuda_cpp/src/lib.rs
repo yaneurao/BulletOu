@@ -6448,6 +6448,11 @@ pub struct SfnnLayerLrMultipliers {
     pub ft_saturation_rate: f32,
     pub ft_saturation_patience: usize,
     pub norm_loss_strength: f32,
+    pub ft_bucket_lr_mult: f32,
+    pub threat_lr_mult: f32,
+    /// Row boundaries for the bucketed and ThreatFull physical FT groups.
+    pub ft_bucket_rows: usize,
+    pub threat_rows: usize,
     pub l0: f32,
     pub l1: f32,
     pub l2: f32,
@@ -6482,6 +6487,10 @@ impl Default for SfnnLayerLrMultipliers {
             ft_saturation_rate: 0.2,
             ft_saturation_patience: 1,
             norm_loss_strength: 0.0,
+            ft_bucket_lr_mult: 1.0,
+            threat_lr_mult: 1.0,
+            ft_bucket_rows: 0,
+            threat_rows: 0,
             l0: 1.0,
             l1: 1.0,
             l2: 1.0,
@@ -6518,7 +6527,7 @@ impl SfnnLayerLrMultipliers {
         if !self.norm_loss_strength.is_finite() || self.norm_loss_strength < 0.0 {
             return Err(CudaCppError::message("SFNN norm loss strength must be finite and non-negative"));
         }
-        for (name, value) in [("bn_affine", self.bn_affine), ("l0", self.l0), ("l1", self.l1), ("l2", self.l2), ("l2_bias", self.l2_bias), ("l3", self.l3)] {
+        for (name, value) in [("ft_bucket", self.ft_bucket_lr_mult), ("threat", self.threat_lr_mult), ("bn_affine", self.bn_affine), ("l0", self.l0), ("l1", self.l1), ("l2", self.l2), ("l2_bias", self.l2_bias), ("l3", self.l3)] {
             if !(value.is_finite() && value >= 0.0) {
                 return Err(CudaCppError::message(format!(
                     "SFNN {name} learning-rate multiplier must be finite and non-negative"
@@ -8743,7 +8752,35 @@ impl SfnnTrainStepRunner {
             experimental_l1_center::transform(self, ctx, c, true)?;
         }
         let l0w_params = lr_multipliers.clip_params(params, SfnnUpdateLayer::L0, SfnnUpdateParamKind::Weight);
-        if self.ft_half_moments_enabled && l0w_lr > 0.0 {
+        let split_ft = l0w_lr > 0.0 && ((lr_multipliers.ft_bucket_rows > 0 && lr_multipliers.ft_bucket_lr_mult != 1.0)
+            || (lr_multipliers.threat_rows > 0 && lr_multipliers.threat_lr_mult != 1.0));
+        if split_ft {
+            let bucket_end = lr_multipliers.ft_bucket_rows;
+            let threat_end = bucket_end.checked_add(lr_multipliers.threat_rows)
+                .ok_or_else(|| CudaCppError::message("FT learning-rate row boundary overflow"))?;
+            if threat_end > self.shape.input_size { return Err(CudaCppError::message("FT learning-rate rows exceed input shape")); }
+            let ranges = [(0, bucket_end, lr_multipliers.ft_bucket_lr_mult),
+                (bucket_end, threat_end, lr_multipliers.threat_lr_mult), (threat_end, self.shape.input_size, 1.0)];
+            let half = self.ft_half_moments.as_ref();
+            for (start, end, multiplier) in ranges {
+                if start == end { continue; }
+                let offset = start*self.shape.ft_size; let count = (end-start)*self.shape.ft_size;
+                if (count % 4 == 0 && offset % 4 != 0) ||
+                    (half.is_some() && (params.sgd_momentum.is_none() || params.tatara_sgd) && (offset % 4 != 0 || count % 4 != 0)) {
+                    return Err(CudaCppError::message("unaligned SFNN FT optimizer ranges"));
+                }
+                let mut p = l0w_params; p.radam.learning_rate *= l0w_lr * multiplier; p.validate()?;
+            }
+            for (start, end, multiplier) in ranges {
+                if start == end { continue; }
+                let mut p = l0w_params; p.radam.learning_rate *= l0w_lr * multiplier;
+                ranger_update_device_range(ctx, p, RangerDeviceStateMut {
+                    gradients: &self.backward_workspace.l0w_gradients, weights: &self.weights.l0w,
+                    momentum: &self.optimizer_states.l0w.momentum, velocity: &self.optimizer_states.l0w.velocity,
+                    slow_params: &self.optimizer_states.l0w.slow_params,
+                }, half, false, start*self.shape.ft_size, (end-start)*self.shape.ft_size)?;
+            }
+        } else if self.ft_half_moments_enabled && l0w_lr > 0.0 {
             if !l0w_lr.is_finite() { return Err(CudaCppError::message("invalid FT learning-rate multiplier")); }
             let mut adjusted = l0w_params;
             adjusted.radam.learning_rate *= l0w_lr;
@@ -9873,6 +9910,40 @@ fn ranger_update_device_with_half_moments_mode(ctx: &Context, params: RangerUpda
     })
 }
 
+fn ranger_update_device_range(ctx: &Context, params: RangerUpdateParams,
+    state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool,
+    offset: usize, count: usize) -> Result<()> {
+    params.validate()?;
+    if params.norm_loss_strength != 0.0 {
+        return Err(CudaCppError::message("per-range FT learning rates do not support norm loss"));
+    }
+    if adamw && (params.sgd_momentum.is_some() || params.tatara_sgd) {
+        return Err(CudaCppError::message("AdamW is incompatible with SGD"));
+    }
+    let total = state.gradients.len();
+    expect_len("range weights", total, state.weights.len())?;
+    expect_len("range slow params", total, state.slow_params.len())?;
+    if half.is_none() || params.sgd_momentum.is_some() && !params.tatara_sgd {
+        expect_len("range momentum", total, state.momentum.len())?;
+        expect_len("range velocity", total, state.velocity.len())?;
+    }
+    if offset > total || count > total - offset {
+        return Err(CudaCppError::message("invalid FT optimizer range"));
+    }
+    let sgd = params.sgd_momentum.is_some() && !params.tatara_sgd;
+    let (scale, epsilon, decay) = if adamw { params.radam.adamw_kernel_params()? }
+        else { (params.update_scale()?, params.radam.epsilon, params.kernel_decay()) };
+    check(unsafe { ffi::bulletou_cuda_cpp_ranger_update_range_device(ctx.as_ptr(), total, offset, count,
+        0.0, i32::from(params.norm_loss_before), params.radam.gradient_factor, params.radam.learning_rate,
+        scale.step_size, i32::from(scale.use_denom), decay,
+        if sgd { params.sgd_momentum.unwrap() } else { params.kernel_beta1() }, params.kernel_beta2(), epsilon,
+        params.radam.min_weight, params.radam.max_weight,
+        i32::from(!adamw && !sgd && params.should_lookahead()?), params.lookahead_alpha,
+        i32::from(params.clip_after_lookahead), i32::from(sgd), state.gradients.as_ptr(),
+        state.weights.as_ptr(), state.momentum.as_ptr(), state.velocity.as_ptr(), state.slow_params.as_ptr(),
+        half.map_or(std::ptr::null_mut(), |h| h.raw.as_ptr())) })
+}
+
 pub fn ranger_update_stacked_dirty_device(
     ctx: &Context,
     params: RangerUpdateParams,
@@ -10949,6 +11020,16 @@ mod ffi {
             slow_params: *mut BulletOuCudaCppF32Buffer,
             half_moments: *mut BulletOuCudaCppHalfMoments,
         ) -> i32;
+        pub fn bulletou_cuda_cpp_ranger_update_range_device(
+            ctx: *mut BulletOuCudaCppContext, total: usize, offset: usize, count: usize,
+            norm_loss_rate: f32, norm_loss_before: i32, gradient_factor: f32, learning_rate: f32,
+            step_size: f32, use_denom: i32, decay: f32, beta1: f32, beta2: f32, epsilon: f32,
+            min_weight: f32, max_weight: f32, do_lookahead: i32, lookahead_alpha: f32,
+            clip_after_lookahead: i32, sgd: i32, gradients: *mut BulletOuCudaCppF32Buffer,
+            weights: *mut BulletOuCudaCppF32Buffer, momentum: *mut BulletOuCudaCppF32Buffer,
+            velocity: *mut BulletOuCudaCppF32Buffer, slow: *mut BulletOuCudaCppF32Buffer,
+            half: *mut BulletOuCudaCppHalfMoments,
+        ) -> i32;
         pub fn bulletou_cuda_cpp_ft_half_moments_create(ctx: *mut BulletOuCudaCppContext,
             momentum: *mut BulletOuCudaCppF32Buffer, velocity: *mut BulletOuCudaCppF32Buffer,
             len: usize, sgd: i32, out: *mut *mut BulletOuCudaCppHalfMoments) -> i32;
@@ -11291,6 +11372,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn legacy_ft_learning_rates_separate_bucket_threat_and_shared() {
+        let ctx = Context::new(0).unwrap();
+        let shape = tiny_sfnn_shape();
+        for half in [false, true] {
+            for sgd in [false, true] {
+                let mut base = SfnnTrainStepRunner::new(&ctx, tiny_sfnn_weights(shape), 1, 1).unwrap();
+                let mut split = SfnnTrainStepRunner::new(&ctx, tiny_sfnn_weights(shape), 1, 1).unwrap();
+                for runner in [&mut base, &mut split] {
+                    runner.ft_half_moments_enabled = half;
+                    runner.backward_workspace.l0w_gradients.fill(&ctx, 0.25).unwrap();
+                    runner.backward_workspace.l0b_gradients.fill(&ctx, 0.25).unwrap();
+                }
+                let before = base.weights.l0w.download(&ctx).unwrap();
+                let mut p = RangerUpdateParams::default();
+                p.radam.learning_rate = 0.01;
+                if sgd { p.sgd_momentum = Some(0.9); }
+                base.update_weights_with_lr_multipliers_and_dirty_buckets(&ctx, p, Default::default(), None).unwrap();
+                let policy = SfnnLayerLrMultipliers { ft_bucket_lr_mult: 0.25, threat_lr_mult: 0.5,
+                    ft_bucket_rows: 1, threat_rows: 1, ..Default::default() };
+                split.update_weights_with_lr_multipliers_and_dirty_buckets(&ctx, p, policy, None).unwrap();
+                let a = base.weights.l0w.download(&ctx).unwrap();
+                let b = split.weights.l0w.download(&ctx).unwrap();
+                for i in 0..before.len() {
+                    let ratio = if i < 4 { 0.25 } else if i < 8 { 0.5 } else { 1.0 };
+                    assert!(((before[i] - b[i]) - (before[i] - a[i])*ratio).abs() < 1e-6,
+                        "half={half} sgd={sgd} index={i}");
+                }
+                assert_eq!(base.weights.l0b.download(&ctx).unwrap(), split.weights.l0b.download(&ctx).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn sgd_freeze_resume_matches_continuous_updates() {
         let ctx = Context::new(0).unwrap();
         let shape = tiny_sfnn_shape();
@@ -11388,6 +11503,60 @@ mod tests {
         assert_eq!(m.param_multiplier(SfnnUpdateLayer::L1, SfnnUpdateParamKind::Bias), 1.0);
         assert!(SfnnLayerLrMultipliers { l2: f32::MAX, l2_bias: 2.0, ..m }.validate().is_err());
     }
+    #[test]
+    fn ft_range_optimizer_matches_independent_groups() {
+        let ctx = Context::new(0).unwrap();
+        let weights: Vec<f32> = (0..12).map(|i| 0.1 + i as f32 * 0.01).collect();
+        let gradients: Vec<f32> = (0..12).map(|i| (i as f32 - 5.0) * 0.003).collect();
+        for mode in 0..4 {
+            for use_half in [false, true] {
+                let w = F32Buffer::from_host(&ctx, &weights).unwrap();
+                let g = F32Buffer::from_host(&ctx, &gradients).unwrap();
+                let state = RangerParamState::from_host_weights(&ctx, &weights).unwrap();
+                let half = use_half.then(|| FtHalfMoments::new(&ctx, &state, mode == 2).unwrap());
+                let mut refs = Vec::new();
+                for i in 0..3 {
+                    let part = &weights[i*4..i*4+4];
+                    let rw = F32Buffer::from_host(&ctx, part).unwrap();
+                    let rg = F32Buffer::from_host(&ctx, &gradients[i*4..i*4+4]).unwrap();
+                    let rs = RangerParamState::from_host_weights(&ctx, part).unwrap();
+                    let rh = use_half.then(|| FtHalfMoments::new(&ctx, &rs, mode == 2).unwrap());
+                    refs.push((rw, rg, rs, rh));
+                }
+                for step in [1, 2, 7] {
+                    g.upload(&ctx, &gradients).unwrap();
+                    for i in 0..3 {
+                        let (rw, rg, rs, rh) = &refs[i];
+                        rg.upload(&ctx, &gradients[i*4..i*4+4]).unwrap();
+                        let mut p = RangerUpdateParams { radam: RAdamUpdateParams { step,
+                            learning_rate: 0.01 * [0.25, 0.5, 1.0][i], decay: 0.02,
+                            ..Default::default() }, ..Default::default() };
+                        if mode == 2 { p.sgd_momentum = Some(0.9); }
+                        if mode == 3 { p.sgd_momentum = Some(0.9); p.tatara_sgd = true; }
+                        let full = RangerDeviceStateMut { gradients: &g, weights: &w, momentum: &state.momentum,
+                            velocity: &state.velocity, slow_params: &state.slow_params };
+                        ranger_update_device_range(&ctx, p, full, half.as_ref(), mode == 1, i*4, 4).unwrap();
+                        ranger_update_device_with_half_moments_mode(&ctx, p, RangerDeviceStateMut {
+                            gradients: rg, weights: rw, momentum: &rs.momentum, velocity: &rs.velocity,
+                            slow_params: &rs.slow_params }, rh.as_ref(), mode == 1).unwrap();
+                    }
+                }
+                if let Some(h) = &half { h.decode(&ctx, &state).unwrap(); }
+                let out = w.download(&ctx).unwrap();
+                let m = state.momentum.download(&ctx).unwrap();
+                let v = state.velocity.download(&ctx).unwrap();
+                let slow = state.slow_params.download(&ctx).unwrap();
+                for (i, (rw, _, rs, rh)) in refs.iter().enumerate() {
+                    if let Some(h) = rh { h.decode(&ctx, rs).unwrap(); }
+                    assert_eq!(&out[i*4..i*4+4], rw.download(&ctx).unwrap());
+                    assert_eq!(&m[i*4..i*4+4], rs.momentum.download(&ctx).unwrap());
+                    assert_eq!(&v[i*4..i*4+4], rs.velocity.download(&ctx).unwrap());
+                    assert_eq!(&slow[i*4..i*4+4], rs.slow_params.download(&ctx).unwrap());
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "requires a CUDA-capable NVIDIA GPU"]
     fn sgd_preserves_two_sum_remainders_for_large_steps_and_prior_carry() {

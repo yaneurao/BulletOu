@@ -273,7 +273,8 @@ fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdate
 
 fn scheduled_layer_lrs(args: &Args) -> sfnn2_runner::LayerLrMultipliers {
     sfnn2_runner::LayerLrMultipliers { ft: args.sfnn_ft_lr_mult, l1: args.sfnn_l1_lr_mult,
-        l2: args.sfnn_l2_lr_mult, l2_bias: args.sfnn_l2_bias_lr_mult, output: args.sfnn_l3_lr_mult }
+        l2: args.sfnn_l2_lr_mult, l2_bias: args.sfnn_l2_bias_lr_mult, output: args.sfnn_l3_lr_mult,
+        ft_bucket: args.ft_bucket_lr_mult, threat: args.threat_lr_mult }
 }
 
 fn sfnn2_pair_setting(args: &Args) -> Result<bool, String> {
@@ -360,7 +361,7 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
     at.validate_arch_flags().map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
     let incompatible = !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
         || at.batches_per_update != 1 || at.optimizer_weight_clip.is_some()
-        || [at.sfnn_ft_lr_mult, at.sfnn_l1_lr_mult, at.sfnn_l2_lr_mult, at.sfnn_l2_bias_lr_mult, at.sfnn_l3_lr_mult]
+        || [at.ft_bucket_lr_mult, at.threat_lr_mult, at.sfnn_l2_bias_lr_mult, at.sfnn_l3_lr_mult]
             .into_iter().any(|v| !v.is_finite() || v < 0.0)
         || !(at.sfnn_l2_lr_mult * at.sfnn_l2_bias_lr_mult).is_finite()
         || at.sfnn_freeze_l1 || at.sfnn_l1_initial_lr_suppress_sb != 0
@@ -405,8 +406,8 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "optimizer-weight-decay", "lambda",
         "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
-        "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "sfnn-ft-lr-mult", "sfnn-l1-lr-mult",
-        "sfnn-l2-lr-mult", "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
+        "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
+        "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
         "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "teacher-shuffle-buffer-sbs",
         "teacher-shuffle-buffer-batches", "teacher-shuffle-seed", "sfnn-ft-factorizer", "ft-factorizer",
         "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-init", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
@@ -436,8 +437,8 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
     }
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "sfnn_ft_lr_mult",
-            "sfnn_l1_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
+        const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "ft_bucket_lr_mult",
+            "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
             "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
@@ -609,6 +610,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
             eprintln!("  SFNN2 epoch {}: Stockfish-style fake quantization for training; exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
                 position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
+            eprintln!("  SFNN2 FT LR multipliers: bucket={} threat={} shared=1 bias=1", at.ft_bucket_lr_mult, at.threat_lr_mult);
             cached_epoch_args = Some((position.epoch, at));
         }
         let epoch_args = &cached_epoch_args.as_ref().unwrap().1;
@@ -2018,12 +2020,12 @@ mod tests {
         assert!(args_at_epoch(&args, 1).unwrap().sfnn_ft_fp16_moments);
         assert!(!args_at_epoch(&args, 2).unwrap().sfnn_ft_fp16_moments);
         check_scheduled_epoch_settings(&args, 2).unwrap();
-        args.epoch_settings_json = Some(r#"{"sfnn_l2_lr_mult":{"epoch1":1.0,"epoch2":0.5}}"#.into());
+        args.epoch_settings_json = Some(r#"{"ft_bucket_lr_mult":{"epoch1":0.25,"epoch2":0.5}}"#.into());
         check_scheduled_epoch_settings(&args, 2).unwrap();
-        assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 1).unwrap()).l2, 1.0);
-        assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 2).unwrap()).l2, 0.5);
+        assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 1).unwrap()).ft_bucket, 0.25);
+        assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 2).unwrap()).ft_bucket, 0.5);
         args.epoch_settings_json = None;
-        args.sfnn_l2_lr_mult = -0.5;
+        args.ft_bucket_lr_mult = -0.5;
         assert!(check_scheduled_epoch_settings(&args, 2).is_err());
         args.optimizer_beta1 = Some(1.0);
         assert!(scheduled_radam_params(&args, 1, 0.001).is_err());
@@ -2453,7 +2455,7 @@ mod tests {
             "--loss-bce-with-logits", "--wrm-nnue2score", "600", "--wrm-in-offset", "0", "--wrm-in-scaling", "340",
             "--wrm-target-offset", "80", "--wrm-target-scaling", "380", "--wrm-target-epsilon", "0.02",
             "--bce-error-weight-k", "0.5",
-            "--sfnn-ft-lr-mult", "0.5", "--sfnn-l1-lr-mult", "0.7", "--sfnn-l2-lr-mult", "0.8",
+            "--ft-bucket-lr-mult", "0.25", "--threat-lr-mult", "0.5",
             "--sfnn-l2-bias-lr-mult", "0.6", "--sfnn-l3-lr-mult", "0.9",
             "--test-teacher", &test_teacher, "--test-positions", "17", "--test-sample", "sequential",
             "--score-drop-abs", "0", "--validation-rate", "1", "--quantized-validation-rate", "1",

@@ -1,27 +1,8 @@
 # Experimental NNUE / SFNN batch normalization
 
-## SFNN layer learning rates (including BN / BN QAT)
+## SFNN learning rates
 
-`sfnn_ft_lr_mult`, `sfnn_l1_lr_mult`, `sfnn_l2_lr_mult`, and `sfnn_l3_lr_mult`
-scale the optimizer learning rate of each layer's master weights and biases
-(including active L1 factorizer tensors). All default to 1.0. With BN, use finite,
-positive values. The new FT/L2/L3 options require positive values without BN too.
-They do not scale BN gamma/beta: use `sfnn_bn_affine_lr_multiplier` independently.
-Gamma/beta can still change the folded effective weights of a slowed layer.
-Existing Ranger state, clipping rules, QAT and forward equations remain unchanged.
-Lookahead and projection mean the actual parameter displacement need not scale exactly.
-
-CLI, JSON, epoch schedules and grid search are supported:
-
-```powershell
-python .\scripts\grid_search.py --settings-file settings.json --output-folder results --grid sfnn_ft_lr_mult 1.0 0.25
-```
-
-```json
-"sfnn_l2_lr_mult": {"epoch1": 1.0, "epoch13": 0.25}
-```
-
-These are experimental controls, not a guarantee of improved playing strength.
+`ft_bucket_lr_mult` (default 0.25) scales the learning rate of king-bucketed FT weights; `threat_lr_mult` (default 0.5) applies to ThreatFull weights. FT factorizer shared weights and bias, L1 and L2 use the base learning rate. `sfnn_l3_lr_mult` and BN's `sfnn_bn_affine_lr_multiplier` remain independent. With SGD, the two FT multipliers cannot be zero or change between epochs.
 
 ## Epoch-wise running-statistics freezing
 

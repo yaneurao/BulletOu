@@ -474,6 +474,6 @@ SGDでfactorizerの係数や構成を変更するときは、座標変換の影�
 
 係数値を変える場合は、学習を停止して設定を変更し、同じ出力先のcheckpointから再開します。係数値自体のepoch別スケジュールには対応していません。checkpointに元の係数が記録されておらず、安全に復元できない場合はエラーで停止します。
 
-`sfnn_l2_bias_lr_mult` はL2のbiasに適用する学習率を、`sfnn_l2_lr_mult` に対する相対倍率で指定します。既定値は1で、0ならbiasを固定します。epochごとの指定にも対応します。この設定は調整用であり、学習の改善を保証するものではありません。
+`sfnn_l2_bias_lr_mult` はL2のbiasに適用する学習率を、基準学習率に対する倍率で指定します。既定値は1で、0ならbiasを固定します。epochごとの指定にも対応します。この設定は調整用であり、学習の改善を保証するものではありません。
 
 SGDは現時点ではSFNNの通常学習・grid_searchのみ対応です。worker、plateau、BN、dirty bucket更新、norm loss、centeringとは併用できません。`all_optim` も使用できます。SGDのFT momentumはFP16で保存し、更新時はFP32で計算します。FP16の範囲を超えたmomentumはクリップされ、警告に件数が表示されます。

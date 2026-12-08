@@ -65,7 +65,7 @@ Grid search accepts the schedule in its common JSON. Remove any explicit `--grid
 | `sfnn_qat_l1` | Enable/disable L1 QAT |
 | `sfnn_bn_qat` | Enable/disable BN QAT; enable BN layers from startup, e.g. `{"epoch1":false,"epoch6":true}` |
 | `sfnn_freeze_l1` | Freeze/unfreeze L1 |
-| `sfnn_l1_lr_mult` | L1 LR multiplier |
+| `ft_bucket_lr_mult`, `threat_lr_mult` | FT feature-group LR multipliers (cannot change across epochs with SGD) |
 | `sfnn_norm_loss_strength` | Norm regularization strength |
 | `sfnn_saturation_penalty`, `sfnn_saturation_threshold` | Saturation penalty strength and threshold |
 | `optimizer_weight_clip` | Weight clip width (0 disables) |

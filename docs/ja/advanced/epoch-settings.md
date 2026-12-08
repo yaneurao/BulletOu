@@ -85,7 +85,7 @@ epoch 3の最初のbatchより前に、共有FT重みを個別FT重みへfoldし
 | `sfnn_qat_l1` | L1 QATの有効・無効 |
 | `sfnn_bn_qat` | BN QATの有効・無効（BN層は最初から有効化。例：`{"epoch1":false,"epoch6":true}`） |
 | `sfnn_freeze_l1` | L1の固定・解除 |
-| `sfnn_l1_lr_mult` | L1の学習率倍率 |
+| `ft_bucket_lr_mult`, `threat_lr_mult` | FT特徴グループ別の学習率倍率（SGDではepoch途中の変更不可） |
 | `sfnn_norm_loss_strength` | ノルム正則化係数 |
 | `sfnn_saturation_penalty`, `sfnn_saturation_threshold` | 飽和penaltyの係数・閾値 |
 | `optimizer_weight_clip` | 重みclip幅（0は無効） |

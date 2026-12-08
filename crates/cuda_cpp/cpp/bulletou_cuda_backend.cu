@@ -10801,6 +10801,52 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
     return ok();
 }
 
+// Non-owning views let the existing optimizer kernels update disjoint FT
+// parameter groups with different learning rates while retaining their state.
+extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
+    BulletOuCudaCppContext* ctx, size_t total, size_t offset, size_t count,
+    float norm_loss_rate, int norm_loss_before, float gradient_factor, float learning_rate,
+    float step_size, int use_denom, float decay, float beta1, float beta2, float epsilon,
+    float min_weight, float max_weight, int do_lookahead, float lookahead_alpha,
+    int clip_after_lookahead, int sgd, BulletOuCudaCppF32Buffer* gradients,
+    BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* momentum,
+    BulletOuCudaCppF32Buffer* velocity, BulletOuCudaCppF32Buffer* slow,
+    BulletOuCudaCppHalfMoments* half) {
+    if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
+        return fail_message("invalid optimizer range or unsupported norm loss");
+    if (validate_buffer(ctx, gradients, total, "range gradients") ||
+        validate_buffer(ctx, weights, total, "range weights") ||
+        validate_buffer(ctx, slow, total, "range slow") ||
+        ((!half || sgd) && (validate_buffer(ctx, momentum, total, "range momentum") ||
+                             validate_buffer(ctx, velocity, total, "range velocity"))) ||
+        set_context_device(ctx)) return -1;
+    if (count % 4 == 0 && offset % 4 != 0)
+        return fail_message("unaligned vector optimizer range");
+    if (half && (half->device != ctx->device || half->len != total ||
+                 (!sgd && ((offset % 4) != 0 || (count % 4) != 0))))
+        return fail_message("invalid FP16 moment optimizer range");
+    if (count == 0) return ok();
+    if (learning_rate == 0.0f) {
+        const auto err = cudaMemsetAsync(gradients->ptr + offset, 0, count * sizeof(float), ctx->stream);
+        return err == cudaSuccess ? ok() : fail("clear frozen optimizer range", err);
+    }
+    BulletOuCudaCppF32Buffer g{gradients->device, count, gradients->ptr + offset};
+    BulletOuCudaCppF32Buffer w{weights->device, count, weights->ptr + offset};
+    BulletOuCudaCppF32Buffer m{momentum->device, momentum->len ? count : 0, momentum->len ? momentum->ptr + offset : nullptr};
+    BulletOuCudaCppF32Buffer v{velocity->device, velocity->len ? count : 0, velocity->len ? velocity->ptr + offset : nullptr};
+    BulletOuCudaCppF32Buffer s{slow->device, count, slow->ptr + offset};
+    BulletOuCudaCppHalfMoments h{};
+    if (half) {
+        h = *half; h.len = count; h.momentum += offset; h.velocity += offset;
+    }
+    if (sgd) return bulletou_cuda_cpp_sgd_momentum_update_device(ctx, count, gradient_factor,
+        learning_rate, decay, beta1, min_weight, max_weight, &g, &w, &m, &v, half ? &h : nullptr);
+    return bulletou_cuda_cpp_ranger_update_device(ctx, 0.0f, norm_loss_before, count,
+        gradient_factor, learning_rate, step_size, use_denom, decay, beta1, beta2, epsilon,
+        min_weight, max_weight, do_lookahead, lookahead_alpha, clip_after_lookahead,
+        &g, &w, &m, &v, &s, half ? &h : nullptr);
+}
+
 extern "C" int bulletou_cuda_cpp_ranger_update_stacked_dirty_device(
     BulletOuCudaCppContext* ctx,
     float norm_loss_rate,

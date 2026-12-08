@@ -8,6 +8,8 @@
 
 ## FT8・CYFと量子化
 
+- [FTの特徴グループ別学習率](ft8/stockfish-ft-learning-rates.md)
+
 - [SFNN2 HalfKA_hm2 1024-16-32 仕様](ft8/sfnn2-halfkahm2-1024-16-32.md) — 構造、整数演算、nn.bin形式、照合例と検証方針。実装中。
 - [SFNN2 FT定期clip比較（2026-12-08）](ft8/sfnn2-ft-clip-comparison-20261208.md) — 実教師32 sbのqacc・qlossと範囲超過の比較。
 - [SFNN2 FT backward speed (2026-12-08)](ft8/sfnn2-ft-backward-speed-20261208.md)

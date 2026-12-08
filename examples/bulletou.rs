@@ -4216,6 +4216,9 @@ fn bulletou_settings_json_value_to_args(
         return Err(format!("{} has invalid option key `{key}`", path.display()));
     }
     let normalized = key.replace('_', "-");
+    if matches!(normalized.as_str(), "sfnn-ft-lr-mult" | "sfnn-l1-lr-mult" | "sfnn-l2-lr-mult") {
+        return Err(format!("{key} was removed; use ft_bucket_lr_mult and threat_lr_mult for FT feature groups"));
+    }
     if matches!(normalized.as_str(), "sfnn-l1-revive-zero" | "sfnn-l2-revive-zero"
         | "sfnn-l1-revive-threshold" | "sfnn-l1-revive-zero-threshold"
         | "sfnn-l2-revive-threshold" | "sfnn-l2-revive-zero-threshold") {
@@ -4343,12 +4346,12 @@ const EPOCH_SETTING_KEYS: &[&str] = &[
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
     "ft_factorizer", "all_optim",
     "sfnn_l1_factorizer",
-    "sfnn_ft_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
+    "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_bn_qat", "sfnn_bn_qat_freeze_stats",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
     "lr", "lr_min", "batches_per_update", "sfnn_gptq", "sfnn_qat_l1", "sfnn_qat_ft", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_qat_l2", "sfnn_qat_l3", "sfnn_freeze_l1", "sfnn_l2_l3_center", "sfnn_l1_center", "sfnn_l1_effective_weight_clip",
-    "sfnn_l1_lr_mult", "sfnn_norm_loss_strength", "sfnn_saturation_penalty",
+    "sfnn_norm_loss_strength", "sfnn_saturation_penalty",
     "sfnn_saturation_threshold", "optimizer_weight_clip", "optimizer_weight_decay",
     "bce_error_weight_k",
 ];
@@ -4484,6 +4487,12 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
     for (key, schedule) in &schedules {
         validate_epoch_setting(key, schedule)?;
         let value = epoch_setting_value_for(key, schedule, epoch)?;
+        if resolved.optimizer == OptimizerKind::Sgd && matches!(key.as_str(), "ft_bucket_lr_mult" | "threat_lr_mult") {
+            let first = epoch_setting_value_for(key, schedule, 1)?;
+            if schedule.as_object().is_some_and(|entries| entries.values().any(|v| v != first)) {
+                return Err(format!("{key} cannot change between epochs with SGD: FT momentum is stored as one group"));
+            }
+        }
         if key == "sfnn_l1_factorizer" {
             resolved.sfnn_factorizer = Some(value.as_str().unwrap().parse::<SfnnFactorizerSpec>()?);
             continue;
@@ -4498,8 +4507,8 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
         assign!(superbatches, save_rate, all_optim, sfnn_l1_revive_lr_suppress_sb, sfnn_l1_revive, sfnn_l2_revive, ft_factorizer, sfnn_bn_affine_lr_multiplier, sfnn_bn_qat, sfnn_bn_qat_freeze_stats, sfnn_ft_saturation_penalty, sfnn_ft_saturation_rate, sfnn_ft_saturation_patience,
             sfnn_l1_revive_contribution_threshold, sfnn_l2_revive_contribution_threshold, sfnn_ft_revive, sfnn_ft_revive_contribution_threshold, sfnn_ft_revive_saturation_threshold, sfnn_ft_revive_batches,
             lr, lr_min, batches_per_update, sfnn_gptq, sfnn_qat_l1, sfnn_qat_ft, sfnn_ft_fp16, sfnn_ft_fp16_grad, sfnn_ft_fp16_act, sfnn_ft_fp16_moments, sfnn_qat_l2, sfnn_qat_l3, sfnn_freeze_l1, sfnn_l2_l3_center, sfnn_l1_center, sfnn_l1_effective_weight_clip,
-            sfnn_ft_lr_mult, sfnn_l2_lr_mult, sfnn_l2_bias_lr_mult, sfnn_l3_lr_mult,
-            sfnn_l1_lr_mult, sfnn_norm_loss_strength, sfnn_saturation_penalty,
+            ft_bucket_lr_mult, threat_lr_mult, sfnn_l2_bias_lr_mult, sfnn_l3_lr_mult,
+            sfnn_norm_loss_strength, sfnn_saturation_penalty,
             sfnn_saturation_threshold, optimizer_weight_clip, optimizer_weight_decay, bce_error_weight_k);
     }
     resolved.apply_all_optim();
@@ -4926,26 +4935,28 @@ struct Args {
     #[arg(long)]
     sfnn_keep_optimizer_state_on_factorizer_change: bool,
 
-    /// SFNN L1-layer learning-rate multiplier. This scales updates for L1
-    /// base weights/biases and active L1 factorizer tensors only. Use values
-    /// below 1.0 when final fine-tuning without factorizer overfits or damages
-    /// quantized accuracy.
-    #[arg(long, default_value = "1.0")]
+    #[arg(skip = 1.0)]
     sfnn_l1_lr_mult: f32,
 
     /// Multiply L1 learning rate by 0.1 for the first N superbatches of epoch 1.
     #[arg(long, default_value_t = 0)]
     sfnn_l1_initial_lr_suppress_sb: usize,
 
-    /// SFNN FT master weights/biases LR multiplier; does not scale BN gamma/beta.
-    #[arg(long, default_value = "1.0")]
+    #[arg(skip = 1.0)]
     sfnn_ft_lr_mult: f32,
 
-    /// SFNN L2 master weights/biases LR multiplier; does not scale BN gamma/beta.
-    #[arg(long, default_value = "1.0")]
+    #[arg(skip = 1.0)]
     sfnn_l2_lr_mult: f32,
 
-    /// Additional L2 bias LR multiplier, relative to --sfnn-l2-lr-mult.
+    /// LR multiplier for FT king-bucketed physical rows; shared factorizer and bias use the base LR.
+    #[arg(long, default_value_t = 0.25)]
+    ft_bucket_lr_mult: f32,
+
+    /// LR multiplier for FT ThreatFull rows; other FT feature groups are unaffected.
+    #[arg(long, default_value_t = 0.5)]
+    threat_lr_mult: f32,
+
+    /// Additional L2 bias LR multiplier, relative to the base learning rate.
     #[arg(long, default_value = "1.0")]
     sfnn_l2_bias_lr_mult: f32,
 
@@ -6390,6 +6401,14 @@ impl Args {
         }
         if !(self.sfnn_l1_lr_mult.is_finite() && self.sfnn_l1_lr_mult >= 0.0) {
             return Err(format!("--sfnn-l1-lr-mult must be finite and non-negative (got {})", self.sfnn_l1_lr_mult));
+        }
+        for (name, value) in [("ft-bucket-lr-mult", self.ft_bucket_lr_mult), ("threat-lr-mult", self.threat_lr_mult)] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("--{name} must be finite and non-negative (got {value})"));
+            }
+            if self.optimizer == OptimizerKind::Sgd && value == 0.0 {
+                return Err(format!("--{name}=0 is unsupported with SGD: FT momentum is stored as one group"));
+            }
         }
         for (name, value) in [("sfnn-ft-lr-mult", self.sfnn_ft_lr_mult),
             ("sfnn-l2-lr-mult", self.sfnn_l2_lr_mult), ("sfnn-l3-lr-mult", self.sfnn_l3_lr_mult)] {
@@ -19388,6 +19407,8 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
             print_startup_kv("SFNN GPTQ", format!("on: L2/L3 export after checkpoint; {} calibration positions", args.sfnn_gptq_calibration_positions));
         }
     }
+    print_startup_kv("SFNN FT LR", format!("bucket={} threat={} shared=1 bias=1",
+        args.ft_bucket_lr_mult, args.threat_lr_mult));
     if args.sfnn_ft_fp16 {
         print_startup_kv("SFNN FT precision", format!("FP16 forward weights; FP16 activations={}; scaled FP16 temporary gradients={}; scaled FP16 optimizer moments={}; FP32 master and validation (experimental)", args.sfnn_ft_fp16_act, args.sfnn_ft_fp16_grad, args.sfnn_ft_fp16_moments));
     }
@@ -28208,7 +28229,18 @@ fn cuda_cpp_sfnn_layer_lr_multipliers(
     args: &Args,
     _progress: Option<CudaCppScheduleProgress>,
 ) -> bulletou_cuda_cpp::SfnnLayerLrMultipliers {
+    let feature = cuda_cpp_sfnn_feature_kind_from_arch(args.arch()).ok();
+    let (bucket_rows, threat_rows) = match feature {
+        Some(CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed) => (73_305, 216_720),
+        Some(CudaCppSfnnFeatureKind::CyfVariant(a)) => (73_305, if CudaCppSfnnFeatureKind::options(a).threat { 216_720 } else { 0 }),
+        Some(CudaCppSfnnFeatureKind::Ka2) | None => (0, 0),
+        Some(kind) => (kind.base_input_size(), 0),
+    };
     let mut multipliers = bulletou_cuda_cpp::SfnnLayerLrMultipliers {
+        ft_bucket_lr_mult: args.ft_bucket_lr_mult,
+        threat_lr_mult: args.threat_lr_mult,
+        ft_bucket_rows: bucket_rows,
+        threat_rows,
         l0: args.sfnn_ft_lr_mult,
         l2: args.sfnn_l2_lr_mult,
         l2_bias: args.sfnn_l2_bias_lr_mult,
@@ -28998,6 +29030,8 @@ fn resume_signature_values(args: &Args) -> String {
         format!("sfnn_bn_qat={}", args.sfnn_bn_qat),
         format!("sfnn_bn_affine_lr_multiplier={}", args.sfnn_bn_affine_lr_multiplier),
         format!("sfnn_ft_lr_mult={}", args.sfnn_ft_lr_mult),
+        format!("ft_bucket_lr_mult={}", args.ft_bucket_lr_mult),
+        format!("threat_lr_mult={}", args.threat_lr_mult),
         format!("sfnn_l2_lr_mult={}", args.sfnn_l2_lr_mult),
         format!("sfnn_l2_bias_lr_mult={}", args.sfnn_l2_bias_lr_mult),
         format!("sfnn_l3_lr_mult={}", args.sfnn_l3_lr_mult),
@@ -29303,6 +29337,8 @@ fn resume_signature_for_match(signature: &str) -> String {
     let signature = resume_signature_without_line(&signature, "sfnn_bn_qat=");
     let signature = resume_signature_without_line(&signature, "sfnn_bn_affine_lr_multiplier=");
     let signature = resume_signature_without_line(&signature, "sfnn_ft_lr_mult=");
+    let signature = resume_signature_without_line(&signature, "ft_bucket_lr_mult=");
+    let signature = resume_signature_without_line(&signature, "threat_lr_mult=");
     let signature = resume_signature_without_line(&signature, "sfnn_l2_lr_mult=");
     let signature = resume_signature_without_line(&signature, "sfnn_l2_bias_lr_mult=");
     let signature = resume_signature_without_line(&signature, "sfnn_l3_lr_mult=");
@@ -32116,7 +32152,7 @@ mod tests {
         use super::*;
         let mut args = Args::try_parse_from(["bulletou", "--backend", "cuda-cpp", "--teacher", "teacher.bin",
             "--arch", "SFNN_halfkahm2_2304_15_64_k21k21_progress8", "--optimizer", "sgd",
-            "--superbatches", "1", "--max-epochs", "2", "--sfnn-l2-lr-mult", "10000",
+            "--superbatches", "1", "--max-epochs", "2",
             "--sfnn-l2-bias-lr-mult", "0.1"]).unwrap();
         assert_eq!(cuda_cpp_sfnn_layer_lr_multipliers(&args, None).l2_bias, 0.1);
         args.epoch_settings_json = Some(serde_json::json!({"sfnn_l2_bias_lr_mult": {"epoch1": 0.1, "epoch2": 0.0}}).to_string());
@@ -32696,7 +32732,7 @@ mod tests {
                 "batches_per_update": {"epoch1": 1, "epoch11": 4},
                 "sfnn_qat_l1": {"epoch1": base.sfnn_qat_l1, "epoch11": true},
                 "sfnn_freeze_l1": {"epoch1": false, "epoch11": true},
-                "sfnn_l1_lr_mult": {"epoch1": base.sfnn_l1_lr_mult, "epoch11": 0.1},
+                "ft_bucket_lr_mult": {"epoch1": base.ft_bucket_lr_mult, "epoch11": 0.1},
                 "sfnn_norm_loss_strength": {"epoch1": base.sfnn_norm_loss_strength, "epoch11": 0.001},
                 "sfnn_saturation_penalty": {"epoch1": base.sfnn_saturation_penalty, "epoch11": 0.00001},
                 "sfnn_saturation_threshold": {"epoch1": base.sfnn_saturation_threshold, "epoch11": 0.9},
@@ -32717,7 +32753,7 @@ mod tests {
                     let active = args_at_epoch(&future, epoch).unwrap();
                     assert_eq!(active.sfnn_qat_l1, base.sfnn_qat_l1);
                     assert_eq!(active.sfnn_freeze_l1, base.sfnn_freeze_l1);
-                    assert_eq!(active.sfnn_l1_lr_mult, base.sfnn_l1_lr_mult);
+                    assert_eq!(active.ft_bucket_lr_mult, base.ft_bucket_lr_mult);
                     assert_eq!(active.sfnn_norm_loss_strength, base.sfnn_norm_loss_strength);
                     assert_eq!(active.sfnn_saturation_penalty, base.sfnn_saturation_penalty);
                     assert_eq!(active.sfnn_saturation_threshold, base.sfnn_saturation_threshold);
@@ -41240,16 +41276,15 @@ mod tests {
         }
         let bn=Args::try_parse_from(argv).unwrap();assert!(bn.validate_arch_flags().is_ok());
         let mut layer=bn.clone();
-        layer.sfnn_ft_lr_mult=0.25; layer.sfnn_l1_lr_mult=0.25;
-        layer.sfnn_l2_lr_mult=0.25; layer.sfnn_l3_lr_mult=0.25;
+        layer.ft_bucket_lr_mult=0.25; layer.threat_lr_mult=0.5; layer.sfnn_l3_lr_mult=0.25;
         assert!(layer.validate_arch_flags().is_ok());
         let m=cuda_cpp_sfnn_layer_lr_multipliers(&layer,None);
-        assert_eq!([m.l0,m.l1,m.l2,m.l3],[0.25;4]);
-        layer.epoch_settings_json=Some(serde_json::json!({"sfnn_ft_lr_mult":{"epoch1":1.0,"epoch2":0.25},
-            "sfnn_l2_lr_mult":{"epoch1":1.0,"epoch2":0.5},"sfnn_l3_lr_mult":{"epoch1":1.0,"epoch2":0.75}}).to_string());
-        assert_eq!(args_at_epoch(&layer,1).unwrap().sfnn_ft_lr_mult,1.0);
+        assert_eq!([m.ft_bucket_lr_mult,m.threat_lr_mult,m.l0,m.l1,m.l2,m.l3],[0.25,0.5,1.0,1.0,1.0,0.25]);
+        layer.epoch_settings_json=Some(serde_json::json!({"ft_bucket_lr_mult":{"epoch1":1.0,"epoch2":0.25},
+            "threat_lr_mult":{"epoch1":1.0,"epoch2":0.5},"sfnn_l3_lr_mult":{"epoch1":1.0,"epoch2":0.75}}).to_string());
+        assert_eq!(args_at_epoch(&layer,1).unwrap().ft_bucket_lr_mult,1.0);
         let later=args_at_epoch(&layer,2).unwrap();
-        assert_eq!([later.sfnn_ft_lr_mult,later.sfnn_l2_lr_mult,later.sfnn_l3_lr_mult],[0.25,0.5,0.75]);
+        assert_eq!([later.ft_bucket_lr_mult,later.threat_lr_mult,later.sfnn_l3_lr_mult],[0.25,0.5,0.75]);
         assert!(bn.sfnn_bn_ft && bn.sfnn_bn_l1 && bn.sfnn_bn_l2);
         assert_eq!(bn.sfnn_bn_gamma,0.25);assert_eq!(bn.sfnn_bn_beta,0.5);
         assert_eq!(bn.sfnn_bn_affine_lr_multiplier,1.0);

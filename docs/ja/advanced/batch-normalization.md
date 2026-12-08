@@ -1,26 +1,8 @@
 # NNUE / SFNNのBatch Normalization（実験用）
 
-## SFNNの層別学習率（BN / BN QAT対応）
+## SFNNの学習率
 
-`sfnn_ft_lr_mult`、`sfnn_l1_lr_mult`、`sfnn_l2_lr_mult`、`sfnn_l3_lr_mult`で、
-各層のmaster重み・bias（L1は有効なfactorizerも含む）のoptimizer学習率を倍率指定できます。
-デフォルトはすべて1.0。BN使用時は有限の正数を指定します。FT/L2/L3の新オプションはBNなしでも正数のみです。
-BNのγ/βの倍率は変えません。そちらは `sfnn_bn_affine_lr_multiplier` で独立に指定します。
-層を遅くしてもγ/βによってfold後の実効重みは変わるため、完全な凍結とは異なります。
-既存のRanger状態を維持してLRに倍率を掛け、clip規則・QAT・forwardの式は変更しません。
-Lookaheadやclipがあるため、実際の重み変化量が毎回厳密にその倍率になるとは限りません。
-
-CLI、JSON、epoch指定、grid searchに対応します。例:
-
-```powershell
-python .\scripts\grid_search.py --settings-file settings.json --output-folder results --grid sfnn_ft_lr_mult 1.0 0.25
-```
-
-```json
-"sfnn_l2_lr_mult": {"epoch1": 1.0, "epoch13": 0.25}
-```
-
-これは実験機能であり、最適な倍率や棋力向上を保証するものではありません。
+`ft_bucket_lr_mult`（既定0.25）は玉bucket付きFT重み、`threat_lr_mult`（既定0.5）はThreatFull重みの基準学習率に対する倍率です。FT factorizer共有重みとbias、L1/L2は基準学習率を使います。`sfnn_l3_lr_mult`とBNの`sfnn_bn_affine_lr_multiplier`は別途指定できます。SGDでは新しい2倍率をepoch途中で変更したり0にしたりできません。
 
 ## epoch開始時のL2再初期化
 

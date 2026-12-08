@@ -55,7 +55,7 @@ COMMON_COLUMNS = (
     "sfnn_gptq", "sfnn_gptq_calibration_teacher", "sfnn_gptq_calibration_positions",
     "sfnn_init", "sfnn_init_l1_glorot", "sfnn_init_l1_shared_zero",
     "sfnn_init_ft_glorot", "sfnn_init_ft_shared_zero", "sfnn_init_l2_glorot", "sfnn_init_l3_glorot",
-    "sfnn_ft_lr_mult", "sfnn_l1_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
+    "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
     "sfnn_l1_revive", "sfnn_l1_revive_lr_suppress_sb", "sfnn_l1_initial_lr_suppress_sb",
@@ -217,12 +217,12 @@ EPOCH_SETTING_KEYS = {
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
     "sfnn_l1_revive_contribution_threshold", "sfnn_l2_revive_contribution_threshold",
     "sfnn_ft_factorizer", "all_optim",
-    "sfnn_ft_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
+    "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_bn_qat", "sfnn_bn_qat_freeze_stats",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
     "lr", "lr_min", "batches_per_update", "sfnn_gptq", "sfnn_qat_l1", "sfnn_qat_ft", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_qat_l2", "sfnn_qat_l3", "sfnn_freeze_l1", "sfnn_l2_l3_center", "sfnn_l1_center", "sfnn_l1_effective_weight_clip",
-    "sfnn_l1_lr_mult", "sfnn_norm_loss_strength", "sfnn_saturation_penalty",
+    "sfnn_norm_loss_strength", "sfnn_saturation_penalty",
     "sfnn_saturation_threshold", "optimizer_weight_clip", "optimizer_weight_decay",
     "bce_error_weight_k",
 }
@@ -287,6 +287,8 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
 
 def check_settings(settings: dict) -> None:
     for key in settings:
+        if key.replace("-", "_") in {"sfnn_ft_lr_mult", "sfnn_l1_lr_mult", "sfnn_l2_lr_mult"}:
+            raise ValueError(f"{key} was removed; use ft_bucket_lr_mult and threat_lr_mult for FT feature groups")
         if key.replace("-", "_") in {"sfnn_l1_revive_zero", "sfnn_l2_revive_zero",
                 "sfnn_l1_revive_threshold", "sfnn_l1_revive_zero_threshold",
                 "sfnn_l2_revive_threshold", "sfnn_l2_revive_zero_threshold"}:
@@ -340,6 +342,9 @@ def check_settings(settings: dict) -> None:
     for key in ("lr", "lr_min", "wrm_target_scaling", "wrm_in_scaling", "wrm_nnue2score"):
         if key in settings and (type(settings[key]) not in (float, int) or settings[key] <= 0):
             raise ValueError(f"{key} must be positive")
+    for key in ("ft_bucket_lr_mult", "threat_lr_mult"):
+        if key in settings and (type(settings[key]) not in (float, int) or not math.isfinite(settings[key]) or settings[key] < 0):
+            raise ValueError(f"{key} must be finite and nonnegative")
     k = settings.get("bce_error_weight_k", 0)
     if isinstance(k, bool) or not isinstance(k, (int, float)) or not math.isfinite(k) or k < 0:
         raise ValueError("bce_error_weight_k must be finite and >= 0")
