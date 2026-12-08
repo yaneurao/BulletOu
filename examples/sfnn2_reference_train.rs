@@ -345,10 +345,14 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
 
 fn clip_scheduled_epoch_end(args: &Args, epoch: usize, superbatch: usize,
     runner: &sfnn2_runner::Runner, ctx: &Context) -> Result<(), String> {
-    if superbatch == configured_epoch_superbatches(args, epoch) {
+    if args.sfnn2_ft_clip_interval == 0 && superbatch == configured_epoch_superbatches(args, epoch) {
         runner.clip_ft(ctx).map_err(|e| format!("SFNN2 epoch-end FT clip: {e}"))?;
     }
     Ok(())
+}
+
+fn periodic_ft_clip_due(interval: u64, global_step: u64) -> bool {
+    interval != 0 && global_step != 0 && global_step % interval == 0
 }
 
 fn validate_sfnn2_prefetch(format: DataFormat, queue_depth: usize) -> Result<(), String> {
@@ -374,7 +378,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "teacher-shuffle-buffer-sbs",
         "teacher-shuffle-buffer-batches", "teacher-shuffle-seed", "sfnn-ft-factorizer", "ft-factorizer",
         "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
-        "all-optim", "sfnn-ft-fp16", "sfnn-ft-fp16-grad", "sfnn-ft-fp16-act", "sfnn-ft-fp16-moments",
+        "all-optim", "sfnn-ft-fp16", "sfnn-ft-fp16-grad", "sfnn-ft-fp16-act", "sfnn-ft-fp16-moments", "sfnn2-ft-clip-interval",
         "epoch-settings-json",
     ];
     for item in raw.iter().skip(1) {
@@ -576,9 +580,47 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }, params, loss_kind, output_inv_scale, true, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW)
             .map_err(|e| e.to_string())?.mean;
         train_elapsed += train_started.elapsed();
+        let global_step = prior_steps + step as u64;
+        if periodic_ft_clip_due(args.sfnn2_ft_clip_interval, global_step) {
+            let before = if args.verbose { Some(r.ft_range_stats(&ctx).map_err(|e| e.to_string())?) } else { None };
+            let sample = if args.verbose { validation_positions.as_deref().map(|p| &p[..p.len().min(identity_args.batch_size)]) } else { None };
+            let before_metrics = sample.map(|p| validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config, false)).transpose()?;
+            let before_fake = sample.map(|p| validate_fake_sample(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config)).transpose()?;
+            let clip_started=std::time::Instant::now();
+            r.clip_ft(&ctx).map_err(|e| format!("SFNN2 periodic FT clip: {e}"))?;
+            ctx.synchronize().map_err(|e| e.to_string())?;
+            train_elapsed += clip_started.elapsed();
+            if let Some(before) = before {
+                let after = r.ft_range_stats(&ctx).map_err(|e| e.to_string())?;
+                eprintln!("  [ft-clip] epoch {} sb {} batch {} update {} interval={} quantized_exceeded={}->{} raw_exceeded={}->{} max_abs={:.8}->{:.8}",
+                    position.epoch, position.superbatch, position.batch_in_superbatch, global_step, args.sfnn2_ft_clip_interval,
+                    before.quantized_exceeded, after.quantized_exceeded, before.raw_exceeded, after.raw_exceeded, before.max_abs, after.max_abs);
+                if let (Some(p), Some(old)) = (sample, before_metrics) {
+                    let new=validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                        layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config, false)?;
+                    let new_fake=validate_fake_sample(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                        layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config)?;
+                    let old_fake=before_fake.ok_or("missing pre-clip fake quantization metrics")?;
+                    let acc=|v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |v| format!("{v:.7}"));
+                    eprintln!("  [ft-clip-validation] positions={} fake_acc={}->{} fake_loss={:.8}->{:.8} qacc={}->{} qloss={:.8}->{:.8}",
+                        p.len(),acc(old_fake.accuracy),acc(new_fake.accuracy),old_fake.loss,new_fake.loss,
+                        acc(old.quantized_accuracy),acc(new.quantized_accuracy),old.quantized_loss,new.quantized_loss);
+                }
+            } else {
+                eprintln!("  [ft-clip] epoch {} sb {} batch {} update {} interval={}", position.epoch,
+                    position.superbatch, position.batch_in_superbatch, global_step, args.sfnn2_ft_clip_interval);
+            }
+        }
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
         losses.push(loss);
         if position.batch_in_superbatch == position.batches_per_superbatch {
+            if args.verbose {
+                let stat=r.ft_range_stats(&ctx).map_err(|e| e.to_string())?;
+                eprintln!("  [ft-weights] epoch {} sb {} total={} raw_exceeded={} quantized_exceeded={} max_abs={:.8}",
+                    position.epoch,position.superbatch,stat.total,stat.raw_exceeded,stat.quantized_exceeded,stat.max_abs);
+            }
             let [clipped, nan] = ctx.take_ft_half_grad_counts().map_err(|e| e.to_string())?;
             if clipped != 0 { eprintln!("  WARN: {clipped} scaled FT gradients exceeded FP16 range in this superbatch and were clipped"); }
             if nan != 0 { eprintln!("  WARN: {nan} scaled FT gradients were NaN in this superbatch and remain NaN"); }
@@ -1462,6 +1504,22 @@ fn filter_validation_scores(positions: &mut Vec<bulletou_lib::shogi::PackedSfenV
     if cap != 0 { positions.retain(|p| score_is_included(p.score(), cap)); }
 }
 
+fn validate_fake_sample(runner: &sfnn2_runner::Runner, ctx: &Context, batch_size: usize,
+    max_active: usize, layerstack: LayerStackMode, feature: CudaCppSfnnFeatureKind,
+    positions: &[bulletou_lib::shogi::PackedSfenValue], progress: Option<&ShogiSfnnProgressQ16Params>,
+    loss_config: ReferenceLoss) -> Result<ReferenceValidation, String> {
+    if positions.is_empty() || positions.len()>batch_size { return Err("invalid SFNN2 fake validation sample size".into()); }
+    let mut b=build_sfnn_validation_fast_batch(feature,layerstack,positions,progress)?;
+    if b.layout.max_active != max_active { return Err("validation sparse layout differs from training".into()); }
+    b.stm.resize(batch_size*max_active,-1); b.nstm.resize(batch_size*max_active,-1);
+    b.buckets.resize(batch_size,0); b.targets.resize(batch_size,0.0); b.weights.resize(batch_size,0.0);
+    let values=runner.forward_fake_quant(ctx,sfnn2_runner::Batch { stm:&b.stm,nstm:&b.nstm,
+        buckets:&b.buckets,targets:&b.targets,entry_weights:&b.weights }).map_err(|e| e.to_string())?;
+    let scores: Vec<i16>=positions.iter().map(|p| p.score()).collect();
+    let outcomes: Vec<i8>=positions.iter().map(|p| p.game_result()).collect();
+    reference_metrics(&values[..positions.len()],&values[..positions.len()],&scores,&outcomes,loss_config,false)
+}
+
 fn validate_reference(
     runner: &sfnn2_runner::Runner,
     ctx: &Context,
@@ -1508,6 +1566,18 @@ fn validate_reference(
         } else {
             runner.forward(ctx, host(), true).map_err(|e| e.to_string())?
         };
+        if collect_diagnostics && float.is_empty() {
+            let fake = runner.forward_fake_quant(ctx, host()).map_err(|e| e.to_string())?;
+            let n=chunk.len();
+            let scores: Vec<i16> = chunk.iter().map(|p| p.score()).collect();
+            let outcomes: Vec<i8> = chunk.iter().map(|p| p.game_result()).collect();
+            let m=reference_metrics(&fake[..n],&q[..n],&scores,&outcomes,loss_config,false)?;
+            let mae=fake[..n].iter().zip(&q[..n]).map(|(&a,&b)| f64::from((a-b).abs())).sum::<f64>()/n as f64;
+            let signs=fake[..n].iter().zip(&q[..n]).filter(|&(&a,&b)| (a>=0.0)!=(b>=0.0)).count();
+            let accuracy=|v: Option<f64>| v.map_or_else(|| "n/a".to_string(),|x| format!("{x:.7}"));
+            println!("  [qat-compare] positions={} fake_accuracy={} fake_loss={:.8} integer_accuracy={} integer_loss={:.8} output_abs_diff_mean={:.8} sign_disagreements={}",
+                n,accuracy(m.accuracy),m.loss,accuracy(m.quantized_accuracy),m.quantized_loss,mae,signs);
+        }
         float.extend_from_slice(&f[..chunk.len()]);
         quantized.extend_from_slice(&q[..chunk.len()]);
     }
@@ -1598,6 +1668,17 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn periodic_ft_clip_uses_global_update_count_across_resume() {
+        assert!(!periodic_ft_clip_due(0,16384));
+        assert!(!periodic_ft_clip_due(16384,0));
+        assert!(!periodic_ft_clip_due(16384,16383));
+        assert!(periodic_ft_clip_due(16384,16384));
+        let prior_steps=16000;
+        assert!(periodic_ft_clip_due(16384,prior_steps+384));
+        assert!(!periodic_ft_clip_due(16384,prior_steps+385));
+        assert!(periodic_ft_clip_due(16384,32768));
+    }
     #[test]
     fn normal_sfnn2_cli_requires_supported_options_and_bce() {
         let raw: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "missing.bin", "--backend", "cuda-cpp",
@@ -1841,6 +1922,14 @@ mod tests {
         assert_eq!(runner.download_weights(&ctx).unwrap()[0], ft);
         clip_scheduled_epoch_end(&args, 1, 2, &runner, &ctx).unwrap();
         assert!(runner.download_weights(&ctx).unwrap()[0].iter().all(|v| *v == 127.0 / 256.0));
+        let mut periodic_args=args.clone();
+        periodic_args.sfnn2_ft_clip_interval=10;
+        let runner = sfnn2_runner::Runner::new(&ctx, 1, 1, 1, 4, 1, sfnn2_runner::InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }).unwrap();
+        clip_scheduled_epoch_end(&periodic_args, 1, 2, &runner, &ctx).unwrap();
+        assert_eq!(runner.download_weights(&ctx).unwrap()[0], ft);
     }
     #[test]
     fn scheduled_radam_settings_and_future_epoch_safety_are_checked() {
@@ -1982,6 +2071,14 @@ mod tests {
         let chosen = if std::env::var_os("BULLETOU_SFNN2_TEST_RADAM").is_some() { OptimizerKind::RAdam } else { OptimizerKind::AdamW };
         args.optimizer = chosen;
         if std::env::var_os("BULLETOU_SFNN2_TEST_ALL_OPTIM").is_some() { args.all_optim = true; }
+        if std::env::var_os("BULLETOU_SFNN2_TEST_CLIP").is_some() {
+            args.sfnn2_ft_clip_interval=2;
+            args.verbose=true;
+            args.test_teacher=Some(PathBuf::from(&teacher));
+            args.test_positions=Some(ValidationPositionCount::Count(17));
+            args.validation_rate=Some(1);
+            args.quantized_validation_rate=Some(1);
+        }
         let identity = ReferenceArgs {
             arch: arch.into(), teacher, progress_bin: progress,
             steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1,

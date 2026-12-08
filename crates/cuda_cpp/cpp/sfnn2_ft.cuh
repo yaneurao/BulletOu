@@ -168,6 +168,49 @@ extern "C" int bulletou_sfnn2_ft_clip_effective(BulletOuCudaCppContext* ctx,
     return check_kernel_launch("SFNN2 FT clip");
 }
 
+// Five 32-bit words: raw-bound count (u64), unrepresentable-after-rounding
+// count (u64), and maximum absolute effective weight (positive float bits).
+__global__ void sfnn2_ft_range_stats_kernel(const float* weights, unsigned long long* counts,
+    unsigned* max_bits, size_t base, size_t virtual_rows, size_t width, float alpha) {
+    __shared__ unsigned raw[256], rounded[256], maximum[256];
+    const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    unsigned r=0, q=0, m=0;
+    if (i < base*width) {
+        const size_t row=i/width, col=i%width;
+        const bool factorized=virtual_rows && (!sfnn_cyf_extra_base(base) || row<SFNN_HALFKA_HM2_BASE_INPUT_SIZE);
+        const float shared=factorized ? __fmul_rn(alpha,weights[(base+row%virtual_rows)*width+col]) : 0.0f;
+        const float effective=__fadd_rn(weights[i],shared);
+        const float magnitude=fabsf(effective);
+        r = !isfinite(effective) || magnitude > 127.0f/256.0f;
+        const float quant=nearbyintf(effective*256.0f);
+        q = !isfinite(quant) || quant < -127.0f || quant > 127.0f;
+        m = isfinite(magnitude) ? __float_as_uint(magnitude) : 0x7f800000u;
+    }
+    raw[threadIdx.x]=r; rounded[threadIdx.x]=q; maximum[threadIdx.x]=m;
+    __syncthreads();
+    for (int k=128; k>0; k>>=1) {
+        if (threadIdx.x<k) { raw[threadIdx.x]+=raw[threadIdx.x+k];
+            rounded[threadIdx.x]+=rounded[threadIdx.x+k]; maximum[threadIdx.x]=max(maximum[threadIdx.x],maximum[threadIdx.x+k]); }
+        __syncthreads();
+    }
+    if (threadIdx.x==0) { atomicAdd(counts,static_cast<unsigned long long>(raw[0]));
+        atomicAdd(counts+1,static_cast<unsigned long long>(rounded[0])); atomicMax(max_bits,maximum[0]); }
+}
+
+extern "C" int bulletou_sfnn2_ft_range_stats(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* out,
+    size_t base, size_t virtual_rows, size_t width, float alpha) {
+    if (!ctx || !base || base>1000000 || virtual_rows>1000000-base || !width || width>4096 ||
+        !isfinite(alpha) || alpha<0.0f || validate_buffer(ctx,weights,(base+virtual_rows)*width,"SFNN2 FT weights") ||
+        validate_buffer(ctx,out,5,"SFNN2 FT range stats") || set_context_device(ctx))
+        return fail_message("invalid SFNN2 FT range stats arguments");
+    if (cudaMemsetAsync(out->ptr,0,5*sizeof(float),ctx->stream)!=cudaSuccess) return fail_message("SFNN2 FT range stats clear failed");
+    int blocks=0; if (block_count_1d(base*width,256,&blocks,"SFNN2 FT range stats")) return -1;
+    sfnn2_ft_range_stats_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,
+        reinterpret_cast<unsigned long long*>(out->ptr),reinterpret_cast<unsigned*>(out->ptr)+4,base,virtual_rows,width,alpha);
+    return check_kernel_launch("SFNN2 FT range stats");
+}
+
 __global__ void sfnn2_probe_kernel(const float* weights, size_t weight_count, const int* indices, float* out, size_t n) {
     const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if (i<n) out[i] = indices[i] < 0 || static_cast<size_t>(indices[i]) >= weight_count ? NAN : weights[indices[i]];

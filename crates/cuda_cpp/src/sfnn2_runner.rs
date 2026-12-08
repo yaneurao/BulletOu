@@ -273,12 +273,27 @@ impl Runner {
     }
 
     fn forward_impl(&self, ctx: &Context, batch: Batch<'_>, qat: bool, cache: bool) -> Result<Vec<f32>> {
+        self.forward_impl_mode(ctx, batch, i32::from(qat), cache)
+    }
+
+    /// Validation with the same fake quantization used by the training step.
+    pub fn forward_fake_quant(&self, ctx: &Context, batch: Batch<'_>) -> Result<Vec<f32>> {
+        self.forward_impl_mode(ctx, batch, 2, false)
+    }
+
+    fn forward_impl_mode(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool) -> Result<Vec<f32>> {
         self.validate_batch(&batch)?;
         self.prepare_pair_l1(ctx)?;
         self.stm.upload(ctx, batch.stm)?;
         self.nstm.upload(ctx, batch.nstm)?;
         self.buckets.upload(ctx, batch.buckets)?;
-        sfnn2_ft::forward_backward_factorized_cached(
+        if mode == 2 {
+            sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
+            sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1,
+                if self.pair_effective_l1.is_some() { None } else { self.weights.get(8) },
+                &self.quant_l1, self.width, self.stacks, true)?;
+        }
+        sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,
             &self.nstm,
@@ -290,11 +305,13 @@ impl Runner {
             self.active,
             self.rows,
             self.width,
-            qat,
+            mode,
             self.factorizer,
             cache.then_some(&self.ft_cache),
+            (mode == 2).then_some(&self.quant_ft),
+            false,
         )?;
-        sfnn2_dense::forward_backward_shared_cached(
+        sfnn2_dense::forward_backward_shared_mode(
             ctx,
             &self.ft_out,
             &self.buckets,
@@ -304,9 +321,11 @@ impl Runner {
             self.batch,
             self.width,
             self.stacks,
-            qat,
+            mode,
             self.shared_l1(false),
             cache.then_some(&self.dense_cache),
+            (mode == 2).then_some(&self.quant_l1),
+            false,
         )?;
         self.dense_out.download(ctx)
     }
@@ -546,6 +565,12 @@ impl Runner {
         sfnn2_ft::clip_effective(ctx, &self.weights[0], base, virtual_rows, self.width, alpha)
     }
 
+    /// Statistics are over all physical FT weight cells, after factorizer folding.
+    pub fn ft_range_stats(&self, ctx: &Context) -> Result<sfnn2_ft::FtRangeStats> {
+        let (base, virtual_rows, alpha) = self.factorizer.map_or((self.rows, 0, 0.0), |f| (f.base, f.virtual_rows, f.alpha));
+        sfnn2_ft::range_stats(ctx, &self.weights[0], base, virtual_rows, self.width, alpha)
+    }
+
     /// Groups are FT weight/bias, L1 weight/bias, L2 weight/bias, output weight/bias.
     pub fn download_weights(&self, ctx: &Context) -> Result<Vec<Vec<f32>>> {
         self.weights.iter().map(|w| w.download(ctx)).collect()
@@ -681,6 +706,23 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fake_quant_validation_matches_training_forward_with_out_of_range_ft() {
+        let ctx=Context::new(0).unwrap();
+        let runner=Runner::new(&ctx,1,1,1,4,1,InitialWeights {
+            ft:&[0.65,0.12,0.7,0.2],ft_bias:&[0.05;4],l1:&[0.15;64],l1_bias:&[0.02;16],
+            l2:&[0.03;1024],l2_bias:&[0.04;32],output:&[0.1;96],output_bias:&[0.0],
+        }).unwrap();
+        let batch=|| Batch { stm:&[0],nstm:&[0],buckets:&[0],targets:&[0.8],entry_weights:&[1.0] };
+        let y=runner.forward_fake_quant(&ctx,batch()).unwrap()[0];
+        let exact=runner.forward(&ctx,batch(),true).unwrap()[0];
+        assert!((y-exact).abs()>1e-5,"fixture should exercise FT overflow");
+        let p=RangerUpdateParams { radam:RAdamUpdateParams { learning_rate:0.0,..Default::default() },
+            lookahead_period:u64::MAX,..Default::default() };
+        let loss=runner.step_with_qat(&ctx,batch(),p,ScalarLossKind::BceWithLogits,1.0,true).unwrap().mean;
+        let expected=y.max(0.0)-(y*0.8)+(-y.abs()).exp().ln_1p();
+        assert!((loss-expected).abs()<1e-6,"{loss} != {expected}");
+    }
     #[test]
     fn pair_l1_updates_and_resumes_with_fp32_and_fp16_ft_moments() {
         let ctx = Context::new(0).unwrap();

@@ -253,6 +253,8 @@ raw    = b3 + dot(W3, concat(v1, v2)) + z1[14] - z1[15]
 
 ## 量子化と学習用重み
 
+`sfnn2_ft_clip_interval` はFT実効重みclipの更新間隔を指定する。0ならepoch末、正の値ならcheckpoint再開前を含む累計optimizer更新回数がその倍数になるたびにclipする。例えばbatch 65,536・`16384`なら約10.7億局面ごと。正の値ではepoch末の追加clipはしない。`--verbose`では各sbでFT物理行の合成後重みの範囲超過数・最大絶対値を表示し、clip時には直前・直後を表示する。raw超過と量子化後のint8範囲超過は別々に数える。検証局面の先頭1 batchについて、学習時fake quantizationと整数推論のaccuracy・loss・出力差も表示する。全検証局面の結果ではない。
+
 L1 factorizerは `shared` と `pair` に対応する。`k3k3_progress8` の `pair` はshared、2つの玉位置軸、玉位置対×進行度、進行度軸をbucket residualに加える。`progress8` のみの場合はsharedと進行度軸を加える。係数は1に限る。checkpointにはfactorizerとそのoptimizer状態を保存し、nn.binには実効重みを畳み込む。学習中にfactorizerを切り替えることは未対応で、指定した最終epoch以内に切替がある場合は学習開始前に拒否する。最終epochより後の切替指定は、実際にそのepochまで延長するまでは許容する。
 
 通常CLIのSFNN2学習では `"optimizer": "radam"` または `"optimizer": "adamw"` を指定できる。AdamWは1次・2次momentのバイアス補正と、勾配更新から独立したweight decayを使用する。`optimizer_beta1`、`optimizer_beta2`、`optimizer_epsilon`、`optimizer_weight_decay` と各層のlr倍率を適用する。FT momentのFP16化も利用できる。optimizer名はcheckpointに保存し、異なるoptimizerでのresumeは拒否する。名前が保存されていない従来checkpointはRAdamとして扱う。

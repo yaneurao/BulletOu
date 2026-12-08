@@ -5404,6 +5404,10 @@ struct Args {
     #[arg(long = "sfnn-ft-factorizer", visible_alias = "ft-factorizer", default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
     ft_factorizer: bool,
 
+    /// SFNN2: clip effective FT weights every N optimizer updates; 0 clips at epoch end.
+    #[arg(long, default_value_t = 0)]
+    sfnn2_ft_clip_interval: u64,
+
     /// Multiplier of FT shared piece weights (SFNN HalfKA2 / HalfKA_hm2), default 1.
     /// Forward, gradients and export use the same coefficient. Range 0..=100.
     #[arg(long, default_value = "1.0", value_parser = parse_ft_factorizer_alpha)]
@@ -5907,6 +5911,9 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.sfnn2_ft_clip_interval != 0 && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
+            return Err("sfnn2_ft_clip_interval is supported only for SFNN2".into());
+        }
         if self.optimizer == OptimizerKind::AdamW && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
             return Err("AdamW is currently supported only for SFNN2".into());
         }

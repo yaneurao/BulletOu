@@ -2,6 +2,8 @@
 use super::*;
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_ft_range_stats(ctx: *mut ffi::BulletOuCudaCppContext, weights: *mut ffi::BulletOuCudaCppF32Buffer,
+        out: *mut ffi::BulletOuCudaCppF32Buffer, base: usize, virtual_rows: usize, width: usize, alpha: f32) -> i32;
     fn bulletou_sfnn2_prepare_ft(ctx: *mut ffi::BulletOuCudaCppContext, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         out: *mut ffi::BulletOuCudaCppF32Buffer, physical: usize, virtual_rows: usize, width: usize, alpha: f32, fake: i32) -> i32;
     fn bulletou_sfnn2_probe(
@@ -41,6 +43,18 @@ unsafe extern "C" {
         quant_ft: *mut ffi::BulletOuCudaCppF32Buffer,
         half_grad: i32,
     ) -> i32;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FtRangeStats { pub raw_exceeded: u64, pub quantized_exceeded: u64, pub max_abs: f32, pub total: u64 }
+
+pub fn range_stats(ctx: &Context, weights: &F32Buffer, base: usize, virtual_rows: usize,
+    width: usize, alpha: f32) -> Result<FtRangeStats> {
+    let out = F32Buffer::new(ctx, 5)?;
+    check(unsafe { bulletou_sfnn2_ft_range_stats(ctx.as_ptr(), weights.as_ptr(), out.as_ptr(), base, virtual_rows, width, alpha) })?;
+    let v=out.download(ctx)?;
+    let u64_at = |i: usize| u64::from(v[i].to_bits()) | (u64::from(v[i+1].to_bits()) << 32);
+    Ok(FtRangeStats { raw_exceeded: u64_at(0), quantized_exceeded: u64_at(2), max_abs: v[4], total: (base*width) as u64 })
 }
 
 pub fn probe(ctx: &Context, weights: &F32Buffer, offsets: &[usize]) -> Result<Vec<f32>> {
@@ -223,6 +237,29 @@ pub(crate) fn forward_backward_factorized_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn effective_range_stats_distinguish_raw_and_quantized_overflow() {
+        let ctx=Context::new(0).unwrap();
+        let base=3; let width=4; let virtual_rows=1;
+        let physical=[0.0,0.49,0.5,-0.5, 0.1,0.4965,-0.497,0.51, -0.1,0.4,-0.4,0.0];
+        let virtual_w=[0.01,0.0,0.0,0.0];
+        let values: Vec<f32>=physical.into_iter().chain(virtual_w).collect();
+        let w=F32Buffer::from_host(&ctx,&values).unwrap();
+        let stats=range_stats(&ctx,&w,base,virtual_rows,width,1.0).unwrap();
+        let mut raw=0; let mut quant=0; let mut max_abs=0.0f32;
+        for i in 0..base*width {
+            let v=values[i]+values[base*width+i%width];
+            raw+=u64::from(v.abs()>127.0/256.0);
+            quant+=u64::from((v*256.0).round_ties_even().abs()>127.0);
+            max_abs=max_abs.max(v.abs());
+        }
+        assert_eq!((stats.total,stats.raw_exceeded,stats.quantized_exceeded),(12,raw,quant));
+        assert!((stats.max_abs-max_abs).abs()<1e-6);
+        clip_effective(&ctx,&w,base,virtual_rows,width,1.0).unwrap();
+        let clipped=range_stats(&ctx,&w,base,virtual_rows,width,1.0).unwrap();
+        assert_eq!(clipped.quantized_exceeded,0);
+        assert!(clipped.max_abs<=127.0/256.0+1e-6);
+    }
     #[test]
     fn stockfish_fake_quant_keeps_out_of_range_ft_and_ste() {
         let ctx = Context::new(0).unwrap();
