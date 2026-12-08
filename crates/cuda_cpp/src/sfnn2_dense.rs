@@ -241,7 +241,10 @@ mod tests {
             let mut host_x: Vec<f32> = (0..batch * inputs).map(|i| (i % 17) as f32 / 128.0).collect();
             host_x[batch * 3 + 15] = f32::NAN;
             let x = f(&host_x);
-            let buckets: Vec<i32> = (0..batch).map(|i| if i % 101 == 0 { -1 } else if i % 7 == 0 { 1 } else { 0 }).collect();
+            // Exercise an unsplit bucket at the threshold, a split bucket just
+            // above it, a heavily populated bucket, invalid and empty buckets.
+            let buckets: Vec<i32> = (0..batch).map(|i| if i < 64 { 1 } else if i < 129 { 2 }
+                else if i % 101 == 0 { -1 } else { 0 }).collect();
             let buckets = I32Buffer::from_host(&ctx, &buckets).unwrap();
             let mut w1_host: Vec<f32> = (0..stacks*16*inputs).map(|i| ((i % 11) as f32 - 5.0) / 256.0).collect();
             w1_host[0] = 2.1;
