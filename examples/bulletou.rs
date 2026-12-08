@@ -1344,7 +1344,7 @@ struct QuantizedTestArgs {
     test_seed: u64,
 
     /// Drop positions whose |score| >= this. Set to 0 to disable.
-    #[arg(long, default_value = "32000")]
+    #[arg(long, default_value = "0")]
     score_drop_abs: u16,
 
     /// YaneuraOu FV_SCALE applied before the final sign test.
@@ -1514,7 +1514,7 @@ struct CompareSfnnQuantizationArgs {
     test_batch_size: usize,
 
     /// Drop positions whose |score| >= this. Set to 0 to disable.
-    #[arg(long, default_value = "32000")]
+    #[arg(long, default_value = "0")]
     score_drop_abs: u16,
 
     /// YaneuraOu FV_SCALE used by train-scale loss conversion.
@@ -1657,7 +1657,7 @@ struct AverageSfnnStateArgs {
     test_seed: u64,
 
     /// Drop positions whose |score| >= this. Set to 0 to disable.
-    #[arg(long, default_value = "32000")]
+    #[arg(long, default_value = "0")]
     score_drop_abs: u16,
 
     /// YaneuraOu FV_SCALE applied before the final sign test.
@@ -1759,7 +1759,7 @@ struct BucketStatsArgs {
     teacher_shuffle_seed: u64,
 
     /// Drop positions whose |score| >= this. Set to 0 to disable.
-    #[arg(long, default_value = "32000")]
+    #[arg(long, default_value = "0")]
     score_drop_abs: u16,
 }
 
@@ -1831,7 +1831,7 @@ struct BucketCountArgs {
     teacher_shuffle_seed: u64,
 
     /// Drop positions whose |score| >= this while counting. Set to 0 to disable.
-    #[arg(long, default_value = "32000")]
+    #[arg(long, default_value = "0")]
     score_drop_abs: u16,
 
     /// Progress print interval in seconds. Set to 0 to disable periodic progress.
@@ -2342,7 +2342,7 @@ struct QuantizedCalibrateArgs {
     test_seed: u64,
 
     /// Drop positions whose |score| >= this. Set to 0 to disable.
-    #[arg(long, default_value = "32000")]
+    #[arg(long, default_value = "0")]
     score_drop_abs: u16,
 
     /// YaneuraOu FV_SCALE used by the target engine, or `auto` to search
@@ -5233,6 +5233,10 @@ struct Args {
     #[arg(long, conflicts_with_all = ["loss_sigmoid_mse", "win_rate_model"])]
     loss_bce_with_logits: bool,
 
+    /// Named SFNN2 loss; stockfish-2026 uses the pinned Stockfish defaults.
+    #[arg(long)]
+    loss: Option<String>,
+
     /// BCE training-only error weight: 1 + k*abs(prediction-target), detached
     /// and normalized to mean 1 per mini-batch. Validation remains plain BCE.
     #[arg(long, default_value_t = 0.0)]
@@ -5400,7 +5404,7 @@ struct Args {
 
     /// Drop positions whose |score| >= this. Useful to exclude ?32000 mate
     /// stamps. Set to 0 to disable.
-    #[arg(long, default_value = "32000")]
+    #[arg(long, default_value = "0")]
     score_drop_abs: u16,
 
     /// Training target architecture. Use `KPPT` / `KPP_KKPT` for
@@ -5433,6 +5437,10 @@ struct Args {
     /// fixed [-0.01, 0.01] or zero (not scaled). Default 1.0.
     #[arg(long, default_value = "1.0")]
     nnue_pytorch_init_scale: f32,
+
+    /// Named scratch initializer for SFNN / SFNN2 (currently stockfish-2026).
+    #[arg(long)]
+    sfnn_init: Option<String>,
 
     /// SFNN scratch initialisation for hidden biases (L0/L1/L2). The final
     /// output bias (L3) is always zero. `zero` is the default; `random`
@@ -5925,6 +5933,20 @@ impl Args {
     }
 
     fn validate_arch_flags(&self) -> Result<(), String> {
+        if self.loss.is_some() && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
+            return Err("named loss is currently supported only for SFNN2".into());
+        }
+        if let Some(name) = self.sfnn_init.as_deref() {
+            if name != "stockfish-2026" { return Err(format!("unsupported SFNN initializer: {name}")); }
+            if !self.eval_type().uses_layerstack() {
+                return Err("sfnn_init is supported for SFNN and SFNN2 only".into());
+            }
+            if self.sfnn_init_ft_glorot || self.sfnn_init_l1_glorot || self.sfnn_init_l2_glorot || self.sfnn_init_l3_glorot
+                || self.nnue_pytorch_init_scale != 1.0 || self.sfnn_init_l2_scale.is_some() || self.sfnn_init_l3_scale.is_some()
+                || self.sfnn_init_l2_l3_scale != DEFAULT_SFNN_INIT_L2_L3_SCALE {
+                return Err("sfnn_init=stockfish-2026 conflicts with independent initialization scales or Glorot options".into());
+            }
+        }
         if self.sfnn2_ft_clip_interval != 0 && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
             return Err("sfnn2_ft_clip_interval is supported only for SFNN2".into());
         }
@@ -19042,6 +19064,8 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 paint(if initial_state.optimizer_states.is_some() { "auto-resume weights + optimizer state" } else { "auto-resume weights; optimizer state reset" }, ConsoleColor::BoldGreen)
             ),
         );
+    } else if args.sfnn_init.as_deref() == Some("stockfish-2026") {
+        print_startup_kv_colored("initial weights", "stockfish-2026 fan-in uniform; identical buckets; zero factorizers", ConsoleColor::Yellow);
     } else {
         print_startup_kv_colored("initial weights", "deterministic tatara-style scratch", ConsoleColor::Yellow);
         print_startup_kv(
@@ -23683,29 +23707,29 @@ fn build_sfnn_initial_weights_for_cuda_cpp(
                 ft_bound(input_size - base_input_size)));
         }
     }
-    print_startup_kv("SFNN FT init", format!(
+    if args.sfnn_init.is_none() { print_startup_kv("SFNN FT init", format!(
         "base={} uniform +/-{:.9}; shared={}; scratch only (loaded tensors preserved)",
         if args.sfnn_init_ft_glorot { "Glorot" } else { "legacy" }, ft_bound(base_input_size),
         if input_size == base_input_size { "disabled" }
-        else if args.sfnn_init_ft_shared_zero { "zero" } else { "random (shared-row fan-in)" }));
+        else if args.sfnn_init_ft_shared_zero { "zero" } else { "random (shared-row fan-in)" })); }
     let l0_bound = init_scale * (1.0 / base_input_size.max(1) as f32).sqrt();
     let l0b = cuda_cpp_sfnn_hidden_bias_init(ft_size, 0x5f11_e002, l0_bound, args.sfnn_init_bias);
 
     let l1_bound = init_scale * DEFAULT_SFNN_INIT_HALF_WIDTH;
     let l2_bound = l1_bound * l2_init_scale;
     let (l2_weight_bound, l3_bound) = sfnn_l2_l3_weight_init_bounds(args);
-    print_startup_kv("SFNN L2/L3 init", format!(
+    if args.sfnn_init.is_none() { print_startup_kv("SFNN L2/L3 init", format!(
         "L2={} +/-{:.9}, L3={} +/-{:.9}; scratch weights only; biases unchanged",
         if args.sfnn_init_l2_glorot { "Glorot" } else { "legacy" }, l2_weight_bound,
-        if args.sfnn_init_l3_glorot { "Glorot" } else { "legacy" }, l3_bound));
+        if args.sfnn_init_l3_glorot { "Glorot" } else { "legacy" }, l3_bound)); }
     let (l1_common_bound, l1_weight_bound) = if args.sfnn_init_l1_glorot {
         sfnn_l1_glorot_half_widths(shape, init_scale)
     } else { (l1_bound, l1_bound) };
-    print_startup_kv("SFNN L1 init", format!(
+    if args.sfnn_init.is_none() { print_startup_kv("SFNN L1 init", format!(
         "bucket={} uniform +/-{:.9}; common-input +/-{:.9}; shared={}; shared bias=zero; scratch only (loaded tensors preserved)",
         if args.sfnn_init_l1_glorot { "Glorot" } else { "legacy" }, l1_weight_bound, l1_common_bound,
         if !effective_sfnn_factorized_l1(args) { "disabled" }
-        else if args.sfnn_init_l1_shared_zero { "zero" } else { "uniform[-0.01,0.01]" }));
+        else if args.sfnn_init_l1_shared_zero { "zero" } else { "uniform[-0.01,0.01]" })); }
     let mut l1w = cuda_cpp_tatara_uniform_abs_init(cuda_cpp_sfnn_l1w_len_for_shape(shape)?, 0x5f11_e003, l1_weight_bound);
     if args.sfnn_init_l1_glorot && shape.l1_common_size > 0 && l1_weight_bound > 0.0 {
         let row_input=shape.l1_common_shard_input();
@@ -23739,7 +23763,7 @@ fn build_sfnn_initial_weights_for_cuda_cpp(
     };
     let (l2axw, l2axb, l3axw, l3axb) = (None, None, None, None);
 
-    let weights = CudaCppSfnnInitialWeights {
+    let mut weights = CudaCppSfnnInitialWeights {
         batch_norm: Default::default(),
         l1_revival_flags: 0,
             l1_last_reset_epoch: Some(0),
@@ -23768,6 +23792,47 @@ fn build_sfnn_initial_weights_for_cuda_cpp(
         l3axw,
         l3axb,
     };
+    if args.sfnn_init.as_deref() == Some("stockfish-2026") {
+        let fan = if shape.has_common_shard_l1() { shape.l1_common_shard_input() }
+            else if shape.has_grouped_l1() { shape.l1_group_input() } else { ft_size };
+        if fan == 0 || l2_in == 0 || l2_size == 0 { return Err("invalid SFNN initializer fan-in".into()); }
+        // Feature blocks are independent in nnue-pytorch. CYF has up to
+        // three blocks: HalfKA, threats and entering-king features.
+        let blocks: Vec<usize> = match feature_kind {
+            CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => vec![73_305, 216_720, 1_296],
+            CudaCppSfnnFeatureKind::CyfVariant(arch) => {
+                let o = CudaCppSfnnFeatureKind::options(arch);
+                let mut b = vec![73_305];
+                if o.threat { b.push(216_720); }
+                if o.ek { b.push(1_296); }
+                b
+            },
+            _ => vec![base_input_size],
+        };
+        if blocks.iter().sum::<usize>() != base_input_size { return Err("SFNN initializer feature layout mismatch".into()); }
+        let mut offset = 0;
+        for (i, rows) in blocks.into_iter().enumerate() {
+            let len = rows * ft_size;
+            let bound = 1.0 / (rows as f32).sqrt();
+            weights.l0w[offset..offset + len].copy_from_slice(&cuda_cpp_tatara_uniform_abs_init(len, 0x5f11_e001 + i as u64, bound));
+            offset += len;
+        }
+        weights.l0w[offset..].fill(0.0);
+        weights.l0b = cuda_cpp_tatara_uniform_abs_init(ft_size, 0x5f11_e002, 1.0 / (base_input_size as f32).sqrt());
+        let stacked = |len: usize, seed: u64, bound: f32| cuda_cpp_tatara_uniform_abs_init(len, seed, bound).repeat(num_stacks);
+        let l1_bound = 1.0 / (fan as f32).sqrt();
+        let l2_bound = 1.0 / (l2_in as f32).sqrt();
+        let l3_bound = 1.0 / (l2_size as f32).sqrt();
+        weights.l1w = stacked(weights.l1w.len() / num_stacks, 0x5f11_e003, l1_bound);
+        weights.l1b = stacked(l1_out, 0x5f11_e004, l1_bound);
+        weights.l2w = stacked(l2_size * l2_in, 0x5f11_e005, l2_bound);
+        weights.l2b = stacked(l2_size, 0x5f11_e006, l2_bound);
+        weights.l3w = stacked(l2_size, 0x5f11_e007, l3_bound);
+        weights.l3b.fill(0.0);
+        if let Some(v) = &mut weights.l1fw { v.fill(0.0); }
+        if let Some(v) = &mut weights.l1fb { v.fill(0.0); }
+        print_startup_kv("SFNN init", "stockfish-2026: fan-in uniform, shared bucket initialization, zero factorizers".to_string());
+    }
     weights.validate()?;
     Ok(weights)
 }
@@ -28812,6 +28877,7 @@ fn resume_signature_values(args: &Args) -> String {
         format!("fv_scale={fv_scale_signature}"),
         format!("win_rate_model={}", effective_win_rate_model(args)),
         format!("loss_bce_with_logits={}", args.loss_bce_with_logits),
+        format!("loss={}", args.loss.as_deref().unwrap_or("none")),
         format!("bce_error_weight_k={:.9}", args.bce_error_weight_k),
         format!("loss_pow_exp={:.9}", effective_loss_pow_exp(args)),
         format!("wrm_nnue2score={:.9}", effective_wrm_nnue2score(args)),
@@ -28845,6 +28911,7 @@ fn resume_signature_values(args: &Args) -> String {
         format!("ft_factorizer_alpha={:.9}", args.ft_factorizer_alpha),
         format!("sfnn_init_bias={}", args.sfnn_init_bias.cli_name()),
         format!("sfnn_init_ft_glorot={}", args.sfnn_init_ft_glorot),
+        format!("sfnn_init={}", args.sfnn_init.as_deref().unwrap_or("legacy")),
         format!("sfnn_init_ft_shared_zero={}", args.sfnn_init_ft_shared_zero),
         format!("sfnn_init_l2_glorot={:?}", args.sfnn_init_l2_glorot),
         format!("sfnn_init_l3_glorot={:?}", args.sfnn_init_l3_glorot),
@@ -29055,6 +29122,7 @@ fn resume_signature_normalize_defaults(signature: &str) -> String {
         "quantized_validation_exact=false",
     );
     ensure_line_after(&mut out, "loss_bce_with_logits=", "win_rate_model=", "loss_bce_with_logits=false");
+    ensure_line_after(&mut out, "loss=", "loss_bce_with_logits=", "loss=none");
     ensure_line_after(&mut out, "bce_error_weight_k=", "loss_bce_with_logits=", "bce_error_weight_k=0.000000000");
     ensure_line_after(&mut out, "loss_pow_exp=", "bce_error_weight_k=", "loss_pow_exp=2.000000000");
     ensure_line_after(&mut out, "wrm_nnue2score=", "loss_pow_exp=", "wrm_nnue2score=600.000000000");
@@ -29067,6 +29135,7 @@ fn resume_signature_normalize_defaults(signature: &str) -> String {
     ensure_line_after(&mut out, "ft_factorizer_alpha=", "ft_factorizer=", "ft_factorizer_alpha=1.000000000");
     ensure_line_after(&mut out, "sfnn_init_bias=", "ft_factorizer_alpha=", "sfnn_init_bias=zero");
     ensure_line_after(&mut out, "sfnn_init_ft_glorot=", "sfnn_init_bias=", "sfnn_init_ft_glorot=false");
+    ensure_line_after(&mut out, "sfnn_init=", "sfnn_init_ft_glorot=", "sfnn_init=legacy");
     ensure_line_after(&mut out, "sfnn_init_ft_shared_zero=", "sfnn_init_ft_glorot=", "sfnn_init_ft_shared_zero=true");
     ensure_line_after(&mut out, "sfnn_init_l2_glorot=", "sfnn_init_ft_shared_zero=", "sfnn_init_l2_glorot=false");
     ensure_line_after(&mut out, "sfnn_init_l3_glorot=", "sfnn_init_l2_glorot=", "sfnn_init_l3_glorot=false");
@@ -38263,6 +38332,33 @@ mod tests {
         assert!(weights.l1b.iter().all(|&v| v == 0.0));
         assert!(weights.l2b.iter().all(|&v| v == 0.0));
         assert!(weights.l3b.iter().all(|&v| v == 0.0));
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn legacy_sfnn_stockfish_initializer_matches_fan_in_and_shares_buckets() {
+        use clap::Parser as _;
+        let args = Args::try_parse_from(["bulletou", "--arch", "SFNN_halfka2_1024_7_64_k3k3",
+            "--teacher", "missing.bin", "--backend", "cuda-cpp", "--sfnn-init", "stockfish-2026"]).unwrap();
+        args.validate_arch_flags().unwrap();
+        let weights = build_sfnn_initial_weights_for_cuda_cpp(&args, CudaCppSfnnFeatureKind::Halfka2).unwrap();
+        let shape = weights.shape;
+        for (v, per_bucket, bound) in [
+            (&weights.l1w, weights.l1w.len()/shape.num_stacks, 1.0/(shape.ft_size as f32).sqrt()),
+            (&weights.l1b, shape.l1_out(), 1.0/(shape.ft_size as f32).sqrt()),
+            (&weights.l2w, shape.l2_size*shape.l2_in(), 1.0/(shape.l2_in() as f32).sqrt()),
+            (&weights.l2b, shape.l2_size, 1.0/(shape.l2_in() as f32).sqrt()),
+            (&weights.l3w, shape.l2_size, 1.0/(shape.l2_size as f32).sqrt()),
+        ] {
+            assert!(v.iter().all(|x| x.abs() <= bound));
+            assert!(v[..per_bucket].iter().any(|x| *x != 0.0));
+            for bucket in v.chunks_exact(per_bucket) { assert_eq!(bucket, &v[..per_bucket]); }
+        }
+        assert!(weights.l0b.iter().any(|x| *x != 0.0));
+        assert!(weights.l3b.iter().all(|x| *x == 0.0));
+        assert!(weights.l1fw.as_ref().is_none_or(|v| v.iter().all(|x| *x == 0.0)));
+        let mut conflict = args; conflict.sfnn_init_l1_glorot = true;
+        assert!(conflict.validate_arch_flags().is_err());
     }
 
     #[cfg(feature = "cuda-cpp-backend")]

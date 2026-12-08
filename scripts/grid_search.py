@@ -53,7 +53,7 @@ COMMON_COLUMNS = (
     "sfnn_ft_factorizer",
     "all_optim", "sfnn_qat_ft", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_qat_l1", "sfnn_qat_l2", "sfnn_qat_l3",
     "sfnn_gptq", "sfnn_gptq_calibration_teacher", "sfnn_gptq_calibration_positions",
-    "sfnn_init_l1_glorot", "sfnn_init_l1_shared_zero",
+    "sfnn_init", "sfnn_init_l1_glorot", "sfnn_init_l1_shared_zero",
     "sfnn_init_ft_glorot", "sfnn_init_ft_shared_zero", "sfnn_init_l2_glorot", "sfnn_init_l3_glorot",
     "sfnn_ft_lr_mult", "sfnn_l1_lr_mult", "sfnn_l2_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
@@ -67,7 +67,7 @@ COMMON_COLUMNS = (
     "arch", "optimizer", "optimizer_momentum", "lr", "lr_min", "lr_schedule", "warmup_sb", "batch_size", "batches_per_update",
     "positions_per_superbatch", "superbatches", "sfnn_l1_factorizer", "sfnn2_ft_clip_interval",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
-    "sfnn_factorizer_alpha", "sfnn_norm_loss_strength", "sfnn_l2_l3_center", "sfnn_l1_center", "sfnn_l1_effective_weight_clip", "loss_bce_with_logits", "bce_error_weight_k", "wrm_nnue2score", "wrm_in_scaling",
+    "sfnn_factorizer_alpha", "sfnn_norm_loss_strength", "sfnn_l2_l3_center", "sfnn_l1_center", "sfnn_l1_effective_weight_clip", "loss", "loss_bce_with_logits", "bce_error_weight_k", "wrm_nnue2score", "wrm_in_scaling",
     "wrm_target_scaling", "wrm_target_epsilon", "wrm_in_offset", "wrm_target_offset", "loss_pow_exp",
 )
 MANIFEST = "grid-manifest.json"
@@ -345,6 +345,13 @@ def check_settings(settings: dict) -> None:
         raise ValueError("bce_error_weight_k must be finite and >= 0")
     if k != 0 and not settings.get("loss_bce_with_logits"):
         raise ValueError("bce_error_weight_k requires loss_bce_with_logits: true")
+    if settings.get("loss") is not None:
+        if settings["loss"] != "stockfish-2026":
+            raise ValueError("unsupported named loss")
+        if settings.get("loss_bce_with_logits"):
+            raise ValueError("stockfish-2026 conflicts with loss_bce_with_logits")
+        if settings.get("score_drop_abs", 0):
+            raise ValueError("stockfish-2026 currently requires score_drop_abs: 0")
     if settings.get("loss_bce_with_logits"):
         if settings.get("loss_sigmoid_mse") or settings.get("win_rate_model"):
             raise ValueError("loss_bce_with_logits conflicts with loss_sigmoid_mse / win_rate_model")
@@ -1190,7 +1197,7 @@ def main(argv=None) -> int:
     print(f"[CONFIG] relative teacher/input paths use cwd={plan['cwd']}", flush=True)
     objective_keys = {"wrm_target_scaling", "wrm_target_offset", "wrm_target_epsilon", "wrm_in_scaling", "wrm_in_offset",
                       "wrm_nnue2score", "scale", "fv_scale", "loss_pow_exp", "lambda",
-                      "win_rate_model", "loss_sigmoid_mse", "loss_bce_with_logits"}
+                      "win_rate_model", "loss_sigmoid_mse", "loss_bce_with_logits", "loss"}
     if any(key in objective_keys and len(values) > 1 for key, values in plan["axes"].items()):
         print("[WARN] this grid varies loss/score conversion settings; raw loss/qloss rankings are not a common-objective comparison", flush=True)
     for trial in plan["trials"]:

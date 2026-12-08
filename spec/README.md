@@ -19,6 +19,7 @@
 - [SFNN2 four-unit FT forward speed (2026-12-08)](ft8/sfnn2-four-ft-forward-speed-20261208.md)
 - [SFNN2 fused FT forward and transpose (2026-12-09)](ft8/sfnn2-fused-ft-transpose-speed-20261209.md)
 - [SFNN2 Stockfish 2026 loss（実装途中）](ft8/sfnn2-stockfish-2026-loss.md)
+- [旧SFNNのStockfish式初期化](ft8/sfnn-stockfish-2026-initialization.md)
 - [SFNN2 loss reduction speed (2026-12-08)](ft8/sfnn2-loss-reduction-speed-20261208.md)
 - [SFNN2 L1 split speed (2026-12-08)](ft8/sfnn2-l1-split-speed-20261208.md)
 - [SFNN2 L1 four-way split speed (2026-12-08)](ft8/sfnn2-l1-four-way-speed-20261208.md)

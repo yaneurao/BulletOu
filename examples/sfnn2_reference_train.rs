@@ -307,9 +307,30 @@ fn validate_sfnn2_factorizer_settings(args: &Args) -> Result<(), String> {
 enum ReferenceLoss {
     Legacy,
     Bce { target: bulletou_lib::value::WinRateModelTargetParams, output_inv_scale: f32 },
+    Stockfish2026,
+}
+
+fn stockfish_teacher_target() -> bulletou_lib::value::WinRateModelTargetParams {
+    let p = bulletou_lib::stockfish_2026_loss::Params::default();
+    bulletou_lib::value::WinRateModelTargetParams {
+        offset: p.out_offset as f32, scaling: p.out_scaling as f32, epsilon: 0.0,
+        mate_remap: Some(bulletou_lib::value::StockfishMateRemap {
+            base: p.tb_remap_base as f32, scale: p.tb_remap_scale as f32, decay: p.tb_remap_decay as f32,
+        }),
+    }
 }
 
 fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
+    if let Some(name) = args.loss.as_deref() {
+        if name != "stockfish-2026" { return Err(format!("unsupported SFNN2 loss: {name}")); }
+        if args.loss_bce_with_logits || args.bce_error_weight_k != 0.0 {
+            return Err("stockfish-2026 conflicts with BCE settings".into());
+        }
+        if args.score_drop_abs != 0 {
+            return Err("stockfish-2026 does not yet support score_drop_abs: masked loss normalization is not implemented".into());
+        }
+        return Ok(ReferenceLoss::Stockfish2026);
+    }
     if !args.loss_bce_with_logits {
         if args.bce_error_weight_k != 0.0 { return Err("BCE error weighting requires BCE".into()); }
         return Ok(ReferenceLoss::Legacy);
@@ -378,12 +399,12 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "batch-size", "batches-per-update", "save-rate", "save-epoch-end", "validation-rate", "quantized-validation-rate",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "optimizer-weight-decay", "lambda",
-        "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
+        "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "sfnn-ft-lr-mult", "sfnn-l1-lr-mult",
         "sfnn-l2-lr-mult", "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
         "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "teacher-shuffle-buffer-sbs",
         "teacher-shuffle-buffer-batches", "teacher-shuffle-seed", "sfnn-ft-factorizer", "ft-factorizer",
-        "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
+        "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-init", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
         "all-optim", "sfnn-ft-fp16", "sfnn-ft-fp16-grad", "sfnn-ft-fp16-act", "sfnn-ft-fp16-moments", "sfnn2-ft-clip-interval",
         "epoch-settings-json",
     ];
@@ -392,6 +413,9 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         if let Some(flag) = value.strip_prefix("--") {
             let name = flag.split('=').next().unwrap_or(flag);
             if !ALLOWED.contains(&name) { return Err(format!("SFNN2 does not support option --{name} yet")); }
+            if args.loss.as_deref() == Some("stockfish-2026") && name.starts_with("wrm-") {
+                return Err(format!("--{name} is not used by stockfish-2026; remove it"));
+            }
         }
     }
     if let Some(path) = &args.settings_file {
@@ -400,6 +424,9 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         for key in value.as_object().ok_or("settings must be an object")?.keys() {
             let name = key.replace('_', "-");
             if !ALLOWED.contains(&name.as_str()) { return Err(format!("SFNN2 does not support setting {key} yet")); }
+            if args.loss.as_deref() == Some("stockfish-2026") && name.starts_with("wrm-") {
+                return Err(format!("{key} is not used by stockfish-2026; remove it"));
+            }
         }
     }
     if let Some(json) = &args.epoch_settings_json {
@@ -412,9 +439,9 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         }
     }
     if args.backend != BackendKind::CudaCpp || !matches!(args.optimizer, OptimizerKind::RAdam | OptimizerKind::AdamW)
-        || !args.loss_bce_with_logits || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
+        || (!args.loss_bce_with_logits && args.loss.as_deref() != Some("stockfish-2026")) || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
         || args.superbatches.is_none() || args.max_epochs.is_none() {
-        return Err("SFNN2 requires cuda-cpp, RAdam or AdamW, BCE, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
+        return Err("SFNN2 requires cuda-cpp, RAdam or AdamW, BCE or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
     }
     Ok(())
 }
@@ -473,6 +500,16 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         };
         if saved_optimizer != args.optimizer.cli_name() {
             return Err(format!("SFNN2 checkpoint optimizer is {saved_optimizer}, requested {}; changing optimizer on resume is not supported", args.optimizer.cli_name()));
+        }
+        let loss_path = path.join("sfnn2-loss.txt");
+        let saved_loss = match std::fs::read_to_string(&loss_path) {
+            Ok(value) => value.trim().to_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "bce".to_owned(),
+            Err(e) => return Err(format!("{}: {e}", loss_path.display())),
+        };
+        let requested_loss = args.loss.as_deref().unwrap_or("bce");
+        if saved_loss != requested_loss {
+            return Err(format!("SFNN2 checkpoint loss is {saved_loss}, requested {requested_loss}; changing loss on resume is not supported"));
         }
         Some(load_numbered_checkpoint(path, identity_args)?)
     } else { None };
@@ -533,8 +570,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         buffer_mb: args.buffer_mb, loader_threads: cuda_cpp_effective_loader_threads(args),
         threads: cuda_cpp_effective_teacher_threads(args), queue_depth,
         lambda: 1.0, scale: 400.0,
-        win_rate_model: matches!(loss_config, ReferenceLoss::Bce { .. }),
-        wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target },
+        win_rate_model: !matches!(loss_config, ReferenceLoss::Legacy),
+        wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target, ReferenceLoss::Stockfish2026 => stockfish_teacher_target() },
         hard_progress_params: Some(progress), score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: identity_args.seed, profile_prepare: false,
     };
@@ -579,6 +616,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let (loss_kind, output_inv_scale) = match loss_config {
             ReferenceLoss::Legacy => (ScalarLossKind::BceWithLogits, 1.0),
             ReferenceLoss::Bce { output_inv_scale, .. } => (cuda_cpp_scalar_loss_kind(epoch_args), output_inv_scale),
+            ReferenceLoss::Stockfish2026 => {
+                let p = bulletou_lib::stockfish_2026_loss::Params::default();
+                (ScalarLossKind::Stockfish2026 { pow_exp: p.pow_exp as f32,
+                    in_offset_over_scaling: (p.in_offset / p.in_scaling) as f32 }, (600.0 / p.in_scaling) as f32)
+            },
         };
         let train_started = std::time::Instant::now();
         let loss = r.step_with_qat_lrs_optimizer(&ctx, sfnn2_runner::Batch {
@@ -1207,6 +1249,8 @@ fn write_numbered_checkpoint(
             .map_err(|e| format!("failed to save SFNN2 teacher name: {e}"))?;
         std::fs::write(tmp.join("sfnn2-optimizer.txt"), format!("{}\n", args.optimizer.cli_name()))
             .map_err(|e| format!("failed to save SFNN2 optimizer identity: {e}"))?;
+        std::fs::write(tmp.join("sfnn2-loss.txt"), format!("{}\n", args.loss.as_deref().unwrap_or("bce")))
+            .map_err(|e| format!("failed to save SFNN2 loss identity: {e}"))?;
         std::fs::write(tmp.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME),
             format!("{}\n", configured_epoch_superbatches(args, log.epoch)))
             .map_err(|e| format!("failed to save SFNN2 epoch length: {e}"))?;
@@ -1452,6 +1496,7 @@ fn reference_metrics(
     let mut agree_count = 0usize;
     let mut disagree_loss = 0.0f64;
     let mut agree_loss = 0.0f64;
+    let collect_diagnostics = collect_diagnostics && !matches!(loss_config, ReferenceLoss::Stockfish2026);
     for i in 0..n {
         if !float[i].is_finite() || !quantized[i].is_finite() {
             return Err(format!("non-finite validation output at position {i}"));
@@ -1459,9 +1504,17 @@ fn reference_metrics(
         let (target, scale) = match loss_config {
             ReferenceLoss::Legacy => (1.0 / (1.0 + (-(f32::from(scores[i]) / 400.0)).exp()), 1.0),
             ReferenceLoss::Bce { target, output_inv_scale } => (target.probability(f32::from(scores[i])), output_inv_scale),
+            ReferenceLoss::Stockfish2026 => (stockfish_teacher_target().probability(f32::from(scores[i])), 1.0),
         };
-        loss += f64::from(bulletou_lib::validate::bce_with_logits(float[i] * scale, target));
-        let q_sample_loss = f64::from(bulletou_lib::validate::bce_with_logits(quantized[i] * scale, target));
+        let (sample_loss, q_sample_loss) = if matches!(loss_config, ReferenceLoss::Stockfish2026) {
+            let p = bulletou_lib::stockfish_2026_loss::Params::default();
+            (p.sample(f64::from(float[i]) * 600.0, f64::from(scores[i])).0,
+             p.sample(f64::from(quantized[i]) * 600.0, f64::from(scores[i])).0)
+        } else {
+            (f64::from(bulletou_lib::validate::bce_with_logits(float[i] * scale, target)),
+             f64::from(bulletou_lib::validate::bce_with_logits(quantized[i] * scale, target)))
+        };
+        loss += sample_loss;
         qloss += q_sample_loss;
         if collect_diagnostics {
             let t = f64::from(target);
@@ -1752,6 +1805,21 @@ mod tests {
         assert!(sfnn2_pair_setting(&scheduled).unwrap_err().contains("changes"));
     }
     #[test]
+    fn stockfish_2026_selection_and_validation_use_same_loss() {
+        let mut args = Args::try_parse_from(["bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--loss", "stockfish-2026", "--score-drop-abs", "0", "--superbatches", "1", "--max-epochs", "1"]).unwrap();
+        let selected = scheduled_loss(&args).unwrap();
+        assert!(matches!(selected, ReferenceLoss::Stockfish2026));
+        let v = reference_metrics(&[-800.0 / 600.0], &[800.0 / 600.0], &[100], &[1], selected, true).unwrap();
+        let p = bulletou_lib::stockfish_2026_loss::Params::default();
+        assert!((v.loss - p.sample((-800.0_f32 / 600.0) as f64 * 600.0, 100.0).0).abs() < 1e-12);
+        assert!((v.quantized_loss - p.sample((800.0_f32 / 600.0) as f64 * 600.0, 100.0).0).abs() < 1e-12);
+        assert!(v.diagnostics.is_none());
+        args.loss_bce_with_logits = true;
+        assert!(scheduled_loss(&args).is_err());
+    }
+
+    #[test]
     fn scheduled_bce_uses_configured_teacher_and_output_scaling() {
         let mut args = Args::try_parse_from([
             "bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
@@ -2041,6 +2109,46 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    #[ignore = "requires BULLETOU_SFNN2_TEACHER, BULLETOU_SFNN2_PROGRESS and BULLETOU_SFNN2_TEST_TEACHER; writes temporary checkpoints"]
+    fn stockfish_2026_training_saves_validates_and_resumes() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let test_teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-sfnn2-sf-loss-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", sfnn2_file::ARCH, "--loss", "stockfish-2026",
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
+            "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
+            "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false",
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
+            "--loader-threads", "2", "--batch-queue-size", "3", "--optimizer", "radam",
+            "--lr", "0.001", "--lr-min", "0.0001", "--test-teacher", &test_teacher,
+            "--test-positions", "17", "--test-sample", "sequential", "--validation-rate", "1",
+            "--quantized-validation-rate", "1", "--score-drop-abs", "0",
+        ]).unwrap();
+        let identity = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress,
+            steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None,
+            test_teacher: Some(test_teacher), test_positions: 17, validation_every: 0,
+            checkpoint_every: 0, checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
+        };
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        let checkpoint = root.join("0001-0001sb");
+        assert_eq!(std::fs::read_to_string(checkpoint.join("sfnn2-loss.txt")).unwrap().trim(), "stockfish-2026");
+        args.resume = Some(true);
+        args.max_epochs = Some(2);
+        let mut mismatch = args.clone(); mismatch.loss = None; mismatch.loss_bce_with_logits = true;
+        assert!(run_scheduled_batches(&mismatch, &identity).unwrap_err().contains("checkpoint loss"));
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        let summary = std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        assert!(summary.contains("0001-0001sb") && summary.contains("0002-0001sb"));
+        assert!(root.is_absolute() && root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; writes ~2.5 GiB"]
     fn actual_adamw_saves_and_resumes_without_optimizer_mismatch() {
         let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
@@ -2183,7 +2291,7 @@ mod tests {
             arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress, steps: 3, batch_size: 32,
             lr: 0.001, device: 0, seed: 1, checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0,
-            checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
+            checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
         };
         let first = run_scheduled_batches(&args, &identity).unwrap();
         assert!(is_complete_checkpoint_dir(&root.join("0001-0001sb")));
@@ -2228,7 +2336,7 @@ mod tests {
             arch: sfnn2_file::ARCH.into(), teacher, progress_bin: progress, steps: 3, batch_size: 32,
             lr: 0.001, device: 0, seed: 1, checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0,
-            checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
+            checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
         };
         let initial = run_scheduled_batches(&args, &identity).unwrap();
         assert_eq!(initial.len(), 3);
@@ -2269,7 +2377,7 @@ mod tests {
             arch: CYF_ARCH.into(), teacher, progress_bin: progress, steps: 2, batch_size: 16,
             lr: 0.001, device: 0, seed: 1, checkpoint_out: None, nn_bin_out: None, resume_from: None,
             test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0,
-            checkpoint_dir: None, trace_updates: false, score_drop_abs: 32000,
+            checkpoint_dir: None, trace_updates: false, score_drop_abs: 0,
         };
         let losses = run_scheduled_batches(&args, &identity).unwrap();
         assert_eq!(losses.len(), 2);
