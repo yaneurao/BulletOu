@@ -88,6 +88,39 @@ __global__ void sfnn2_ft_reference_kernel(
     }
 }
 
+// Prepare one gradient vector per position and perspective. The existing
+// feature-to-position inverse index then gathers each physical row once.
+__global__ void sfnn2_ft_pregrad_kernel(const float* upstream, const float* output,
+    const unsigned short* cache, __half* first, __half* second, float* gb,
+    size_t batch, size_t width, unsigned long long* counts) {
+    const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (t >= batch * width) return;
+    const size_t sample = t / width, column = t % width, half = width / 2, unit = column % half;
+    const unsigned packed = cache[t];
+    const int x = packed & 255, y = packed >> 8;
+    const float g = upstream[t];
+    const bool valid = !isnan(output[t]);
+    const float dx = valid && x > 0 && x < 255 ? g * (y / 256.0f) : 0.0f;
+    const float dy = valid && y > 0 && y < 255 ? g * (x / 256.0f) : 0.0f;
+    atomicAdd(gb + unit, dx);
+    atomicAdd(gb + unit + half, dy);
+    __half* pre = (column < half ? first : second) + sample * width;
+    const float scale = 16384.0f * static_cast<float>(batch);
+    pre[unit] = sfnn_scaled_half_gradient(dx, scale, counts);
+    pre[unit + half] = sfnn_scaled_half_gradient(dy, scale, counts);
+}
+
+__global__ void sfnn2_ft_virtual_grad_kernel(float* gradients, size_t base, size_t virtual_rows,
+    size_t width, float alpha) {
+    const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (t >= virtual_rows * width) return;
+    const size_t row = t / width, unit = t % width;
+    float sum = 0.0f;
+    for (size_t feature = row; feature < base; feature += virtual_rows)
+        sum += gradients[feature * width + unit];
+    gradients[base * width + t] = alpha * sum;
+}
+
 extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppContext* ctx, BulletOuCudaCppI32Buffer* stm, BulletOuCudaCppI32Buffer* nstm,
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* upstream,
@@ -113,6 +146,23 @@ extern "C" int bulletou_sfnn2_ft_reference(
     }
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
+    if (upstream && cache && qat == 2 && half_grad && base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE &&
+        virtual_rows && width == 1024 && batch >= 1024 &&
+        std::getenv("BULLETOU_SFNN2_FT_REFERENCE") == nullptr) {
+        const size_t n = batch * width;
+        if (prepare_sfnn_ft_half_gradients(ctx, n)) return -1;
+        __half* first = ctx->sfnn_ft_half_grads;
+        __half* second = first + n;
+        sfnn2_ft_pregrad_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,output->ptr,
+            reinterpret_cast<unsigned short*>(cache->ptr),first,second,gb->ptr,batch,width,ctx->sfnn_ft_half_grad_clipped);
+        if (check_kernel_launch("SFNN2 FT pregrad") ||
+            launch_sfnn_inverse_index_for_perspective(ctx,stm->ptr,nullptr,gw->ptr,batch,active,base,width,1,first,1.0f/(16384.0f*batch)) ||
+            launch_sfnn_inverse_index_for_perspective(ctx,nstm->ptr,nullptr,gw->ptr,batch,active,base,width,1,second,1.0f/(16384.0f*batch))) return -1;
+        int virtual_blocks = 0;
+        if (block_count_1d(virtual_rows*width,256,&virtual_blocks,"SFNN2 FT virtual gradients")) return -1;
+        sfnn2_ft_virtual_grad_kernel<<<virtual_blocks,256,0,ctx->stream>>>(gw->ptr,base,virtual_rows,width,alpha);
+        return check_kernel_launch("SFNN2 FT virtual gradients");
+    }
     sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
         upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha,cache?reinterpret_cast<unsigned short*>(cache->ptr):nullptr,quant_ft?reinterpret_cast<const signed char*>(quant_ft->ptr):nullptr,
         upstream && half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr);

@@ -238,6 +238,63 @@ pub(crate) fn forward_backward_factorized_mode(
 mod tests {
     use super::*;
     #[test]
+    fn inverse_index_half_gradients_match_reference_with_factorizer() {
+        let ctx = Context::new(0).unwrap();
+        let (batch, width, base, virtual_rows, active) = (1024, 1024, 73_305, 1_629, 3);
+        let rows = base + virtual_rows;
+        let mut stm = Vec::with_capacity(batch * active);
+        let mut nstm = Vec::with_capacity(batch * active);
+        for i in 0..batch {
+            stm.extend_from_slice(&[0, 1_629, if i % 2 == 0 { 4 } else { -1 }]);
+            nstm.extend_from_slice(&[1, 1_630, if i % 3 == 0 { 4 } else { -1 }]);
+        }
+        let stm = I32Buffer::from_host(&ctx, &stm).unwrap();
+        let nstm = I32Buffer::from_host(&ctx, &nstm).unwrap();
+        let mut initial_weights = vec![0.0; rows * width];
+        for row in [0, 1, 4, 1_629, 1_630, base, base + 1, base + 4] {
+            for unit in 0..width {
+                initial_weights[row * width + unit] = ((unit % 9) as f32 - 4.0) / 2048.0;
+            }
+        }
+        let weights = F32Buffer::from_host(&ctx, &initial_weights).unwrap();
+        drop(initial_weights);
+        let mut biases = vec![0.25; width];
+        biases[width / 2..].fill(0.5);
+        biases[0] = -0.25;
+        biases[1] = 1.5;
+        let bias = F32Buffer::from_host(&ctx, &biases).unwrap();
+        let upstream_values: Vec<f32> = (0..batch * width)
+            .map(|i| if i % 997 == 0 { 0.1 } else { ((i % 13) as f32 - 6.0) / 4096.0 }).collect();
+        let upstream = F32Buffer::from_host(&ctx, &upstream_values).unwrap();
+        let out = F32Buffer::new(&ctx, batch * width).unwrap();
+        let cache = F32Buffer::new(&ctx, batch * width / 2).unwrap();
+        let fast_weights = F32Buffer::new(&ctx, rows * width).unwrap();
+        let reference_weights = F32Buffer::new(&ctx, rows * width).unwrap();
+        let fast_bias = F32Buffer::new(&ctx, width).unwrap();
+        let reference_bias = F32Buffer::new(&ctx, width).unwrap();
+        let factor = Some(Factorizer { base, virtual_rows, alpha: 0.5 });
+        let run = |gradient, cache_arg| forward_backward_factorized_mode(
+            &ctx, &stm, &nstm, &weights, &bias, &out, gradient, batch, active,
+            rows, width, 2, factor, cache_arg, None, true).unwrap();
+        run(None, Some(&cache));
+        run(Some(Gradients { upstream: &upstream, weights: &fast_weights, bias: &fast_bias }), Some(&cache));
+        let fast_counts = ctx.take_ft_half_grad_counts().unwrap();
+        // Without the cache the correctness-first kernel recomputes activations.
+        run(Some(Gradients { upstream: &upstream, weights: &reference_weights, bias: &reference_bias }), None);
+        assert_eq!(fast_counts, ctx.take_ft_half_grad_counts().unwrap());
+        assert!(fast_counts[0] > 0);
+        let offsets: Vec<usize> = [0, 1, 4, 1_629, 1_630, 5, base, base + 1, base + 4]
+            .into_iter().flat_map(|row| [0, 17, 512, 1023].map(move |unit| row * width + unit)).collect();
+        let fast = probe(&ctx, &fast_weights, &offsets).unwrap();
+        let reference = probe(&ctx, &reference_weights, &offsets).unwrap();
+        for (a, b) in fast.iter().zip(&reference) {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "fast={a} reference={b}");
+        }
+        for (a, b) in fast_bias.download(&ctx).unwrap().iter().zip(reference_bias.download(&ctx).unwrap()) {
+            assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "fast={a} reference={b}");
+        }
+    }
+    #[test]
     fn effective_range_stats_distinguish_raw_and_quantized_overflow() {
         let ctx=Context::new(0).unwrap();
         let base=3; let width=4; let virtual_rows=1;
