@@ -5,6 +5,9 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_loss_sum(ctx: *mut ffi::BulletOuCudaCppContext,
+        samples: *mut ffi::BulletOuCudaCppF32Buffer, sum: *mut ffi::BulletOuCudaCppF32Buffer,
+        mean: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize) -> i32;
     fn bulletou_sfnn2_saturation_counts(ctx: *mut ffi::BulletOuCudaCppContext,
         ft: *mut ffi::BulletOuCudaCppF32Buffer, dense: *mut ffi::BulletOuCudaCppF32Buffer,
         out: *mut ffi::BulletOuCudaCppF32Buffer, positions: usize, width: usize) -> i32;
@@ -473,7 +476,8 @@ impl Runner {
             qat.then_some(&self.quant_l1),
             transpose,
         )?;
-        scalar_loss_device_from_buffers(
+        let reference_loss_sum = std::env::var_os("BULLETOU_SFNN2_LOSS_SUM_REFERENCE").is_some();
+        scalar_loss_device_from_buffers_with_finalize(
             ctx,
             kind,
             output_inv_scale,
@@ -482,7 +486,12 @@ impl Runner {
             &self.targets,
             &self.entry,
             &self.loss,
+            reference_loss_sum,
         )?;
+        if !reference_loss_sum {
+            check(unsafe { bulletou_sfnn2_loss_sum(ctx.as_ptr(), self.loss.per_sample.as_ptr(),
+                self.loss.weighted_sum.as_ptr(), self.loss.mean.as_ptr(), self.batch) })?;
+        }
         sfnn2_dense::forward_backward_shared_mode(
             ctx,
             dense_input,
@@ -707,6 +716,27 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_loss_sum_handles_irregular_batches_and_nonfinite_values() {
+        let ctx = Context::new(0).unwrap();
+        for n in [1, 255, 257, 65536, 131073] {
+            let values: Vec<f32> = (0..n).map(|i| (i % 101) as f32 / 100.0).collect();
+            let input = F32Buffer::from_host(&ctx, &values).unwrap();
+            let sum = F32Buffer::new(&ctx, 1).unwrap();
+            let mean = F32Buffer::new(&ctx, 1).unwrap();
+            check(unsafe { bulletou_sfnn2_loss_sum(ctx.as_ptr(), input.as_ptr(), sum.as_ptr(), mean.as_ptr(), n) }).unwrap();
+            let expected: f64 = values.iter().map(|&x| x as f64).sum();
+            let actual = sum.download(&ctx).unwrap()[0] as f64;
+            assert!((actual - expected).abs() < 0.00001 * (1.0 + expected), "n={n} actual={actual} expected={expected}");
+            assert!((mean.download(&ctx).unwrap()[0] as f64 - expected / n as f64).abs() < 0.00001);
+        }
+        let input = F32Buffer::from_host(&ctx, &[1.0, f32::NAN, 2.0]).unwrap();
+        let sum = F32Buffer::new(&ctx, 1).unwrap();
+        let mean = F32Buffer::new(&ctx, 1).unwrap();
+        check(unsafe { bulletou_sfnn2_loss_sum(ctx.as_ptr(), input.as_ptr(), sum.as_ptr(), mean.as_ptr(), 3) }).unwrap();
+        assert!(sum.download(&ctx).unwrap()[0].is_nan());
+        assert!(mean.download(&ctx).unwrap()[0].is_nan());
+    }
     #[test]
     fn fake_quant_validation_matches_training_forward_with_out_of_range_ft() {
         let ctx=Context::new(0).unwrap();

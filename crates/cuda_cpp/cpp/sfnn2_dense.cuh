@@ -2,6 +2,30 @@
 // This is not connected to the production trainer.
 #pragma once
 
+// SFNN2 training only needs this scalar for reporting; gradients are already
+// computed per sample. Reduce in parallel rather than serializing a batch.
+__global__ void sfnn2_loss_sum_kernel(const float* samples, float* sum_out, float* mean_out, size_t batch) {
+    __shared__ float partial[256];
+    float sum = 0.0f;
+    for (size_t i = threadIdx.x; i < batch; i += blockDim.x) sum += samples[i];
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned offset = 128; offset; offset >>= 1) {
+        if (threadIdx.x < offset) partial[threadIdx.x] += partial[threadIdx.x + offset];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) { sum_out[0] = partial[0]; mean_out[0] = partial[0] / static_cast<float>(batch); }
+}
+
+extern "C" int bulletou_sfnn2_loss_sum(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* samples,
+    BulletOuCudaCppF32Buffer* sum, BulletOuCudaCppF32Buffer* mean, size_t batch) {
+    if (!ctx || !batch || validate_buffer(ctx,samples,batch,"SFNN2 loss samples") ||
+        validate_buffer(ctx,sum,1,"SFNN2 loss sum") || validate_buffer(ctx,mean,1,"SFNN2 loss mean") ||
+        set_context_device(ctx)) return -1;
+    sfnn2_loss_sum_kernel<<<1,256,0,ctx->stream>>>(samples->ptr,sum->ptr,mean->ptr,batch);
+    return check_kernel_launch("SFNN2 loss sum");
+}
+
 __device__ __forceinline__ float sfnn2_c(float x) { return fminf(127.0f/128.0f, fmaxf(0.0f, x)); }
 __device__ __forceinline__ float sfnn2_s(float x) { return fminf(127.0f/128.0f, x*x); }
 __device__ __forceinline__ int sfnn2_qweight(float x, float scale) {
