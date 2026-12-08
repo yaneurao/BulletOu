@@ -276,9 +276,9 @@ __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed cha
 
 // Matrix product for one bucket: all 16 units reuse a tile of 32 inputs
 // and 32 positions. Input is transposed; positions are grouped by bucket.
-// With Split, large buckets use two blocks and atomic-add their partial sums
-// to the gradient buffer, which the caller has already cleared.
-template<bool Split>
+// With Parts > 1, large buckets use multiple blocks and atomic-add their
+// partial sums to the gradient buffer, which the caller has already cleared.
+template<int Parts>
 __global__ void sfnn2_l1_grad_tiled(const float* x, const float* cache,
     const int* offsets, const int* positions, float* gw, size_t batch, size_t inputs) {
     __shared__ float xs[32][33];
@@ -287,11 +287,18 @@ __global__ void sfnn2_l1_grad_tiled(const float* x, const float* cache,
     const unsigned tid = threadIdx.x, unit = tid / 32, col = tid % 32;
     const size_t bucket = blockIdx.y, j = static_cast<size_t>(blockIdx.x)*32 + col;
     int start = offsets[bucket], end = offsets[bucket+1];
-    const bool split = Split && end - start > 64;
+    const bool split = Parts > 1 && end - start > 64;
     if (split) {
-        const int middle = start + ((end - start + 63) / 64) * 32;
-        if (blockIdx.z == 0) end = middle; else start = middle;
-    } else if (Split && blockIdx.z != 0) return;
+        if (Parts == 2) {
+            const int middle = start + ((end - start + 63) / 64) * 32;
+            if (blockIdx.z == 0) end = middle; else start = middle;
+        } else {
+            const int chunk = ((end - start + Parts*32 - 1) / (Parts*32)) * 32;
+            start += static_cast<int>(blockIdx.z) * chunk;
+            if (start >= end) return;
+            end = min(end, start + chunk);
+        }
+    } else if (Parts > 1 && blockIdx.z != 0) return;
     float sum = 0.0f;
     for (int p = start; p < end; p += 32) {
         if (tid < 32) samples[tid] = p + static_cast<int>(tid) < end ? positions[p+tid] : -1;
@@ -367,12 +374,18 @@ extern "C" int bulletou_sfnn2_dense_reference(
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
         const bool split_l1 = std::getenv("BULLETOU_SFNN2_L1_SPLIT") != nullptr ||
             ((inputs == 2048 || inputs == 2304) && std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
-        const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),split_l1 ? 2 : 1);
-        if (split_l1)
-            sfnn2_l1_grad_tiled<true><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
+        const bool four_l1 = std::getenv("BULLETOU_SFNN2_L1_SPLIT_FOUR") != nullptr ||
+            (batch >= 65536 && std::getenv("BULLETOU_SFNN2_L1_SPLIT") == nullptr &&
+             std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
+        const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),four_l1 ? 4 : split_l1 ? 2 : 1);
+        if (four_l1)
+            sfnn2_l1_grad_tiled<4><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
+        else if (split_l1)
+            sfnn2_l1_grad_tiled<2><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
                 ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
         else
-            sfnn2_l1_grad_tiled<false><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
+            sfnn2_l1_grad_tiled<1><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
                 ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
         if (check_kernel_launch("SFNN2 tiled L1 gradients")) return -1;
         if (tiled_gx) {

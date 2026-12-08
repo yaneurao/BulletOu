@@ -19,6 +19,7 @@
 - [SFNN2 four-unit FT forward speed (2026-12-08)](ft8/sfnn2-four-ft-forward-speed-20261208.md)
 - [SFNN2 loss reduction speed (2026-12-08)](ft8/sfnn2-loss-reduction-speed-20261208.md)
 - [SFNN2 L1 split speed (2026-12-08)](ft8/sfnn2-l1-split-speed-20261208.md)
+- [SFNN2 L1 four-way split speed (2026-12-08)](ft8/sfnn2-l1-four-way-speed-20261208.md)
 - [SFNN2 L1 input reuse speed (2026-12-08)](ft8/sfnn2-l1-input-reuse-speed-20261208.md)
 - [SFNN2 CYF ThreatFull NEE CYF_EK 仕様](ft8/sfnn2-cyf-threatfull-nee-cyf-ek.md) — 入力行、nn.bin形式、参照学習の検証とやねうら王向け引き継ぎ。
 - [StockfishとSFNN_FT8の構造比較・SFNN2検討](ft8/stockfish-sfnn2-architecture-comparison-20261207.md) — 入力、後段の接続、整数スケール、bucketの違いと導入候補。

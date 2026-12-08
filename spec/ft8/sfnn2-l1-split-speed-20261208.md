@@ -2,7 +2,7 @@
 
 SFNN2のL1重み勾配では、同一bucketの局面をまとめてタイル計算する。局面数が65以上のbucketを32局面境界で2分割し、2つのブロックが別々に集計してatomic加算する。64局面以下は従来どおり1ブロックで処理する。勾配バッファは呼び出し前にゼロ初期化される。加算順序が変わるので、浮動小数点結果は従来と完全には一致せず、並列実行順による変動もありうる。
 
-標準適用はFT2048・2304、fake quantization、転置入力、shared L1なし、batch 1024以上の既存L1タイル経路。pair factorizerは合成済み重みに対して適用する。all_optim=trueとfalseの両方が対象。`BULLETOU_SFNN2_L1_SPLIT_REFERENCE=1`で従来版を選択できる。実験用の`BULLETOU_SFNN2_L1_SPLIT=1`は他の対象幅でも分割を有効にする。
+この実験後、batch 65536以上では[4分割](sfnn2-l1-four-way-speed-20261208.md)を標準に変更した。小さいbatchの標準適用はFT2048・2304、fake quantization、転置入力、shared L1なし、batch 1024以上の既存L1タイル経路。pair factorizerは合成済み重みに対して適用する。all_optim=trueとfalseの両方が対象。`BULLETOU_SFNN2_L1_SPLIT_REFERENCE=1`で分割なしを選択でき、`BULLETOU_SFNN2_L1_SPLIT=1`で2分割を選択できる。
 
 ## 実測
 
