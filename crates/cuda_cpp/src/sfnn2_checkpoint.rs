@@ -32,7 +32,7 @@ impl Shape {
             || self.rows == 0
             || self.rows > 1_000_000
             || self.width == 0
-            || self.width > 1024
+            || self.width > 4096
             || self.width % 2 != 0
             || self.stacks == 0
             || self.stacks > 4096

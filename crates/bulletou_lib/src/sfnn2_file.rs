@@ -1,4 +1,4 @@
-//! SFNN2 1024-16-32 interchange format. The training path is not yet wired up.
+//! SFNN2 16-32 interchange format with selectable FT width.
 use std::io::{self, Read, Write};
 
 pub const VERSION: u32 = 0x3253_4659;
@@ -130,28 +130,32 @@ impl Network {
         factorizer: Option<f32>,
         shared_l1: Option<&SharedL1<'_>>,
     ) -> io::Result<Self> {
-        Self::from_float_layout(w, factorizer, shared_l1, FT_ROWS, STACKS, FT_ROWS)
+        Self::from_float_layout(w, factorizer, shared_l1, FT_ROWS, STACKS, FT_ROWS, FT_WIDTH)
     }
 
-    fn from_float_layout(
+    pub fn from_float_layout(
         w: &FloatWeights<'_>,
         factorizer: Option<f32>,
         shared_l1: Option<&SharedL1<'_>>,
         rows: usize,
         stacks: usize,
         factorized_rows: usize,
+        width: usize,
     ) -> io::Result<Self> {
+        if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || factorized_rows > rows || stacks == 0 || stacks > 4096 {
+            return Err(invalid("invalid SFNN2 layout"));
+        }
         if factorizer.is_some_and(|alpha| !alpha.is_finite() || alpha < 0.0) {
             return Err(invalid("invalid SFNN2 FT factorizer coefficient"));
         }
-        if shared_l1.is_some_and(|s| s.weights.len() != 16 * FT_WIDTH || s.bias.len() != 16) {
+        if shared_l1.is_some_and(|s| s.weights.len() != 16 * width || s.bias.len() != 16) {
             return Err(invalid("invalid SFNN2 L1 factorizer shape"));
         }
         const VIRTUAL_ROWS: usize = 1629;
         let expected_ft_rows = rows + if factorizer.is_some() { VIRTUAL_ROWS } else { 0 };
-        if w.ft.len() != expected_ft_rows * FT_WIDTH
-            || w.ft_bias.len() != FT_WIDTH
-            || w.l1.len() != stacks * 16 * FT_WIDTH
+        if w.ft.len() != expected_ft_rows * width
+            || w.ft_bias.len() != width
+            || w.l1.len() != stacks * 16 * width
             || w.l1_bias.len() != stacks * 16
             || w.l2.len() != stacks * 32 * 32
             || w.l2_bias.len() != stacks * 32
@@ -168,11 +172,11 @@ impl Network {
         let ft_bias =
             w.ft_bias.iter().map(|&x| quantize(x, 256.0, 32767).map(|q| q as i16)).collect::<io::Result<Vec<_>>>()?;
         let ft_weights = if let Some(alpha) = factorizer {
-            let mut folded = Vec::with_capacity(rows * FT_WIDTH);
+            let mut folded = Vec::with_capacity(rows * width);
             for row in 0..rows {
-                let virtual_offset = (rows + row % VIRTUAL_ROWS) * FT_WIDTH;
-                let real_offset = row * FT_WIDTH;
-                for unit in 0..FT_WIDTH {
+                let virtual_offset = (rows + row % VIRTUAL_ROWS) * width;
+                let real_offset = row * width;
+                for unit in 0..width {
                     let value = if row < factorized_rows {
                         w.ft[real_offset + unit] + alpha * w.ft[virtual_offset + unit]
                     } else {
@@ -187,7 +191,7 @@ impl Network {
         };
         let mut buckets = Vec::with_capacity(stacks);
         for k in 0..stacks {
-            let l1_weights = &w.l1[k * 16 * FT_WIDTH..(k + 1) * 16 * FT_WIDTH];
+            let l1_weights = &w.l1[k * 16 * width..(k + 1) * 16 * width];
             let l1_bias = &w.l1_bias[k * 16..(k + 1) * 16];
             let (w1, b1) = if let Some(shared) = shared_l1 {
                 let w1 = l1_weights
@@ -216,8 +220,11 @@ impl Network {
         Ok(Self { ft_bias, ft_weights, buckets })
     }
 
-    fn validate_layout(&self, rows: usize, stacks: usize) -> io::Result<()> {
-        if self.ft_bias.len() != FT_WIDTH || self.ft_weights.len() != rows * FT_WIDTH || self.buckets.len() != stacks {
+    fn validate_layout(&self, rows: usize, stacks: usize, width: usize) -> io::Result<()> {
+        if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || stacks == 0 || stacks > 4096 {
+            return Err(invalid("invalid SFNN2 layout"));
+        }
+        if self.ft_bias.len() != width || self.ft_weights.len() != rows * width || self.buckets.len() != stacks {
             return Err(invalid("invalid SFNN2 FT or bucket shape"));
         }
         if self.ft_bias.contains(&i16::MIN) || self.ft_weights.contains(&i8::MIN) {
@@ -225,7 +232,7 @@ impl Network {
         }
         for b in &self.buckets {
             if b.b1.len() != 16
-                || b.w1.len() != 16 * 1024
+                || b.w1.len() != 16 * width
                 || b.b2.len() != 32
                 || b.w2.len() != 32 * 32
                 || b.w3.len() != 96
@@ -247,11 +254,11 @@ impl Network {
 
     /// Validates the complete network before writing any bytes.
     pub fn write(&self, mut w: impl Write) -> io::Result<()> {
-        self.write_layout(&mut w, ARCH, FT_ROWS, STACKS)
+        self.write_layout(&mut w, ARCH, FT_ROWS, STACKS, FT_WIDTH)
     }
 
-    fn write_layout(&self, mut w: impl Write, arch: &str, rows: usize, stacks: usize) -> io::Result<()> {
-        self.validate_layout(rows, stacks)?;
+    pub fn write_layout(&self, mut w: impl Write, arch: &str, rows: usize, stacks: usize, width: usize) -> io::Result<()> {
+        self.validate_layout(rows, stacks, width)?;
         put_u32(&mut w, VERSION)?;
         put_u32(&mut w, NETWORK_HASH)?;
         put_u32(&mut w, arch.len() as u32)?;
@@ -275,10 +282,13 @@ impl Network {
 
     /// Reads one complete file, rejecting unknown headers, truncation, and trailing bytes.
     pub fn read(r: impl Read) -> io::Result<Self> {
-        Self::read_layout(r, ARCH, FT_ROWS, STACKS)
+        Self::read_layout(r, ARCH, FT_ROWS, STACKS, FT_WIDTH)
     }
 
-    fn read_layout(mut r: impl Read, expected_arch: &str, rows: usize, stacks: usize) -> io::Result<Self> {
+    pub fn read_layout(mut r: impl Read, expected_arch: &str, rows: usize, stacks: usize, width: usize) -> io::Result<Self> {
+        if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || stacks == 0 || stacks > 4096 {
+            return Err(invalid("invalid SFNN2 layout"));
+        }
         if get_u32(&mut r)? != VERSION
             || get_u32(&mut r)? != NETWORK_HASH
             || get_u32(&mut r)? != expected_arch.len() as u32
@@ -290,20 +300,20 @@ impl Network {
         if arch != expected_arch.as_bytes() || get_u32(&mut r)? != FT_HASH {
             return Err(invalid("invalid SFNN2 architecture or FT hash"));
         }
-        let mut ft_bias = Vec::with_capacity(FT_WIDTH);
-        for _ in 0..FT_WIDTH {
+        let mut ft_bias = Vec::with_capacity(width);
+        for _ in 0..width {
             let mut bytes = [0u8; 2];
             r.read_exact(&mut bytes)?;
             ft_bias.push(i16::from_le_bytes(bytes));
         }
-        let ft_weights = get_i8s(&mut r, rows * FT_WIDTH)?;
+        let ft_weights = get_i8s(&mut r, rows * width)?;
         let mut buckets = Vec::with_capacity(stacks);
         for _ in 0..stacks {
             if get_u32(&mut r)? != NETWORK_HASH {
                 return Err(invalid("invalid SFNN2 bucket hash"));
             }
             let b1 = get_i32s(&mut r, 16)?;
-            let w1 = get_i8s(&mut r, 16 * 1024)?;
+            let w1 = get_i8s(&mut r, 16 * width)?;
             let b2 = get_i32s(&mut r, 32)?;
             let w2 = get_i8s(&mut r, 32 * 32)?;
             let b3 = get_u32(&mut r)? as i32;
@@ -315,7 +325,7 @@ impl Network {
             return Err(invalid("trailing SFNN2 bytes"));
         }
         let network = Self { ft_bias, ft_weights, buckets };
-        network.validate_layout(rows, stacks)?;
+        network.validate_layout(rows, stacks, width)?;
         Ok(network)
     }
 }
@@ -327,19 +337,39 @@ impl CyfNetwork {
         alpha: Option<f32>,
         shared_l1: Option<&SharedL1<'_>>,
     ) -> io::Result<Self> {
-        Ok(Self { inner: Network::from_float_layout(w, alpha, shared_l1, CYF_FT_ROWS, CYF_STACKS, FT_ROWS)? })
+        Ok(Self { inner: Network::from_float_layout(w, alpha, shared_l1, CYF_FT_ROWS, CYF_STACKS, FT_ROWS, FT_WIDTH)? })
     }
     pub fn write(&self, w: impl Write) -> io::Result<()> {
-        self.inner.write_layout(w, CYF_ARCH, CYF_FT_ROWS, CYF_STACKS)
+        self.inner.write_layout(w, CYF_ARCH, CYF_FT_ROWS, CYF_STACKS, FT_WIDTH)
     }
     pub fn read(r: impl Read) -> io::Result<Self> {
-        Ok(Self { inner: Network::read_layout(r, CYF_ARCH, CYF_FT_ROWS, CYF_STACKS)? })
+        Ok(Self { inner: Network::read_layout(r, CYF_ARCH, CYF_FT_ROWS, CYF_STACKS, FT_WIDTH)? })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn variable_ft_width_roundtrips_factorized_weights() {
+        for width in [1024, 1536, 2048, 2304] {
+            let rows = 2; let stacks = 2;
+            let mut ft = vec![0.0; (rows+1629)*width];
+            ft[0] = 2.0/256.0; ft[rows*width] = 2.0/256.0;
+            let ft_bias = vec![0.0; width];
+            let l1 = vec![0.0; stacks*16*width]; let l1_bias = vec![0.0; stacks*16];
+            let l2 = vec![0.0; stacks*1024]; let l2_bias = vec![0.0; stacks*32];
+            let output = vec![0.0; stacks*96]; let output_bias = vec![0.0; stacks];
+            let w = FloatWeights { ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+                l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias };
+            let net = Network::from_float_layout(&w, Some(0.5), None, rows, stacks, rows, width).unwrap();
+            assert_eq!(net.ft_weights[0], 3);
+            let arch = format!("SFNN2_HALFKAHM2_{width}_16_32_K3K3_PROGRESS8");
+            let mut bytes = Vec::new();
+            net.write_layout(&mut bytes, &arch, rows, stacks, width).unwrap();
+            assert_eq!(Network::read_layout(&bytes[..], &arch, rows, stacks, width).unwrap(),net);
+        }
+    }
     #[test]
     #[ignore = "allocates ~600 MiB for CYF format round-trip"]
     fn cyf_format_roundtrip_and_arch_isolation() {

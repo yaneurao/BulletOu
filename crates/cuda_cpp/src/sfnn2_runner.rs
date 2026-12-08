@@ -97,6 +97,7 @@ pub struct Runner {
 }
 
 impl Runner {
+    pub fn width(&self) -> usize { self.width }
     /// Adds the axis tensors after shared L1; stack layouts are 8 or 9×8.
     pub fn with_pair_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
         let axes = match self.stacks { 72 => 86, 8 => 8, _ => return Err(CudaCppError::message("unsupported SFNN2 pair layout")) };
@@ -169,7 +170,7 @@ impl Runner {
             || batch > 16_777_216
             || active > 4096
             || rows > 1_000_000
-            || width > 1024
+            || width > 4096
             || stacks > 4096
         {
             return Err(CudaCppError::message("unsupported SFNN2 reference runner shape"));
@@ -213,7 +214,7 @@ impl Runner {
             optimizer,
             ft_half_moments: RefCell::new(None),
             ft_half_gradients: Cell::new(false),
-            transpose_ft: batch == 65_536 && width == 1024,
+            transpose_ft: batch == 65_536 && matches!(width, 1024 | 1536 | 2048 | 2304),
             ft_half_counts: Cell::new([0; 2]),
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,

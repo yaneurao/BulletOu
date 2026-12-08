@@ -1120,6 +1120,12 @@ enum TrainArch {
 enum Sfnn2Arch {
     Halfkahm2,
     CyfThreatNeeCyfEk,
+    Halfkahm2Ft1536,
+    Halfkahm2Ft2048,
+    Halfkahm2Ft2304,
+    CyfFt1536,
+    CyfFt2048,
+    CyfFt2304,
 }
 
 impl Sfnn2Arch {
@@ -1127,6 +1133,12 @@ impl Sfnn2Arch {
         match self {
             Self::Halfkahm2 => "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
             Self::CyfThreatNeeCyfEk => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8",
+            Self::Halfkahm2Ft1536 => "SFNN2_halfkahm2_1536_16_32_k3k3_progress8",
+            Self::Halfkahm2Ft2048 => "SFNN2_halfkahm2_2048_16_32_k3k3_progress8",
+            Self::Halfkahm2Ft2304 => "SFNN2_halfkahm2_2304_16_32_k3k3_progress8",
+            Self::CyfFt1536 => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_32_Progress8",
+            Self::CyfFt2048 => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2048_16_32_Progress8",
+            Self::CyfFt2304 => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2304_16_32_Progress8",
         }
     }
 }
@@ -1174,7 +1186,9 @@ impl std::str::FromStr for TrainArch {
         if s.eq_ignore_ascii_case("KPP_KKPT") || s.eq_ignore_ascii_case("KPP-KKPT") {
             return Ok(Self::KppKkpt);
         }
-        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk] {
+        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
+            Sfnn2Arch::Halfkahm2Ft2048, Sfnn2Arch::Halfkahm2Ft2304, Sfnn2Arch::CyfFt1536,
+            Sfnn2Arch::CyfFt2048, Sfnn2Arch::CyfFt2304] {
             if s.eq_ignore_ascii_case(arch.cli_name()) {
                 return Ok(Self::Sfnn2(arch));
             }
@@ -30763,7 +30777,9 @@ mod tests {
     fn sfnn2_training_arches_parse_separately_from_legacy_sfnn() {
         use super::{Args, Sfnn2Arch, TrainArch};
         use clap::Parser;
-        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk] {
+        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
+            Sfnn2Arch::Halfkahm2Ft2048, Sfnn2Arch::Halfkahm2Ft2304, Sfnn2Arch::CyfFt1536,
+            Sfnn2Arch::CyfFt2048, Sfnn2Arch::CyfFt2304] {
             let parsed: TrainArch = arch.cli_name().to_ascii_uppercase().parse().unwrap();
             assert_eq!(parsed, TrainArch::Sfnn2(arch));
             assert_eq!(parsed.cli_name(), arch.cli_name());

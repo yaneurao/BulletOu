@@ -143,13 +143,39 @@ __global__ void sfnn2_ft_pregrad_bias_tile(const float* upstream, const float* o
     }
 }
 
-__global__ void sfnn2_ft_virtual_grad_kernel(float* gradients, size_t base, size_t virtual_rows,
-    size_t width, float alpha) {
+__global__ void sfnn2_ft_pregrad_f32_tile(const float* upstream, const float* output,
+    const unsigned short* cache, float* first, float* second, float* gb, size_t batch, size_t width) {
+    __shared__ float sx[4][64], sy[4][64];
+    const unsigned slot = threadIdx.x / 64, u = threadIdx.x % 64;
+    const size_t tiles = width / 64;
+    const size_t sample = (static_cast<size_t>(blockIdx.x) / tiles) * 4 + slot;
+    const size_t column = (static_cast<size_t>(blockIdx.x) % tiles) * 64 + u;
+    const size_t half = width / 2, unit = column % half;
+    float dx=0.0f,dy=0.0f;
+    if (sample < batch) {
+        const size_t t=sample*width+column;
+        const unsigned packed=cache[t]; const int x=packed&255, y=packed>>8;
+        const float g=upstream[t]; const bool valid=!isnan(output[t]);
+        dx=valid && x>0 && x<255 ? g*(y/256.0f) : 0.0f;
+        dy=valid && y>0 && y<255 ? g*(x/256.0f) : 0.0f;
+        float* pre=(column<half ? first : second)+sample*width;
+        pre[unit]=dx; pre[unit+half]=dy;
+    }
+    sx[slot][u]=dx; sy[slot][u]=dy;
+    __syncthreads();
+    if (slot==0) {
+        atomicAdd(gb+unit,(sx[0][u]+sx[1][u])+(sx[2][u]+sx[3][u]));
+        atomicAdd(gb+unit+half,(sy[0][u]+sy[1][u])+(sy[2][u]+sy[3][u]));
+    }
+}
+
+__global__ void sfnn2_ft_virtual_grad_kernel(float* gradients, size_t base, size_t factorized_rows,
+    size_t virtual_rows, size_t width, float alpha) {
     const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (t >= virtual_rows * width) return;
     const size_t row = t / width, unit = t % width;
     float sum = 0.0f;
-    for (size_t feature = row; feature < base; feature += virtual_rows)
+    for (size_t feature = row; feature < factorized_rows; feature += virtual_rows)
         sum += gradients[feature * width + unit];
     gradients[base * width + t] = alpha * sum;
 }
@@ -179,14 +205,34 @@ extern "C" int bulletou_sfnn2_ft_reference(
     }
     int blocks=0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
-    if (upstream && cache && qat == 2 && half_grad && base == SFNN_HALFKA_HM2_BASE_INPUT_SIZE &&
-        virtual_rows && width == 1024 && batch >= 1024 &&
+    if (upstream && cache && qat == 2 && sfnn_hm2_or_cyf_base(base) &&
+        virtual_rows && (width == 1024 || width == 1536 || width == 2048 || width == 2304) && batch >= 1024 &&
         std::getenv("BULLETOU_SFNN2_FT_REFERENCE") == nullptr) {
         const size_t n = batch * width;
-        if (prepare_sfnn_ft_half_gradients(ctx, n)) return -1;
-        __half* first = ctx->sfnn_ft_half_grads;
-        __half* second = first + n;
-        if (std::getenv("BULLETOU_SFNN2_FT_BIAS_REFERENCE") == nullptr) {
+        __half* first = nullptr; __half* second = nullptr;
+        float* first_f32 = nullptr; float* second_f32 = nullptr;
+        if (half_grad) {
+            if (ctx->sfnn2_ft_float_grads) {
+                const cudaError_t status = cudaFree(ctx->sfnn2_ft_float_grads);
+                if (status != cudaSuccess) return fail("release SFNN2 FT float gradients",status);
+                ctx->sfnn2_ft_float_grads=nullptr; ctx->sfnn2_ft_float_grads_len=0;
+            }
+            if (prepare_sfnn_ft_half_gradients(ctx, n)) return -1;
+            first = ctx->sfnn_ft_half_grads; second = first+n;
+        } else {
+            if (ctx->sfnn_ft_half_grads) {
+                const cudaError_t status = cudaFree(ctx->sfnn_ft_half_grads);
+                if (status != cudaSuccess) return fail("release SFNN2 FT half gradients",status);
+                ctx->sfnn_ft_half_grads=nullptr; ctx->sfnn_ft_half_grads_len=0;
+            }
+            if (ensure_f32_scratch(&ctx->sfnn2_ft_float_grads,&ctx->sfnn2_ft_float_grads_len,2*n,"SFNN2 FT float gradients")) return -1;
+            first_f32=ctx->sfnn2_ft_float_grads; second_f32=first_f32+n;
+        }
+        if (!half_grad) {
+            const size_t tile_blocks = ((batch + 3) / 4) * (width / 64);
+            sfnn2_ft_pregrad_f32_tile<<<static_cast<unsigned>(tile_blocks),256,0,ctx->stream>>>(upstream->ptr,output->ptr,
+                reinterpret_cast<unsigned short*>(cache->ptr),first_f32,second_f32,gb->ptr,batch,width);
+        } else if (std::getenv("BULLETOU_SFNN2_FT_BIAS_REFERENCE") == nullptr) {
             const size_t tile_blocks = ((batch + 3) / 4) * (width / 64);
             sfnn2_ft_pregrad_bias_tile<<<static_cast<unsigned>(tile_blocks),256,0,ctx->stream>>>(upstream->ptr,output->ptr,
                 reinterpret_cast<unsigned short*>(cache->ptr),first,second,gb->ptr,batch,width,ctx->sfnn_ft_half_grad_clipped);
@@ -194,12 +240,26 @@ extern "C" int bulletou_sfnn2_ft_reference(
             sfnn2_ft_pregrad_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,output->ptr,
                 reinterpret_cast<unsigned short*>(cache->ptr),first,second,gb->ptr,batch,width,ctx->sfnn_ft_half_grad_clipped);
         }
-        if (check_kernel_launch("SFNN2 FT pregrad") ||
-            launch_sfnn_inverse_index_for_perspective(ctx,stm->ptr,nullptr,gw->ptr,batch,active,base,width,1,first,1.0f/(16384.0f*batch)) ||
-            launch_sfnn_inverse_index_for_perspective(ctx,nstm->ptr,nullptr,gw->ptr,batch,active,base,width,1,second,1.0f/(16384.0f*batch))) return -1;
+        if (check_kernel_launch("SFNN2 FT pregrad")) return -1;
+        const auto gather = [&](const int* indices, const __half* pre, const float* pre_f32) -> int {
+            if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,base)) return -1;
+            const dim3 block(64,4);
+            if (half_grad) {
+                const dim3 grid(static_cast<unsigned>((base+3)/4),static_cast<unsigned>((width+127)/128));
+                sfnn_half_grad_gather2<<<grid,block,0,ctx->stream>>>(pre,ctx->sfnn_inverse_positions,
+                    ctx->sfnn_inverse_offsets,gw->ptr,base,width,1.0f/(16384.0f*batch));
+            } else {
+                const dim3 grid(static_cast<unsigned>((base+3)/4),static_cast<unsigned>((width+63)/64));
+                sfnn_inverse_gather_l0w_gradients_kernel<<<grid,block,0,ctx->stream>>>(pre_f32,ctx->sfnn_inverse_positions,
+                    ctx->sfnn_inverse_offsets,gw->ptr,base,width,1,true);
+            }
+            return check_kernel_launch("SFNN2 FT gradient gather");
+        };
+        if (gather(stm->ptr,first,first_f32) || gather(nstm->ptr,second,second_f32)) return -1;
         int virtual_blocks = 0;
         if (block_count_1d(virtual_rows*width,256,&virtual_blocks,"SFNN2 FT virtual gradients")) return -1;
-        sfnn2_ft_virtual_grad_kernel<<<virtual_blocks,256,0,ctx->stream>>>(gw->ptr,base,virtual_rows,width,alpha);
+        const size_t factorized_rows = sfnn_cyf_extra_base(base) ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base;
+        sfnn2_ft_virtual_grad_kernel<<<virtual_blocks,256,0,ctx->stream>>>(gw->ptr,base,factorized_rows,virtual_rows,width,alpha);
         return check_kernel_launch("SFNN2 FT virtual gradients");
     }
     sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,

@@ -39,7 +39,7 @@ impl InitialModel {
             || shape.physical_rows > 1_000_000
             || shape.virtual_rows > 1_000_000 - shape.physical_rows
             || shape.width == 0
-            || shape.width > 1024
+            || shape.width > 4096
             || shape.width % 2 != 0
             || shape.stacks == 0
             || shape.stacks > 4096

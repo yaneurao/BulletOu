@@ -274,7 +274,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     size_t batch, size_t inputs, size_t stacks, int qat,
     BulletOuCudaCppF32Buffer* shared_w, BulletOuCudaCppF32Buffer* shared_b,
     BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_w1, int transposed) {
-    if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 1024 || !stacks || stacks > 4096)
+    if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 4096 || !stacks || stacks > 4096)
         return fail_message("invalid SFNN2 reference shape");
     if (validate_buffer(ctx,x,batch*inputs,"SFNN2 x") || validate_i32_buffer(ctx,buckets,batch,"SFNN2 buckets") ||
         validate_buffer(ctx,w1,stacks*16*inputs,"SFNN2 w1") || validate_buffer(ctx,b1,stacks*16,"SFNN2 b1") ||
@@ -296,7 +296,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     int blocks=0;
     if (block_count_1d(batch,128,&blocks,"SFNN2 dense reference")) return -1;
     const bool tiled_l1 = upstream && cache && qat == 2 && transposed && !shared_w && !gshared_w &&
-        inputs == 1024 && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
+        (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
     const bool tiled_gx = tiled_l1 && quant_w1 && (batch+15)/16+stacks <= 65535 &&
         std::getenv("BULLETOU_SFNN2_GX_REFERENCE") == nullptr;
     sfnn2_dense_reference_kernel<<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr,
@@ -343,7 +343,7 @@ __global__ void sfnn2_transpose_ft_kernel(const float* in, float* out, size_t ba
 
 extern "C" int bulletou_sfnn2_transpose_ft(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* in, BulletOuCudaCppF32Buffer* out, size_t batch, size_t width) {
-    if (!ctx || !batch || batch > 16777216 || !width || width > 1024)
+    if (!ctx || !batch || batch > 16777216 || !width || width > 4096)
         return fail_message("invalid SFNN2 FT transpose shape");
     if (validate_buffer(ctx,in,batch*width,"SFNN2 FT transpose input") ||
         validate_buffer(ctx,out,batch*width,"SFNN2 FT transpose output") || set_context_device(ctx)) return -1;
@@ -365,7 +365,7 @@ __global__ void sfnn2_prepare_l1_kernel(const float* w, const float* shared, sig
 
 extern "C" int bulletou_sfnn2_prepare_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
     BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* out, size_t inputs, size_t stacks, int fake) {
-    if (!ctx || !inputs || inputs > 1024 || !stacks || stacks > 4096) return fail_message("invalid SFNN2 quantized L1 shape");
+    if (!ctx || !inputs || inputs > 4096 || !stacks || stacks > 4096) return fail_message("invalid SFNN2 quantized L1 shape");
     const size_t count = stacks * 16 * inputs, shared_count = 16 * inputs;
     if (validate_buffer(ctx,w,count,"SFNN2 L1 weights") || validate_buffer(ctx,out,(count+3)/4,"SFNN2 quantized L1") ||
         (shared && validate_buffer(ctx,shared,shared_count,"SFNN2 shared L1")) || set_context_device(ctx)) return -1;
@@ -385,7 +385,7 @@ __global__ void sfnn2_l1_clip_shared_kernel(float* residual, const float* shared
 
 extern "C" int bulletou_sfnn2_l1_clip_shared(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* residual,
     BulletOuCudaCppF32Buffer* shared, size_t inputs, size_t stacks) {
-    if (!ctx || !inputs || inputs>1024 || !stacks || stacks>4096 ||
+    if (!ctx || !inputs || inputs>4096 || !stacks || stacks>4096 ||
         validate_buffer(ctx,residual,stacks*16*inputs,"SFNN2 l1 residual") ||
         validate_buffer(ctx,shared,16*inputs,"SFNN2 l1 shared") || set_context_device(ctx)) return -1;
     int blocks=0;
@@ -512,7 +512,7 @@ __global__ void sfnn2_saturation_counts_kernel(const unsigned* ft, const float* 
 extern "C" int bulletou_sfnn2_saturation_counts(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* ft, BulletOuCudaCppF32Buffer* dense,
     BulletOuCudaCppF32Buffer* out, size_t positions, size_t width) {
-    if (!ctx || !positions || !width || width > 1024 || (width & 1) || positions > 16777216)
+    if (!ctx || !positions || !width || width > 4096 || (width & 1) || positions > 16777216)
         return fail_message("invalid SFNN2 saturation shape");
     if (validate_buffer(ctx, ft, positions * width / 2, "SFNN2 saturation FT") ||
         validate_buffer(ctx, dense, positions * 145, "SFNN2 saturation dense") ||

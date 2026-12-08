@@ -125,6 +125,8 @@ struct BulletOuCudaCppContext {
     __half* sfnn_ft_half = nullptr;
     size_t sfnn_ft_half_len = 0;
     __half* sfnn_ft_half_grads = nullptr;
+    float* sfnn2_ft_float_grads = nullptr;
+    size_t sfnn2_ft_float_grads_len = 0;
     size_t sfnn_ft_half_grads_len = 0;
     unsigned long long* sfnn_ft_half_grad_clipped = nullptr;
     __half* sfnn_ft_half_activations = nullptr;
@@ -9620,6 +9622,7 @@ extern "C" int bulletou_cuda_cpp_context_destroy(BulletOuCudaCppContext* ctx) {
         return -1;
     }
     if (ctx->sfnn_ft_half_grads != nullptr) cudaFree(ctx->sfnn_ft_half_grads);
+    if (ctx->sfnn2_ft_float_grads != nullptr) cudaFree(ctx->sfnn2_ft_float_grads);
     if (ctx->sfnn_ft_half_grad_clipped != nullptr) cudaFree(ctx->sfnn_ft_half_grad_clipped);
     if (ctx->sfnn_ft_half_activations != nullptr) cudaFree(ctx->sfnn_ft_half_activations);
     if (ctx->dense_qat_packed_input != nullptr) cudaFree(ctx->dense_qat_packed_input);

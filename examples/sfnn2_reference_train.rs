@@ -14,39 +14,45 @@ const CHECKPOINT_BATCHES_PER_SUPERBATCH: &str = "sfnn2-batches-per-superbatch.tx
 enum ReferenceArch {
     Halfka,
     Cyf,
+    Halfka1536,
+    Halfka2048,
+    Halfka2304,
+    Cyf1536,
+    Cyf2048,
+    Cyf2304,
 }
 impl ReferenceArch {
     fn parse(s: &str) -> Result<Self, String> {
-        if s.eq_ignore_ascii_case(sfnn2_file::ARCH) {
-            Ok(Self::Halfka)
-        } else if s.eq_ignore_ascii_case(CYF_ARCH) {
-            Ok(Self::Cyf)
-        } else if s.eq_ignore_ascii_case(OLD_CYF_ARCH) {
+        if s.eq_ignore_ascii_case(OLD_CYF_ARCH) {
             Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
         } else {
+            for arch in [Self::Halfka,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
+                Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304] {
+                if s.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
+            }
             Err(format!("unsupported SFNN2 reference arch: {s}"))
         }
     }
+    fn width(self) -> usize {
+        match self { Self::Halfka | Self::Cyf => 1024, Self::Halfka1536 | Self::Cyf1536 => 1536,
+            Self::Halfka2048 | Self::Cyf2048 => 2048, Self::Halfka2304 | Self::Cyf2304 => 2304 }
+    }
+    fn is_cyf(self) -> bool { matches!(self, Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304) }
+    fn name(self) -> String {
+        if self.is_cyf() { format!("SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
+        else { format!("SFNN2_HALFKAHM2_{}_16_32_K3K3_PROGRESS8",self.width()) }
+    }
     fn feature(self) -> CudaCppSfnnFeatureKind {
-        match self {
-            Self::Halfka => CudaCppSfnnFeatureKind::Halfka2hm,
-            Self::Cyf => CudaCppSfnnFeatureKind::Halfka2hmCyf,
-        }
+        if self.is_cyf() { CudaCppSfnnFeatureKind::Halfka2hmCyf } else { CudaCppSfnnFeatureKind::Halfka2hm }
     }
     fn rows(self) -> usize {
         self.feature().base_input_size()
     }
     fn stacks(self) -> usize {
-        match self {
-            Self::Halfka => 72,
-            Self::Cyf => 8,
-        }
+        if self.is_cyf() { 8 } else { 72 }
     }
     fn layerstack(self) -> Result<LayerStackMode, String> {
-        match self {
-            Self::Halfka => parse_sfnn_layerstack_spec("k3k3_progress8", "SFNN2"),
-            Self::Cyf => parse_sfnn_layerstack_spec("progress8", "SFNN2"),
-        }
+        parse_sfnn_layerstack_spec(if self.is_cyf() { "progress8" } else { "k3k3_progress8" }, "SFNN2")
     }
 }
 
@@ -163,7 +169,7 @@ fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
         lr_bits: args.lr.to_bits(),
         seed: args.seed,
         score_drop_abs: args.score_drop_abs,
-        arch: if args.arch.eq_ignore_ascii_case(CYF_ARCH) { Some(CYF_ARCH.into()) } else { None },
+        arch: if args.arch.eq_ignore_ascii_case(sfnn2_file::ARCH) { None } else { Some(ReferenceArch::parse(&args.arch)?.name()) },
     })
 }
 
@@ -210,7 +216,7 @@ fn make_sfnn2_runner(
     let fresh;
     let groups = if let Some(state) = state {
         if state.shape.batch != batch || state.shape.active != active
-            || state.shape.rows != arch.rows() + 1629 || state.shape.width != sfnn2_file::FT_WIDTH
+            || state.shape.rows != arch.rows() + 1629 || state.shape.width != arch.width()
             || state.shape.stacks != arch.stacks() || state.snapshot.weights.len() != if pair { 12 } else { 10 }
             || state.snapshot.ft_factorizer != Some(factorizer)
         {
@@ -219,12 +225,12 @@ fn make_sfnn2_runner(
         &state.snapshot.weights
     } else {
         let mut initial = sfnn2_init::InitialModel::new(sfnn2_init::Shape {
-            physical_rows: arch.rows(), virtual_rows: 1629, width: sfnn2_file::FT_WIDTH,
+            physical_rows: arch.rows(), virtual_rows: 1629, width: arch.width(),
             stacks: arch.stacks(), shared_l1: true,
         }, seed).map_err(str::to_owned)?.groups;
         if pair {
-            let axes = if arch == ReferenceArch::Halfka { 86 } else { 8 };
-            initial.push(vec![0.0; axes * 16 * sfnn2_file::FT_WIDTH]);
+            let axes = if !arch.is_cyf() { 86 } else { 8 };
+            initial.push(vec![0.0; axes * 16 * arch.width()]);
             initial.push(vec![0.0; axes * 16]);
         }
         fresh = initial;
@@ -235,7 +241,7 @@ fn make_sfnn2_runner(
         l2: &groups[4], l2_bias: &groups[5], output: &groups[6], output_bias: &groups[7],
     };
     let mut runner = sfnn2_runner::Runner::new_with_factorizer(ctx, batch, active, arch.rows() + 1629,
-        sfnn2_file::FT_WIDTH, arch.stacks(), init, Some(factorizer)).map_err(|e| e.to_string())?
+        arch.width(), arch.stacks(), init, Some(factorizer)).map_err(|e| e.to_string())?
         .with_shared_l1(ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
     if pair { runner = runner.with_pair_l1(ctx, &groups[10], &groups[11]).map_err(|e| e.to_string())?; }
     if let Some(state) = state {
@@ -653,8 +659,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
                 let dir = write_numbered_checkpoint(args, identity_args, &state, log, None, |path| {
                     let mut weights = state.snapshot.weights.clone();
-                    clip_export_ft(&mut weights[0], arch.rows(), 1629, sfnn2_file::FT_WIDTH,
-                        if arch == ReferenceArch::Cyf { sfnn2_file::FT_ROWS } else { arch.rows() })?;
+                    clip_export_ft(&mut weights[0], arch.rows(), 1629, arch.width(),
+                        if arch.is_cyf() { sfnn2_file::FT_ROWS } else { arch.rows() })?;
                     export_nn_bin(path, &weights, arch)
                 })?;
                 last_saved = Some(dir.clone());
@@ -772,7 +778,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         let pos = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
         if state.shape.batch != args.batch_size
             || state.shape.rows != reference_arch.rows() + 1629
-            || state.shape.width != sfnn2_file::FT_WIDTH
+            || state.shape.width != reference_arch.width()
             || state.shape.stacks != reference_arch.stacks()
             || state.snapshot.weights.len() != 10
             || state.snapshot.ft_factorizer
@@ -890,7 +896,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         println!("[sfnn2-reference] step {step} (run {}/{}) loss={loss:.8}", losses.len(), args.steps);
         let is_final = losses.len() == args.steps;
         if args.trace_updates && (losses.len() == 1 || is_final) {
-            let count = args.batch_size.min(64) * sfnn2_file::FT_WIDTH;
+            let count = args.batch_size.min(64) * reference_arch.width();
             let offsets = (0..count).collect::<Vec<_>>();
             let samples = runner.as_ref().unwrap().probe_ft_outputs(&ctx, &offsets).map_err(|e| e.to_string())?;
             let nonzero = samples.iter().filter(|&&x| x != 0.0).count();
@@ -971,8 +977,8 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         let mut export_weights = r
             .download_weights(&ctx)
             .map_err(|e| format!("checkpoint saved at {}; export readback failed: {e}", path.display()))?;
-        clip_export_ft(&mut export_weights[0], reference_arch.rows(), 1629, sfnn2_file::FT_WIDTH,
-            if reference_arch == ReferenceArch::Cyf { sfnn2_file::FT_ROWS } else { reference_arch.rows() })
+        clip_export_ft(&mut export_weights[0], reference_arch.rows(), 1629, reference_arch.width(),
+            if reference_arch.is_cyf() { sfnn2_file::FT_ROWS } else { reference_arch.rows() })
             .map_err(|e| format!("checkpoint saved at {}; FT export clip failed: {e}", path.display()))?;
         export_nn_bin(nn_path, &export_weights, reference_arch)
             .map_err(|e| format!("checkpoint saved at {}; nn.bin export failed: {e}", path.display()))?;
@@ -1027,19 +1033,19 @@ fn make_update_probes(
         let i = i as usize;
         if i < 73_305 && pieces.len() < 8 {
             pieces.insert(i);
-        } else if arch == ReferenceArch::Cyf && (73_305..290_025).contains(&i) && threats.len() < 8 {
+        } else if arch.is_cyf() && (73_305..290_025).contains(&i) && threats.len() < 8 {
             threats.insert(i);
-        } else if arch == ReferenceArch::Cyf && (290_025..291_321).contains(&i) && ek.len() < 8 {
+        } else if arch.is_cyf() && (290_025..291_321).contains(&i) && ek.len() < 8 {
             ek.insert(i);
         }
     }
-    let width = sfnn2_file::FT_WIDTH;
+    let width = arch.width();
     let cells =
         |rows: &BTreeSet<usize>| rows.iter().flat_map(|&row| row * width..(row + 1) * width).collect::<Vec<_>>();
     let virtual_rows: BTreeSet<usize> = pieces.iter().map(|&row| arch.rows() + row % 1629).collect();
     let bucket = *batch.buckets.first().ok_or("empty batch for update probes")? as usize;
     let mut specs = vec![("FT-piece", 0, cells(&pieces)), ("FT-shared", 0, cells(&virtual_rows))];
-    if arch == ReferenceArch::Cyf {
+    if arch.is_cyf() {
         specs.push(("FT-threat", 0, cells(&threats)));
         specs.push(("FT-CYF_EK", 0, cells(&ek)));
     }
@@ -1108,7 +1114,7 @@ fn make_checkpoint(
             batch: args.batch_size,
             active,
             rows: reference_arch.rows() + 1629,
-            width: sfnn2_file::FT_WIDTH,
+            width: reference_arch.width(),
             stacks: reference_arch.stacks(),
         },
         epoch,
@@ -1167,7 +1173,7 @@ fn write_numbered_checkpoint(
         || effective_batch_size(args) != state.shape.batch
         || state.shape.active != reference_arch.feature().max_active()
         || state.shape.rows != reference_arch.rows() + 1629
-        || state.shape.width != sfnn2_file::FT_WIDTH
+        || state.shape.width != reference_arch.width()
         || state.shape.stacks != reference_arch.stacks()
         || state.snapshot.weights.len() != if sfnn2_pair_setting(args)? { 12 } else { 10 }
         || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer {
@@ -1262,7 +1268,8 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
     let (epoch, superbatch) = dir.file_name().and_then(|n| n.to_str()).and_then(parse_checkpoint_dir_name)
         .ok_or_else(|| format!("invalid SFNN2 checkpoint directory {}", dir.display()))?;
     let arch = ReferenceArch::parse(&args.arch)?;
-    let expected_size = match arch { ReferenceArch::Halfka => sfnn2_file::FILE_BYTES, ReferenceArch::Cyf => sfnn2_file::CYF_FILE_BYTES };
+    let expected_size = 12 + arch.name().len() + 4 + 2*arch.width() + arch.rows()*arch.width()
+        + arch.stacks()*(4 + 16*4 + 16*arch.width() + 32*4 + 32*32 + 4 + 96);
     match std::fs::metadata(dir.join("nn.bin")) {
         Ok(metadata) if !metadata.is_file() || metadata.len() != expected_size as u64 =>
             return Err("SFNN2 checkpoint nn.bin has an invalid size".into()),
@@ -1297,7 +1304,7 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
     if state.epoch != epoch as u64 || state.superbatch != superbatch as u64
         || state.shape.batch != args.batch_size || state.shape.active != arch.feature().max_active()
         || state.shape.rows != arch.rows() + 1629
-        || state.shape.width != sfnn2_file::FT_WIDTH || state.shape.stacks != arch.stacks()
+        || state.shape.width != arch.width() || state.shape.stacks != arch.stacks()
         || !matches!(state.snapshot.weights.len(), 10 | 12)
         || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 })
         || cursor != sidecar_cursor || saved.identity != identity
@@ -1584,7 +1591,7 @@ fn validate_reference(
     if collect_diagnostics {
         let n = saturation.positions as f64;
         println!("  [qstats] mode=gpu-sfnn2 positions={} ft_upper={:.4}% l1_upper={:.4}% l1_square_upper={:.4}% l2_upper={:.4}% l2_square_upper={:.4}%",
-            saturation.positions, 100.0 * saturation.ft_upper as f64 / (n * (2 * sfnn2_file::FT_WIDTH) as f64),
+            saturation.positions, 100.0 * saturation.ft_upper as f64 / (n * (2 * runner.width()) as f64),
             100.0 * saturation.l1_upper as f64 / (n * 16.0), 100.0 * saturation.l1_square_upper as f64 / (n * 16.0),
             100.0 * saturation.l2_upper as f64 / (n * 32.0), 100.0 * saturation.l2_square_upper as f64 / (n * 32.0));
     }
@@ -1616,7 +1623,7 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
         Ok(out)
     };
     let folded = if groups.len() == 12 {
-        Some((fold(&groups[2], &groups[8], &groups[10], 16*sfnn2_file::FT_WIDTH)?,
+        Some((fold(&groups[2], &groups[8], &groups[10], 16*arch.width())?,
             fold(&groups[3], &groups[9], &groups[11], 16)?))
     } else { None };
     let w = sfnn2_file::FloatWeights {
@@ -1630,30 +1637,16 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
         output_bias: &groups[7],
     };
     let shared = sfnn2_file::SharedL1 { weights: &groups[8], bias: &groups[9] };
-    enum ExportNetwork {
-        Basic(sfnn2_file::Network),
-        Cyf(sfnn2_file::CyfNetwork),
-    }
-    let network = match arch {
-        ReferenceArch::Halfka => ExportNetwork::Basic(
-            sfnn2_file::Network::from_float_with_factorizers(&w, Some(1.0), folded.is_none().then_some(&shared))
-                .map_err(|e| e.to_string())?,
-        ),
-        ReferenceArch::Cyf => ExportNetwork::Cyf(
-            sfnn2_file::CyfNetwork::from_float_with_factorizers(&w, Some(1.0), folded.is_none().then_some(&shared))
-                .map_err(|e| e.to_string())?,
-        ),
-    };
+    let network = sfnn2_file::Network::from_float_layout(&w, Some(1.0), folded.is_none().then_some(&shared),
+        arch.rows(), arch.stacks(), if arch.is_cyf() { sfnn2_file::FT_ROWS } else { arch.rows() }, arch.width())
+        .map_err(|e| e.to_string())?;
     let mut partial_name = path.file_name().ok_or("invalid nn.bin path")?.to_os_string();
     partial_name.push(".partial");
     let partial = path.with_file_name(partial_name);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| e.to_string())?;
     let result = (|| -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(file);
-        match &network {
-            ExportNetwork::Basic(n) => n.write(&mut out)?,
-            ExportNetwork::Cyf(n) => n.write(&mut out)?,
-        };
+        network.write_layout(&mut out, &arch.name(), arch.rows(), arch.stacks(), arch.width())?;
         out.flush()?;
         out.get_ref().sync_all()?;
         drop(out);
@@ -2568,11 +2561,12 @@ mod tests {
     fn engine_parity_teacher_positions() {
         use bulletou_lib::sfnn2_reference::{integer_forward, integer_ft};
         let cyf = std::env::var_os("BULLETOU_SFNN2_CYF").is_some();
+        let arch = std::env::var("BULLETOU_SFNN2_ARCH").ok().map(|s| ReferenceArch::parse(&s).unwrap())
+            .unwrap_or(if cyf { ReferenceArch::Cyf } else { ReferenceArch::Halfka });
         let reader = std::io::BufReader::new(std::fs::File::open(std::env::var("BULLETOU_SFNN2_NN").unwrap()).unwrap());
-        let mut net = if cyf { sfnn2_file::CyfNetwork::read(reader).unwrap().inner }
-            else { sfnn2_file::Network::read(reader).unwrap() };
+        let mut net = sfnn2_file::Network::read_layout(reader,&arch.name(),arch.rows(),arch.stacks(),arch.width()).unwrap();
         if let Some(path) = std::env::var_os("BULLETOU_SFNN2_SYNTHETIC_OUT") {
-            assert!(cyf, "synthetic parity fixture currently requires CYF");
+            assert!(arch.is_cyf(), "synthetic parity fixture currently requires CYF");
             let mut state = 0x517cc1b727220a95u64;
             let mut next = || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
             for value in &mut net.ft_weights { *value = (next() % 17) as i8 - 8; }
@@ -2585,24 +2579,21 @@ mod tests {
                 for v in &mut bucket.b2 { *v = (next() % 2049) as i32 - 1024; }
                 bucket.b3 = (next() % 2049) as i32 - 1024;
             }
-            let network = sfnn2_file::CyfNetwork { inner: net };
             let file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).unwrap();
-            network.write(std::io::BufWriter::new(file)).unwrap();
-            net = network.inner;
+            net.write_layout(std::io::BufWriter::new(file),&arch.name(),arch.rows(),arch.stacks(),arch.width()).unwrap();
         }
         let progress = read_sfnn_progress_params_from_progress_bin(
             Path::new(&std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap()),
         ).unwrap();
         let candidates = read_teacher_positions_prefix(&std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap(), 4096).unwrap();
         let positions = candidates.into_iter().step_by(31).take(128).collect::<Vec<_>>();
-        let arch = if cyf { ReferenceArch::Cyf } else { ReferenceArch::Halfka };
         let b = build_sfnn_validation_fast_batch(arch.feature(), arch.layerstack().unwrap(), &positions, Some(&progress)).unwrap();
         for (i, pos) in positions.iter().enumerate() {
             let start = i * b.layout.max_active;
             let end = start + b.layout.max_active;
             let active = |v: &[i32]| v[start..end].iter().copied().filter(|x| *x >= 0).map(|x| x as usize).collect::<Vec<_>>();
-            let stm = integer_ft(1024, &net.ft_weights, &net.ft_bias, &active(&b.stm)).unwrap();
-            let nstm = integer_ft(1024, &net.ft_weights, &net.ft_bias, &active(&b.nstm)).unwrap();
+            let stm = integer_ft(arch.width(), &net.ft_weights, &net.ft_bias, &active(&b.stm)).unwrap();
+            let nstm = integer_ft(arch.width(), &net.ft_weights, &net.ft_bias, &active(&b.nstm)).unwrap();
             let bucket = &net.buckets[b.buckets[i] as usize];
             let raw = integer_forward(&[stm, nstm].concat(), 16, 32, &bucket.w1, &bucket.b1,
                 &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3).unwrap();
@@ -2620,6 +2611,12 @@ mod tests {
         assert_eq!(arch.layerstack().unwrap().num_stacks(), 8);
         assert!(ReferenceArch::parse(OLD_CYF_ARCH).unwrap_err().contains("CYF_EK"));
         assert_eq!(ReferenceArch::parse(sfnn2_file::ARCH).unwrap().layerstack().unwrap().num_stacks(), 72);
+        for arch in [ReferenceArch::Halfka, ReferenceArch::Halfka1536, ReferenceArch::Halfka2048, ReferenceArch::Halfka2304,
+            ReferenceArch::Cyf, ReferenceArch::Cyf1536, ReferenceArch::Cyf2048, ReferenceArch::Cyf2304] {
+            assert_eq!(ReferenceArch::parse(&arch.name()).unwrap(), arch);
+            assert_eq!(arch.rows(), if arch.is_cyf() { 291_321 } else { 73_305 });
+            assert_eq!(arch.layerstack().unwrap().num_stacks(), arch.stacks());
+        }
     }
     #[test]
     fn validation_counts_draws_and_uses_engine_truncation() {
