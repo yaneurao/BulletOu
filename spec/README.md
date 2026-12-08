@@ -9,6 +9,7 @@
 ## FT8・CYFと量子化
 
 - [SFNN2 HalfKA_hm2 1024-16-32 仕様](ft8/sfnn2-halfkahm2-1024-16-32.md) — 構造、整数演算、nn.bin形式、照合例と検証方針。実装中。
+- [SFNN2 FT定期clip比較（2026-12-08）](ft8/sfnn2-ft-clip-comparison-20261208.md) — 実教師32 sbのqacc・qlossと範囲超過の比較。
 - [SFNN2 CYF ThreatFull NEE CYF_EK 仕様](ft8/sfnn2-cyf-threatfull-nee-cyf-ek.md) — 入力行、nn.bin形式、参照学習の検証とやねうら王向け引き継ぎ。
 - [StockfishとSFNN_FT8の構造比較・SFNN2検討](ft8/stockfish-sfnn2-architecture-comparison-20261207.md) — 入力、後段の接続、整数スケール、bucketの違いと導入候補。
 - [StockfishのFT8・QAT・重みclip調査](ft8/stockfish-ft8-quantization-clip-20261207.md) — StockfishとBulletOuの量子化、QAT、実効重みclipの比較。
