@@ -307,6 +307,7 @@ mod tests {
     #[test]
     fn tiled_l1_gradients_match_reference_with_irregular_buckets() {
         let ctx = Context::new(0).unwrap();
+        for qat in [0, 2] {
         for inputs in [1024, 1536, 2048, 2304] {
             let (batch, stacks) = (1025, 4);
             let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
@@ -339,7 +340,7 @@ mod tests {
                 &ctx, &x, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
                 &output, grads.map(|g| Gradients { upstream: &upstream, input: &g[0], w1: &g[1], b1: &g[2],
                     w2: &g[3], b2: &g[4], w3: &g[5], b3: &g[6] }),
-                batch, inputs, stacks, 2, None, cached, Some(&quant), true).unwrap();
+                batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), true).unwrap();
             run(None, Some(&cache));
             run(Some(&fast), Some(&cache));
             run(Some(&reference), None);
@@ -349,6 +350,7 @@ mod tests {
                     assert!((x-y).abs() < 0.0001*(1.0+y.abs()), "layer={layer} i={i} fast={x} reference={y}");
                 }
             }
+        }
         }
     }
     #[test]

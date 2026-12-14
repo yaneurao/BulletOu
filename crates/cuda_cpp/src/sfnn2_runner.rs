@@ -439,8 +439,8 @@ impl Runner {
         if qat {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
         }
-        let transpose = qat && self.transpose_ft;
-        let fused_transpose = transpose && self.width % 128 == 0
+        let transpose = self.transpose_ft;
+        let fused_transpose = qat && transpose && self.width % 128 == 0
             && (std::env::var_os("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE").is_some()
                 || [
                     "BULLETOU_SFNN2_FT_FUSED_TRANSPOSE_REFERENCE",
@@ -472,6 +472,8 @@ impl Runner {
             // the upstream buffer for dense input and write its gradient into
             // ft_out. QAT FT backward reads cached activations, and may safely
             // read its upstream gradient from the same buffer as `output`.
+            // Without QAT the backward pass recomputes and writes its output,
+            // so it uses the other buffer to avoid overwriting the gradient.
             sfnn2_dense::transpose_ft(ctx, &self.ft_out, &self.ft_upstream, self.batch, self.width)?;
         }
         let dense_input = if transpose { &self.ft_upstream } else { &self.ft_out };
@@ -544,7 +546,7 @@ impl Runner {
             &self.nstm,
             &self.weights[0],
             &self.weights[1],
-            &self.ft_out,
+            if transpose && !qat { &self.ft_upstream } else { &self.ft_out },
             Some(sfnn2_ft::Gradients {
                 upstream: ft_gradient,
                 weights: &self.gradients[0],
@@ -556,7 +558,7 @@ impl Runner {
             self.width,
             if qat { 2 } else { 0 },
             self.factorizer,
-            qat.then_some(&self.ft_cache),
+            Some(&self.ft_cache),
             qat.then_some(&self.quant_ft),
             self.ft_half_gradients.get(),
         )?;
@@ -766,6 +768,34 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unquantized_transpose_training_matches_sample_major() {
+        let ctx = Context::new(0).unwrap();
+        let width = 1024;
+        let ft: Vec<f32> = (0..4*width).map(|i| ((i % 17) as f32 - 8.0) / 1000.0).collect();
+        let bias = vec![0.25; width]; let l1 = vec![0.01; 16*width]; let b1 = vec![0.1; 16];
+        let l2 = vec![0.02; 1024]; let b2 = vec![0.1; 32]; let out = vec![0.01; 96]; let b3 = [0.0];
+        let create = || Runner::new_with_factorizer(&ctx, 8, 2, 4, width, 1, InitialWeights {
+            ft: &ft, ft_bias: &bias, l1: &l1, l1_bias: &b1, l2: &l2, l2_bias: &b2,
+            output: &out, output_bias: &b3,
+        }, Some(sfnn2_ft::Factorizer { base: 3, virtual_rows: 1, alpha: 0.5 })).unwrap();
+        let reference = create(); let mut transposed = create(); transposed.transpose_ft = true;
+        let stm: Vec<i32> = (0..16).map(|i| (i % 3) as i32).collect();
+        let nstm: Vec<i32> = (0..16).map(|i| ((i + 1) % 3) as i32).collect();
+        let run = |runner: &Runner| {
+            let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 1, learning_rate: 0.001, ..Default::default() },
+                lookahead_period: u64::MAX, ..Default::default() };
+            runner.step_with_qat(&ctx, Batch { stm: &stm, nstm: &nstm, buckets: &[0; 8], targets: &[0.8; 8], entry_weights: &[1.0; 8] },
+                params, ScalarLossKind::BceWithLogits, 1.0, false).unwrap().mean
+        };
+        let (a, b) = (run(&reference), run(&transposed));
+        assert!((a-b).abs() < 1e-6, "loss: {a} != {b}");
+        for (group, (a,b)) in reference.snapshot(&ctx).unwrap().weights.iter().zip(transposed.snapshot(&ctx).unwrap().weights.iter()).enumerate() {
+            for (i, (x,y)) in a.iter().zip(b).enumerate() {
+                assert!((x-y).abs() < 1e-5, "group={group} i={i}: {x} != {y}");
+            }
+        }
+    }
     #[test]
     fn fused_transpose_training_matches_reference() {
         let run = |fused: bool| {

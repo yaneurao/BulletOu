@@ -351,6 +351,7 @@ mod tests {
     #[test]
     fn inverse_index_half_gradients_match_reference_with_factorizer() {
         let ctx = Context::new(0).unwrap();
+        for qat in [0, 2] {
         for width in [1024, 1536, 2048, 2304] {
             let (batch, base, virtual_rows, active) = (1025, 73_305, 1_629, 3);
             let rows = base + virtual_rows;
@@ -387,7 +388,7 @@ mod tests {
             let factor = Some(Factorizer { base, virtual_rows, alpha: 0.5 });
             let run = |gradient, cache_arg, half| forward_backward_factorized_mode(
                 &ctx, &stm, &nstm, &weights, &bias, &out, gradient, batch, active,
-                rows, width, 2, factor, cache_arg, None, half).unwrap();
+                rows, width, qat, factor, cache_arg, None, half).unwrap();
             for half in [false, true] {
                 run(None, Some(&cache), half);
                 run(Some(Gradients { upstream: &upstream, weights: &fast_weights, bias: &fast_bias }), Some(&cache), half);
@@ -409,6 +410,7 @@ mod tests {
                     assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "fast={a} reference={b}");
                 }
             }
+        }
         }
     }
     #[test]
