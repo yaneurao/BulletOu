@@ -32,6 +32,8 @@ python .\scripts\grid_search.py `
 
 ## 学習開始時のLR warmup
 
+SFNN2では、通常のepochをwarmupにすることもできます。例えば `"superbatches":{"epoch1":837,"epoch2":1296}`、`"warmup":{"epoch1":true,"epoch2":false}`、`"sfnn_qat":{"epoch1":false,"epoch2":true}` とすると、epoch 1でQATを無効にし、`warmup_start_lr`（省略時0）からそのepochの`lr`まで更新ごとに線形に上げます。epoch 2から通常のLRスケジュールとQATを使用します。`sfnn_qat`の既定値はtrueです。`warmup_start_lr`は0以上、warmup対象epochの`lr`以下にしてください。従来の独立epoch 0である`warmup_sb`とは併用できません。epoch 2以降のLRは通常どおり各epochで再開され、Stockfishの全期間OneCycleではありません。
+
 warmupは独立した**epoch 0**です。`warmup_sb`は`superbatches`より大きくても構いません。例えば`warmup_sb: 1024, superbatches: 64, max_epochs: 1`はwarmupを1024sb、通常学習を64sb、合計1088sb実行します。最初の1sbだけで打ち切る指定ではありません。
 
 JSONの `"warmup_sb": 1`（CLI: `--warmup-sb 1`）で、epoch 0を1sb実行し、ほぼ0から指定の`lr`まで線形に増加させます。非負整数で、デフォルト`0`は無効です。

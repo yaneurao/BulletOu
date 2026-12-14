@@ -360,6 +360,13 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
     validate_sfnn2_factorizer_settings(args)?;
     let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
     at.validate_arch_flags().map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
+    if !at.warmup_start_lr.is_finite() || at.warmup_start_lr < 0.0
+        || (at.warmup && at.warmup_start_lr > at.lr) {
+        return Err(format!("SFNN2 epoch {epoch}: warmup_start_lr must be finite, nonnegative and no greater than lr during warmup"));
+    }
+    if at.warmup && at.warmup_sb > 0 {
+        return Err("SFNN2 cannot combine warmup epochs with independent warmup_sb".into());
+    }
     let incompatible = !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
         || at.batches_per_update != 1 || at.optimizer_weight_clip.is_some()
         || [at.ft_bucket_lr_mult, at.threat_lr_mult, at.sfnn_l2_bias_lr_mult, at.sfnn_l3_lr_mult]
@@ -404,7 +411,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "settings-file", "arch", "backend", "teacher", "test-teacher", "test-positions", "test-sample", "test-seed",
         "output", "output-folder", "tag", "resume", "superbatches", "max-epochs", "positions-per-superbatch",
         "batch-size", "batches-per-update", "save-rate", "save-epoch-end", "validation-rate", "quantized-validation-rate",
-        "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "optimizer",
+        "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
         "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
@@ -438,7 +445,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
     }
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "ft_bucket_lr_mult",
+        const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "warmup", "sfnn_qat", "ft_bucket_lr_mult",
             "threat_lr_mult", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
             "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
@@ -609,8 +616,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             let r = runner.as_ref().unwrap();
             r.set_ft_half_moments(&ctx, at.sfnn_ft_fp16_moments).map_err(|e| e.to_string())?;
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
-            eprintln!("  SFNN2 epoch {}: Stockfish-style fake quantization for training; exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
-                position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
+            eprintln!("  SFNN2 epoch {}: fake quantization={}, exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
+                position.epoch, at.sfnn_qat, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
             eprintln!("  SFNN2 FT LR multipliers: bucket={} threat={} shared=1 bias=1", at.ft_bucket_lr_mult, at.threat_lr_mult);
             eprintln!("  SFNN2 weight decay: ft={} virtual_ft={} dense={} factorized={} bias=0", at.ft_weight_decay, at.virtual_ft_weight_decay, at.dense_weight_decay, at.factorized_weight_decay);
             cached_epoch_args = Some((position.epoch, at));
@@ -634,7 +641,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let train_started = std::time::Instant::now();
         let loss = r.step_with_qat_lrs_optimizer(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
-        }, params, loss_kind, output_inv_scale, true, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW)
+        }, params, loss_kind, output_inv_scale, epoch_args.sfnn_qat, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW)
             .map_err(|e| e.to_string())?.mean;
         train_elapsed += train_started.elapsed();
         let global_step = prior_steps + step as u64;
@@ -2015,6 +2022,11 @@ mod tests {
             (7, 0.0005, 0.8, 0.98, 0.00001, 0.02));
         args.optimizer_weight_decay = 0.0;
         check_scheduled_epoch_settings(&args, 1).unwrap();
+        args.epoch_settings_json = Some(r#"{"warmup":{"epoch1":true,"epoch2":false},"sfnn_qat":{"epoch1":false,"epoch2":true}}"#.into());
+        check_scheduled_epoch_settings(&args, 1).unwrap();
+        check_scheduled_epoch_settings(&args, 2).unwrap();
+        assert!(!args_at_epoch(&args, 1).unwrap().sfnn_qat);
+        assert!(args_at_epoch(&args, 2).unwrap().sfnn_qat);
         args.epoch_settings_json = Some(r#"{"all_optim":{"epoch1":false,"epoch2":true}}"#.into());
         check_scheduled_epoch_settings(&args, 1).unwrap();
         check_scheduled_epoch_settings(&args, 2).unwrap();

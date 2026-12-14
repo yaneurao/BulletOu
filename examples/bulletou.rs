@@ -4246,7 +4246,7 @@ fn bulletou_settings_json_value_to_args(
     if let Some(replacement) = replacement {
         return Err(format!("{key} was removed; use {replacement} with the inverse boolean value"));
     }
-    if matches!(flag.as_str(), "--sfnn-ft-factorizer" | "--sfnn-init-ft-shared-zero" | "--save-epoch-end" | "--sfnn-factorized" | "--resume") {
+    if matches!(flag.as_str(), "--sfnn-ft-factorizer" | "--sfnn-init-ft-shared-zero" | "--save-epoch-end" | "--sfnn-factorized" | "--resume" | "--sfnn-qat") {
         if let serde_json::Value::Bool(value) = value {
             out.push(flag.into());
             out.push(value.to_string().into());
@@ -4342,7 +4342,7 @@ fn bulletou_settings_json_args(path: &std::path::Path) -> Result<Vec<std::ffi::O
 }
 
 const EPOCH_SETTING_KEYS: &[&str] = &[
-    "superbatches", "save_rate", "sfnn_l1_revive_lr_suppress_sb",
+    "superbatches", "save_rate", "warmup", "sfnn_qat", "sfnn_l1_revive_lr_suppress_sb",
     "sfnn_l1_revive_contribution_threshold", "sfnn_l2_revive_contribution_threshold",
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
     "ft_factorizer", "all_optim",
@@ -4386,7 +4386,7 @@ fn validate_epoch_setting(key: &str, value: &serde_json::Value) -> Result<(), St
         if matches!(key, "superbatches" | "sfnn_ft_revive_batches") && !v.as_u64().is_some_and(|n| n > 0 && usize::try_from(n).is_ok()) {
             return Err(format!("{key}.{name} must be a positive integer"));
         }
-        let boolean = is_revival_setting(key) || matches!(key, "all_optim" | "ft_factorizer" | "sfnn_gptq" | "sfnn_bn_qat" | "sfnn_bn_qat_freeze_stats" | "sfnn_qat_l1" | "sfnn_qat_ft" | "sfnn_ft_fp16" | "sfnn_ft_fp16_grad" | "sfnn_ft_fp16_act" | "sfnn_ft_fp16_moments" | "sfnn_qat_l2" | "sfnn_qat_l3" | "sfnn_freeze_l1" | "sfnn_l2_l3_center" | "sfnn_l1_center" | "sfnn_l1_effective_weight_clip");
+        let boolean = is_revival_setting(key) || matches!(key, "warmup" | "sfnn_qat" | "all_optim" | "ft_factorizer" | "sfnn_gptq" | "sfnn_bn_qat" | "sfnn_bn_qat_freeze_stats" | "sfnn_qat_l1" | "sfnn_qat_ft" | "sfnn_ft_fp16" | "sfnn_ft_fp16_grad" | "sfnn_ft_fp16_act" | "sfnn_ft_fp16_moments" | "sfnn_qat_l2" | "sfnn_qat_l3" | "sfnn_freeze_l1" | "sfnn_l2_l3_center" | "sfnn_l1_center" | "sfnn_l1_effective_weight_clip");
         if (boolean && !v.is_boolean()) || (!boolean && !v.is_number()) {
             return Err(format!("epoch schedule `{key}.{name}` requires {}", if boolean { "true/false" } else { "a number" }));
         }
@@ -4505,7 +4505,7 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
                 _ => unreachable!(),
             }};
         }
-        assign!(superbatches, save_rate, all_optim, sfnn_l1_revive_lr_suppress_sb, sfnn_l1_revive, sfnn_l2_revive, ft_factorizer, sfnn_bn_affine_lr_multiplier, sfnn_bn_qat, sfnn_bn_qat_freeze_stats, sfnn_ft_saturation_penalty, sfnn_ft_saturation_rate, sfnn_ft_saturation_patience,
+        assign!(superbatches, save_rate, warmup, sfnn_qat, all_optim, sfnn_l1_revive_lr_suppress_sb, sfnn_l1_revive, sfnn_l2_revive, ft_factorizer, sfnn_bn_affine_lr_multiplier, sfnn_bn_qat, sfnn_bn_qat_freeze_stats, sfnn_ft_saturation_penalty, sfnn_ft_saturation_rate, sfnn_ft_saturation_patience,
             sfnn_l1_revive_contribution_threshold, sfnn_l2_revive_contribution_threshold, sfnn_ft_revive, sfnn_ft_revive_contribution_threshold, sfnn_ft_revive_saturation_threshold, sfnn_ft_revive_batches,
             lr, lr_min, batches_per_update, sfnn_gptq, sfnn_qat_l1, sfnn_qat_ft, sfnn_ft_fp16, sfnn_ft_fp16_grad, sfnn_ft_fp16_act, sfnn_ft_fp16_moments, sfnn_qat_l2, sfnn_qat_l3, sfnn_freeze_l1, sfnn_l2_l3_center, sfnn_l1_center, sfnn_l1_effective_weight_clip,
             ft_bucket_lr_mult, threat_lr_mult, sfnn_l2_bias_lr_mult, sfnn_l3_lr_mult,
@@ -5204,6 +5204,18 @@ struct Args {
     /// Supported by cuda-cpp production step/geometric/cos schedules, including workers.
     #[arg(long, default_value_t = 0)]
     warmup_sb: usize,
+
+    /// Increase LR from warmup_start_lr to lr during this epoch.
+    #[arg(long)]
+    warmup: bool,
+
+    /// Initial LR for an epoch marked warmup.
+    #[arg(long, default_value_t = 0.0)]
+    warmup_start_lr: f32,
+
+    /// Enable SFNN2 fake quantization during training.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    sfnn_qat: bool,
 
     /// Position interval for one `step` decay. If omitted, one
     /// BulletOu superbatch is used (the effective `--positions-per-superbatch`,
@@ -27905,7 +27917,7 @@ impl CudaCppRunSchedule {
             .map(|chunk| chunk.superbatch).unwrap_or(if epoch == 0 { 0 } else { self.superbatches_per_epoch })
     }
     fn lr_for_step(&self, args: &Args, step_index: usize, batch_size: usize) -> f32 {
-        if self.production && (args.epoch_settings_json.is_some() || args.warmup_sb > 0) {
+        if self.production && (args.epoch_settings_json.is_some() || args.warmup_sb > 0 || args.warmup) {
             if let Some(progress) = self.progress_for_step(step_index.saturating_add(1)) {
                 let epoch_step = (progress.superbatch - 1) * progress.batches_per_superbatch
                     + progress.batch_in_superbatch - 1;
@@ -28636,7 +28648,8 @@ fn cuda_cpp_epoch_lr(
     args: &Args, epoch: usize, step: usize, batch_size: usize,
     period: u64, gamma: f32, step_positions: u64, batches_per_sb: usize,
 ) -> f32 {
-    let warmup_steps = if epoch == 0 { args.warmup_sb.saturating_mul(batches_per_sb) } else { 0 };
+    let warmup_steps = if epoch == 0 { args.warmup_sb.saturating_mul(batches_per_sb) }
+        else if args.warmup { args.superbatches.unwrap_or(0).saturating_mul(batches_per_sb) } else { 0 };
     if warmup_steps == 0 {
         return cuda_cpp_lr_at_step(args, step, batch_size, 0, period, gamma, step_positions);
     }
@@ -28645,7 +28658,8 @@ fn cuda_cpp_epoch_lr(
     let bpu = args.batches_per_update.max(1);
     if step < warmup_steps {
         let end = ((step / bpu + 1) * bpu).min(warmup_steps);
-        return args.lr * (end as f64 / warmup_steps as f64) as f32;
+        let start = if epoch == 0 { 0.0 } else { args.warmup_start_lr };
+        return start + (args.lr - start) * (end as f64 / warmup_steps as f64) as f32;
     }
     args.lr
 }
@@ -40577,6 +40591,27 @@ mod tests {
         assert!((end3 - rate(&e4, 4, 0)).abs() < 1e-8);
         assert_eq!(rate(&e4, 4, 1296 * 610 - 1), e4.lr_min);
         assert_eq!(rate(&e5, 5, 0), e5.lr_min);
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn scheduled_epoch_warmup_and_qat_resolve() {
+        let mut args = Args::try_parse_from(["bulletou", "--teacher", "/dev/null",
+            "--arch", "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            "--superbatches", "4", "--lr", "0.001", "--warmup-start-lr", "0.0001"]).unwrap();
+        args.epoch_settings_json = Some(serde_json::json!({
+            "superbatches": {"epoch1": 2, "epoch2": 4},
+            "warmup": {"epoch1": true, "epoch2": false},
+            "sfnn_qat": {"epoch1": false, "epoch2": true}
+        }).to_string());
+        let first = args_at_epoch(&args, 1).unwrap();
+        let second = args_at_epoch(&args, 2).unwrap();
+        assert!(first.warmup && !first.sfnn_qat);
+        assert!(!second.warmup && second.sfnn_qat);
+        let lr = |a: &Args, epoch, step| cuda_cpp_epoch_lr(a, epoch, step, 64, 1024, 0.5, 512, 8);
+        assert!((lr(&first, 1, 0) - (0.0001 + 0.0009 / 16.0)).abs() < 1e-9);
+        assert!((lr(&first, 1, 15) - 0.001).abs() < 1e-9);
+        assert_eq!(lr(&second, 2, 0), second.lr);
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
