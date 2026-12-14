@@ -287,6 +287,46 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "GPU timing benchmark"]
+    fn benchmark_float_forward() {
+        let ctx=Context::new(0).unwrap();
+        let (batch,active,width,base,virtual_rows)=(65536,40,1024,73305,1629);
+        let rows=base+virtual_rows;
+        let ids:Vec<i32>=(0..batch*active).map(|i| ((i*43)%base) as i32).collect();
+        let stm=I32Buffer::from_host(&ctx,&ids).unwrap(); let nstm=I32Buffer::from_host(&ctx,&ids).unwrap();
+        let weights=F32Buffer::new(&ctx,rows*width).unwrap(); weights.fill(&ctx,0.001).unwrap();
+        let bias=F32Buffer::from_host(&ctx,&vec![0.25;width]).unwrap();
+        let output=F32Buffer::new(&ctx,batch*width).unwrap();
+        let factor=Some(Factorizer {base,virtual_rows,alpha:0.5});
+        let run=|| forward_backward_factorized_mode(&ctx,&stm,&nstm,&weights,&bias,&output,None,batch,active,rows,width,0,factor,None,None,false).unwrap();
+        run(); ctx.synchronize().unwrap(); let start=std::time::Instant::now();
+        for _ in 0..20 { run(); } ctx.synchronize().unwrap();
+        eprintln!("FT_FLOAT_FORWARD_MS={:.3}",start.elapsed().as_secs_f64()*50.0);
+    }
+    #[test]
+    fn paired_float_forward_matches_reference() {
+        let ctx=Context::new(0).unwrap();
+        for width in [12usize,1024,1536,2048,2304] {
+            let (batch,active,base,virtual_rows)=(3,3,4,2); let rows=base+virtual_rows;
+            let stm=I32Buffer::from_host(&ctx,&[0,1,-1, 2,3,-1, 0,4,-1]).unwrap();
+            let nstm=I32Buffer::from_host(&ctx,&[1,2,-1, 0,3,-1, 0,2,-1]).unwrap();
+            let mut host:Vec<f32>=(0..rows*width).map(|i| ((i%31) as f32-15.0)/256.0).collect();
+            host[0]=0.75; host[width+3]=f32::NAN;
+            let weights=F32Buffer::from_host(&ctx,&host).unwrap();
+            let bias=F32Buffer::from_host(&ctx,&(0..width).map(|i| (i%5) as f32/8.0).collect::<Vec<_>>()).unwrap();
+            let fast=F32Buffer::new(&ctx,batch*width).unwrap(); let reference=F32Buffer::new(&ctx,batch*width).unwrap();
+            let cache=F32Buffer::new(&ctx,batch*width/2).unwrap();
+            for factor in [None,Some(Factorizer {base,virtual_rows,alpha:0.5})] {
+                for (out,c) in [(&fast,None),(&reference,Some(&cache))] {
+                    forward_backward_factorized_mode(&ctx,&stm,&nstm,&weights,&bias,out,None,batch,active,rows,width,0,factor,c,None,false).unwrap();
+                }
+                for (i,(a,b)) in fast.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()).enumerate() {
+                    assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"width={width} index={i}: {a} != {b}");
+                }
+            }
+        }
+    }
+    #[test]
     fn paired_fake_forward_matches_reference_including_out_of_range() {
         let ctx = Context::new(0).unwrap();
         for width in [12usize, 1024, 1536, 2048, 2304] {
@@ -347,6 +387,12 @@ mod tests {
         assert_eq!(transposed.download(&ctx).unwrap(),reference.download(&ctx).unwrap());
         assert_eq!(tc.download(&ctx).unwrap().iter().map(|x|x.to_bits()).collect::<Vec<_>>(),
             rc.download(&ctx).unwrap().iter().map(|x|x.to_bits()).collect::<Vec<_>>());
+        // CYF extra features must also skip the factorizer in unquantized forward.
+        for (out, cache) in [(&fast,None),(&reference,Some(&rc))] {
+            forward_backward_factorized_mode(&ctx,&stm,&nstm,&weights,&bias,out,None,batch,active,rows,width,0,
+                factor,cache,None,false).unwrap();
+        }
+        assert_eq!(fast.download(&ctx).unwrap(),reference.download(&ctx).unwrap());
     }
     #[test]
     fn inverse_index_half_gradients_match_reference_with_factorizer() {
@@ -427,8 +473,9 @@ mod tests {
         let cache=F32Buffer::new(&ctx,batch*width/2).unwrap();
         let gw=F32Buffer::new(&ctx,rows*width).unwrap(); let gb=F32Buffer::new(&ctx,width).unwrap();
         let factor=Some(Factorizer { base,virtual_rows,alpha:0.5 });
+        for qat in [0, 2] {
         let run=|g,c,half| forward_backward_factorized_mode(&ctx,&stm,&nstm,&weights,&bias,&output,g,batch,active,
-            rows,width,2,factor,c,None,half).unwrap();
+            rows,width,qat,factor,c,None,half).unwrap();
         for half in [false,true] {
             run(None,Some(&cache),half);
             run(Some(Gradients { upstream:&upstream,weights:&gw,bias:&gb }),Some(&cache),half);
@@ -440,6 +487,7 @@ mod tests {
             assert!(fast[0]>0.0 && fast[1]>0.0);
             assert!((fast[2]-0.5*fast[0]).abs()<1e-5);
             assert_eq!(fast[3],0.0);
+        }
         }
     }
     #[test]
