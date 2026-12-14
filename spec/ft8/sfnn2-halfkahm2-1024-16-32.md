@@ -1,4 +1,6 @@
-# SFNN2_halfkahm2_1024_16_32_k3k3_progress8 実装仕様
+# SFNNv20_halfkahm2_1024_16_32_k3k3_progress8 実装仕様
+
+2026-12-14: 公開arch名のprefixは `SFNNv20_` とする。旧 `SFNN2_` は互換名として受け付ける。以下の過去の測定・テスト記録は当時の名称を保持する。
 
 状態: **限定条件で実装・検証済み**。この文書の整数演算とファイル形式を両実装の共通仕様とする。既存SFNN_FT8とは互換ではない。通常CLIの対応条件と未対応機能は後述する。
 
@@ -73,7 +75,7 @@ Stockfishの[本体](https://github.com/official-stockfish/Stockfish/blob/4b89b1
 ```json
 {
   "backend": "cuda-cpp",
-  "arch": "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+  "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
   "teacher": "D:/teacher",
   "test_teacher": "D:/test.hcpe",
   "sfnn_progress_bin": "D:/progress.bin",

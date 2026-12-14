@@ -4,12 +4,12 @@ use std::io::{self, Read, Write};
 pub const VERSION: u32 = 0x3253_4659;
 pub const NETWORK_HASH: u32 = 0x3253_4e4e;
 pub const FT_HASH: u32 = 0x5f13_4ab8;
-pub const ARCH: &str = "SFNN2_HALFKAHM2_1024_16_32_K3K3_PROGRESS8";
+pub const ARCH: &str = "SFNNV20_HALFKAHM2_1024_16_32_K3K3_PROGRESS8";
 pub const FT_ROWS: usize = 73_305;
 pub const FT_WIDTH: usize = 1024;
 pub const STACKS: usize = 72;
-pub const FILE_BYTES: usize = 76_341_113;
-pub const CYF_ARCH: &str = "SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1024_16_32_PROGRESS8";
+pub const FILE_BYTES: usize = 76_341_115;
+pub const CYF_ARCH: &str = "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1024_16_32_PROGRESS8";
 pub const CYF_FT_ROWS: usize = 291_321;
 pub const CYF_STACKS: usize = 8;
 pub const CYF_FILE_BYTES: usize = 12
@@ -289,15 +289,17 @@ impl Network {
         if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || stacks == 0 || stacks > 4096 {
             return Err(invalid("invalid SFNN2 layout"));
         }
-        if get_u32(&mut r)? != VERSION
-            || get_u32(&mut r)? != NETWORK_HASH
-            || get_u32(&mut r)? != expected_arch.len() as u32
-        {
+        if get_u32(&mut r)? != VERSION || get_u32(&mut r)? != NETWORK_HASH {
             return Err(invalid("invalid SFNN2 header"));
         }
-        let mut arch = vec![0u8; expected_arch.len()];
+        let legacy = expected_arch.replacen("SFNNV20_", "SFNN2_", 1);
+        let arch_len = get_u32(&mut r)? as usize;
+        if arch_len != expected_arch.len() && arch_len != legacy.len() {
+            return Err(invalid("invalid SFNN2 header"));
+        }
+        let mut arch = vec![0u8; arch_len];
         r.read_exact(&mut arch)?;
-        if arch != expected_arch.as_bytes() || get_u32(&mut r)? != FT_HASH {
+        if (arch != expected_arch.as_bytes() && arch != legacy.as_bytes()) || get_u32(&mut r)? != FT_HASH {
             return Err(invalid("invalid SFNN2 architecture or FT hash"));
         }
         let mut ft_bias = Vec::with_capacity(width);
@@ -364,10 +366,15 @@ mod tests {
                 l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias };
             let net = Network::from_float_layout(&w, Some(0.5), None, rows, stacks, rows, width).unwrap();
             assert_eq!(net.ft_weights[0], 3);
-            let arch = format!("SFNN2_HALFKAHM2_{width}_16_32_K3K3_PROGRESS8");
+            let arch = format!("SFNNV20_HALFKAHM2_{width}_16_32_K3K3_PROGRESS8");
             let mut bytes = Vec::new();
             net.write_layout(&mut bytes, &arch, rows, stacks, width).unwrap();
             assert_eq!(Network::read_layout(&bytes[..], &arch, rows, stacks, width).unwrap(),net);
+            let legacy = arch.replacen("SFNNV20_", "SFNN2_", 1);
+            let mut old_bytes = Vec::new();
+            net.write_layout(&mut old_bytes, &legacy, rows, stacks, width).unwrap();
+            assert_eq!(Network::read_layout(&old_bytes[..], &arch, rows, stacks, width).unwrap(), net);
+            assert!(Network::read_layout(&old_bytes[..], &arch.replace("K3K3", "K5K5"), rows, stacks, width).is_err());
         }
     }
     #[test]

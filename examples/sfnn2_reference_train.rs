@@ -7,7 +7,7 @@ use bulletou_lib::{sfnn2_cursor, sfnn2_file, sfnn2_init, value::SfnnTeacherBatch
 use serde::{Deserialize, Serialize};
 
 use bulletou_lib::sfnn2_file::CYF_ARCH;
-const OLD_CYF_ARCH: &str = "SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_16_32_PROGRESS8";
+const OLD_CYF_ARCH: &str = "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_16_32_PROGRESS8";
 const CHECKPOINT_BATCHES_PER_SUPERBATCH: &str = "sfnn2-batches-per-superbatch.txt";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,12 +27,16 @@ enum ReferenceArch {
 }
 impl ReferenceArch {
     fn parse(s: &str) -> Result<Self, String> {
-        if s.eq_ignore_ascii_case(OLD_CYF_ARCH) {
+        let upper = s.to_ascii_uppercase();
+        let canonical = if let Some(suffix) = upper.strip_prefix("SFNN2_") {
+            format!("SFNNV20_{suffix}")
+        } else { upper };
+        if canonical == OLD_CYF_ARCH {
             Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
         } else {
             for arch in [Self::Halfka,Self::HalfkaK5,Self::HalfkaK5Ft1536,Self::HalfkaK5Ft2048,Self::HalfkaK5Ft2304,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
                 Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304] {
-                if s.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
+                if canonical.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
             }
             Err(format!("unsupported SFNN2 reference arch: {s}"))
         }
@@ -44,8 +48,8 @@ impl ReferenceArch {
     fn is_k5(self) -> bool { matches!(self, Self::HalfkaK5 | Self::HalfkaK5Ft1536 | Self::HalfkaK5Ft2048 | Self::HalfkaK5Ft2304) }
     fn is_cyf(self) -> bool { matches!(self, Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304) }
     fn name(self) -> String {
-        if self.is_cyf() { format!("SFNN2_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
-        else { format!("SFNN2_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k5() { "K5K5" } else { "K3K3" }) }
+        if self.is_cyf() { format!("SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
+        else { format!("SFNNV20_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k5() { "K5K5" } else { "K3K3" }) }
     }
     fn feature(self) -> CudaCppSfnnFeatureKind {
         if self.is_cyf() { CudaCppSfnnFeatureKind::Halfka2hmCyf } else { CudaCppSfnnFeatureKind::Halfka2hm }
@@ -174,7 +178,11 @@ fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
         lr_bits: args.lr.to_bits(),
         seed: args.seed,
         score_drop_abs: args.score_drop_abs,
-        arch: if args.arch.eq_ignore_ascii_case(sfnn2_file::ARCH) { None } else { Some(ReferenceArch::parse(&args.arch)?.name()) },
+        // Keep the checkpoint identity spelling stable across the public arch rename.
+        arch: match ReferenceArch::parse(&args.arch)? {
+            ReferenceArch::Halfka => None,
+            arch => Some(arch.name().replacen("SFNNV20_", "SFNN2_", 1)),
+        },
     })
 }
 
@@ -1330,8 +1338,9 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
     let arch = ReferenceArch::parse(&args.arch)?;
     let expected_size = 12 + arch.name().len() + 4 + 2*arch.width() + arch.rows()*arch.width()
         + arch.stacks()*(4 + 16*4 + 16*arch.width() + 32*4 + 32*32 + 4 + 96);
+    let legacy_size = expected_size - ("SFNNV20".len() - "SFNN2".len());
     match std::fs::metadata(dir.join("nn.bin")) {
-        Ok(metadata) if !metadata.is_file() || metadata.len() != expected_size as u64 =>
+        Ok(metadata) if !metadata.is_file() || (metadata.len() != expected_size as u64 && metadata.len() != legacy_size as u64) =>
             return Err("SFNN2 checkpoint nn.bin has an invalid size".into()),
         Ok(_) => {},
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, // Export failure must not lose the saved training state.
@@ -2178,7 +2187,7 @@ mod tests {
         let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
         let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
         let test_teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
-        let name = "SFNN2_halfkahm2_1024_16_32_k5k5_progress8";
+        let name = "SFNNv20_halfkahm2_1024_16_32_k5k5_progress8";
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("bulletou-sfnn2-k5-{}-{nonce}", std::process::id()));
         let mut args = Args::try_parse_from([
@@ -2774,7 +2783,7 @@ mod tests {
     #[test]
     fn k5_sfnn2_architectures_use_200_stacks() {
         for width in [1024, 1536, 2048, 2304] {
-            let name = format!("SFNN2_halfkahm2_{width}_16_32_k5k5_progress8");
+            let name = format!("SFNNv20_halfkahm2_{width}_16_32_k5k5_progress8");
             assert!(matches!(name.parse::<TrainArch>().unwrap(), TrainArch::Sfnn2(_)));
             let arch = ReferenceArch::parse(&name).unwrap();
             assert_eq!(arch.width(), width);
@@ -2785,7 +2794,7 @@ mod tests {
 
     #[test]
     fn cyf_arch_has_explicit_cyf_ek_and_correct_shape() {
-        let arch = ReferenceArch::parse("SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8").unwrap();
+        let arch = ReferenceArch::parse("SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8").unwrap();
         assert_eq!(arch, ReferenceArch::Cyf);
         assert_eq!(arch.rows(), 291_321);
         assert_eq!(arch.stacks(), 8);

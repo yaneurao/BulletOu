@@ -1154,18 +1154,18 @@ enum Sfnn2Arch {
 impl Sfnn2Arch {
     fn cli_name(self) -> &'static str {
         match self {
-            Self::Halfkahm2 => "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
-            Self::Halfkahm2K5 => "SFNN2_halfkahm2_1024_16_32_k5k5_progress8",
-            Self::Halfkahm2K5Ft1536 => "SFNN2_halfkahm2_1536_16_32_k5k5_progress8",
-            Self::Halfkahm2K5Ft2048 => "SFNN2_halfkahm2_2048_16_32_k5k5_progress8",
-            Self::Halfkahm2K5Ft2304 => "SFNN2_halfkahm2_2304_16_32_k5k5_progress8",
-            Self::CyfThreatNeeCyfEk => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8",
-            Self::Halfkahm2Ft1536 => "SFNN2_halfkahm2_1536_16_32_k3k3_progress8",
-            Self::Halfkahm2Ft2048 => "SFNN2_halfkahm2_2048_16_32_k3k3_progress8",
-            Self::Halfkahm2Ft2304 => "SFNN2_halfkahm2_2304_16_32_k3k3_progress8",
-            Self::CyfFt1536 => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_32_Progress8",
-            Self::CyfFt2048 => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2048_16_32_Progress8",
-            Self::CyfFt2304 => "SFNN2_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2304_16_32_Progress8",
+            Self::Halfkahm2 => "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+            Self::Halfkahm2K5 => "SFNNv20_halfkahm2_1024_16_32_k5k5_progress8",
+            Self::Halfkahm2K5Ft1536 => "SFNNv20_halfkahm2_1536_16_32_k5k5_progress8",
+            Self::Halfkahm2K5Ft2048 => "SFNNv20_halfkahm2_2048_16_32_k5k5_progress8",
+            Self::Halfkahm2K5Ft2304 => "SFNNv20_halfkahm2_2304_16_32_k5k5_progress8",
+            Self::CyfThreatNeeCyfEk => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8",
+            Self::Halfkahm2Ft1536 => "SFNNv20_halfkahm2_1536_16_32_k3k3_progress8",
+            Self::Halfkahm2Ft2048 => "SFNNv20_halfkahm2_2048_16_32_k3k3_progress8",
+            Self::Halfkahm2Ft2304 => "SFNNv20_halfkahm2_2304_16_32_k3k3_progress8",
+            Self::CyfFt1536 => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_32_Progress8",
+            Self::CyfFt2048 => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2048_16_32_Progress8",
+            Self::CyfFt2304 => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2304_16_32_Progress8",
         }
     }
 }
@@ -1207,6 +1207,10 @@ impl std::str::FromStr for TrainArch {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let upper = s.to_ascii_uppercase();
+        let canonical = if let Some(suffix) = upper.strip_prefix("SFNN2_") {
+            format!("SFNNV20_{suffix}")
+        } else { upper };
         if s.eq_ignore_ascii_case("KPPT") {
             return Ok(Self::Kppt);
         }
@@ -1216,12 +1220,12 @@ impl std::str::FromStr for TrainArch {
         for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::Halfkahm2K5, Sfnn2Arch::Halfkahm2K5Ft1536, Sfnn2Arch::Halfkahm2K5Ft2048, Sfnn2Arch::Halfkahm2K5Ft2304, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
             Sfnn2Arch::Halfkahm2Ft2048, Sfnn2Arch::Halfkahm2Ft2304, Sfnn2Arch::CyfFt1536,
             Sfnn2Arch::CyfFt2048, Sfnn2Arch::CyfFt2304] {
-            if s.eq_ignore_ascii_case(arch.cli_name()) {
+            if canonical.eq_ignore_ascii_case(arch.cli_name()) {
                 return Ok(Self::Sfnn2(arch));
             }
         }
-        if s.to_ascii_uppercase().starts_with("SFNN2_") {
-            return Err(format!("unsupported SFNN2 training architecture `{s}`; CYF entering-king features use CYF_EK"));
+        if canonical.starts_with("SFNNV20_") {
+            return Err(format!("unsupported SFNNv20 training architecture `{s}`; CYF entering-king features use CYF_EK"));
         }
         NnueArch::from_str(s).map(Self::Nnue)
     }
@@ -30952,6 +30956,10 @@ fn run_one_test_pass(cache: &TestPositionsCache, args: &Args, trainer_outputs: &
 mod tests {
     #[test]
     fn sfnn2_training_arches_parse_separately_from_legacy_sfnn() {
+        let modern: TrainArch = "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8".parse().unwrap();
+        let legacy: TrainArch = "SFNN2_halfkahm2_1024_16_32_k3k3_progress8".parse().unwrap();
+        assert_eq!(modern, legacy);
+        assert!(modern.cli_name().starts_with("SFNNv20_"));
         use super::{Args, Sfnn2Arch, TrainArch};
         use clap::Parser;
         for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
@@ -30966,10 +30974,10 @@ mod tests {
             assert!(args.output_dir().to_string_lossy().contains(arch.cli_name()));
             assert!(args.ensure_sfnn2_training_connected().unwrap_err().contains("not connected yet"));
         }
-        let error = "SFNN2_halfkahm2_CYF_ThreatFull_NEE_EK_1024_16_32_Progress8"
+        let error = "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_EK_1024_16_32_Progress8"
             .parse::<TrainArch>().unwrap_err();
         assert!(error.contains("CYF_EK"));
-        assert!("SFNN2_halfkahm2_1024_15_64_progress8".parse::<TrainArch>().is_err());
+        assert!("SFNNv20_halfkahm2_1024_15_64_progress8".parse::<TrainArch>().is_err());
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
@@ -30977,7 +30985,7 @@ mod tests {
     fn sfnn2_worker_rejects_unimplemented_training_before_writing() {
         let request = serde_json::json!({"args": [
             "--teacher", "unused.bin", "--arch",
-            "SFNN2_halfkahm2_1024_16_32_k3k3_progress8"
+            "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"
         ]});
         let error = match super::worker_args_from_json(&request, "bulletou") {
             Ok(_) => panic!("unsupported SFNN2 worker accepted"),
@@ -30992,7 +31000,7 @@ mod tests {
         use clap::Parser;
         let mut args = super::Args::try_parse_from([
             "bulletou", "--teacher", "unused.bin", "--arch",
-            "SFNN2_halfkahm2_1024_16_32_k3k3_progress8", "--resume", "false",
+            "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8", "--resume", "false",
             "--superbatches", "5", "--save-rate", "2", "--max-epochs", "2",
             "--batch-size", "64", "--positions-per-superbatch", "128",
             "--save-epoch-end", "false", "--lr", "0.001", "--lr-min", "0.0001",
@@ -31048,7 +31056,7 @@ mod tests {
             "{}\nSFNN2,1,2,2,-,-,-,-,0.001,0.001,1,256,unused.bin\n", super::LEARN_LOG_HEADER,
         )).unwrap();
         let args = super::Args::try_parse_from([
-            "bulletou", "--teacher", "unused.bin", "--arch", "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            "bulletou", "--teacher", "unused.bin", "--arch", "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
             "--output", root.to_str().unwrap(), "--resume", "true", "--superbatches", "5", "--max-epochs", "1",
             "--save-rate", "2", "--batch-size", "64", "--positions-per-superbatch", "128",
         ]).unwrap();
@@ -31065,7 +31073,7 @@ mod tests {
     fn sfnn2_schedule_includes_warmup_epoch_zero() {
         use clap::Parser;
         let args = super::Args::try_parse_from([
-            "bulletou", "--teacher", "unused.bin", "--arch", "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            "bulletou", "--teacher", "unused.bin", "--arch", "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
             "--resume", "false", "--superbatches", "5", "--max-epochs", "1", "--warmup-sb", "1",
             "--batch-size", "64", "--positions-per-superbatch", "128",
         ]).unwrap();
@@ -40597,7 +40605,7 @@ mod tests {
     #[test]
     fn scheduled_epoch_warmup_and_qat_resolve() {
         let mut args = Args::try_parse_from(["bulletou", "--teacher", "/dev/null",
-            "--arch", "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+            "--arch", "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
             "--superbatches", "4", "--lr", "0.001", "--warmup-start-lr", "0.0001"]).unwrap();
         args.epoch_settings_json = Some(serde_json::json!({
             "superbatches": {"epoch1": 2, "epoch2": 4},
