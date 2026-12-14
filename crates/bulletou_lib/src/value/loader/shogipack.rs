@@ -323,9 +323,9 @@ impl MiniPosition {
             let sq = file * 9; // rank=0
             pos.board[sq] = Piece::new(Color::White, pt);
         }
-        // 2段目 (rank=1): 角(8二=file7*9+1=64), 飛(2二=file1*9+1=10)
-        pos.board[7 * 9 + 1] = Piece::new(Color::White, PieceType::Bishop);
-        pos.board[9 + 1] = Piece::new(Color::White, PieceType::Rook);
+        // 2段目 (rank=1): 飛(8二=file7*9+1=64), 角(2二=file1*9+1=10)
+        pos.board[7 * 9 + 1] = Piece::new(Color::White, PieceType::Rook);
+        pos.board[9 + 1] = Piece::new(Color::White, PieceType::Bishop);
         // 3段目 (rank=2): 歩9枚
         for file in 0..9 {
             pos.board[file * 9 + 2] = Piece::new(Color::White, PieceType::Pawn);
@@ -338,9 +338,9 @@ impl MiniPosition {
             let sq = file * 9 + 8;
             pos.board[sq] = Piece::new(Color::Black, pt);
         }
-        // 8段目 (rank=7): 飛(8八=file7*9+7=70), 角(2八=file1*9+7=16)
-        pos.board[7 * 9 + 7] = Piece::new(Color::Black, PieceType::Rook);
-        pos.board[9 + 7] = Piece::new(Color::Black, PieceType::Bishop);
+        // 8段目 (rank=7): 角(8八=file7*9+7=70), 飛(2八=file1*9+7=16)
+        pos.board[7 * 9 + 7] = Piece::new(Color::Black, PieceType::Bishop);
+        pos.board[9 + 7] = Piece::new(Color::Black, PieceType::Rook);
         // 7段目 (rank=6): 歩9枚
         for file in 0..9 {
             pos.board[file * 9 + 6] = Piece::new(Color::Black, PieceType::Pawn);
@@ -1263,15 +1263,58 @@ mod tests {
         assert_eq!(p.piece_type, PieceType::Pawn);
         assert_eq!(p.color, Color::Black);
 
-        // 後手飛 (2二 = file1*9+1 = 10)
-        let p = board.board[10];
-        assert_eq!(p.piece_type, PieceType::Rook);
-        assert_eq!(p.color, Color::White);
+        for (square, color, piece_type) in [
+            (10, Color::White, PieceType::Bishop),
+            (64, Color::White, PieceType::Rook),
+            (70, Color::Black, PieceType::Bishop),
+            (16, Color::Black, PieceType::Rook),
+        ] {
+            assert_eq!(board.board[square].piece_type, piece_type, "square={square}");
+            assert_eq!(board.board[square].color, color, "square={square}");
+        }
+    }
 
-        // 先手角 (8八 = file7*9+7 = 70 ではなく 2八 = file1*9+7 = 16)
-        let p = board.board[16];
-        assert_eq!(p.piece_type, PieceType::Bishop);
-        assert_eq!(p.color, Color::Black);
+    #[test]
+    fn hirate_flag_and_hcp_start_expand_to_same_positions() {
+        // Standard start position, encoded independently as HCP.
+        const STARTPOS_HCP: [u8; 32] = [
+            88, 164, 73, 33, 12, 215, 87, 33, 126, 142, 77, 33, 44, 175, 66, 120,
+            20, 194, 171, 16, 158, 77, 33, 44, 215, 95, 33, 62, 142, 73, 33, 12,
+        ];
+        let flag_path = temporary_pack_path("hirate-flag");
+        let hcp_path = temporary_pack_path("hirate-hcp");
+        let mut by_flag = vec![1u8];
+        let mut by_hcp = vec![0u8];
+        by_hcp.extend_from_slice(&STARTPOS_HCP);
+        by_hcp.extend_from_slice(&1u16.to_le_bytes());
+        // 7六歩, 3四歩, 2二角成, 同飛, then the end marker.
+        for bytes in [&mut by_flag, &mut by_hcp] {
+            for (ply, mv) in [59u16 | (60 << 7), 21 | (20 << 7), 10 | (70 << 7) | 0x4000, 10 | (64 << 7)]
+                .into_iter().enumerate()
+            {
+                bytes.extend_from_slice(&mv.to_le_bytes());
+                bytes.extend_from_slice(&(ply as i16 * 10).to_le_bytes());
+            }
+            bytes.extend_from_slice(&(1u16 | (1 << 7)).to_le_bytes());
+            bytes.push(0);
+        }
+        std::fs::write(&flag_path, &by_flag).unwrap();
+        std::fs::write(&hcp_path, &by_hcp).unwrap();
+        let read = |path: &std::path::Path| {
+            let mut reader = ShogiPackGameReader::open(path).unwrap();
+            let game = reader.next_game().unwrap().unwrap();
+            assert!(reader.next_game().unwrap().is_none());
+            game
+        };
+        let flag_game = read(&flag_path);
+        let hcp_game = read(&hcp_path);
+        assert_eq!(flag_game.len(), 4);
+        assert_eq!(flag_game.len(), hcp_game.len());
+        for (flag, hcp) in flag_game.iter().zip(&hcp_game) {
+            assert_eq!(flag.as_bytes(), hcp.as_bytes());
+        }
+        std::fs::remove_file(flag_path).unwrap();
+        std::fs::remove_file(hcp_path).unwrap();
     }
 
     #[test]
