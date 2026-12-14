@@ -1165,6 +1165,7 @@ enum Sfnn2Arch {
     Halfkahm2K8Ft1536,
     Halfkahm2K8Ft2048,
     Halfkahm2K8Ft2304,
+    Halfkahm2K8Hand4,
     CyfThreatNeeCyfEk,
     Halfkahm2Ft1536,
     Halfkahm2Ft2048,
@@ -1186,6 +1187,7 @@ impl Sfnn2Arch {
             Self::Halfkahm2K8Ft1536 => "SFNNv20_halfkahm2_1536_16_32_k8k8_progress8",
             Self::Halfkahm2K8Ft2048 => "SFNNv20_halfkahm2_2048_16_32_k8k8_progress8",
             Self::Halfkahm2K8Ft2304 => "SFNNv20_halfkahm2_2304_16_32_k8k8_progress8",
+            Self::Halfkahm2K8Hand4 => "SFNNv20_halfkahm2_1024_16_32_k8k8_progress8_hand4",
             Self::CyfThreatNeeCyfEk => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8",
             Self::Halfkahm2Ft1536 => "SFNNv20_halfkahm2_1536_16_32_k3k3_progress8",
             Self::Halfkahm2Ft2048 => "SFNNv20_halfkahm2_2048_16_32_k3k3_progress8",
@@ -1244,7 +1246,7 @@ impl std::str::FromStr for TrainArch {
         if s.eq_ignore_ascii_case("KPP_KKPT") || s.eq_ignore_ascii_case("KPP-KKPT") {
             return Ok(Self::KppKkpt);
         }
-        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::Halfkahm2K5, Sfnn2Arch::Halfkahm2K5Ft1536, Sfnn2Arch::Halfkahm2K5Ft2048, Sfnn2Arch::Halfkahm2K5Ft2304, Sfnn2Arch::Halfkahm2K8, Sfnn2Arch::Halfkahm2K8Ft1536, Sfnn2Arch::Halfkahm2K8Ft2048, Sfnn2Arch::Halfkahm2K8Ft2304, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
+        for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::Halfkahm2K5, Sfnn2Arch::Halfkahm2K5Ft1536, Sfnn2Arch::Halfkahm2K5Ft2048, Sfnn2Arch::Halfkahm2K5Ft2304, Sfnn2Arch::Halfkahm2K8, Sfnn2Arch::Halfkahm2K8Ft1536, Sfnn2Arch::Halfkahm2K8Ft2048, Sfnn2Arch::Halfkahm2K8Ft2304, Sfnn2Arch::Halfkahm2K8Hand4, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
             Sfnn2Arch::Halfkahm2Ft2048, Sfnn2Arch::Halfkahm2Ft2304, Sfnn2Arch::CyfFt1536,
             Sfnn2Arch::CyfFt2048, Sfnn2Arch::CyfFt2304] {
             if canonical.eq_ignore_ascii_case(arch.cli_name()) {

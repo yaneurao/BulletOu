@@ -21,6 +21,7 @@ enum ReferenceArch {
     HalfkaK8Ft1536,
     HalfkaK8Ft2048,
     HalfkaK8Ft2304,
+    HalfkaK8Hand4,
     Cyf,
     Halfka1536,
     Halfka2048,
@@ -38,7 +39,7 @@ impl ReferenceArch {
         if canonical == OLD_CYF_ARCH {
             Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
         } else {
-            for arch in [Self::Halfka,Self::HalfkaK5,Self::HalfkaK5Ft1536,Self::HalfkaK5Ft2048,Self::HalfkaK5Ft2304,Self::HalfkaK8,Self::HalfkaK8Ft1536,Self::HalfkaK8Ft2048,Self::HalfkaK8Ft2304,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
+            for arch in [Self::Halfka,Self::HalfkaK5,Self::HalfkaK5Ft1536,Self::HalfkaK5Ft2048,Self::HalfkaK5Ft2304,Self::HalfkaK8,Self::HalfkaK8Ft1536,Self::HalfkaK8Ft2048,Self::HalfkaK8Ft2304,Self::HalfkaK8Hand4,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
                 Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304] {
                 if canonical.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
             }
@@ -46,14 +47,15 @@ impl ReferenceArch {
         }
     }
     fn width(self) -> usize {
-        match self { Self::Halfka | Self::HalfkaK5 | Self::HalfkaK8 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::HalfkaK8Ft1536 | Self::Cyf1536 => 1536,
+        match self { Self::Halfka | Self::HalfkaK5 | Self::HalfkaK8 | Self::HalfkaK8Hand4 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::HalfkaK8Ft1536 | Self::Cyf1536 => 1536,
             Self::Halfka2048 | Self::HalfkaK5Ft2048 | Self::HalfkaK8Ft2048 | Self::Cyf2048 => 2048, Self::Halfka2304 | Self::HalfkaK5Ft2304 | Self::HalfkaK8Ft2304 | Self::Cyf2304 => 2304 }
     }
     fn is_k5(self) -> bool { matches!(self, Self::HalfkaK5 | Self::HalfkaK5Ft1536 | Self::HalfkaK5Ft2048 | Self::HalfkaK5Ft2304) }
     fn is_k8(self) -> bool { matches!(self, Self::HalfkaK8 | Self::HalfkaK8Ft1536 | Self::HalfkaK8Ft2048 | Self::HalfkaK8Ft2304) }
     fn is_cyf(self) -> bool { matches!(self, Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304) }
     fn name(self) -> String {
-        if self.is_cyf() { format!("SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
+        if self == Self::HalfkaK8Hand4 { "SFNNV20_HALFKAHM2_1024_16_32_K8K8_PROGRESS8_HAND4".into() }
+        else if self.is_cyf() { format!("SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
         else { format!("SFNNV20_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k8() { "K8K8" } else if self.is_k5() { "K5K5" } else { "K3K3" }) }
     }
     fn feature(self) -> CudaCppSfnnFeatureKind {
@@ -63,10 +65,10 @@ impl ReferenceArch {
         self.feature().base_input_size()
     }
     fn stacks(self) -> usize {
-        if self.is_cyf() { 8 } else if self.is_k8() { 512 } else if self.is_k5() { 200 } else { 72 }
+        if self == Self::HalfkaK8Hand4 { 2048 } else if self.is_cyf() { 8 } else if self.is_k8() { 512 } else if self.is_k5() { 200 } else { 72 }
     }
     fn layerstack(self) -> Result<LayerStackMode, String> {
-        parse_sfnn_layerstack_spec(if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
+        parse_sfnn_layerstack_spec(if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
     }
 }
 
@@ -247,7 +249,7 @@ fn make_sfnn2_runner(
             stacks: arch.stacks(), shared_l1: true,
         }, seed).map_err(str::to_owned)?.groups;
         if pair {
-            let axes = if arch.is_cyf() { 8 } else if arch.is_k8() { 536 } else if arch.is_k5() { 218 } else { 86 };
+            let axes = if arch == ReferenceArch::HalfkaK8Hand4 { 828 } else if arch.is_cyf() { 8 } else if arch.is_k8() { 536 } else if arch.is_k5() { 218 } else { 86 };
             initial.push(vec![0.0; axes * 16 * arch.width()]);
             initial.push(vec![0.0; axes * 16]);
         }
@@ -1689,16 +1691,17 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
         return Err("SFNN2 reference expects FT and L1 factorizers".into());
     }
     let fold = |residual: &[f32], shared: &[f32], axis: &[f32], stride: usize| -> Result<Vec<f32>, String> {
-        let stacks = arch.stacks(); let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else { 8 };
+        let stacks = arch.stacks(); let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else if stacks == 2048 { 828 } else { 8 };
         if residual.len() != stacks*stride || shared.len() != stride || axis.len() != axes*stride {
             return Err("invalid SFNN2 pair L1 export shape".into());
         }
         let mut out = vec![0.0; residual.len()];
         for b in 0..stacks {
-            let p = b % 8; let king = b / 8;
+            let p = b % 8; let king = (b / 8) % 64; let hand = b / 512;
             let terms = if stacks == 72 { vec![king/3, 3+king%3, 6+p*9+king, 78+p] }
                 else if stacks == 200 { vec![king/5, 5+king%5, 10+p*25+king, 210+p] }
-                else if stacks == 512 { vec![king/8, 8+king%8, 16+p*64+king, 528+p] } else { vec![p] };
+                else if stacks == 512 { vec![king/8, 8+king%8, 16+p*64+king, 528+p] }
+                else if stacks == 2048 { vec![king/8, 8+king%8, 16+hand/2, 18+hand%2, 20+hand*64+king, 276+p*64+king, 788+p*4+hand, 820+p] } else { vec![p] };
             for i in 0..stride {
                 let mut factor = shared[i];
                 for &a in &terms { factor += axis[a*stride+i]; }
@@ -2815,6 +2818,29 @@ mod tests {
     }
 
     #[test]
+    fn hand4_k8_pair_export_writes_all_2048_buckets() {
+        let arch = ReferenceArch::HalfkaK8Hand4;
+        let width=arch.width(); let stacks=arch.stacks(); let rows=arch.rows();
+        let mut groups=vec![vec![0.0;(rows+1629)*width],vec![0.0;width],
+            vec![0.0;stacks*16*width],vec![0.0;stacks*16],vec![0.0;stacks*1024],vec![0.0;stacks*32],
+            vec![0.0;stacks*96],vec![0.0;stacks],vec![0.0;16*width],vec![0.0;16],
+            vec![0.0;828*16*width],vec![0.0;828*16]];
+        for axis in [0,8,16,18,20,276,788,820,7,15,17,19,275,787,819,827] {
+            groups[11][axis*16]=1.0/16384.0;
+        }
+        let root=std::env::temp_dir().join(format!("bulletou-hand4-k8-export-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path=root.join("nn.bin");
+        export_nn_bin(&path,&groups,arch).unwrap();
+        let net=sfnn2_file::Network::read_layout(std::fs::File::open(&path).unwrap(),
+            &arch.name(),rows,stacks,width).unwrap();
+        assert_eq!(net.buckets.len(),2048);
+        assert_eq!(net.buckets[0].b1[0],8);
+        assert_eq!(net.buckets[2047].b1[0],8);
+        std::fs::remove_file(path).unwrap(); std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn k8_sfnnv20_architectures_use_512_stacks() {
         for width in [1024, 1536, 2048, 2304] {
             let name = format!("SFNNv20_halfkahm2_{width}_16_32_k8k8_progress8");
@@ -2826,6 +2852,16 @@ mod tests {
             assert_eq!(layer.num_stacks(), 512);
             assert_eq!(layer.factorizer_king_axis_dim(), 8);
         }
+    }
+
+    #[test]
+    fn hand4_k8_sfnnv20_architecture_uses_2048_stacks() {
+        let name="SFNNv20_halfkahm2_1024_16_32_k8k8_progress8_hand4";
+        assert!(matches!(name.parse::<TrainArch>().unwrap(),TrainArch::Sfnn2(_)));
+        let arch=ReferenceArch::parse(name).unwrap();
+        assert_eq!((arch.width(),arch.stacks()),(1024,2048));
+        let layer=arch.layerstack().unwrap();
+        assert_eq!((layer.num_stacks(),layer.factorizer_king_axis_dim(),layer.factorizer_hand_axis_dim()),(2048,8,2));
     }
 
     #[test]

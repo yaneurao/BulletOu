@@ -352,10 +352,29 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "GPU benchmark: allocates about 0.4 GiB"]
+    fn benchmark_hand4_k8_pair_l1() {
+        let ctx=Context::new(0).unwrap();
+        let stacks=2048; let stride=16*1024; let axes=828;
+        let residual=F32Buffer::new(&ctx,stacks*stride).unwrap();
+        let shared=F32Buffer::new(&ctx,stride).unwrap();
+        let axis=F32Buffer::new(&ctx,axes*stride).unwrap();
+        let out=F32Buffer::new(&ctx,stacks*stride).unwrap();
+        for mode in 0..=2 {
+            let run=|| pair_l1(&ctx,&residual,&shared,&axis,if mode==0 {Some(&out)} else {None},stride,stacks,mode).unwrap();
+            run(); ctx.synchronize().unwrap();
+            let start=std::time::Instant::now();
+            for _ in 0..5 { run(); }
+            ctx.synchronize().unwrap();
+            eprintln!("hand4-k8 pair mode={mode} mean_ms={:.3}",start.elapsed().as_secs_f64()*200.0);
+        }
+    }
+
+    #[test]
     fn pair_fold_gradients_and_effective_clip_match_reference() {
         let ctx = Context::new(0).unwrap();
-        for stacks in [8usize, 72, 200, 512] {
-            let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else { 8 }; let stride = 3;
+        for stacks in [8usize, 72, 200, 512, 2048] {
+            let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else if stacks == 2048 { 828 } else { 8 }; let stride = 3;
             let residual: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 7.0 - 3.0) * 0.4).collect();
             let shared = vec![0.1, -0.2, 0.3];
             let axis: Vec<f32> = (0..axes*stride).map(|i| (i as f32 % 11.0 - 5.0) * 0.01).collect();
@@ -369,10 +388,11 @@ mod tests {
             pair_l1(&ctx,&g,&sg,&ag,None,stride,stacks,1).unwrap();
             let mut expected_s = vec![0.0; stride]; let mut expected_a = vec![0.0; axes*stride];
             for b in 0..stacks {
-                let p=b%8; let k=b/8;
+                let p=b%8; let k=(b/8)%64; let h=b/512;
                 let terms = if stacks == 72 { vec![k/3,3+k%3,6+p*9+k,78+p] }
                     else if stacks == 200 { vec![k/5,5+k%5,10+p*25+k,210+p] }
-                    else if stacks == 512 { vec![k/8,8+k%8,16+p*64+k,528+p] } else { vec![p] };
+                    else if stacks == 512 { vec![k/8,8+k%8,16+p*64+k,528+p] }
+                    else if stacks == 2048 { vec![k/8,8+k%8,16+h/2,18+h%2,20+h*64+k,276+p*64+k,788+p*4+h,820+p] } else { vec![p] };
                 for i in 0..stride {
                     let mut factor=shared[i];
                     for &id in &terms { factor += axis[id*stride+i]; expected_a[id*stride+i] += grad[b*stride+i]; }
