@@ -104,7 +104,7 @@ __global__ void sfnn2_ft_reference_kernel(
 // Unquantized FT forward: adjacent units share sparse index decoding.
 template<int Units>
 __global__ void sfnn2_ft_float_forward_pair(const int* stm, const int* nstm,
-    const float* weights, const float* bias, float* output, size_t batch, size_t active,
+    const float* weights, const float* bias, float* output, float* float_cache, size_t batch, size_t active,
     size_t rows, size_t width, size_t base, size_t virtual_rows, float alpha) {
     const size_t t=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if (t>=batch*(width/Units)) return;
@@ -117,7 +117,10 @@ __global__ void sfnn2_ft_float_forward_pair(const int* stm, const int* nstm,
         const int row=indices[j];
         if (row<0) continue;
         if (static_cast<size_t>(row)>=(virtual_rows ? base : rows)) {
-            for (int k=0;k<Units;++k) output[sample*width+column+k]=NAN;
+            for (int k=0;k<Units;++k) {
+                const size_t out=sample*width+column+k; output[out]=NAN;
+                if (float_cache) { float_cache[2*out]=NAN; float_cache[2*out+1]=NAN; }
+            }
             return;
         }
         const size_t offset=static_cast<size_t>(row)*width+unit;
@@ -135,8 +138,11 @@ __global__ void sfnn2_ft_float_forward_pair(const int* stm, const int* nstm,
     }
     constexpr float cap=255.0f/256.0f;
     #pragma unroll
-    for (int k=0;k<Units;++k)
-        output[sample*width+column+k]=fminf(cap,fmaxf(0.0f,x[k]))*fminf(cap,fmaxf(0.0f,y[k]));
+    for (int k=0;k<Units;++k) {
+        const size_t out=sample*width+column+k;
+        output[out]=fminf(cap,fmaxf(0.0f,x[k]))*fminf(cap,fmaxf(0.0f,y[k]));
+        if (float_cache) { float_cache[2*out]=x[k]; float_cache[2*out+1]=y[k]; }
+    }
 }
 
 // Adjacent channels share each sparse-feature lookup. Fake quantization
@@ -332,6 +338,40 @@ __global__ void sfnn2_ft_float_pregrad_bias_tile(const int* stm, const int* nstm
     }
 }
 
+// Use the exact, unquantized forward accumulators for the FT derivative.
+__global__ void sfnn2_ft_float_cached_pregrad(const float* upstream, const float* cache,
+    __half* first_half, __half* second_half, float* first_float, float* second_float,
+    float* gb, size_t batch, size_t width, unsigned long long* counts) {
+    __shared__ float sx[4][64], sy[4][64];
+    const unsigned slot=threadIdx.x/64, u=threadIdx.x%64;
+    const size_t tiles=width/64, sample=(static_cast<size_t>(blockIdx.x)/tiles)*4+slot;
+    const size_t column=(static_cast<size_t>(blockIdx.x)%tiles)*64+u;
+    const size_t half=width/2, unit=column%half;
+    float dx=0.0f, dy=0.0f;
+    if (sample<batch) {
+        const size_t t=sample*width+column;
+        const float x=cache[2*t], y=cache[2*t+1], g=upstream[t];
+        constexpr float cap=255.0f/256.0f;
+        const float cx=fminf(cap,fmaxf(0.0f,x)), cy=fminf(cap,fmaxf(0.0f,y));
+        dx=x>0.0f && x<cap ? g*cy : 0.0f;
+        dy=y>0.0f && y<cap ? g*cx : 0.0f;
+        if (first_half) {
+            __half* pre=(column<half ? first_half : second_half)+sample*width;
+            const float scale=16384.0f*static_cast<float>(batch);
+            pre[unit]=sfnn_scaled_half_gradient(dx,scale,counts);
+            pre[unit+half]=sfnn_scaled_half_gradient(dy,scale,counts);
+        } else {
+            float* pre=(column<half ? first_float : second_float)+sample*width;
+            pre[unit]=dx; pre[unit+half]=dy;
+        }
+    }
+    sx[slot][u]=dx; sy[slot][u]=dy; __syncthreads();
+    if (slot==0) {
+        atomicAdd(gb+unit,(sx[0][u]+sx[1][u])+(sx[2][u]+sx[3][u]));
+        atomicAdd(gb+unit+half,(sy[0][u]+sy[1][u])+(sy[2][u]+sy[3][u]));
+    }
+}
+
 // Four positions share a tile of 64 channels. Reduce their bias gradients
 // before updating global memory; weight gradients keep per-position rounding.
 __global__ void sfnn2_ft_pregrad_bias_tile(const float* upstream, const float* output,
@@ -402,6 +442,15 @@ __global__ void sfnn2_ft_virtual_grad_kernel(float* gradients, size_t base, size
     gradients[base * width + t] = alpha * sum;
 }
 
+// Leave space for the FT gradient scratch and later validation buffers.
+extern "C" int bulletou_sfnn2_float_cache_fits(BulletOuCudaCppContext* ctx, size_t cache_bytes) {
+    if (!ctx || set_context_device(ctx)) return 0;
+    size_t free_bytes=0,total_bytes=0;
+    if (cudaMemGetInfo(&free_bytes,&total_bytes)!=cudaSuccess) return 0;
+    constexpr size_t reserve=static_cast<size_t>(3)*1024*1024*1024;
+    return free_bytes>reserve && cache_bytes<=(free_bytes-reserve)/2;
+}
+
 extern "C" int bulletou_sfnn2_ft_reference(
     BulletOuCudaCppContext* ctx, BulletOuCudaCppI32Buffer* stm, BulletOuCudaCppI32Buffer* nstm,
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* upstream,
@@ -437,13 +486,15 @@ extern "C" int bulletou_sfnn2_ft_reference(
             reinterpret_cast<const signed char*>(quant_ft->ptr),batch,active,rows,width,base,virtual_rows,alpha);
         return check_kernel_launch("SFNN2 transposed FT forward");
     }
-    if (!upstream && !cache && qat == 0 && width % 4 == 0 &&
+    const bool float_cache = qat == 0 && cache && cache->len >= 2*batch*width &&
+        std::getenv("BULLETOU_SFNN2_FLOAT_FT_FORWARD_REFERENCE") == nullptr;
+    if (!upstream && (!cache || float_cache) && qat == 0 && width % 4 == 0 &&
         std::getenv("BULLETOU_SFNN2_FLOAT_FT_FORWARD_REFERENCE") == nullptr) {
         const bool four = width % 8 == 0 && std::getenv("BULLETOU_SFNN2_FLOAT_FT_FORWARD_FOUR") != nullptr;
         int pair_blocks=0;
         if (block_count_1d(batch*(width/(four ? 4 : 2)),256,&pair_blocks,"SFNN2 float FT pair forward")) return -1;
-        if (four) sfnn2_ft_float_forward_pair<4><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,output->ptr,batch,active,rows,width,base,virtual_rows,alpha);
-        else sfnn2_ft_float_forward_pair<2><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,output->ptr,batch,active,rows,width,base,virtual_rows,alpha);
+        if (four) sfnn2_ft_float_forward_pair<4><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,output->ptr,float_cache ? cache->ptr : nullptr,batch,active,rows,width,base,virtual_rows,alpha);
+        else sfnn2_ft_float_forward_pair<2><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,output->ptr,float_cache ? cache->ptr : nullptr,batch,active,rows,width,base,virtual_rows,alpha);
         return check_kernel_launch("SFNN2 float FT pair forward");
     }
     if (!upstream && cache && quant_ft && qat == 2 && width % 4 == 0 &&
@@ -463,7 +514,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
                 batch,active,rows,width,base,virtual_rows,alpha);
         return check_kernel_launch("SFNN2 FT pair forward");
     }
-    // For unquantized training, cache opts in to inverse gathering; its contents are unused.
+    // A full-sized float cache stores exact unquantized accumulators; the smaller cache selects recomputation.
     if (upstream && cache && (qat == 0 || qat == 2) && sfnn_hm2_or_cyf_base(base) &&
         virtual_rows && (width == 1024 || width == 1536 || width == 2048 || width == 2304) && batch >= 1024 &&
         std::getenv("BULLETOU_SFNN2_FT_REFERENCE") == nullptr) {
@@ -487,7 +538,11 @@ extern "C" int bulletou_sfnn2_ft_reference(
             if (ensure_f32_scratch(&ctx->sfnn2_ft_float_grads,&ctx->sfnn2_ft_float_grads_len,2*n,"SFNN2 FT float gradients")) return -1;
             first_f32=ctx->sfnn2_ft_float_grads; second_f32=first_f32+n;
         }
-        if (qat == 0 && std::getenv("BULLETOU_SFNN2_FLOAT_FT_BIAS_REFERENCE") != nullptr) {
+        if (qat == 0 && float_cache) {
+            const size_t tile_blocks=((batch+3)/4)*(width/64);
+            sfnn2_ft_float_cached_pregrad<<<static_cast<unsigned>(tile_blocks),256,0,ctx->stream>>>(upstream->ptr,cache->ptr,
+                first,second,first_f32,second_f32,gb->ptr,batch,width,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr);
+        } else if (qat == 0 && std::getenv("BULLETOU_SFNN2_FLOAT_FT_BIAS_REFERENCE") != nullptr) {
             sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
                 upstream->ptr,output->ptr,gw->ptr,gb->ptr,batch,active,rows,width,qat,base,virtual_rows,alpha,nullptr,nullptr,
                 half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,first,second,first_f32,second_f32);

@@ -5,6 +5,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_float_cache_fits(ctx: *mut ffi::BulletOuCudaCppContext, cache_bytes: usize) -> i32;
     fn bulletou_sfnn2_loss_sum(ctx: *mut ffi::BulletOuCudaCppContext,
         samples: *mut ffi::BulletOuCudaCppF32Buffer, sum: *mut ffi::BulletOuCudaCppF32Buffer,
         mean: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize) -> i32;
@@ -96,6 +97,8 @@ pub struct Runner {
     gradients: Vec<F32Buffer>,
     ft_out: F32Buffer,
     ft_cache: F32Buffer,
+    float_ft_cache: RefCell<Option<F32Buffer>>,
+    float_ft_cache_unavailable: Cell<bool>,
     quant_ft: F32Buffer,
     dense_out: F32Buffer,
     dense_cache: F32Buffer,
@@ -227,6 +230,8 @@ impl Runner {
             gradients,
             ft_out: F32Buffer::new(ctx, batch * width)?,
             ft_cache: F32Buffer::new(ctx, (batch * width + 1) / 2)?,
+            float_ft_cache: RefCell::new(None),
+            float_ft_cache_unavailable: Cell::new(false),
             quant_ft: F32Buffer::new(ctx, (factorizer.map_or(rows, |f| f.base) * width + 3) / 4)?,
             dense_out: F32Buffer::new(ctx, batch)?,
             dense_cache: F32Buffer::new(ctx, batch * 145)?,
@@ -439,6 +444,20 @@ impl Runner {
         if qat {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
         }
+        let eligible_float_cache = !qat && self.transpose_ft && self.batch >= 1024
+            && self.factorizer.is_some_and(|f| matches!(f.base, 73_305 | 74_601 | 290_025 | 291_321))
+            && std::env::var_os("BULLETOU_SFNN2_FLOAT_FT_CACHE_REFERENCE").is_none()
+            && std::env::var_os("BULLETOU_SFNN2_FLOAT_FT_FORWARD_REFERENCE").is_none();
+        let mut float_cache = self.float_ft_cache.borrow_mut();
+        if eligible_float_cache && float_cache.is_none() && !self.float_ft_cache_unavailable.get() {
+            let cache_len = 2 * self.batch * self.width;
+            if unsafe { bulletou_sfnn2_float_cache_fits(ctx.as_ptr(), cache_len * std::mem::size_of::<f32>()) } != 0 {
+                *float_cache = F32Buffer::new(ctx, cache_len).ok();
+            }
+            if float_cache.is_none() { self.float_ft_cache_unavailable.set(true); }
+        }
+        if qat { *float_cache = None; self.float_ft_cache_unavailable.set(false); }
+        let use_float_cache = eligible_float_cache && float_cache.is_some();
         let transpose = self.transpose_ft;
         let fused_transpose = qat && transpose && self.width % 128 == 0
             && (std::env::var_os("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE").is_some()
@@ -462,7 +481,7 @@ impl Runner {
             self.width,
             if qat { 2 } else { 0 },
             self.factorizer,
-            qat.then_some(&self.ft_cache),
+            if qat { Some(&self.ft_cache) } else if use_float_cache { float_cache.as_ref() } else { None },
             qat.then_some(&self.quant_ft),
             false,
             fused_transpose,
@@ -558,7 +577,7 @@ impl Runner {
             self.width,
             if qat { 2 } else { 0 },
             self.factorizer,
-            Some(&self.ft_cache),
+            if use_float_cache { float_cache.as_ref() } else { Some(&self.ft_cache) },
             qat.then_some(&self.quant_ft),
             self.ft_half_gradients.get(),
         )?;
@@ -768,6 +787,31 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn float_ft_cache_fallback_and_qat_transition() {
+        let ctx=Context::new(0).unwrap();
+        let (batch,width,base,rows)=(1024,4,73_305,73_306);
+        let ft=vec![0.01;rows*width]; let ft_bias=vec![0.25;width];
+        let mut runner=Runner::new_with_factorizer(&ctx,batch,1,rows,width,1,InitialWeights {
+            ft:&ft,ft_bias:&ft_bias,l1:&vec![0.01;16*width],l1_bias:&[0.1;16],
+            l2:&[0.02;1024],l2_bias:&[0.1;32],output:&[0.01;96],output_bias:&[0.0],
+        },Some(sfnn2_ft::Factorizer {base,virtual_rows:1,alpha:0.5})).unwrap();
+        runner.transpose_ft=true;
+        let ids=vec![0;batch]; let buckets=vec![0;batch]; let targets=vec![0.8;batch]; let entries=vec![1.0;batch];
+        let run=|qat:bool,step| {
+            let p=RangerUpdateParams { radam:RAdamUpdateParams {step,learning_rate:0.001,..Default::default()},
+                lookahead_period:u64::MAX,..Default::default() };
+            runner.step_with_qat(&ctx,Batch {stm:&ids,nstm:&ids,buckets:&buckets,targets:&targets,entry_weights:&entries},
+                p,ScalarLossKind::BceWithLogits,1.0,qat).unwrap();
+        };
+        runner.float_ft_cache_unavailable.set(true);
+        run(false,1);
+        assert!(runner.float_ft_cache.borrow().is_none(),"allocation fallback must use recomputation");
+        *runner.float_ft_cache.borrow_mut()=Some(F32Buffer::new(&ctx,2*batch*width).unwrap());
+        run(true,2);
+        assert!(runner.float_ft_cache.borrow().is_none(),"QAT transition must release float cache");
+        assert!(!runner.float_ft_cache_unavailable.get());
+    }
     #[test]
     fn unquantized_transpose_training_matches_sample_major() {
         let ctx = Context::new(0).unwrap();

@@ -14,6 +14,7 @@
 
 - [SFNN2 HalfKA_hm2 1024-16-32 仕様](ft8/sfnn2-halfkahm2-1024-16-32.md) — 構造、整数演算、nn.bin形式、照合例と検証方針。実装中。
 - [SFNN2 FT定期clip比較（2026-12-08）](ft8/sfnn2-ft-clip-comparison-20261208.md) — 実教師32 sbのqacc・qlossと範囲超過の比較。
+- [SFNNv20 QAT????FT cache????2026-12-14?](ft8/sfnnv20-float-ft-cache-speed-20261214.md)
 - [SFNN2 FT backward speed (2026-12-08)](ft8/sfnn2-ft-backward-speed-20261208.md)
 - [SFNN2 L1 backward speed (2026-12-08)](ft8/sfnn2-l1-backward-speed-20261208.md)
 - [SFNN2 FT bias speed (2026-12-08)](ft8/sfnn2-ft-bias-speed-20261208.md)

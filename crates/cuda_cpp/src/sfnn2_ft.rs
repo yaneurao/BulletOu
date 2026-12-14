@@ -431,6 +431,7 @@ mod tests {
             let reference_weights = F32Buffer::new(&ctx, rows * width).unwrap();
             let fast_bias = F32Buffer::new(&ctx, width).unwrap();
             let reference_bias = F32Buffer::new(&ctx, width).unwrap();
+            let float_cache=F32Buffer::new(&ctx,2*batch*width).unwrap();
             let factor = Some(Factorizer { base, virtual_rows, alpha: 0.5 });
             let run = |gradient, cache_arg, half| forward_backward_factorized_mode(
                 &ctx, &stm, &nstm, &weights, &bias, &out, gradient, batch, active,
@@ -454,6 +455,18 @@ mod tests {
                 }
                 for (a, b) in fast_bias.download(&ctx).unwrap().iter().zip(reference_bias.download(&ctx).unwrap()) {
                     assert!((a - b).abs() <= 1e-5 * (1.0 + b.abs()), "fast={a} reference={b}");
+                }
+                if qat == 0 {
+                    run(None,Some(&float_cache),half);
+                    run(Some(Gradients { upstream:&upstream,weights:&fast_weights,bias:&fast_bias }),Some(&float_cache),half);
+                    if half { assert_eq!(fast_counts.unwrap(),ctx.take_ft_half_grad_counts().unwrap()); }
+                    let cached=probe(&ctx,&fast_weights,&offsets).unwrap();
+                    for (a,b) in cached.iter().zip(&reference) {
+                        assert!((a-b).abs() <= 1e-5*(1.0+b.abs()),"cached={a} reference={b}");
+                    }
+                    for (a,b) in fast_bias.download(&ctx).unwrap().iter().zip(reference_bias.download(&ctx).unwrap()) {
+                        assert!((a-b).abs() <= 1e-5*(1.0+b.abs()),"cached={a} reference={b}");
+                    }
                 }
             }
         }
