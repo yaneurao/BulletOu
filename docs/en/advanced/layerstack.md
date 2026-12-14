@@ -36,7 +36,7 @@ BulletOu's SFNN LayerStack selection is the product of three independent axes.
 | Split | What it looks at | Architecture-name parts | Bucket count |
 |---|---|---|---:|
 | hand | side-to-move / non-side hand pieces | omitted, `hand4`, `hand16`, `hand64`, `hand64z`, `hand256`, `hand1024` | 1 / 4 / 16 / 64 / 64 / 256 / 1024 |
-| king | side-to-move / non-side king positions | omitted, `k3k3`, `k9k9`, `k9k9z`, `k13k13z`, `k21k21`, `k21k21z`, `k29k29` | 1 / 9 / 81 / 81 / 169 / 441 / 441 / 841 |
+| king | side-to-move / non-side king positions | omitted, `k3k3`, `k5k5`, `k8k8`, `k9k9`, `k9k9z`, `k13k13z`, `k21k21`, `k21k21z`, `k29k29` | 1 / 9 / 25 / 64 / 81 / 81 / 169 / 441 / 441 / 841 |
 | progress | game progress | omitted, `progress2`, `progress3`, `progress4`, `progress8`, `progress16`, `progress32` | 1 / 2 / 3 / 4 / 8 / 16 / 32 |
 
 The final stack count is a product.
@@ -45,6 +45,10 @@ The final stack count is a product.
 |---|---:|---:|---:|---:|
 | `SFNN_halfka2_1024_7_64` | 1 | 1 | 1 | 1 |
 | `SFNN_halfka2_1024_7_64_k3k3` | 1 | 9 | 1 | 9 |
+| `SFNN_halfka2_1024_7_64_k5k5` | 1 | 25 | 1 | 25 |
+| `SFNN_halfka2_1024_7_64_k8k8` | 1 | 64 | 1 | 64 |
+| `SFNNv20_halfkahm2_1024_16_32_k8k8_progress8` | 1 | 64 | 8 | 512 |
+| `SFNNv20_halfkahm2_1024_16_32_k8k8_progress8_hand4` | 4 | 64 | 8 | 2048 |
 | `SFNN_halfka2_1024_7_64_k9k9z` | 1 | 81 | 1 | 81 |
 | `SFNN_halfka2_1024_7_64_k13k13z` | 1 | 169 | 1 | 169 |
 | `SFNN_halfka2_1024_7_64_k21k21` | 1 | 441 | 1 | 441 |
@@ -148,6 +152,8 @@ King bucket variants choose how much position detail to keep.
 |---|---:|---:|---|
 | omitted | 1 | 1 | no king-position split |
 | `k3k3` | 3 | 9 | coarse rank grouping |
+| `k5k5` | 5 | 25 | ranks 1-3, 4-6, 7, 8 and 9 |
+| `k8k8` | 8 | 64 | selected home-rank squares and ranks |
 | `k9k9` | 9 | 81 | exact king rank, no file information |
 | `k9k9z` | 9 | 81 | same 81 stacks as `k9k9`, but spends detail on home-rank file zones |
 | `k21k21z` | 21 | 441 | identical partition and numbering to `k21k21`; ranks 1-3, 4-6 and 7 are merged, and ranks 8-9 retain each file |
@@ -157,7 +163,7 @@ King bucket variants choose how much position detail to keep.
 
 The `z` in `k9k9z` / `k13k13z` / `k21k21z` means zone. These are not plain rank splits; they spend resolution on areas expected to matter more. `k21k21z` uses the same partition as the existing `k21k21`.
 
-Long aliases are also accepted, such as `king9_by_king9`, `king9z_by_king9z`, `king9zone_by_king9zone`, `king13z_by_king13z`, `king13zone_by_king13zone`, `king21_by_king21`, and `king29_by_king29`.
+Long aliases are also accepted, such as `king5_by_king5`, `king8_by_king8`, `king9_by_king9`, `king9z_by_king9z`, `king9zone_by_king9zone`, `king13z_by_king13z`, `king13zone_by_king13zone`, `king21_by_king21`, and `king29_by_king29`.
 
 ## 6. `k3k3` — the coarse baseline
 
@@ -178,6 +184,25 @@ Pair buckets:
 | rank 7-9 | 6 | 7 | 8 |
 
 `k3k3` is light and keeps high teacher density, so it is a good first comparison point. It does not distinguish files on the home ranks.
+
+### `k5k5` and `k8k8`
+
+`k5k5` splits each king by normalized rank into five groups: ranks 1-3, 4-6, 7, 8 and 9 map to 0, 1, 2, 3 and 4. The pair index is `side_to_move * 5 + non_side_to_move`, giving 25 buckets.
+
+`k8k8` divides each king into the following eight groups. Coordinates are normalized so that each king's home side is at rank 9.
+
+| Single-king position | Bucket |
+|---|---:|
+| 1i or 9i | 0 |
+| 5i | 1 |
+| 5h | 2 |
+| Other squares on rank 9 | 3 |
+| Other squares on rank 8 | 4 |
+| Rank 7 | 5 |
+| Ranks 4-6 | 6 |
+| Ranks 1-3, or no king | 7 |
+
+The pair index is `side_to_move_bucket * 8 + non_side_to_move_bucket`, giving 64 buckets. `k8k8_progress8` has `64 * 8 = 512` stacks, and `SFNNv20_halfkahm2_1024_16_32_k8k8_progress8_hand4` has `4 * 64 * 8 = 2048`. The latter's final index is `(hand4_bucket * 64 + king_bucket) * 8 + progress_bucket`.
 
 ## 7. `k9k9` and `k9k9z` — same 81 stacks, different budget
 
@@ -295,6 +320,8 @@ The cost is teacher density:
 | Variant | LayerStacks | Compared with `k3k3` |
 |---|---:|---:|
 | `k3k3` | 9 | 1.0x |
+| `k5k5` | 25 | 2.8x |
+| `k8k8` | 64 | 7.1x |
 | `k9k9` / `k9k9z` | 81 | 9.0x |
 | `k13k13z` | 169 | 18.8x |
 | `k21k21` | 441 | 49.0x |
@@ -458,6 +485,9 @@ The hand / king / progress axes multiply, so combinations can become huge quickl
 |---|---:|---|
 | none | 1 | no LayerStack split |
 | `k3k3` | 9 | smallest king bucket |
+| `k5k5` | 25 | five normalized-rank groups |
+| `k8k8` | 64 | distinguishes selected home-rank squares |
+| `hand4_k8k8_progress8` | 2048 | 4 × 64 × 8 |
 | `k9k9z` | 81 | same size as `k9k9` |
 | `k13k13z` | 169 | middle ground |
 | `k29k29` | 841 | still reasonable if king-only |
@@ -480,6 +510,7 @@ These are practical starting points, not universal rules.
 |---|---|---|
 | quick sanity check | no extra part / `k3k3` | small and easy to debug |
 | finer than `k3k3` | `k9k9` | plain rank split |
+| distinguish selected home-rank squares | `k8k8` | eight groups per king, 64 pair stacks |
 | keep 81 stacks but add home-rank file zones | `k9k9z` | same size as `k9k9`, different budget |
 | `k9k9z` is too coarse | `k13k13z` | keeps ranks 1-7 and zones ranks 8-9 |
 | detailed deepest home ranks | `k21k21` | lighter than `k29k29` |
