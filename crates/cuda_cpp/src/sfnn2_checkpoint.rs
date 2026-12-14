@@ -142,7 +142,7 @@ impl Checkpoint {
             lengths.extend([16 * self.shape.width, 16]);
         }
         if self.snapshot.weights.len() == 12 {
-            let axes = match self.shape.stacks { 72 => 86, 200 => 218, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+            let axes = match self.shape.stacks { 72 => 86, 200 => 218, 512 => 536, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
             lengths.extend([axes * 16 * self.shape.width, axes * 16]);
         }
         // Epoch zero is the production scheduler's independent warmup epoch.
@@ -227,7 +227,7 @@ impl Checkpoint {
             lengths.extend([16 * shape.width, 16]);
         }
         if &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 {
-            let axes = match shape.stacks { 72 => 86, 200 => 218, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+            let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
             lengths.extend([axes * 16 * shape.width, axes * 16]);
         }
         let epoch = get_u64(&mut r)?;

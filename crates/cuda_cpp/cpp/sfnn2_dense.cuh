@@ -485,7 +485,7 @@ __device__ __forceinline__ int sfnn2_pair_term(size_t bucket, size_t stacks, int
     const int progress = static_cast<int>(bucket % 8);
     if (stacks == 8) return term == 0 ? progress : -1;
     const int king = static_cast<int>(bucket / 8);
-    const int n = stacks == 200 ? 5 : 3;
+    const int n = stacks == 512 ? 8 : stacks == 200 ? 5 : 3;
     switch (term) {
         case 0: return king / n;
         case 1: return n + king % n;
@@ -523,7 +523,7 @@ __global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_g
         sum = bucket_grad[(a - 1) * stride + cell];
     } else {
         const size_t id = a - 1;
-        const size_t n = stacks == 200 ? 5 : 3;
+        const size_t n = stacks == 512 ? 8 : stacks == 200 ? 5 : 3;
         if (id < 2*n) {
             for (size_t k = 0; k < n; ++k) {
                 const size_t king = id < n ? id*n+k : k*n+id-n;
@@ -544,9 +544,9 @@ __global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_g
 extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* residual,
     BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* axis, BulletOuCudaCppF32Buffer* out,
     size_t stride, size_t stacks, int mode) {
-    if (!ctx || !stride || (stacks != 8 && stacks != 72 && stacks != 200) || mode < 0 || mode > 2)
+    if (!ctx || !stride || (stacks != 8 && stacks != 72 && stacks != 200 && stacks != 512) || mode < 0 || mode > 2)
         return fail_message("invalid SFNN2 pair layout");
-    const size_t axes = stacks == 72 ? 86 : stacks == 200 ? 218 : 8;
+    const size_t axes = stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : 8;
     if (validate_buffer(ctx,residual,stacks*stride,"SFNN2 pair residual") ||
         validate_buffer(ctx,shared,stride,"SFNN2 pair shared") ||
         validate_buffer(ctx,axis,axes*stride,"SFNN2 pair axes") ||

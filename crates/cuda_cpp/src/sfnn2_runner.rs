@@ -108,7 +108,7 @@ impl Runner {
     pub fn width(&self) -> usize { self.width }
     /// Adds the axis tensors after shared L1; stack layouts are 8 or 9×8.
     pub fn with_pair_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
-        let axes = match self.stacks { 72 => 86, 200 => 218, 8 => 8, _ => return Err(CudaCppError::message("unsupported SFNN2 pair layout")) };
+        let axes = match self.stacks { 72 => 86, 200 => 218, 512 => 536, 8 => 8, _ => return Err(CudaCppError::message("unsupported SFNN2 pair layout")) };
         if self.weights.len() != 10 || weights.len() != axes * 16 * self.width || bias.len() != axes * 16
             || weights.iter().chain(bias).any(|v| !v.is_finite()) {
             return Err(CudaCppError::message("invalid SFNN2 pair L1 tensors"));
@@ -851,6 +851,53 @@ mod tests {
         let expected=y.max(0.0)-(y*0.8)+(-y.abs()).exp().ln_1p();
         assert!((loss-expected).abs()<1e-6,"{loss} != {expected}");
     }
+    #[test]
+    fn k8_pair_updates_and_snapshot_resume_in_both_optimizer_precisions() {
+        let ctx = Context::new(0).unwrap();
+        let stacks = 512; let width = 4;
+        let ft = vec![0.1; 2 * width]; let ft_bias = vec![0.2; width];
+        let l1 = vec![0.01; stacks * 16 * width]; let l1_bias = vec![0.15; stacks * 16];
+        let l2 = vec![0.02; stacks * 1024]; let l2_bias = vec![0.1; stacks * 32];
+        let output = vec![0.01; stacks * 96]; let output_bias = vec![0.0; stacks];
+        let create = || Runner::new(&ctx, 2, 1, 2, width, stacks, InitialWeights {
+            ft: &ft, ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias,
+        }).unwrap().with_shared_l1(&ctx, &[0.02; 64], &[0.01; 16]).unwrap()
+            .with_pair_l1(&ctx, &vec![0.01; 536 * 64], &vec![0.01; 536 * 16]).unwrap();
+        let batch = || Batch { stm: &[0, 1], nstm: &[1, 0], buckets: &[0, 511], targets: &[0.8, 0.7], entry_weights: &[1.0; 2] };
+        for half in [false, true] {
+            let continuous = create();
+            continuous.set_ft_half_moments(&ctx, half).unwrap();
+            continuous.set_ft_half_gradients(half);
+            let step = |runner: &Runner, n| {
+                let p = RangerUpdateParams { radam: RAdamUpdateParams { step: n, learning_rate: 0.01, ..Default::default() },
+                    lookahead_period: u64::MAX, ..Default::default() };
+                runner.step_with_qat_lrs_optimizer(&ctx, batch(), p, ScalarLossKind::BceWithLogits,
+                    1.0, true, LayerLrMultipliers::default(), true).unwrap();
+            };
+            step(&continuous, 1);
+            let saved = continuous.snapshot(&ctx).unwrap();
+            assert!(saved.weights[10].iter().any(|&v| v != 0.01));
+            let checkpoint = crate::sfnn2_checkpoint::Checkpoint {
+                shape: crate::sfnn2_checkpoint::Shape { batch: 2, active: 1, rows: 2, width, stacks },
+                epoch: 1, superbatch: 1, optimizer_step: 1, teacher_cursor: vec![], snapshot: saved.clone(),
+            };
+            let path = std::env::temp_dir().join(format!("sfnn2-k8-{}-{half}.bin", std::process::id()));
+            checkpoint.save_new(&path).unwrap();
+            let loaded = crate::sfnn2_checkpoint::Checkpoint::load(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(loaded.snapshot, saved);
+            let resumed = create();
+            resumed.restore(&ctx, &loaded.snapshot).unwrap();
+            resumed.set_ft_half_moments(&ctx, half).unwrap();
+            resumed.set_ft_half_gradients(half);
+            step(&continuous, 2); step(&resumed, 2);
+            for (left, right) in continuous.snapshot(&ctx).unwrap().weights.iter().zip(resumed.snapshot(&ctx).unwrap().weights) {
+                for (&x, y) in left.iter().zip(right) { assert!((x-y).abs() < 1e-6); }
+            }
+        }
+    }
+
     #[test]
     fn pair_l1_updates_and_resumes_with_fp32_and_fp16_ft_moments() {
         let ctx = Context::new(0).unwrap();
