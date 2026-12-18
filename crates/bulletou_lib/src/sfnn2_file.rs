@@ -60,6 +60,39 @@ pub struct SharedL1<'a> {
     pub bias: &'a [f32],
 }
 
+/// Quantize non-FT parameters without materializing a full-width FT matrix.
+/// `w.ft` is not used by this function.
+pub fn quantize_auxiliary(w: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>,
+    stacks: usize, width: usize) -> io::Result<(Vec<i16>, Vec<Bucket>)> {
+    if width == 0 || width > 4096 || width % 2 != 0 || stacks == 0 || stacks > 4096 ||
+        shared_l1.is_some_and(|s| s.weights.len() != 16*width || s.bias.len() != 16) ||
+        w.ft_bias.len() != width || w.l1.len() != stacks*16*width || w.l1_bias.len() != stacks*16 ||
+        w.l2.len() != stacks*1024 || w.l2_bias.len() != stacks*32 ||
+        w.output.len() != stacks*96 || w.output_bias.len() != stacks {
+        return Err(invalid("invalid SFNN2 auxiliary weight shape"));
+    }
+    let q8 = |v: &[f32], scale| -> io::Result<Vec<i8>> {
+        v.iter().map(|&x| quantize(x, scale, 127).map(|q| q as i8)).collect()
+    };
+    let q32 = |v: &[f32], scale| -> io::Result<Vec<i32>> {
+        v.iter().map(|&x| quantize(x, scale, i32::MAX)).collect()
+    };
+    let bias = w.ft_bias.iter().map(|&x| quantize(x,256.0,32767).map(|v| v as i16)).collect::<io::Result<Vec<_>>>()?;
+    let mut buckets = Vec::with_capacity(stacks);
+    for k in 0..stacks {
+        let l1 = &w.l1[k*16*width..(k+1)*16*width];
+        let b1 = &w.l1_bias[k*16..(k+1)*16];
+        let (w1,b1) = if let Some(shared) = shared_l1 {
+            (l1.iter().zip(shared.weights).map(|(&a,&b)| quantize(a+b,128.0,127).map(|v| v as i8)).collect::<io::Result<Vec<_>>>()?,
+             b1.iter().zip(shared.bias).map(|(&a,&b)| quantize(a+b,16384.0,i32::MAX)).collect::<io::Result<Vec<_>>>()?)
+        } else { (q8(l1,128.0)?, q32(b1,16384.0)?) };
+        buckets.push(Bucket { b1, w1, b2: q32(&w.l2_bias[k*32..(k+1)*32],8192.0)?,
+            w2: q8(&w.l2[k*1024..(k+1)*1024],64.0)?,
+            b3: quantize(w.output_bias[k],16384.0,i32::MAX)?, w3: q8(&w.output[k*96..(k+1)*96],128.0)? });
+    }
+    Ok((bias,buckets))
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -97,6 +130,55 @@ pub fn write_packed_ft_rows(w: &mut impl Write, layout: crate::sfnn2_threat::Pac
         w.write_all(&bytes)?;
     }
     Ok(())
+}
+
+/// Write the existing full-width SFNNv20 file format using compact FT weights.
+/// The caller must supply a staged writer: FT quantization can fail mid-file.
+/// A full-width file preserves compatibility but not partial-width inference speed.
+pub fn write_packed_network(mut w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
+    weights: &[f32], ft_bias: &[i16], buckets: &[Bucket]) -> io::Result<()> {
+    let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
+        layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
+    let rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
+        .and_then(|n| n.checked_add(layout.ek_rows)).ok_or_else(|| invalid("packed SFNN2 FT row count overflow"))?;
+    if layout != expected || weights.len() != layout.elements || layout.width > 4096 || rows > 1_000_000 ||
+        arch.is_empty() || arch.len() > u32::MAX as usize || buckets.is_empty() || buckets.len() > 4096 ||
+        ft_bias.len() != layout.width || ft_bias.contains(&i16::MIN) {
+        return Err(invalid("invalid packed SFNN2 network layout"));
+    }
+    for b in buckets {
+        if b.b1.len() != 16 || b.w1.len() != 16*layout.width || b.b2.len() != 32 ||
+            b.w2.len() != 1024 || b.w3.len() != 96 || b.b1.contains(&i32::MIN) ||
+            b.b2.contains(&i32::MIN) || b.b3 == i32::MIN || b.w1.contains(&i8::MIN) ||
+            b.w2.contains(&i8::MIN) || b.w3.contains(&i8::MIN) {
+            return Err(invalid("invalid packed SFNN2 dense bucket"));
+        }
+    }
+    put_u32(&mut w, VERSION)?;
+    put_u32(&mut w, NETWORK_HASH)?;
+    put_u32(&mut w, arch.len() as u32)?;
+    w.write_all(arch.as_bytes())?;
+    put_u32(&mut w, FT_HASH)?;
+    for &v in ft_bias { w.write_all(&v.to_le_bytes())?; }
+    write_packed_ft_rows(&mut w, layout, weights)?;
+    for b in buckets {
+        put_u32(&mut w, NETWORK_HASH)?;
+        put_i32s(&mut w, &b.b1)?;
+        put_i8s(&mut w, &b.w1)?;
+        put_i32s(&mut w, &b.b2)?;
+        put_i8s(&mut w, &b.w2)?;
+        put_i32s(&mut w, &[b.b3])?;
+        put_i8s(&mut w, &b.w3)?;
+    }
+    Ok(())
+}
+
+/// Quantize an entire compact-FT model into the existing full-width format.
+/// L1 shared tensors, when present, are folded by `quantize_auxiliary`.
+pub fn write_packed_network_from_float(w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
+    weights: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>, stacks: usize) -> io::Result<()> {
+    let (ft_bias, buckets) = quantize_auxiliary(weights, shared_l1, stacks, layout.width)?;
+    write_packed_network(w, arch, layout, weights.ft, &ft_bias, &buckets)
 }
 fn put_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -189,10 +271,7 @@ impl Network {
         let q8 = |v: &[f32], scale| -> io::Result<Vec<i8>> {
             v.iter().map(|&x| quantize(x, scale, 127).map(|q| q as i8)).collect()
         };
-        let q32 =
-            |v: &[f32], scale| -> io::Result<Vec<i32>> { v.iter().map(|&x| quantize(x, scale, i32::MAX)).collect() };
-        let ft_bias =
-            w.ft_bias.iter().map(|&x| quantize(x, 256.0, 32767).map(|q| q as i16)).collect::<io::Result<Vec<_>>>()?;
+        let (ft_bias, buckets) = quantize_auxiliary(w, shared_l1, stacks, width)?;
         let ft_weights = if let Some(alpha) = factorizer {
             let mut folded = Vec::with_capacity(rows * width);
             for row in 0..rows {
@@ -211,34 +290,6 @@ impl Network {
         } else {
             q8(w.ft, 256.0)?
         };
-        let mut buckets = Vec::with_capacity(stacks);
-        for k in 0..stacks {
-            let l1_weights = &w.l1[k * 16 * width..(k + 1) * 16 * width];
-            let l1_bias = &w.l1_bias[k * 16..(k + 1) * 16];
-            let (w1, b1) = if let Some(shared) = shared_l1 {
-                let w1 = l1_weights
-                    .iter()
-                    .zip(shared.weights)
-                    .map(|(&a, &b)| quantize(a + b, 128.0, 127).map(|x| x as i8))
-                    .collect::<io::Result<Vec<_>>>()?;
-                let b1 = l1_bias
-                    .iter()
-                    .zip(shared.bias)
-                    .map(|(&a, &b)| quantize(a + b, 16384.0, i32::MAX))
-                    .collect::<io::Result<Vec<_>>>()?;
-                (w1, b1)
-            } else {
-                (q8(l1_weights, 128.0)?, q32(l1_bias, 16384.0)?)
-            };
-            buckets.push(Bucket {
-                b1,
-                w1,
-                b2: q32(&w.l2_bias[k * 32..(k + 1) * 32], 8192.0)?,
-                w2: q8(&w.l2[k * 1024..(k + 1) * 1024], 64.0)?,
-                b3: quantize(w.output_bias[k], 16384.0, i32::MAX)?,
-                w3: q8(&w.output[k * 96..(k + 1) * 96], 128.0)?,
-            });
-        }
         Ok(Self { ft_bias, ft_weights, buckets })
     }
 
@@ -375,6 +426,22 @@ impl CyfNetwork {
 mod tests {
     use super::*;
     #[test]
+    fn auxiliary_quantization_preserves_layer_scales_and_shared_l1() {
+        let ft_bias = vec![1.0/256.0; 4];
+        let l1 = vec![1.0/128.0; 64]; let l1_bias = vec![1.0/16384.0; 16];
+        let l2 = vec![3.0/64.0; 1024]; let l2_bias = vec![2.0/8192.0; 32];
+        let output = vec![5.0/128.0; 96]; let output_bias = vec![4.0/16384.0];
+        let shared_w = vec![2.0/128.0;64]; let shared_b = vec![2.0/16384.0;16];
+        let w = FloatWeights { ft: &[], ft_bias: &ft_bias, l1: &l1, l1_bias: &l1_bias,
+            l2: &l2, l2_bias: &l2_bias, output: &output, output_bias: &output_bias };
+        let (bias, buckets) = quantize_auxiliary(&w, Some(&SharedL1 { weights: &shared_w, bias: &shared_b }), 1, 4).unwrap();
+        assert_eq!(bias, vec![1;4]); assert_eq!(buckets[0].w1, vec![3;64]); assert_eq!(buckets[0].b1, vec![3;16]);
+        assert_eq!(buckets[0].w2, vec![3;1024]); assert_eq!(buckets[0].b2, vec![2;32]);
+        assert_eq!(buckets[0].w3, vec![5;96]); assert_eq!(buckets[0].b3, 4);
+        let (_, ordinary) = quantize_auxiliary(&w, None, 1, 4).unwrap();
+        assert_eq!(ordinary[0].w1, vec![1;64]); assert_eq!(ordinary[0].b1, vec![1;16]);
+    }
+    #[test]
     fn packed_ft_export_folds_shared_rows_and_zero_fills_unused_columns() {
         use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS};
         let layout = PackedLayout::new(4, 2, 1, 1, 1, true).unwrap();
@@ -392,6 +459,50 @@ mod tests {
         assert_eq!(&bytes[(1+THREAT_ROWS)*4..], &[(-5i8) as u8,0,0,0]);
         weights[0] = 1.0;
         assert!(write_packed_ft_rows(&mut Vec::new(), layout, &weights).is_err());
+    }
+    #[test]
+    fn packed_network_export_reads_as_existing_full_width_format() {
+        use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS};
+        let layout = PackedLayout::new(4, 2, 1, 1, 1, true).unwrap();
+        let mut weights = vec![0.0; layout.elements];
+        weights[0] = 1.0/256.0;
+        weights[layout.shared_piece_offset] = 2.0/256.0;
+        weights[layout.threat_offset] = 3.0/256.0;
+        weights[layout.shared_threat_offset] = 4.0/256.0;
+        weights[layout.ek_offset] = -5.0/256.0;
+        let bucket = Bucket { b1: vec![0;16], w1: vec![0;64], b2: vec![0;32],
+            w2: vec![0;1024], b3: 7, w3: vec![0;96] };
+        let mut bytes = Vec::new();
+        write_packed_network(&mut bytes, ARCH, layout, &weights, &[1,2,3,4], &[bucket]).unwrap();
+        let decoded = Network::read_layout(&bytes[..], ARCH, 1+THREAT_ROWS+1, 1, 4).unwrap();
+        assert_eq!(decoded.ft_bias, vec![1,2,3,4]);
+        assert_eq!(&decoded.ft_weights[..8], &[3,0,0,0,7,0,0,0]);
+        assert_eq!(&decoded.ft_weights[(1+THREAT_ROWS)*4..], &[-5,0,0,0]);
+        assert_eq!(decoded.buckets[0].b3, 7);
+        let bad = Bucket { b1: vec![], w1: vec![0;64], b2: vec![0;32], w2: vec![0;1024], b3: 0, w3: vec![0;96] };
+        let mut untouched = Vec::new();
+        assert!(write_packed_network(&mut untouched, ARCH, layout, &weights, &[0;4], &[bad]).is_err());
+        assert!(untouched.is_empty());
+    }
+    #[test]
+    fn packed_float_network_export_quantizes_all_layers() {
+        use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS};
+        let layout = PackedLayout::new(4, 2, 1, 0, 1, true).unwrap();
+        let mut ft = vec![0.0;layout.elements];
+        ft[0] = 1.0/256.0; ft[layout.shared_piece_offset] = 2.0/256.0;
+        ft[layout.threat_offset] = 3.0/256.0; ft[layout.shared_threat_offset] = 4.0/256.0;
+        let ft_bias = vec![1.0/256.0;4]; let l1 = vec![1.0/128.0;64]; let l1_bias = vec![0.0;16];
+        let l2 = vec![0.0;1024]; let l2_bias = vec![0.0;32]; let output = vec![0.0;96]; let output_bias = vec![0.0];
+        let shared_w = vec![2.0/128.0;64]; let shared_b = vec![0.0;16];
+        let w = FloatWeights { ft:&ft, ft_bias:&ft_bias, l1:&l1, l1_bias:&l1_bias, l2:&l2,
+            l2_bias:&l2_bias, output:&output, output_bias:&output_bias };
+        let mut bytes = Vec::new();
+        write_packed_network_from_float(&mut bytes, ARCH, layout, &w,
+            Some(&SharedL1 { weights:&shared_w, bias:&shared_b }), 1).unwrap();
+        let decoded = Network::read_layout(&bytes[..], ARCH, 1+THREAT_ROWS, 1, 4).unwrap();
+        assert_eq!(decoded.ft_bias, vec![1;4]);
+        assert_eq!(&decoded.ft_weights[..8], &[3,0,0,0,7,0,0,0]);
+        assert_eq!(decoded.buckets[0].w1, vec![3;64]);
     }
     #[test]
     fn variable_ft_width_roundtrips_factorized_weights() {

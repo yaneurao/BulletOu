@@ -20,7 +20,7 @@ CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその�
 
 圧縮配列の基準順序は、駒配置、Threat、EK、駒配置の共有行、Threatの共有行とする。駒配置・EK・駒配置共有行は幅 `L`、Threat・Threat共有行は幅 `T`。重みとoptimizer stateの各配列はこの順序を用いる。checkpoint互換性と本番CUDA経路への接続は未実装。
 
-`write_packed_ft_rows` は共有重みを合成し、Threatの未使用列を0にした全幅i8行を逐次出力する互換書き出し部品。ヘッダ・dense層や保存処理への接続はまだない。途中で量子化エラーになり得るため、一時ファイルへの書き出しが必要。
+`write_packed_network_from_float` は共有重みを合成し、Threatの未使用列を0にした全幅i8行とdense層を既存形式に逐次出力する互換書き出し部品。既存の読込処理での読み戻しをCPUテストで確認済み。本番の保存処理にはまだ未接続。途中で量子化エラーになり得るため、一時ファイルへの書き出しが必要。
 
 `InitialModel::new_with_partial_threat` は、この圧縮配列を直接初期化する。駒・Threat・EKはそれぞれの入力行数のfan-inによる乱数幅を使い、共有行は0で初期化する。本番学習器からの呼び出しは未接続。
 
