@@ -113,6 +113,63 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
     return check_kernel_launch("SFNN2 packed FT accumulation");
 }
 
+// Gradient of unquantized preactivation; caller clears gradient buffers first.
+// Multiple positions and features can address the same row, hence atomics.
+__global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float* upstream,
+    float* gradients, float* bias_gradient, size_t batch, size_t active, size_t width,
+    size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * width) return;
+    const size_t sample = i / width, col = i % width;
+    const size_t threat_offset = piece_rows * width;
+    const size_t ek_offset = threat_offset + 216720 * threat_width;
+    const size_t shared_piece_offset = ek_offset + ek_rows * width;
+    const size_t shared_threat_offset = shared_piece_offset + shared_piece_rows * width;
+    const float grad = upstream[i];
+    atomicAdd(bias_gradient + col, grad);
+    for (size_t a = 0; a < active; ++a) {
+        const int index = indices[sample * active + a];
+        if (index < 0) continue;
+        const size_t row = static_cast<size_t>(index);
+        if (row < piece_rows) {
+            atomicAdd(gradients + row * width + col, grad);
+            if (shared_piece_rows) atomicAdd(gradients + shared_piece_offset + (row % shared_piece_rows) * width + col, grad);
+        } else if (row < piece_rows + 216720) {
+            const size_t within = col % (width / 2), th = threat_width / 2;
+            if (within >= th) continue;
+            const size_t compact = within + (col >= width / 2 ? th : 0);
+            const size_t threat_row = row - piece_rows;
+            atomicAdd(gradients + threat_offset + threat_row * threat_width + compact, grad);
+            if (has_threat_shared) atomicAdd(gradients + shared_threat_offset + sfnn2_threat_pair(threat_row) * threat_width + compact, grad);
+        } else if (row < piece_rows + 216720 + ek_rows) {
+            atomicAdd(gradients + ek_offset + (row - piece_rows - 216720) * width + col, grad);
+        } else { atomicAdd(bias_gradient + col, NAN); return; }
+    }
+}
+
+extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* gradients,
+    BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
+    size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
+        !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
+        ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
+        (has_threat_shared != 0 && has_threat_shared != 1) || upstream == gradients || upstream == bias_gradient ||
+        gradients == bias_gradient || set_context_device(ctx))
+        return fail_message("invalid SFNN2 packed FT gradient dimensions");
+    const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width +
+        shared_piece_rows * width + (has_threat_shared ? 324 * threat_width : 0);
+    if (validate_i32_buffer(ctx,indices,batch*active,"packed FT indices") ||
+        validate_buffer(ctx,upstream,batch*width,"packed FT upstream") ||
+        validate_buffer(ctx,gradients,elements,"packed FT gradients") ||
+        validate_buffer(ctx,bias_gradient,width,"packed FT bias gradient")) return -1;
+    int blocks = 0;
+    if (block_count_1d(batch*width,256,&blocks,"SFNN2 packed FT backward")) return -1;
+    sfnn2_packed_ft_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,upstream->ptr,gradients->ptr,
+        bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared);
+    return check_kernel_launch("SFNN2 packed FT backward");
+}
+
 static int sfnn2_threat_validate(BulletOuCudaCppContext* ctx, size_t first, size_t rows,
     size_t width, size_t threat_width) {
     if (!ctx || !rows || first >= 216720 || rows > 216720 - first || !width || width > 4096 ||

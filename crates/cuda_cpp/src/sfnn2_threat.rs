@@ -29,6 +29,11 @@ unsafe extern "C" {
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
         ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+    fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
+        indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
+        gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
+        batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
+        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,6 +53,14 @@ pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bi
     output: &F32Buffer, s: PackedFtShape) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_accumulate(ctx.as_ptr(), indices.as_ptr(), weights.as_ptr(),
         bias.as_ptr(), output.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
+}
+
+/// Accumulate unquantized preactivation gradients; caller clears both outputs.
+pub fn ft_backward(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
+    bias_gradient: &F32Buffer, s: PackedFtShape) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_packed_ft_backward(ctx.as_ptr(), indices.as_ptr(), upstream.as_ptr(),
+        gradients.as_ptr(), bias_gradient.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
         s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
 }
 
@@ -196,6 +209,15 @@ mod tests {
         let out = F32Buffer::new(&ctx, 4).unwrap();
         ft_accumulate(&ctx, &indices, &weights, &bias, &out, s).unwrap();
         assert_eq!(out.download(&ctx).unwrap(), vec![26.0,12.0,26.0,12.0]);
+        let upstream = F32Buffer::from_host(&ctx, &[1.0,2.0,3.0,4.0]).unwrap();
+        let gradients = F32Buffer::from_host(&ctx, &vec![0.0; host.len()]).unwrap();
+        let bias_gradient = F32Buffer::from_host(&ctx, &[0.0; 4]).unwrap();
+        ft_backward(&ctx, &indices, &upstream, &gradients, &bias_gradient, s).unwrap();
+        let got = gradients.download(&ctx).unwrap();
+        assert_eq!(bias_gradient.download(&ctx).unwrap(), vec![1.0,2.0,3.0,4.0]);
+        assert_eq!(&got[shared_piece..shared_piece+4], &[2.0,4.0,6.0,8.0]);
+        assert_eq!(&got[shared_threat..shared_threat+2], &[2.0,6.0]);
+        assert_eq!(&got[ek..ek+4], &[1.0,2.0,3.0,4.0]);
         indices.upload(&ctx, &[0,1,2,3,216723,-1]).unwrap();
         ft_accumulate(&ctx, &indices, &weights, &bias, &out, s).unwrap();
         assert!(out.download(&ctx).unwrap().iter().all(|x| x.is_nan()));
