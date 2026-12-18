@@ -460,7 +460,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
     }
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        const EPOCH_ALLOWED: &[&str] = &["lr", "lr_min", "save_rate", "superbatches", "warmup", "sfnn_qat", "ft_bucket_lr_mult",
+        const EPOCH_ALLOWED: &[&str] = &["teacher", "lr", "lr_min", "save_rate", "superbatches", "warmup", "sfnn_qat", "ft_bucket_lr_mult",
             "threat_lr_mult", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
             "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
@@ -1825,6 +1825,8 @@ mod tests {
         other.loss_bce_with_logits = true;
         other.epoch_settings_json = Some(r#"{"sfnn_ft_fp16":{"epoch1":false,"epoch2":true}}"#.into());
         validate_cli_options(&other, &raw).unwrap();
+        other.epoch_settings_json = Some(r#"{"teacher":{"epoch1":"old.bin","epoch9":"new.bin"}}"#.into());
+        validate_cli_options(&other, &raw).unwrap();
         other.epoch_settings_json = Some(r#"{"sfnn_l1_factorizer":{"epoch1":"pair","epoch99":"shared"}}"#.into());
         validate_cli_options(&other, &raw).unwrap();
         assert!(sfnn2_pair_setting(&other).unwrap());
@@ -2315,6 +2317,7 @@ mod tests {
         assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
         args.resume = Some(true);
         args.epoch_settings_json = Some(serde_json::json!({"teacher": {"epoch1": a, "epoch2": b, "epoch4": a}}).to_string());
+        validate_cli_options(&args, &[std::ffi::OsString::from("bulletou")]).unwrap();
         args.max_epochs = Some(2);
         assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
         args.max_epochs = Some(4);
