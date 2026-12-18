@@ -57,7 +57,13 @@ __global__ void sfnn2_threat_clip_kernel(float* physical, const float* shared,
 }
 
 // Correctness-first preactivation for one perspective. Sparse indices address
-// piece, Threat, EK in that order. Fake quantization does not clip weights.
+// piece, Threat, EK in that order. Mode 1 is unclipped fake quantization;
+// mode 2 matches the engine's clipped int8 rows and wrapping int16 accumulator.
+__device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
+    if (mode == 2) return nearbyintf(fminf(127.0f, fmaxf(-127.0f, value * 256.0f)));
+    if (mode == 1) return nearbyintf(value * 256.0f) / 256.0f;
+    return value;
+}
 __global__ void sfnn2_packed_ft_accumulate_kernel(const int* indices, const float* weights, const float* bias,
     float* output, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int fake_quant) {
@@ -68,7 +74,8 @@ __global__ void sfnn2_packed_ft_accumulate_kernel(const int* indices, const floa
     const size_t ek_offset = threat_offset + 216720 * threat_width;
     const size_t shared_piece_offset = ek_offset + ek_rows * width;
     const size_t shared_threat_offset = shared_piece_offset + shared_piece_rows * width;
-    float sum = fake_quant ? nearbyintf(bias[col] * 256.0f) / 256.0f : bias[col];
+    float sum = fake_quant == 2 ? nearbyintf(fminf(32767.0f, fmaxf(-32767.0f, bias[col] * 256.0f)))
+        : fake_quant == 1 ? nearbyintf(bias[col] * 256.0f) / 256.0f : bias[col];
     for (size_t a = 0; a < active; ++a) {
         const int index = indices[sample * active + a];
         if (index < 0) continue;
@@ -76,7 +83,7 @@ __global__ void sfnn2_packed_ft_accumulate_kernel(const int* indices, const floa
         if (row < piece_rows) {
             float value = weights[row * width + col];
             if (shared_piece_rows) value += weights[shared_piece_offset + (row % shared_piece_rows) * width + col];
-            sum += fake_quant ? nearbyintf(value * 256.0f) / 256.0f : value;
+            sum += sfnn2_packed_weight(value, fake_quant);
         } else if (row < piece_rows + 216720) {
             const size_t within = col % (width / 2), th = threat_width / 2;
             if (within >= th) continue;
@@ -84,13 +91,13 @@ __global__ void sfnn2_packed_ft_accumulate_kernel(const int* indices, const floa
             const size_t threat_row = row - piece_rows;
             float value = weights[threat_offset + threat_row * threat_width + compact];
             if (has_threat_shared) value += weights[shared_threat_offset + sfnn2_threat_pair(threat_row) * threat_width + compact];
-            sum += fake_quant ? nearbyintf(value * 256.0f) / 256.0f : value;
+            sum += sfnn2_packed_weight(value, fake_quant);
         } else if (row < piece_rows + 216720 + ek_rows) {
             const float value = weights[ek_offset + (row - piece_rows - 216720) * width + col];
-            sum += fake_quant ? nearbyintf(value * 256.0f) / 256.0f : value;
+            sum += sfnn2_packed_weight(value, fake_quant);
         } else { output[i] = NAN; return; }
     }
-    output[i] = sum;
+    output[i] = fake_quant == 2 ? static_cast<float>(static_cast<int16_t>(static_cast<int>(sum))) / 256.0f : sum;
 }
 
 extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
@@ -100,7 +107,7 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
-        (has_threat_shared != 0 && has_threat_shared != 1) || (fake_quant != 0 && fake_quant != 1) ||
+        (has_threat_shared != 0 && has_threat_shared != 1) || (fake_quant < 0 || fake_quant > 2) ||
         weights == output || bias == output || set_context_device(ctx))
         return fail_message("invalid SFNN2 packed FT dimensions");
     const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width +

@@ -283,6 +283,25 @@ impl PackedFtRunner {
         Ok(&self.output)
     }
 
+    /// Engine-style integer FT validation. This forward does not prepare a
+    /// training backward pass; clipped int8 rows and int16 wrapping are used.
+    pub fn forward_integer(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
+        self.ready = false;
+        self.gradient_ready = false;
+        let n = self.shape.batch * self.shape.active;
+        let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
+        if first.len() != n || second.len() != n ||
+            first.iter().chain(second).any(|&i| i >= 0 && i as usize >= rows) {
+            return Err(CudaCppError::message("invalid packed Threat FT input indices"));
+        }
+        self.first_indices.upload(ctx, first)?;
+        self.second_indices.upload(ctx, second)?;
+        ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape, 2)?;
+        ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, self.shape, 2)?;
+        activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, true)?;
+        Ok(&self.output)
+    }
+
     /// Clears and computes packed weight/bias gradients for the latest forward.
     pub fn backward(&mut self, ctx: &Context, upstream: &F32Buffer) -> Result<(&F32Buffer, &F32Buffer)> {
         if !self.ready { return Err(CudaCppError::message("packed Threat FT backward requires a forward")); }
@@ -366,9 +385,14 @@ impl PackedFtRunner {
 /// Preactivation for one perspective, optionally using SFNNv20 fake quantization.
 pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
     output: &F32Buffer, s: PackedFtShape) -> Result<()> {
+    ft_accumulate_mode(ctx, indices, weights, bias, output, s, i32::from(s.fake_quant))
+}
+
+fn ft_accumulate_mode(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
+    output: &F32Buffer, s: PackedFtShape, mode: i32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_accumulate(ctx.as_ptr(), indices.as_ptr(), weights.as_ptr(),
         bias.as_ptr(), output.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
-        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), i32::from(s.fake_quant)) })
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), mode) })
 }
 
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
@@ -559,9 +583,39 @@ mod tests {
                                 - expected_grad[74*4 + col]).abs() < 1e-6);
                         }
                     }
+                    let integer_out = runner.forward_integer(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
+                    sfnn2_ft::forward_backward_factorized_mode(&ctx, &indices_a, &indices_b, &full_weights,
+                        &bias, &full_out, None, 2, 4, rows, 4, 1, None, None, None, false).unwrap();
+                    assert_eq!(integer_out, full_out.download(&ctx).unwrap(), "integer FT {s:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_integer_ft_matches_weight_clip_and_accumulator_wrap() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 300, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut packed = vec![0.0; s.weight_elements().unwrap()];
+        packed[..4].copy_from_slice(&[1.0, -1.0, 0.75, -0.75]);
+        let mut full = vec![0.0; (1 + 216720) * 4];
+        full[..4].copy_from_slice(&packed[..4]);
+        let first = vec![0; 300];
+        let second = vec![-1; 300];
+        let mut runner = PackedFtRunner::new(&ctx, s, &packed, &[0.0; 4]).unwrap();
+        let got = runner.forward_integer(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
+        let stm = I32Buffer::from_host(&ctx, &first).unwrap();
+        let nstm = I32Buffer::from_host(&ctx, &second).unwrap();
+        let weights = F32Buffer::from_host(&ctx, &full).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &[0.0; 4]).unwrap();
+        let output = F32Buffer::new(&ctx, 4).unwrap();
+        sfnn2_ft::forward_backward_factorized_mode(&ctx, &stm, &nstm, &weights, &bias,
+            &output, None, 1, 300, 1 + 216720, 4, 1, None, None, None, false).unwrap();
+        assert_eq!(got, output.download(&ctx).unwrap());
+        // The positive and negative accumulators wrap to opposite signs.
+        assert_eq!(got, [0.0, 127.0 / 128.0, 0.0, 0.0]);
     }
 
     #[test]
