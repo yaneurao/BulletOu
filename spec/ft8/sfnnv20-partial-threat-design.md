@@ -2,7 +2,7 @@
 
 ## 対象と状態
 
-実装途中。`sfnn2_threat` にThreatFullの行→駒ペア、部分幅の列対応、共有重みの合成・勾配・clip、圧縮配列のアドレス計算のCPU基準実装がある。CUDA側にも、指定した連続行の合成・展開、勾配集約、実効重みclipの基準カーネルを追加し、物理・共有行が同一の圧縮配列内にある場合も対応した。GPUでの数値検証は未実施。現時点では学習器、checkpoint、書き出し、やねうら王の推論には接続されていない。
+実装途中。`sfnn2_threat` にThreatFullの行→駒ペア、部分幅の列対応、共有重みの合成・勾配・clip、圧縮配列のアドレス計算のCPU基準実装がある。CUDA側にも、指定した連続行の合成・展開、勾配集約、実効重みclipの基準カーネルを追加し、物理・共有行が同一の圧縮配列内にある場合も対応した。実GPUで小規模な数値検証を実施済み。現時点では本番の学習器、checkpoint、書き出し、やねうら王の推論には接続されていない。
 
 ## 入力と重み
 
@@ -14,7 +14,7 @@ FT幅を `L`、Threat幅を `T` とすると、どちらも正の偶数で `T <=
 
 CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその逆伝播がある。各種類の物理行と共有行について有限差分で勾配を検証している。CUDA側にもFT累積・活性化と逆伝播の基準カーネルがあり、fake quantizationを選べる。逆伝播はatomic加算による正しさ優先の実装で、FP16最適化と整数推論は未実装。
 
-`PackedFtRunner` は、圧縮FTの両視点の累積・活性化・逆伝播を連結する独立した基準部品。最新のforwardで使った入力を保持し、異なる入力によるbackwardを防ぐ。FP32 RAdam/AdamWのグループ別更新、全FT実効重みのclip、更新状態を含むメモリ内snapshotもあるが、GPUでの検証は未実施。ファイル形式のcheckpoint・本番runnerとは未接続。実効重みclipの本番タイミングへの接続とFP16 optimizer stateも未対応。
+`PackedFtRunner` は、圧縮FTの両視点の累積・活性化・逆伝播を連結する独立した基準部品。最新のforwardで使った入力を保持し、異なる入力によるbackwardを防ぐ。RAdam/AdamWのグループ別更新、全FT実効重みのclip、更新状態を含むメモリ内snapshotを持つ。FT optimizer momentのFP32/FP16切り替えと、FP32形式のsnapshotを使った復元に対応する。GPU上で小規模なforward・backward・更新・復元と、従来の全幅FTとの出力・勾配の比較を確認した。ファイル形式のcheckpoint・本番runnerとは未接続であり、FP16勾配や本番のall_optim経路への対応は未完了。
 
 メモリ内snapshotにはoptimizerの種類と更新回数も保持し、途中でRAdamとAdamWが入れ替わる再開や、更新回数が連続しない更新を拒否する。
 

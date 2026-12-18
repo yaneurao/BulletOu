@@ -90,6 +90,8 @@ pub struct PackedFtRunner {
     bias_gradient: F32Buffer,
     weight_optimizer: RangerParamState,
     bias_optimizer: RangerParamState,
+    half_moments: Option<FtHalfMoments>,
+    half_counts: [u64; 2],
     ready: bool,
     gradient_ready: bool,
     optimizer_step: u64,
@@ -156,6 +158,7 @@ impl PackedFtRunner {
             bias_gradient: F32Buffer::new(ctx, shape.width)?,
             weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
+            half_moments: None, half_counts: [0; 2],
             ready: false, gradient_ready: false, optimizer_step: 0, optimizer_kind: None,
         })
     }
@@ -164,9 +167,74 @@ impl PackedFtRunner {
         if self.ready || self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT snapshot requires a completed update"));
         }
+        let weight_optimizer = if let Some(half) = &self.half_moments {
+            let len = self.shape.weight_elements()?;
+            let chunk = len.min(1 << 20);
+            let momentum = F32Buffer::new(ctx, chunk)?;
+            let velocity = F32Buffer::new(ctx, chunk)?;
+            let mut host_momentum = vec![0.0; len];
+            let mut host_velocity = vec![0.0; len];
+            for offset in (0..len).step_by(chunk) {
+                let count = chunk.min(len - offset);
+                half.decode_range(ctx, &momentum, &velocity, offset, count)?;
+                momentum.download_prefix(ctx, &mut host_momentum[offset..offset + count])?;
+                velocity.download_prefix(ctx, &mut host_velocity[offset..offset + count])?;
+            }
+            RangerParamStateReadback { momentum: host_momentum, velocity: host_velocity,
+                slow_params: self.weight_optimizer.slow_params.download(ctx)? }
+        } else {
+            self.weight_optimizer.download(ctx)?
+        };
         Ok(PackedFtSnapshot { shape: self.shape, weights: self.weights.download(ctx)?, bias: self.bias.download(ctx)?,
-            weight_optimizer: self.weight_optimizer.download(ctx)?, bias_optimizer: self.bias_optimizer.download(ctx)?,
+            weight_optimizer, bias_optimizer: self.bias_optimizer.download(ctx)?,
             optimizer_step: self.optimizer_step, optimizer_kind: self.optimizer_kind })
+    }
+
+    /// Change FT moment storage between updates. The snapshot format remains
+    /// FP32, so a checkpoint can be restored independently of this choice.
+    pub fn set_half_moments(&mut self, ctx: &Context, enabled: bool) -> Result<()> {
+        if self.ready || self.gradient_ready {
+            return Err(CudaCppError::message("packed Threat FT moment conversion requires a completed update"));
+        }
+        let s = self.shape;
+        let len = s.weight_elements()?;
+        let p = s.piece_rows * s.width;
+        let t = p + 216720 * s.threat_width;
+        let e = t + s.ek_rows * s.width;
+        let v = e + s.shared_piece_rows * s.width;
+        if enabled && self.half_moments.is_none() {
+            if [p, t, e, v, len].into_iter().any(|n| n % 4 != 0) {
+                return Err(CudaCppError::message("packed Threat FP16 moments require four-aligned optimizer groups"));
+            }
+            let momentum = F32Buffer::new(ctx, 0)?;
+            let velocity = F32Buffer::new(ctx, 0)?;
+            let encoded = FtHalfMoments::new(ctx, &self.weight_optimizer, false)?;
+            ctx.synchronize()?;
+            self.weight_optimizer.momentum = momentum;
+            self.weight_optimizer.velocity = velocity;
+            self.half_moments = Some(encoded);
+        } else if !enabled {
+            if let Some(half) = &self.half_moments {
+                let momentum = F32Buffer::new(ctx, len)?;
+                let velocity = F32Buffer::new(ctx, len)?;
+                half.decode_buffers(ctx, &momentum, &velocity)?;
+                let counts = half.take_counts(ctx)?;
+                self.half_counts = [self.half_counts[0].saturating_add(counts[0]),
+                    self.half_counts[1].saturating_add(counts[1])];
+                self.weight_optimizer.momentum = momentum;
+                self.weight_optimizer.velocity = velocity;
+            }
+            self.half_moments = None;
+        }
+        Ok(())
+    }
+
+    /// Read and reset FP16 moment clipping and non-finite counters.
+    pub fn take_half_moment_counts(&mut self, ctx: &Context) -> Result<[u64; 2]> {
+        let current = match &self.half_moments { Some(half) => half.take_counts(ctx)?, None => [0; 2] };
+        let counts = [self.half_counts[0].saturating_add(current[0]), self.half_counts[1].saturating_add(current[1])];
+        self.half_counts = [0; 2];
+        Ok(counts)
     }
 
     /// Project effective physical FT weights to the i8 range, retaining shared rows.
@@ -280,7 +348,7 @@ impl PackedFtRunner {
                 gradients: &self.gradients, weights: &self.weights,
                 momentum: &self.weight_optimizer.momentum, velocity: &self.weight_optimizer.velocity,
                 slow_params: &self.weight_optimizer.slow_params,
-            }, None, adamw, start, end - start)?;
+            }, self.half_moments.as_ref(), adamw, start, end - start)?;
         }
         let mut bias_params = params;
         bias_params.radam.decay = 0.0;
@@ -381,6 +449,120 @@ pub fn accumulate(ctx: &Context, upstream: &F32Buffer, physical: &F32Buffer, sha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_ft_matches_existing_full_width_ft() {
+        let ctx = Context::new(0).unwrap();
+        let rows = 2 + 216720 + 1;
+        let first = [0, 2, 3, 216722, 1, 74, -1, -1];
+        let second = [1, 3, 74, -1, 0, 2, 216722, -1];
+        let upstream_values = [0.1, -0.2, 0.3, -0.4, -0.2, 0.1, -0.4, 0.3];
+        let indices_a = I32Buffer::from_host(&ctx, &first).unwrap();
+        let indices_b = I32Buffer::from_host(&ctx, &second).unwrap();
+        let upstream = F32Buffer::from_host(&ctx, &upstream_values).unwrap();
+        let bias_values = [0.113, 0.205, 0.311, 0.407];
+        let bias = F32Buffer::from_host(&ctx, &bias_values).unwrap();
+
+        for threat_width in [2, 4] {
+            for threat_factorizer in [false, true] {
+                for fake_quant in [false, true] {
+                    let s = PackedFtShape { batch: 2, active: 4, width: 4, threat_width,
+                        piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer, fake_quant };
+                    let threat_offset = 8;
+                    let ek_offset = threat_offset + 216720 * threat_width;
+                    let piece_shared_offset = ek_offset + 4;
+                    let shared_offset = piece_shared_offset + 4;
+                    let mut packed = vec![0.0; s.weight_elements().unwrap()];
+                    let mut full = vec![0.0; rows * 4];
+                    packed[piece_shared_offset..piece_shared_offset + 4].copy_from_slice(&[0.003, -0.004, 0.005, -0.006]);
+                    for row in [0usize, 1, 2, 3, 74, 216722] {
+                        for col in 0..4 {
+                            let value = 0.01 * (1 + (row + col) % 7) as f32;
+                            if row < 2 {
+                                packed[row * 4 + col] = value;
+                                full[row * 4 + col] = value + packed[piece_shared_offset + col];
+                            } else if row == 216722 {
+                                packed[ek_offset + col] = value;
+                                full[row * 4 + col] = value;
+                            } else {
+                                let compact = if col < threat_width / 2 { Some(col) }
+                                    else if col >= 2 && col < 2 + threat_width / 2 { Some(col - 2 + threat_width / 2) }
+                                    else { None };
+                                if let Some(c) = compact {
+                                    packed[threat_offset + (row - 2) * threat_width + c] = value;
+                                }
+                            }
+                        }
+                    }
+                    // Threat rows 0 and 1 share pair 0; row 72 uses pair 1.
+                    if threat_factorizer {
+                        for (pair, value) in [(0, 0.007), (1, -0.011)] {
+                            packed[shared_offset + pair * threat_width..shared_offset + (pair + 1) * threat_width].fill(value);
+                        }
+                    }
+                    for row in [2usize, 3, 74] {
+                        let pair = if row == 74 { 1 } else { 0 };
+                        for compact in 0..threat_width {
+                            let col = if compact < threat_width / 2 { compact } else { 2 + compact - threat_width / 2 };
+                            full[row * 4 + col] = packed[threat_offset + (row - 2) * threat_width + compact]
+                                + if threat_factorizer { packed[shared_offset + pair * threat_width + compact] } else { 0.0 };
+                        }
+                    }
+                    let mut runner = PackedFtRunner::new(&ctx, s, &packed, &bias_values).unwrap();
+                    let packed_out = runner.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
+                    let full_weights = F32Buffer::from_host(&ctx, &full).unwrap();
+                    let full_out = F32Buffer::new(&ctx, 8).unwrap();
+                    let full_grad = F32Buffer::new(&ctx, rows * 4).unwrap();
+                    let full_bias_grad = F32Buffer::new(&ctx, 4).unwrap();
+                    let mode = if fake_quant { 2 } else { 0 };
+                    sfnn2_ft::forward_backward_factorized_mode(&ctx, &indices_a, &indices_b, &full_weights,
+                        &bias, &full_out, None, 2, 4, rows, 4, mode, None, None, None, false).unwrap();
+                    let expected_out = full_out.download(&ctx).unwrap();
+                    for (actual, expected) in packed_out.iter().zip(&expected_out) {
+                        assert!((actual - expected).abs() < 1e-6, "forward {s:?}: {actual} != {expected}");
+                    }
+                    sfnn2_ft::forward_backward_factorized_mode(&ctx, &indices_a, &indices_b, &full_weights,
+                        &bias, &full_out, Some(sfnn2_ft::Gradients { upstream: &upstream, weights: &full_grad,
+                            bias: &full_bias_grad }), 2, 4, rows, 4, mode, None, None, None, false).unwrap();
+                    let expected_grad = full_grad.download(&ctx).unwrap();
+                    let expected_bias = full_bias_grad.download(&ctx).unwrap();
+                    let (packed_grad, packed_bias) = runner.backward(&ctx, &upstream).unwrap();
+                    let packed_grad = packed_grad.download(&ctx).unwrap();
+                    let packed_bias = packed_bias.download(&ctx).unwrap();
+                    for (actual, expected) in packed_bias.iter().zip(&expected_bias) {
+                        assert!((actual - expected).abs() < 1e-6, "bias {s:?}: {actual} != {expected}");
+                    }
+                    for row in [0usize, 1, 216722] {
+                        let offset = if row == 216722 { ek_offset } else { row * 4 };
+                        for col in 0..4 {
+                            assert!((packed_grad[offset + col] - expected_grad[row * 4 + col]).abs() < 1e-6);
+                        }
+                    }
+                    for col in 0..4 {
+                        assert!((packed_grad[piece_shared_offset + col] - expected_grad[col]
+                            - expected_grad[4 + col]).abs() < 1e-6);
+                    }
+                    for row in [2usize, 3, 74] {
+                        for compact in 0..threat_width {
+                            let col = if compact < threat_width / 2 { compact } else { 2 + compact - threat_width / 2 };
+                            assert!((packed_grad[threat_offset + (row - 2) * threat_width + compact]
+                                - expected_grad[row * 4 + col]).abs() < 1e-6);
+                        }
+                    }
+                    if threat_factorizer {
+                        for compact in 0..threat_width {
+                            let col = if compact < threat_width / 2 { compact } else { 2 + compact - threat_width / 2 };
+                            assert!((packed_grad[shared_offset + compact] - expected_grad[2*4 + col]
+                                - expected_grad[3*4 + col]).abs() < 1e-6);
+                            assert!((packed_grad[shared_offset + threat_width + compact]
+                                - expected_grad[74*4 + col]).abs() < 1e-6);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires CUDA; run after the active training process has stopped"]
@@ -563,6 +745,60 @@ mod tests {
         let mut bad_kind = saved.clone();
         bad_kind.optimizer_kind = None;
         assert!(PackedFtRunner::from_snapshot(&ctx, &bad_kind).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_ft_half_moments_switch_and_resume() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let mut weights = vec![0.0; s.weight_elements().unwrap()];
+        weights[..4].fill(0.125);
+        weights[4..6].fill(0.125);
+        let upstream = F32Buffer::from_host(&ctx, &[0.0001; 4]).unwrap();
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+            physical_decay: 0.02, shared_decay: 0.01 };
+        let params = RAdamUpdateParams { learning_rate: 0.001, ..Default::default() };
+        for adamw in [false, true] {
+            let mut a = PackedFtRunner::new(&ctx, s, &weights, &[0.125; 4]).unwrap();
+            a.forward(&ctx, &[0, 1], &[0, -1]).unwrap();
+            assert!(a.set_half_moments(&ctx, true).is_err());
+            a.backward(&ctx, &upstream).unwrap();
+            assert!(a.set_half_moments(&ctx, true).is_err());
+            a.step(&ctx, params, groups, adamw).unwrap();
+            let before_conversion = a.snapshot(&ctx).unwrap();
+            assert!(before_conversion.weight_optimizer.momentum.iter().any(|&v| v != 0.0));
+            a.set_half_moments(&ctx, true).unwrap();
+            a.forward(&ctx, &[0, 1], &[0, -1]).unwrap();
+            a.backward(&ctx, &upstream).unwrap();
+            a.step(&ctx, RAdamUpdateParams { step: 2, ..params }, groups, adamw).unwrap();
+            let saved = a.snapshot(&ctx).unwrap();
+            assert_eq!(saved.optimizer_step, 2);
+            let mut b = PackedFtRunner::from_snapshot(&ctx, &saved).unwrap();
+            b.set_half_moments(&ctx, true).unwrap();
+            for current in [&mut a, &mut b] {
+                current.forward(&ctx, &[0, 1], &[0, -1]).unwrap();
+                current.backward(&ctx, &upstream).unwrap();
+                current.step(&ctx, RAdamUpdateParams { step: 3, ..params }, groups, adamw).unwrap();
+            }
+            assert_eq!(a.snapshot(&ctx).unwrap(), b.snapshot(&ctx).unwrap());
+            a.set_half_moments(&ctx, false).unwrap();
+            assert_eq!(a.snapshot(&ctx).unwrap(), b.snapshot(&ctx).unwrap());
+            assert_eq!(a.take_half_moment_counts(&ctx).unwrap(), [0, 0]);
+        }
+        let mut clipped = PackedFtRunner::new(&ctx, s, &weights, &[0.125; 4]).unwrap();
+        clipped.set_half_moments(&ctx, true).unwrap();
+        clipped.forward(&ctx, &[0, 1], &[0, -1]).unwrap();
+        let large_upstream = F32Buffer::from_host(&ctx, &[1.0; 4]).unwrap();
+        clipped.backward(&ctx, &large_upstream).unwrap();
+        clipped.step(&ctx, params, groups, true).unwrap();
+        assert!(clipped.take_half_moment_counts(&ctx).unwrap()[0] > 0);
+        assert_eq!(clipped.take_half_moment_counts(&ctx).unwrap(), [0, 0]);
+        let unaligned = PackedFtShape { width: 2, threat_width: 2, ..s };
+        let mut c = PackedFtRunner::new(&ctx, unaligned,
+            &vec![0.0; unaligned.weight_elements().unwrap()], &[0.0; 2]).unwrap();
+        assert!(c.set_half_moments(&ctx, true).is_err());
     }
 
     #[test]
