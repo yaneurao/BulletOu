@@ -3225,6 +3225,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a user-provided four-record PSV fixture"]
+    fn real_zero_psv_boundary_preserves_cursor() {
+        use crate::game::inputs::ShogiHalfKaHm2;
+        let path = std::env::var("BULLETOU_ZERO_RECORD_FIXTURE").expect("set BULLETOU_ZERO_RECORD_FIXTURE");
+        let mut cfg = sfnn_config();
+        cfg.teacher = &path;
+        cfg.batch_size = 2;
+        cfg.threads = 2;
+        cfg.queue_depth = 2;
+        let mut batches = Vec::new();
+        for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2, "halfkahm2", &cfg, 2, |batch| {
+            batches.push(batch);
+            Ok::<(), String>(())
+        }).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].batch.weights, [1.0, 0.0]);
+        assert_eq!(batches[0].dataloader_pos, Some(TeacherDataloaderPos { byte_offset: 80, plies: 0 }));
+        assert_eq!(batches[1].batch.weights, [1.0, 1.0]);
+    }
+
+    #[test]
     fn sfnn_feature_validation_preserves_range_checks() {
         for input_size in [0, 1, 73_305, i32::MAX as usize, i32::MAX as usize + 1, usize::MAX] {
             for values in [&[][..], &[0][..], &[-1][..], &[0, 42, i32::MAX][..], &[i32::MIN, 1][..]] {
