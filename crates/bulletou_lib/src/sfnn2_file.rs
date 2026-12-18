@@ -505,6 +505,29 @@ mod tests {
         assert_eq!(decoded.buckets[0].w1, vec![3;64]);
     }
     #[test]
+    fn packed_fake_ft_matches_exported_integer_ft() {
+        use crate::sfnn2_threat::{activate_ft, PackedLayout, THREAT_ROWS};
+        let layout = PackedLayout::new(4,2,1,0,1,true).unwrap();
+        let mut ft = vec![0.0;layout.elements];
+        ft[..4].fill(0.125); ft[layout.shared_piece_offset..layout.shared_piece_offset+4].fill(0.125);
+        ft[layout.threat_offset..layout.threat_offset+2].fill(0.125);
+        ft[layout.shared_threat_offset..layout.shared_threat_offset+2].fill(0.125);
+        let bias = vec![0.125;4]; let l1 = vec![0.0;64]; let l1_bias = vec![0.0;16];
+        let l2 = vec![0.0;1024]; let l2_bias = vec![0.0;32]; let output = vec![0.0;96]; let output_bias = vec![0.0];
+        let w = FloatWeights { ft:&ft, ft_bias:&bias, l1:&l1, l1_bias:&l1_bias, l2:&l2,
+            l2_bias:&l2_bias, output:&output, output_bias:&output_bias };
+        let mut bytes=Vec::new(); write_packed_network_from_float(&mut bytes,ARCH,layout,&w,None,1).unwrap();
+        let net=Network::read_layout(&bytes[..],ARCH,1+THREAT_ROWS,1,4).unwrap();
+        let mut a=[0.0;4]; let mut b=[0.0;4]; let mut activation=[0.0;4];
+        layout.accumulate_features_mode(&ft,&bias,&[0,1],&mut a,true).unwrap();
+        layout.accumulate_features_mode(&ft,&bias,&[0,-1],&mut b,true).unwrap();
+        activate_ft(&a,&b,&mut activation,true).unwrap();
+        let first=crate::sfnn2_reference::integer_ft(4,&net.ft_weights,&net.ft_bias,&[0,1]).unwrap();
+        let second=crate::sfnn2_reference::integer_ft(4,&net.ft_weights,&net.ft_bias,&[0]).unwrap();
+        let expected:Vec<f32>=first.into_iter().chain(second).map(|v| f32::from(v)/128.0).collect();
+        assert_eq!(activation.as_slice(),expected);
+    }
+    #[test]
     fn variable_ft_width_roundtrips_factorized_weights() {
         for width in [1024, 1536, 2048, 2304] {
             let rows = 2; let stacks = 2;
