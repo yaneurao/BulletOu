@@ -18,6 +18,8 @@ CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその�
 
 メモリ内snapshotにはoptimizerの種類と更新回数も保持し、途中でRAdamとAdamWが入れ替わる再開や、更新回数が連続しない更新を拒否する。
 
+独立した試験用FT snapshot形式 `BOPTFT01` も追加した。圧縮形状、optimizer種別・更新回数、FT重みとoptimizer状態を保存し、読込時に長さ・値・チェックサムを検証する。出力先が既存の場合は上書きしない。この形式は教師位置やdense層を含まず、本番学習のcheckpointではない。
+
 圧縮配列の基準順序は、駒配置、Threat、EK、駒配置の共有行、Threatの共有行とする。駒配置・EK・駒配置共有行は幅 `L`、Threat・Threat共有行は幅 `T`。重みとoptimizer stateの各配列はこの順序を用いる。checkpoint互換性と本番CUDA経路への接続は未実装。
 
 `write_packed_network_from_float` は共有重みを合成し、Threatの未使用列を0にした全幅i8行とdense層を既存形式に逐次出力する互換書き出し部品。既存の読込処理での読み戻しをCPUテストで確認済み。本番の保存処理にはまだ未接続。途中で量子化エラーになり得るため、一時ファイルへの書き出しが必要。

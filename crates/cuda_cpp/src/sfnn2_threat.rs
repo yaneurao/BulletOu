@@ -58,7 +58,7 @@ pub struct PackedFtShape {
 }
 
 impl PackedFtShape {
-    fn weight_elements(self) -> Result<usize> {
+    pub(crate) fn weight_elements(self) -> Result<usize> {
         if self.batch == 0 || self.batch > 65536 || self.active == 0 || self.active > 4096 ||
             self.width == 0 || self.width > 4096 || self.width % 2 != 0 || self.threat_width == 0 ||
             self.threat_width > self.width || self.threat_width % 2 != 0 || self.piece_rows == 0 ||
@@ -120,6 +120,23 @@ pub struct PackedFtSnapshot {
     pub optimizer_kind: Option<PackedFtOptimizerKind>,
 }
 
+impl PackedFtSnapshot {
+    pub(crate) fn validate(&self) -> Result<()> {
+        let elements = self.shape.weight_elements()?;
+        let valid = |s: &RangerParamStateReadback, n: usize| {
+            s.momentum.len() == n && s.velocity.len() == n && s.slow_params.len() == n &&
+                s.momentum.iter().chain(&s.velocity).chain(&s.slow_params).all(|v| v.is_finite())
+        };
+        if self.optimizer_step == u64::MAX || (self.optimizer_step == 0) != self.optimizer_kind.is_none() ||
+            self.weights.len() != elements || self.bias.len() != self.shape.width ||
+            self.weights.iter().chain(&self.bias).any(|v| !v.is_finite()) ||
+            !valid(&self.weight_optimizer, elements) || !valid(&self.bias_optimizer, self.shape.width) {
+            return Err(CudaCppError::message("invalid packed Threat FT snapshot"));
+        }
+        Ok(())
+    }
+}
+
 impl PackedFtRunner {
     pub fn new(ctx: &Context, shape: PackedFtShape, weights: &[f32], bias: &[f32]) -> Result<Self> {
         let elements = shape.weight_elements()?;
@@ -164,16 +181,8 @@ impl PackedFtRunner {
 
     /// Construct a fresh component from a validated in-memory snapshot.
     pub fn from_snapshot(ctx: &Context, state: &PackedFtSnapshot) -> Result<Self> {
+        state.validate()?;
         let elements = state.shape.weight_elements()?;
-        let valid = |s: &RangerParamStateReadback, n: usize| {
-            s.momentum.len() == n && s.velocity.len() == n && s.slow_params.len() == n &&
-                s.momentum.iter().chain(&s.velocity).chain(&s.slow_params).all(|v| v.is_finite())
-        };
-        if state.optimizer_step == u64::MAX || (state.optimizer_step == 0) != state.optimizer_kind.is_none() ||
-            !valid(&state.weight_optimizer, elements) ||
-            !valid(&state.bias_optimizer, state.shape.width) {
-            return Err(CudaCppError::message("invalid packed Threat FT snapshot"));
-        }
         let mut runner = Self::new(ctx, state.shape, &state.weights, &state.bias)?;
         runner.weight_optimizer.upload(ctx, elements, RangerParamHostState {
             momentum: &state.weight_optimizer.momentum, velocity: &state.weight_optimizer.velocity,
