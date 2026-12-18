@@ -12,7 +12,7 @@ FT幅を `L`、Threat幅を `T` とすると、どちらも正の偶数で `T <=
 
 勾配は同じ列対応を逆にたどり、物理行および共有行に加算する。同じペアに属する複数行の勾配は共有行に合計する。量子化・clipは物理重みと共有重みを合成した実効値に対して行う。
 
-CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその逆伝播がある。各種類の物理行と共有行について有限差分で勾配を検証している。CUDA側にもFT累積・活性化と逆伝播の基準カーネルがあり、fake quantizationを選べる。検証用の整数FTでは、合成した重みのint8 clip、biasのint16量子化、累積のint16ラップを再現する。従来の全幅FTとGPU上で照合し、範囲外重みと累積ラップも確認した。逆伝播はatomic加算による正しさ優先の実装で、FP16勾配の最適化は未実装。
+CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその逆伝播がある。各種類の物理行と共有行について有限差分で勾配を検証している。CUDA側にもFT累積・活性化と逆伝播の基準カーネルがあり、fake quantizationを選べる。検証用の整数FTでは、合成した重みのint8 clip、biasのint16量子化、累積のint16ラップを再現する。従来の全幅FTとGPU上で照合し、範囲外重みと累積ラップも確認した。逆伝播はatomic加算による正しさ優先の実装で、FP16勾配の数値処理にも対応するが、高速化は未実施。
 
 `PackedFtRunner` は、圧縮FTの両視点の累積・活性化・逆伝播を連結する独立した基準部品。最新のforwardで使った入力を保持し、異なる入力によるbackwardを防ぐ。RAdam/AdamWのグループ別更新、全FT実効重みのclip、更新状態を含むメモリ内snapshotを持つ。FT optimizer momentのFP32/FP16切り替えと、FP32形式のsnapshotを使った復元に対応する。GPU上で小規模なforward・backward・更新・復元と、従来の全幅FTとの出力・勾配の比較を確認した。ファイル形式のcheckpoint・本番runnerとは未接続であり、FP16勾配や本番のall_optim経路への対応は未完了。
 
@@ -21,6 +21,8 @@ CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその�
 独立した試験用FT snapshot形式 `BOPTFT01` も追加した。圧縮形状、optimizer種別・更新回数、FT重みとoptimizer状態を保存し、読込時に長さ・値・チェックサムを検証する。出力先が既存の場合は上書きしない。この形式は教師位置やdense層を含まず、本番学習のcheckpointではない。
 
 試験用の統合checkpoint `BOPACK01` は、圧縮FTとdense層の全重み・optimizer状態、教師位置、epoch・superbatch・更新回数を一つのファイルに保存する。dense側のFT領域はゼロの仮領域とし、実際のFTは圧縮形式にのみ持つ。保存時は一時ファイルを完成させてから公開し、既存ファイルは上書きしない。読込時は二つの形状と更新回数、ファイル長、各領域のチェックサムを検査する。共有L1・pair L1での保存復元と、GPU上でのFP16 momentの保存前後の次の更新の一致を確認した。本番学習のcheckpointにはまだ接続していない。
+
+`Runner::new_with_packed_threat` により、実験用runnerでは圧縮FTをdense層のforward・backward・RAdam/AdamW更新につなげられる。QAT、FP16勾配・momentの切替、圧縮FTとdense層のメモリ内保存・復元、整数FTの飽和率集計を小規模GPUテストで確認した。本番の設定解析・学習ループ、統合checkpointのファイル保存・復元は未接続。この経路は正確さを優先した実装であり、大規模学習での速度は未検証。
 
 圧縮配列の基準順序は、駒配置、Threat、EK、駒配置の共有行、Threatの共有行とする。駒配置・EK・駒配置共有行は幅 `L`、Threat・Threat共有行は幅 `T`。重みとoptimizer stateの各配列はこの順序を用いる。checkpoint互換性と本番CUDA経路への接続は未実装。
 

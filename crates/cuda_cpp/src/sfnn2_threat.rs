@@ -33,7 +33,7 @@ unsafe extern "C" {
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
-        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, half_grad: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_activation(ctx: *mut ffi::BulletOuCudaCppContext,
         first: *mut ffi::BulletOuCudaCppF32Buffer, second: *mut ffi::BulletOuCudaCppF32Buffer,
         upstream: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -42,6 +42,9 @@ unsafe extern "C" {
     fn bulletou_sfnn2_packed_ft_clip(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer, width: usize, threat_width: usize,
         piece_rows: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+    fn bulletou_sfnn2_packed_integer_cache(ctx: *mut ffi::BulletOuCudaCppContext,
+        first: *mut ffi::BulletOuCudaCppF32Buffer, second: *mut ffi::BulletOuCudaCppF32Buffer,
+        cache: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, width: usize) -> i32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +94,7 @@ pub struct PackedFtRunner {
     weight_optimizer: RangerParamState,
     bias_optimizer: RangerParamState,
     half_moments: Option<FtHalfMoments>,
+    half_gradients: bool,
     half_counts: [u64; 2],
     ready: bool,
     gradient_ready: bool,
@@ -140,6 +144,16 @@ impl PackedFtSnapshot {
 }
 
 impl PackedFtRunner {
+    pub fn shape(&self) -> PackedFtShape { self.shape }
+    /// Set the training fake-quantization mode between completed operations.
+    pub fn set_fake_quant(&mut self, enabled: bool) -> Result<()> {
+        if self.ready || self.gradient_ready {
+            return Err(CudaCppError::message("packed Threat FT mode change requires a completed operation"));
+        }
+        self.shape.fake_quant = enabled;
+        Ok(())
+    }
+
     pub fn new(ctx: &Context, shape: PackedFtShape, weights: &[f32], bias: &[f32]) -> Result<Self> {
         let elements = shape.weight_elements()?;
         if weights.len() != elements || bias.len() != shape.width ||
@@ -158,7 +172,7 @@ impl PackedFtRunner {
             bias_gradient: F32Buffer::new(ctx, shape.width)?,
             weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
-            half_moments: None, half_counts: [0; 2],
+            half_moments: None, half_gradients: false, half_counts: [0; 2],
             ready: false, gradient_ready: false, optimizer_step: 0, optimizer_kind: None,
         })
     }
@@ -265,6 +279,32 @@ impl PackedFtRunner {
         Ok(runner)
     }
 
+    /// Restore without allocating a second full FT on the GPU. Disable FP16
+    /// moments first; they may be re-enabled after the FP32 state is loaded.
+    pub fn restore_snapshot(&mut self, ctx: &Context, state: &PackedFtSnapshot) -> Result<()> {
+        state.validate()?;
+        let mut expected = self.shape;
+        expected.fake_quant = state.shape.fake_quant;
+        if self.ready || self.gradient_ready || self.half_moments.is_some() || expected != state.shape {
+            return Err(CudaCppError::message("packed Threat FT restore shape or state mismatch"));
+        }
+        let elements = state.shape.weight_elements()?;
+        self.weights.upload(ctx, &state.weights)?;
+        self.bias.upload(ctx, &state.bias)?;
+        self.weight_optimizer.upload(ctx, elements, RangerParamHostState {
+            momentum: &state.weight_optimizer.momentum, velocity: &state.weight_optimizer.velocity,
+            slow_params: &state.weight_optimizer.slow_params,
+        })?;
+        self.bias_optimizer.upload(ctx, state.shape.width, RangerParamHostState {
+            momentum: &state.bias_optimizer.momentum, velocity: &state.bias_optimizer.velocity,
+            slow_params: &state.bias_optimizer.slow_params,
+        })?;
+        self.optimizer_step = state.optimizer_step;
+        self.optimizer_kind = state.optimizer_kind;
+        self.shape.fake_quant = state.shape.fake_quant;
+        Ok(())
+    }
+
     pub fn forward(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
@@ -306,12 +346,19 @@ impl PackedFtRunner {
         Ok(&self.output)
     }
 
+    pub(crate) fn write_integer_cache(&self, ctx: &Context, cache: &F32Buffer) -> Result<()> {
+        check(unsafe { bulletou_sfnn2_packed_integer_cache(ctx.as_ptr(), self.first.as_ptr(), self.second.as_ptr(),
+            cache.as_ptr(), self.shape.batch, self.shape.width) })
+    }
+
     /// Explicitly abandon the latest training forward or unapplied gradients.
     /// The next backward clears the gradient buffers before writing them.
     pub fn discard_pending(&mut self) {
         self.ready = false;
         self.gradient_ready = false;
     }
+
+    pub fn set_half_gradients(&mut self, enabled: bool) { self.half_gradients = enabled; }
 
     /// Clears and computes packed weight/bias gradients for the latest forward.
     pub fn backward(&mut self, ctx: &Context, upstream: &F32Buffer) -> Result<(&F32Buffer, &F32Buffer)> {
@@ -322,17 +369,14 @@ impl PackedFtRunner {
         self.bias_gradient.fill(ctx, 0.0)?;
         activation_backward(ctx, &self.first, &self.second, upstream, &self.first_gradient, &self.second_gradient,
             self.shape.batch, self.shape.width)?;
-        ft_backward(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape)?;
-        ft_backward(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape)?;
+        ft_backward_mode(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients)?;
+        ft_backward_mode(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients)?;
         self.gradient_ready = true;
         Ok((&self.gradients, &self.bias_gradient))
     }
 
-    /// Apply RAdam or AdamW to all packed groups. FP32 optimizer state only;
-    /// this reference operation does not yet implement checkpoint/resume.
-    pub fn step(&mut self, ctx: &Context, radam: RAdamUpdateParams,
+    pub(crate) fn validate_next_step(&self, radam: RAdamUpdateParams,
         groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
-        if !self.gradient_ready { return Err(CudaCppError::message("packed Threat FT update requires gradients")); }
         if radam.step == u64::MAX || self.optimizer_step.checked_add(1) != Some(radam.step) {
             return Err(CudaCppError::message("packed Threat FT optimizer step is not consecutive"));
         }
@@ -368,6 +412,26 @@ impl PackedFtRunner {
             p.validate()?;
             if adamw { p.radam.adamw_kernel_params()?; }
         }
+        Ok(())
+    }
+
+    /// Apply RAdam or AdamW to all packed groups.
+    pub fn step(&mut self, ctx: &Context, radam: RAdamUpdateParams,
+        groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
+        if !self.gradient_ready { return Err(CudaCppError::message("packed Threat FT update requires gradients")); }
+        self.validate_next_step(radam, groups, adamw)?;
+        let kind = if adamw { PackedFtOptimizerKind::AdamW } else { PackedFtOptimizerKind::RAdam };
+        let params = RangerUpdateParams { radam, lookahead_period: u64::MAX, ..Default::default() };
+        let s = self.shape;
+        let p = s.piece_rows * s.width;
+        let t = p + 216720 * s.threat_width;
+        let e = t + s.ek_rows * s.width;
+        let v = e + s.shared_piece_rows * s.width;
+        let end = s.weight_elements()?;
+        let ranges = [(0, p, groups.piece_lr_mult, groups.physical_decay),
+            (p, t, groups.threat_lr_mult, groups.physical_decay),
+            (t, e, 1.0, groups.physical_decay), (e, v, 1.0, groups.shared_decay),
+            (v, end, 1.0, groups.shared_decay)];
         self.gradient_ready = false;
         for (start, end, multiplier, decay) in ranges {
             if start == end { continue; }
@@ -409,9 +473,14 @@ fn ft_accumulate_mode(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, b
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
 pub fn ft_backward(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
     bias_gradient: &F32Buffer, s: PackedFtShape) -> Result<()> {
+    ft_backward_mode(ctx, indices, upstream, gradients, bias_gradient, s, false)
+}
+
+fn ft_backward_mode(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
+    bias_gradient: &F32Buffer, s: PackedFtShape, half_grad: bool) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_backward(ctx.as_ptr(), indices.as_ptr(), upstream.as_ptr(),
         gradients.as_ptr(), bias_gradient.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
-        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), i32::from(half_grad)) })
 }
 
 pub fn activate(ctx: &Context, first: &F32Buffer, second: &F32Buffer, output: &F32Buffer,
@@ -502,6 +571,7 @@ mod tests {
         for threat_width in [2, 4] {
             for threat_factorizer in [false, true] {
                 for fake_quant in [false, true] {
+                  for half_grad in [false, true] {
                     let s = PackedFtShape { batch: 2, active: 4, width: 4, threat_width,
                         piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer, fake_quant };
                     let threat_offset = 8;
@@ -545,6 +615,7 @@ mod tests {
                         }
                     }
                     let mut runner = PackedFtRunner::new(&ctx, s, &packed, &bias_values).unwrap();
+                    runner.set_half_gradients(half_grad);
                     let packed_out = runner.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
                     let full_weights = F32Buffer::from_host(&ctx, &full).unwrap();
                     let full_out = F32Buffer::new(&ctx, 8).unwrap();
@@ -559,7 +630,7 @@ mod tests {
                     }
                     sfnn2_ft::forward_backward_factorized_mode(&ctx, &indices_a, &indices_b, &full_weights,
                         &bias, &full_out, Some(sfnn2_ft::Gradients { upstream: &upstream, weights: &full_grad,
-                            bias: &full_bias_grad }), 2, 4, rows, 4, mode, None, None, None, false).unwrap();
+                            bias: &full_bias_grad }), 2, 4, rows, 4, mode, None, None, None, half_grad).unwrap();
                     let expected_grad = full_grad.download(&ctx).unwrap();
                     let expected_bias = full_bias_grad.download(&ctx).unwrap();
                     let (packed_grad, packed_bias) = runner.backward(&ctx, &upstream).unwrap();
@@ -600,6 +671,7 @@ mod tests {
                     sfnn2_ft::forward_backward_factorized_mode(&ctx, &indices_a, &indices_b, &full_weights,
                         &bias, &full_out, None, 2, 4, rows, 4, 1, None, None, None, false).unwrap();
                     assert_eq!(integer_out, full_out.download(&ctx).unwrap(), "integer FT {s:?}");
+                  }
                 }
             }
         }

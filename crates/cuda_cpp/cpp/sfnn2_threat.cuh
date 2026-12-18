@@ -126,7 +126,8 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
 // Multiple positions and features can address the same row, hence atomics.
 __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float* upstream,
     float* gradients, float* bias_gradient, size_t batch, size_t active, size_t width,
-    size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared,
+    int half_grad, unsigned long long* half_grad_counts) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= batch * width) return;
     const size_t sample = i / width, col = i % width;
@@ -134,8 +135,10 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
     const size_t ek_offset = threat_offset + 216720 * threat_width;
     const size_t shared_piece_offset = ek_offset + ek_rows * width;
     const size_t shared_threat_offset = shared_piece_offset + shared_piece_rows * width;
-    const float grad = upstream[i];
-    atomicAdd(bias_gradient + col, grad);
+    const float bias_grad = upstream[i];
+    atomicAdd(bias_gradient + col, bias_grad);
+    const float scale = 16384.0f * static_cast<float>(batch);
+    const float grad = half_grad ? __half2float(sfnn_scaled_half_gradient(bias_grad, scale, half_grad_counts)) / scale : bias_grad;
     for (size_t a = 0; a < active; ++a) {
         const int index = indices[sample * active + a];
         if (index < 0) continue;
@@ -159,11 +162,12 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
 extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
-    size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int half_grad) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
-        (has_threat_shared != 0 && has_threat_shared != 1) || upstream == gradients || upstream == bias_gradient ||
+        (has_threat_shared != 0 && has_threat_shared != 1) || (half_grad != 0 && half_grad != 1) ||
+        upstream == gradients || upstream == bias_gradient ||
         gradients == bias_gradient || set_context_device(ctx))
         return fail_message("invalid SFNN2 packed FT gradient dimensions");
     const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width +
@@ -174,8 +178,10 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         validate_buffer(ctx,bias_gradient,width,"packed FT bias gradient")) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 packed FT backward")) return -1;
+    if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
     sfnn2_packed_ft_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,upstream->ptr,gradients->ptr,
-        bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared);
+        bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,
+        half_grad,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr);
     return check_kernel_launch("SFNN2 packed FT backward");
 }
 
@@ -230,6 +236,33 @@ extern "C" int bulletou_sfnn2_packed_ft_activation(BulletOuCudaCppContext* ctx,
         upstream ? upstream->ptr : nullptr,output ? output->ptr : nullptr,first_grad ? first_grad->ptr : nullptr,
         second_grad ? second_grad->ptr : nullptr,batch,width,fake_quant);
     return check_kernel_launch("SFNN2 packed FT activation");
+}
+
+__global__ void sfnn2_packed_integer_cache_kernel(const float* first, const float* second,
+    unsigned short* cache, size_t batch, size_t width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * width) return;
+    const size_t sample = i / width, col = i % width, half = width / 2, unit = col % half;
+    const float* values = (col >= half ? second : first) + sample * width;
+    const int x = min(255, max(0, __float2int_rn(values[unit] * 256.0f)));
+    const int y = min(255, max(0, __float2int_rn(values[unit + half] * 256.0f)));
+    cache[i] = static_cast<unsigned short>(x | (y << 8));
+}
+
+extern "C" int bulletou_sfnn2_packed_integer_cache(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* first, BulletOuCudaCppF32Buffer* second,
+    BulletOuCudaCppF32Buffer* cache, size_t batch, size_t width) {
+    if (!ctx || !batch || batch > 65536 || !width || width > 4096 || width % 2 ||
+        cache == first || cache == second || set_context_device(ctx))
+        return fail_message("invalid packed Threat integer cache shape");
+    const size_t n = batch * width;
+    if (validate_buffer(ctx,first,n,"packed FT first") || validate_buffer(ctx,second,n,"packed FT second") ||
+        validate_buffer(ctx,cache,(n+1)/2,"packed FT integer cache")) return -1;
+    int blocks = 0;
+    if (block_count_1d(n,256,&blocks,"packed FT integer cache")) return -1;
+    sfnn2_packed_integer_cache_kernel<<<blocks,256,0,ctx->stream>>>(first->ptr,second->ptr,
+        reinterpret_cast<unsigned short*>(cache->ptr),batch,width);
+    return check_kernel_launch("packed FT integer cache");
 }
 
 static int sfnn2_threat_validate(BulletOuCudaCppContext* ctx, size_t first, size_t rows,

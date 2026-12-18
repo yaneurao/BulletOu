@@ -82,6 +82,7 @@ pub struct Runner {
     width: usize,
     stacks: usize,
     factorizer: Option<sfnn2_ft::Factorizer>,
+    packed_ft: Option<RefCell<sfnn2_threat::PackedFtRunner>>,
     stm: I32Buffer,
     nstm: I32Buffer,
     buckets: I32Buffer,
@@ -215,6 +216,7 @@ impl Runner {
             width,
             stacks,
             factorizer,
+            packed_ft: None,
             stm: I32Buffer::new(ctx, batch * active)?,
             nstm: I32Buffer::new(ctx, batch * active)?,
             buckets: I32Buffer::new(ctx, batch)?,
@@ -239,6 +241,26 @@ impl Runner {
             ft_upstream: F32Buffer::new(ctx, batch * width)?,
             loss: ScalarLossWorkspace::new(ctx, ScalarLossWorkspaceLayout::new(batch))?,
         })
+    }
+
+    /// Experimental dense runner with compact Threat FT storage. Production
+    /// checkpointing and saturation reporting are not wired up yet.
+    pub fn new_with_packed_threat(
+        ctx: &Context, shape: sfnn2_threat::PackedFtShape, stacks: usize,
+        packed_weights: &[f32], packed_bias: &[f32], dense: InitialWeights<'_>,
+    ) -> Result<Self> {
+        let rows = shape.piece_rows.checked_add(216720).and_then(|n| n.checked_add(shape.ek_rows))
+            .ok_or_else(|| CudaCppError::message("packed Threat FT rows overflow"))?;
+        let packed = sfnn2_threat::PackedFtRunner::new(ctx, shape, packed_weights, packed_bias)?;
+        let placeholder = vec![0.0; shape.width];
+        let init = InitialWeights { ft: &placeholder, ft_bias: &placeholder, l1: dense.l1,
+            l1_bias: dense.l1_bias, l2: dense.l2, l2_bias: dense.l2_bias,
+            output: dense.output, output_bias: dense.output_bias };
+        let mut runner = Self::new(ctx, shape.batch, shape.active, 1, shape.width, stacks, init)?;
+        runner.rows = rows;
+        runner.transpose_ft = false;
+        runner.packed_ft = Some(RefCell::new(packed));
+        Ok(runner)
     }
 
     fn validate_batch(&self, b: &Batch<'_>) -> Result<()> {
@@ -302,12 +324,22 @@ impl Runner {
         self.nstm.upload(ctx, batch.nstm)?;
         self.buckets.upload(ctx, batch.buckets)?;
         if mode == 2 {
+            if self.packed_ft.is_none() {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
+            }
             sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1,
                 if self.pair_effective_l1.is_some() { None } else { self.weights.get(8) },
                 &self.quant_l1, self.width, self.stacks, true)?;
         }
-        sfnn2_ft::forward_backward_factorized_mode(
+        if let Some(packed) = &self.packed_ft {
+            let mut packed = packed.borrow_mut();
+            packed.set_fake_quant(mode == 2)?;
+            let output = if mode == 1 { packed.forward_integer(ctx, batch.stm, batch.nstm)? }
+                else { packed.forward(ctx, batch.stm, batch.nstm)? };
+            self.ft_out.copy_from(ctx, output)?;
+            if mode == 1 && cache { packed.write_integer_cache(ctx, &self.ft_cache)?; }
+            packed.discard_pending();
+        } else { sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,
             &self.nstm,
@@ -324,7 +356,7 @@ impl Runner {
             cache.then_some(&self.ft_cache),
             (mode == 2).then_some(&self.quant_ft),
             false,
-        )?;
+        )?; }
         sfnn2_dense::forward_backward_shared_mode(
             ctx,
             &self.ft_out,
@@ -400,6 +432,11 @@ impl Runner {
         &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
     ) -> Result<ScalarLossReadback> {
+        if self.packed_ft.is_some() && (params.sgd_momentum.is_some()
+            || params.tatara_sgd || params.norm_loss_strength != 0.0 || params.lookahead_period != u64::MAX
+            || (lrs.weight_decays.is_none() && params.radam.decay != 0.0)) {
+            return Err(CudaCppError::message("unsupported packed Threat optimizer or FP16 gradients"));
+        }
         self.validate_batch(&batch)?;
         self.prepare_pair_l1(ctx)?;
         params.validate()?;
@@ -410,6 +447,18 @@ impl Runner {
             return Err(CudaCppError::message("invalid SFNN2 layer learning-rate multiplier"));
         }
         if let Some(decays) = lrs.weight_decays { decays.validate()?; }
+        let packed_update = if let Some(packed) = &self.packed_ft {
+            let mut radam = params.radam;
+            radam.learning_rate *= lrs.ft;
+            let decay = lrs.weight_decays;
+            let groups = sfnn2_threat::PackedFtOptimizerGroups {
+                piece_lr_mult: lrs.ft_bucket, threat_lr_mult: lrs.threat,
+                physical_decay: decay.map_or(0.0, |d| d.ft),
+                shared_decay: decay.map_or(0.0, |d| d.virtual_ft),
+            };
+            packed.borrow().validate_next_step(radam, groups, adamw)?;
+            Some((radam, groups))
+        } else { None };
         let mut group_params = vec![params; self.weights.len()];
         if let Some(d) = lrs.weight_decays {
             for (i, p) in group_params.iter_mut().enumerate() {
@@ -441,7 +490,7 @@ impl Runner {
         self.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
-        if qat {
+        if qat && self.packed_ft.is_none() {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
         }
         let eligible_float_cache = !qat && self.transpose_ft && self.batch >= 1024
@@ -467,7 +516,12 @@ impl Runner {
                     "BULLETOU_SFNN2_FT_FORWARD_FOUR_REFERENCE",
                     "BULLETOU_SFNN2_FT_FORWARD_FOUR",
                 ].iter().all(|name| std::env::var_os(name).is_none()));
-        sfnn2_ft::forward_backward_factorized_layout(
+        if let Some(packed) = &self.packed_ft {
+            let mut packed = packed.borrow_mut();
+            packed.set_fake_quant(qat)?;
+            let output = packed.forward(ctx, batch.stm, batch.nstm)?;
+            self.ft_out.copy_from(ctx, output)?;
+        } else { sfnn2_ft::forward_backward_factorized_layout(
             ctx,
             &self.stm,
             &self.nstm,
@@ -485,7 +539,7 @@ impl Runner {
             qat.then_some(&self.quant_ft),
             false,
             fused_transpose,
-        )?;
+        )?; }
         if transpose && !fused_transpose {
             // The forward output is no longer needed after transposition. Reuse
             // the upstream buffer for dense input and write its gradient into
@@ -559,7 +613,9 @@ impl Runner {
             qat.then_some(&self.quant_l1),
             transpose,
         )?;
-        sfnn2_ft::forward_backward_factorized_mode(
+        if let Some(packed) = &self.packed_ft {
+            packed.borrow_mut().backward(ctx, ft_gradient)?;
+        } else { sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,
             &self.nstm,
@@ -580,12 +636,13 @@ impl Runner {
             if use_float_cache { float_cache.as_ref() } else { Some(&self.ft_cache) },
             qat.then_some(&self.quant_ft),
             self.ft_half_gradients.get(),
-        )?;
+        )?; }
         if self.pair_effective_l1.is_some() {
             sfnn2_dense::pair_l1(ctx, &self.gradients[2], &self.gradients[8], &self.gradients[10], None, 16*self.width, self.stacks, 1)?;
             sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], None, 16, self.stacks, 1)?;
         }
         for i in 0..self.weights.len() {
+            if self.packed_ft.is_some() && i < 2 { continue; }
             let s = self.optimizer[i].borrow();
             let half = self.ft_half_moments.borrow();
             if i == 0 && (lrs.ft_bucket != 1.0 || lrs.threat != 1.0 || lrs.weight_decays.is_some()) {
@@ -631,6 +688,9 @@ impl Runner {
                 adamw,
             )?;
         }
+        if let (Some(packed), Some((radam, groups))) = (&self.packed_ft, packed_update) {
+            packed.borrow_mut().step(ctx, radam, groups, adamw)?;
+        }
         if self.pair_effective_l1.is_some() {
             sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], None, 16*self.width, self.stacks, 2)?;
         } else if self.weights.len() == 10 {
@@ -641,6 +701,7 @@ impl Runner {
 
     /// Clip FT physical + virtual weights, leaving virtual rows and optimizer state intact.
     pub fn clip_ft(&self, ctx: &Context) -> Result<()> {
+        if let Some(packed) = &self.packed_ft { return packed.borrow_mut().clip_weights(ctx); }
         let (base, virtual_rows, alpha) =
             self.factorizer.map_or((self.rows, 0, 0.0), |f| (f.base, f.virtual_rows, f.alpha));
         sfnn2_ft::clip_effective(ctx, &self.weights[0], base, virtual_rows, self.width, alpha)
@@ -648,12 +709,14 @@ impl Runner {
 
     /// Statistics are over all physical FT weight cells, after factorizer folding.
     pub fn ft_range_stats(&self, ctx: &Context) -> Result<sfnn2_ft::FtRangeStats> {
+        if self.packed_ft.is_some() { return Err(CudaCppError::message("packed Threat FT range stats are not connected yet")); }
         let (base, virtual_rows, alpha) = self.factorizer.map_or((self.rows, 0, 0.0), |f| (f.base, f.virtual_rows, f.alpha));
         sfnn2_ft::range_stats(ctx, &self.weights[0], base, virtual_rows, self.width, alpha)
     }
 
     /// Groups are FT weight/bias, L1 weight/bias, L2 weight/bias, output weight/bias.
     pub fn download_weights(&self, ctx: &Context) -> Result<Vec<Vec<f32>>> {
+        if self.packed_ft.is_some() { return Err(CudaCppError::message("packed Threat weight export is not connected yet")); }
         self.weights.iter().map(|w| w.download(ctx)).collect()
     }
 
@@ -669,10 +732,14 @@ impl Runner {
     }
 
     /// Use scaled FP16 sparse FT weight gradients; bias gradients remain FP32.
-    pub fn set_ft_half_gradients(&self, enabled: bool) { self.ft_half_gradients.set(enabled); }
+    pub fn set_ft_half_gradients(&self, enabled: bool) {
+        self.ft_half_gradients.set(enabled);
+        if let Some(packed) = &self.packed_ft { packed.borrow_mut().set_half_gradients(enabled); }
+    }
 
     /// Experimental FP16 FT optimizer moments. This does not enable all_optim.
     pub fn set_ft_half_moments(&self, ctx: &Context, enabled: bool) -> Result<()> {
+        if let Some(packed) = &self.packed_ft { return packed.borrow_mut().set_half_moments(ctx, enabled); }
         let mut half = self.ft_half_moments.borrow_mut();
         let mut optimizer = self.optimizer[0].borrow_mut();
         let len = self.weights[0].len();
@@ -706,6 +773,7 @@ impl Runner {
 
     /// Read and reset the clipped and NaN FP16 moment counters.
     pub fn take_ft_half_moment_counts(&self, ctx: &Context) -> Result<[u64; 2]> {
+        if let Some(packed) = &self.packed_ft { return packed.borrow_mut().take_half_moment_counts(ctx); }
         let current = match self.ft_half_moments.borrow().as_ref() {
             Some(state) => state.take_counts(ctx)?, None => [0; 2],
         };
@@ -714,6 +782,11 @@ impl Runner {
     }
 
     pub fn snapshot(&self, ctx: &Context) -> Result<Snapshot> {
+        if self.packed_ft.is_some() { return Err(CudaCppError::message("packed Threat checkpoint is not connected yet")); }
+        self.snapshot_dense(ctx)
+    }
+
+    fn snapshot_dense(&self, ctx: &Context) -> Result<Snapshot> {
         let mut optimizer = Vec::with_capacity(self.optimizer.len());
         for (i, state) in self.optimizer.iter().enumerate() {
             let state = state.borrow();
@@ -740,11 +813,24 @@ impl Runner {
             }
             optimizer.push(state.download(ctx)?);
         }
-        Ok(Snapshot { weights: self.download_weights(ctx)?, optimizer, ft_factorizer: self.factorizer })
+        Ok(Snapshot { weights: self.weights.iter().map(|w| w.download(ctx)).collect::<Result<Vec<_>>>()?,
+            optimizer, ft_factorizer: self.factorizer })
+    }
+
+    /// Snapshot dense and packed FT at the same completed optimizer step.
+    pub fn snapshot_packed(&self, ctx: &Context) -> Result<(Snapshot, sfnn2_threat::PackedFtSnapshot)> {
+        let packed = self.packed_ft.as_ref().ok_or_else(|| CudaCppError::message("runner has no packed Threat FT"))?;
+        let ft = packed.borrow().snapshot(ctx)?;
+        Ok((self.snapshot_dense(ctx)?, ft))
     }
 
     /// Checks all lengths and values before touching device state.
     pub fn restore(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
+        if self.packed_ft.is_some() { return Err(CudaCppError::message("packed Threat checkpoint is not connected yet")); }
+        self.restore_dense(ctx, snapshot)
+    }
+
+    fn validate_dense_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         if snapshot.ft_factorizer != self.factorizer {
             return Err(CudaCppError::message("SFNN2 FT factorizer differs from checkpoint"));
         }
@@ -768,6 +854,11 @@ impl Runner {
                 return Err(CudaCppError::message(format!("invalid SFNN2 reference snapshot group {i}")));
             }
         }
+        Ok(())
+    }
+
+    fn restore_dense(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
+        self.validate_dense_snapshot(snapshot)?;
         let half_enabled = self.ft_half_moments.borrow().is_some();
         if half_enabled { self.set_ft_half_moments(ctx, false)?; }
         for i in 0..self.weights.len() {
@@ -782,11 +873,124 @@ impl Runner {
         if half_enabled { self.set_ft_half_moments(ctx, true)?; }
         Ok(())
     }
+
+    /// Restore both portions of a packed model. FT half moments must be
+    /// disabled before restore and can be enabled again afterwards.
+    pub fn restore_packed(&self, ctx: &Context, dense: &Snapshot,
+        ft: &sfnn2_threat::PackedFtSnapshot) -> Result<()> {
+        let packed = self.packed_ft.as_ref().ok_or_else(|| CudaCppError::message("runner has no packed Threat FT"))?;
+        self.validate_dense_snapshot(dense)?;
+        ft.validate()?;
+        let mut expected = packed.borrow().shape();
+        expected.fake_quant = ft.shape.fake_quant;
+        if expected != ft.shape {
+            return Err(CudaCppError::message("packed Threat checkpoint shape mismatch"));
+        }
+        // The placeholder is never optimized; a nonzero value indicates a
+        // mismatched or malformed dense checkpoint.
+        for i in 0..2 {
+            let o = &dense.optimizer[i];
+            if dense.weights[i].iter().chain(&o.momentum).chain(&o.velocity).chain(&o.slow_params).any(|&v| v != 0.0) {
+                return Err(CudaCppError::message("packed Threat dense FT placeholder must be zero"));
+            }
+        }
+        packed.borrow_mut().restore_snapshot(ctx, ft)?;
+        self.restore_dense(ctx, dense)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA; experimental packed Threat runner"]
+    fn packed_threat_dense_forward_matches_full_ft() {
+        let ctx = Context::new(0).unwrap();
+        let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let mut packed = vec![0.0; shape.weight_elements().unwrap()];
+        packed[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
+        packed[4..6].copy_from_slice(&[0.05, 0.1]);
+        let piece_shared = 4 + 216720 * 2;
+        let threat_shared = piece_shared + 4;
+        packed[piece_shared..piece_shared + 4].copy_from_slice(&[0.01, 0.02, 0.03, 0.04]);
+        packed[threat_shared..threat_shared + 2].copy_from_slice(&[0.02, 0.03]);
+        let mut full = vec![0.0; (1 + 216720) * 4];
+        for i in 0..4 { full[i] = packed[i] + packed[piece_shared + i]; }
+        full[4] = packed[4] + packed[threat_shared];
+        full[6] = packed[5] + packed[threat_shared + 1];
+        let bias = [1.2, 0.3, 0.25, 0.2];
+        let l1 = [0.01; 64]; let b1 = [0.15; 16]; let l2 = [0.02; 1024];
+        let b2 = [0.1; 32]; let l3 = [0.01; 96]; let b3 = [0.0; 1];
+        let dense = || InitialWeights { ft: &[], ft_bias: &[], l1: &l1, l1_bias: &b1,
+            l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
+        let compact = Runner::new_with_packed_threat(&ctx, shape, 1, &packed, &bias, dense()).unwrap();
+        let ordinary = Runner::new(&ctx, 1, 2, 1 + 216720, 4, 1, InitialWeights {
+            ft: &full, ft_bias: &bias, ..dense() }).unwrap();
+        let batch = || Batch { stm: &[0, 1], nstm: &[0, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+        for mode in 0..=2 {
+            let actual = compact.forward_impl_mode(&ctx, batch(), mode, false).unwrap();
+            let expected = ordinary.forward_impl_mode(&ctx, batch(), mode, false).unwrap();
+            assert!((actual[0] - expected[0]).abs() < 1e-6, "mode {mode}: {actual:?} != {expected:?}");
+        }
+        assert!(compact.snapshot(&ctx).is_err());
+        assert_eq!(compact.forward_quantized_saturation(&ctx, batch(), 1).unwrap(),
+            ordinary.forward_quantized_saturation(&ctx, batch(), 1).unwrap());
+        assert!(compact.step(&ctx, batch(), RangerUpdateParams::default(), ScalarLossKind::BceWithLogits, 1.0).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; experimental packed Threat runner"]
+    fn packed_threat_runner_trains_all_layers() {
+        let ctx = Context::new(0).unwrap();
+        let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let mut packed = vec![0.0; shape.weight_elements().unwrap()];
+        packed[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
+        packed[4..6].copy_from_slice(&[0.05, 0.1]);
+        let bias = [0.2, 0.3, 0.25, 0.2];
+        let l1 = [0.01; 64]; let b1 = [0.15; 16]; let l2 = [0.02; 1024];
+        let b2 = [0.1; 32]; let l3 = [0.01; 96]; let b3 = [0.0; 1];
+        for (qat, half) in [(false, false), (true, false), (false, true), (true, true)] {
+            let init = InitialWeights { ft: &[], ft_bias: &[], l1: &l1, l1_bias: &b1,
+                l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
+            let runner = Runner::new_with_packed_threat(&ctx, shape, 1, &packed, &bias, init).unwrap();
+            runner.set_ft_half_gradients(half);
+            runner.set_ft_half_moments(&ctx, half).unwrap();
+            let batch = || Batch { stm: &[0, 1], nstm: &[0, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+            let mut losses = Vec::new();
+            for step in 1..=64 {
+                let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.005, ..Default::default() },
+                    lookahead_period: u64::MAX, ..Default::default() };
+                losses.push(runner.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap().mean);
+            }
+            assert!(losses[63] < losses[0], "qat={qat}: {} -> {}", losses[0], losses[63]);
+            let state = runner.packed_ft.as_ref().unwrap().borrow().snapshot(&ctx).unwrap();
+            assert!(state.weights[..6].iter().zip(&packed[..6]).any(|(a, b)| (a - b).abs() > 1e-7));
+            for i in [2, 4, 6] {
+                let values = runner.weights[i].download(&ctx).unwrap();
+                let before = match i { 2 => l1.as_slice(), 4 => l2.as_slice(), _ => l3.as_slice() };
+                assert!(values.iter().zip(before).any(|(a, b)| (a - b).abs() > 1e-7), "qat={qat}, group={i}");
+            }
+            let (saved_dense, saved_ft) = runner.snapshot_packed(&ctx).unwrap();
+            let init = InitialWeights { ft: &[], ft_bias: &[], l1: &l1, l1_bias: &b1,
+                l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
+            let restored = Runner::new_with_packed_threat(&ctx, shape, 1, &packed, &bias, init).unwrap();
+            restored.restore_packed(&ctx, &saved_dense, &saved_ft).unwrap();
+            restored.set_ft_half_gradients(half);
+            restored.set_ft_half_moments(&ctx, half).unwrap();
+            let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 65, learning_rate: 0.005, ..Default::default() },
+                lookahead_period: u64::MAX, ..Default::default() };
+            let a = runner.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap();
+            let b = restored.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap();
+            assert!((a.mean - b.mean).abs() < 1e-7);
+            assert_eq!(runner.snapshot_packed(&ctx).unwrap(), restored.snapshot_packed(&ctx).unwrap());
+            let before_rejected_step = runner.snapshot_packed(&ctx).unwrap();
+            assert!(runner.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1.0, qat).is_err());
+            assert_eq!(runner.snapshot_packed(&ctx).unwrap(), before_rejected_step);
+        }
+    }
     #[test]
     fn float_ft_cache_fallback_and_qat_transition() {
         let ctx=Context::new(0).unwrap();
