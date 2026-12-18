@@ -620,6 +620,69 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_ft_and_dense_loss_train_together() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let mut ft = vec![0.0; s.weight_elements().unwrap()];
+        ft[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
+        ft[4..6].copy_from_slice(&[0.05, 0.1]);
+        let mut runner = PackedFtRunner::new(&ctx, s, &ft, &[0.2, 0.3, 0.25, 0.2]).unwrap();
+        let dense = [vec![0.01; 64], vec![0.15; 16], vec![0.02; 1024], vec![0.1; 32],
+            vec![0.01; 96], vec![0.0; 1]];
+        let weights = dense.iter().map(|v| F32Buffer::from_host(&ctx, v).unwrap()).collect::<Vec<_>>();
+        let gradients = dense.iter().map(|v| F32Buffer::new(&ctx, v.len()).unwrap()).collect::<Vec<_>>();
+        let optimizers = dense.iter().map(|v| RangerParamState::from_host_weights(&ctx, v).unwrap()).collect::<Vec<_>>();
+        let dense_weights = || sfnn2_dense::Weights { w1: &weights[0], b1: &weights[1], w2: &weights[2],
+            b2: &weights[3], w3: &weights[4], b3: &weights[5] };
+        let buckets = I32Buffer::from_host(&ctx, &[0]).unwrap();
+        let target = F32Buffer::from_host(&ctx, &[0.8]).unwrap();
+        let entry = F32Buffer::from_host(&ctx, &[1.0]).unwrap();
+        let output = F32Buffer::new(&ctx, 1).unwrap();
+        let ft_gradient = F32Buffer::new(&ctx, 4).unwrap();
+        let loss = ScalarLossWorkspace::new(&ctx, ScalarLossWorkspaceLayout::new(1)).unwrap();
+        let mut loss_history = Vec::new();
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 1.0, threat_lr_mult: 1.0,
+            physical_decay: 0.0, shared_decay: 0.0 };
+        for step in 1..=32 {
+            let ft_output = runner.forward(&ctx, &[0, 1], &[0, -1]).unwrap();
+            sfnn2_dense::forward_backward(&ctx, ft_output, &buckets, dense_weights(), &output,
+                None, 1, 4, 1).unwrap();
+            scalar_loss_device_from_buffers(&ctx, ScalarLossKind::BceWithLogits, 1.0, 1,
+                &output, &target, &entry, &loss).unwrap();
+            loss_history.push(loss.download(&ctx).unwrap().mean);
+            sfnn2_dense::forward_backward(&ctx, ft_output, &buckets, dense_weights(), &output,
+                Some(sfnn2_dense::Gradients { upstream: &loss.mean_output_gradients, input: &ft_gradient,
+                    w1: &gradients[0], b1: &gradients[1], w2: &gradients[2], b2: &gradients[3],
+                    w3: &gradients[4], b3: &gradients[5] }), 1, 4, 1).unwrap();
+            runner.backward(&ctx, &ft_gradient).unwrap();
+            runner.step(&ctx, RAdamUpdateParams { step, learning_rate: 0.01, ..Default::default() },
+                groups, false).unwrap();
+            for i in 0..weights.len() {
+                ranger_update_device(&ctx, RangerUpdateParams {
+                    radam: RAdamUpdateParams { step, learning_rate: 0.01, ..Default::default() },
+                    ..Default::default()
+                }, RangerDeviceStateMut { gradients: &gradients[i], weights: &weights[i],
+                    momentum: &optimizers[i].momentum, velocity: &optimizers[i].velocity,
+                    slow_params: &optimizers[i].slow_params }).unwrap();
+            }
+        }
+        assert!(loss_history[31] < loss_history[0], "{} -> {}", loss_history[0], loss_history[31]);
+        let after = runner.snapshot(&ctx).unwrap();
+        assert_ne!(&after.weights[..4], &ft[..4]);
+        assert_ne!(&after.weights[4..6], &ft[4..6]);
+        let shared_piece = 4 + 216720 * 2;
+        let shared_threat = shared_piece + 4;
+        assert!(after.weights[shared_piece..shared_piece + 4].iter().any(|&v| v != 0.0));
+        assert!(after.weights[shared_threat..shared_threat + 2].iter().any(|&v| v != 0.0));
+        for i in [0, 2, 4] {
+            let after = weights[i].download(&ctx).unwrap();
+            assert!(after.iter().zip(&dense[i]).any(|(a, b)| (a - b).abs() > 1e-7), "dense group {i}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
     fn compact_rows_expand_and_accumulate_across_pair_boundary() {
         let ctx = Context::new(0).unwrap();
         // Rows 70, 71 belong to pair 0; 72, 73 belong to pair 1.
