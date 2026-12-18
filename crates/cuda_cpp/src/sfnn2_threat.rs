@@ -33,7 +33,11 @@ unsafe extern "C" {
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
-        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, half_grad: i32, trailing_padding: i32) -> i32;
+        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, half_grad: i32, trailing_padding: i32,
+        defer_shared: i32) -> i32;
+    fn bulletou_sfnn2_packed_shared_gradient(ctx: *mut ffi::BulletOuCudaCppContext,
+        gradients: *mut ffi::BulletOuCudaCppF32Buffer, width: usize, threat_width: usize,
+        piece_rows: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_activation(ctx: *mut ffi::BulletOuCudaCppContext,
         first: *mut ffi::BulletOuCudaCppF32Buffer, second: *mut ffi::BulletOuCudaCppF32Buffer,
         upstream: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -399,8 +403,11 @@ impl PackedFtRunner {
         self.bias_gradient.fill(ctx, 0.0)?;
         activation_backward(ctx, &self.first, &self.second, upstream, &self.first_gradient, &self.second_gradient,
             self.shape.batch, self.shape.width)?;
-        ft_backward_mode(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients, true)?;
-        ft_backward_mode(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients, true)?;
+        ft_backward_mode(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients, true, true)?;
+        ft_backward_mode(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients, true, true)?;
+        let s = self.shape;
+        check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), self.gradients.as_ptr(), s.width,
+            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })?;
         self.gradient_ready = true;
         Ok((&self.gradients, &self.bias_gradient))
     }
@@ -503,14 +510,14 @@ fn ft_accumulate_mode(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, b
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
 pub fn ft_backward(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
     bias_gradient: &F32Buffer, s: PackedFtShape) -> Result<()> {
-    ft_backward_mode(ctx, indices, upstream, gradients, bias_gradient, s, false, false)
+    ft_backward_mode(ctx, indices, upstream, gradients, bias_gradient, s, false, false, false)
 }
 
 fn ft_backward_mode(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
-    bias_gradient: &F32Buffer, s: PackedFtShape, half_grad: bool, trailing_padding: bool) -> Result<()> {
+    bias_gradient: &F32Buffer, s: PackedFtShape, half_grad: bool, trailing_padding: bool, defer_shared: bool) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_backward(ctx.as_ptr(), indices.as_ptr(), upstream.as_ptr(),
         gradients.as_ptr(), bias_gradient.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
-        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), i32::from(half_grad), i32::from(trailing_padding)) })
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), i32::from(half_grad), i32::from(trailing_padding), i32::from(defer_shared)) })
 }
 
 pub fn activate(ctx: &Context, first: &F32Buffer, second: &F32Buffer, output: &F32Buffer,
@@ -583,6 +590,51 @@ pub fn accumulate(ctx: &Context, upstream: &F32Buffer, physical: &F32Buffer, sha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA; packed shared-gradient reduction"]
+    fn packed_shared_reduction_covers_every_threat_pair() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 1, width: 4, threat_width: 2,
+            piece_rows: 7, ek_rows: 1, shared_piece_rows: 3, threat_factorizer: true, fake_quant: false };
+        let threat_offset = s.piece_rows * s.width;
+        let shared_piece = threat_offset + 216720 * s.threat_width + s.ek_rows * s.width;
+        let shared_threat = shared_piece + s.shared_piece_rows * s.width;
+        let mut values = vec![0.0; s.weight_elements().unwrap()];
+        for row in 0..s.piece_rows { for col in 0..s.width { values[row*s.width+col] = (row+col+1) as f32; } }
+        let counts = [72usize,324,112,328,416,816,1296,1104,1552];
+        let mut first = 0;
+        for side in 0..2 {
+            for &count in &counts {
+                for _target in 0..18 {
+                    let pair = (first / 108360) * 162 + {
+                        let mut remain = first % 108360; let mut class = 0;
+                        while remain >= counts[class]*18 { remain -= counts[class]*18; class += 1; }
+                        class*18 + remain/counts[class]
+                    };
+                    assert_eq!(pair / 162, side);
+                    for col in 0..s.threat_width {
+                        values[threat_offset + first*s.threat_width+col] = (pair+col+1) as f32;
+                        values[threat_offset + (first+count-1)*s.threat_width+col] = 0.5;
+                    }
+                    first += count;
+                }
+            }
+        }
+        assert_eq!(first, 216720);
+        let grad = F32Buffer::from_host(&ctx, &values).unwrap();
+        check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), grad.as_ptr(), s.width,
+            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap();
+        let actual = grad.download(&ctx).unwrap();
+        for row in 0..s.shared_piece_rows { for col in 0..s.width {
+            let expected: f32 = (row..s.piece_rows).step_by(s.shared_piece_rows).map(|r| values[r*s.width+col]).sum();
+            assert_eq!(actual[shared_piece+row*s.width+col], expected);
+        }}
+        for pair in 0..324 { for col in 0..s.threat_width {
+            assert_eq!(actual[shared_threat+pair*s.threat_width+col], (pair+col+1) as f32 + 0.5);
+        }}
+        assert_eq!(&actual[..shared_piece], &values[..shared_piece]);
+    }
 
     #[test]
     #[ignore = "GPU performance measurement; allocates temporary buffers"]
