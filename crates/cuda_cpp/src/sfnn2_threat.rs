@@ -28,12 +28,12 @@ unsafe extern "C" {
         indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
-        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, fake_quant: i32) -> i32;
+        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, fake_quant: i32, trailing_padding: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
-        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, half_grad: i32) -> i32;
+        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, half_grad: i32, trailing_padding: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_activation(ctx: *mut ffi::BulletOuCudaCppContext,
         first: *mut ffi::BulletOuCudaCppF32Buffer, second: *mut ffi::BulletOuCudaCppF32Buffer,
         upstream: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -149,6 +149,23 @@ impl PackedFtSnapshot {
 
 impl PackedFtRunner {
     pub fn shape(&self) -> PackedFtShape { self.shape }
+    pub(crate) fn validate_indices(&self, first: &[i32], second: &[i32]) -> Result<()> {
+        let n = self.shape.batch * self.shape.active;
+        let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
+        if first.len() != n || second.len() != n {
+            return Err(CudaCppError::message("invalid packed Threat FT input length"));
+        }
+        for sample in first.chunks_exact(self.shape.active).chain(second.chunks_exact(self.shape.active)) {
+            let mut padding = false;
+            for &index in sample {
+                if index == -1 { padding = true; }
+                else if index < 0 || index as usize >= rows || padding {
+                    return Err(CudaCppError::message("packed Threat FT indices require trailing -1 padding"));
+                }
+            }
+        }
+        Ok(())
+    }
     /// Set the training fake-quantization mode between completed operations.
     pub fn set_fake_quant(&mut self, enabled: bool) -> Result<()> {
         if self.ready || self.gradient_ready {
@@ -321,20 +338,19 @@ impl PackedFtRunner {
     }
 
     pub fn forward(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
+        self.validate_indices(first, second)?;
+        self.forward_validated(ctx, first, second)
+    }
+
+    pub(crate) fn forward_validated(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
-        }
-        let n = self.shape.batch * self.shape.active;
-        let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
-        if first.len() != n || second.len() != n ||
-            first.iter().chain(second).any(|&i| i >= 0 && i as usize >= rows) {
-            return Err(CudaCppError::message("invalid packed Threat FT input indices"));
         }
         self.ready = false;
         self.first_indices.upload(ctx, first)?;
         self.second_indices.upload(ctx, second)?;
-        ft_accumulate(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape)?;
-        ft_accumulate(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, self.shape)?;
+        ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape, i32::from(self.shape.fake_quant), true)?;
+        ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, self.shape, i32::from(self.shape.fake_quant), true)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, self.shape.fake_quant)?;
         self.ready = true;
         Ok(&self.output)
@@ -343,20 +359,19 @@ impl PackedFtRunner {
     /// Engine-style integer FT validation. This forward does not prepare a
     /// training backward pass; clipped int8 rows and int16 wrapping are used.
     pub fn forward_integer(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
+        self.validate_indices(first, second)?;
+        self.forward_integer_validated(ctx, first, second)
+    }
+
+    pub(crate) fn forward_integer_validated(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
-        }
-        let n = self.shape.batch * self.shape.active;
-        let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
-        if first.len() != n || second.len() != n ||
-            first.iter().chain(second).any(|&i| i >= 0 && i as usize >= rows) {
-            return Err(CudaCppError::message("invalid packed Threat FT input indices"));
         }
         self.ready = false;
         self.first_indices.upload(ctx, first)?;
         self.second_indices.upload(ctx, second)?;
-        ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape, 2)?;
-        ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, self.shape, 2)?;
+        ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape, 2, true)?;
+        ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, self.shape, 2, true)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, true)?;
         Ok(&self.output)
     }
@@ -384,8 +399,8 @@ impl PackedFtRunner {
         self.bias_gradient.fill(ctx, 0.0)?;
         activation_backward(ctx, &self.first, &self.second, upstream, &self.first_gradient, &self.second_gradient,
             self.shape.batch, self.shape.width)?;
-        ft_backward_mode(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients)?;
-        ft_backward_mode(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients)?;
+        ft_backward_mode(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients, true)?;
+        ft_backward_mode(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape, self.half_gradients, true)?;
         self.gradient_ready = true;
         Ok((&self.gradients, &self.bias_gradient))
     }
@@ -475,27 +490,27 @@ impl PackedFtRunner {
 /// Preactivation for one perspective, optionally using SFNNv20 fake quantization.
 pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
     output: &F32Buffer, s: PackedFtShape) -> Result<()> {
-    ft_accumulate_mode(ctx, indices, weights, bias, output, s, i32::from(s.fake_quant))
+    ft_accumulate_mode(ctx, indices, weights, bias, output, s, i32::from(s.fake_quant), false)
 }
 
 fn ft_accumulate_mode(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
-    output: &F32Buffer, s: PackedFtShape, mode: i32) -> Result<()> {
+    output: &F32Buffer, s: PackedFtShape, mode: i32, trailing_padding: bool) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_accumulate(ctx.as_ptr(), indices.as_ptr(), weights.as_ptr(),
         bias.as_ptr(), output.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
-        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), mode) })
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), mode, i32::from(trailing_padding)) })
 }
 
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
 pub fn ft_backward(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
     bias_gradient: &F32Buffer, s: PackedFtShape) -> Result<()> {
-    ft_backward_mode(ctx, indices, upstream, gradients, bias_gradient, s, false)
+    ft_backward_mode(ctx, indices, upstream, gradients, bias_gradient, s, false, false)
 }
 
 fn ft_backward_mode(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
-    bias_gradient: &F32Buffer, s: PackedFtShape, half_grad: bool) -> Result<()> {
+    bias_gradient: &F32Buffer, s: PackedFtShape, half_grad: bool, trailing_padding: bool) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_backward(ctx.as_ptr(), indices.as_ptr(), upstream.as_ptr(),
         gradients.as_ptr(), bias_gradient.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
-        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), i32::from(half_grad)) })
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), i32::from(half_grad), i32::from(trailing_padding)) })
 }
 
 pub fn activate(ctx: &Context, first: &F32Buffer, second: &F32Buffer, output: &F32Buffer,
@@ -568,6 +583,35 @@ pub fn accumulate(ctx: &Context, upstream: &F32Buffer, physical: &F32Buffer, sha
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "GPU performance measurement; allocates temporary buffers"]
+    fn packed_trailing_padding_forward_timing() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 256, active: 1602, width: 1024, threat_width: 32,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: true, fake_quant: false };
+        let mut host = vec![-1; s.batch * s.active];
+        for sample in host.chunks_exact_mut(s.active) {
+            for (i, value) in sample[..80].iter_mut().enumerate() { *value = (i % 70) as i32; }
+        }
+        let indices = I32Buffer::from_host(&ctx, &host).unwrap();
+        let weights = F32Buffer::from_host(&ctx, &vec![0.001; s.weight_elements().unwrap()]).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &vec![0.1; s.width]).unwrap();
+        let fast = F32Buffer::new(&ctx, s.batch * s.width).unwrap();
+        let reference = F32Buffer::new(&ctx, s.batch * s.width).unwrap();
+        ft_accumulate_mode(&ctx, &indices, &weights, &bias, &fast, s, 0, true).unwrap();
+        ctx.synchronize().unwrap();
+        let start = std::time::Instant::now();
+        ft_accumulate_mode(&ctx, &indices, &weights, &bias, &fast, s, 0, true).unwrap();
+        ctx.synchronize().unwrap();
+        let fast_time = start.elapsed();
+        let start = std::time::Instant::now();
+        ft_accumulate_mode(&ctx, &indices, &weights, &bias, &reference, s, 0, false).unwrap();
+        ctx.synchronize().unwrap();
+        let reference_time = start.elapsed();
+        assert_eq!(fast.download(&ctx).unwrap(), reference.download(&ctx).unwrap());
+        eprintln!("packed FT forward: trailing-padding={fast_time:?}, full scan={reference_time:?}");
+    }
 
     #[test]
     #[ignore = "requires CUDA; run after the active training process has stopped"]
@@ -924,6 +968,7 @@ mod tests {
         let output = runner.forward(&ctx, &[0,1], &[0,-1]).unwrap().download(&ctx).unwrap();
         assert_eq!(output, vec![0.390625,0.140625,0.140625,0.140625]);
         assert!(runner.forward(&ctx, &[], &[]).is_err());
+        assert!(runner.forward(&ctx, &[-1,0], &[0,-1]).is_err());
         let (grad, bias) = runner.backward(&ctx, &upstream).unwrap();
         let values = grad.download(&ctx).unwrap();
         assert_eq!(bias.download(&ctx).unwrap(), vec![1.0,0.75,1.0,0.75]);

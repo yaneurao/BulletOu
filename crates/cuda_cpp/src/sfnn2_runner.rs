@@ -273,8 +273,12 @@ impl Runner {
             return Err(CudaCppError::message("invalid SFNN2 training batch shape"));
         }
         let physical_rows = self.factorizer.map_or(self.rows, |f| f.base);
-        if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= physical_rows as i32)
-            || b.buckets.iter().any(|&i| i < 0 || i >= self.stacks as i32)
+        if let Some(packed) = &self.packed_ft {
+            packed.borrow().validate_indices(b.stm, b.nstm)?;
+        } else if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= physical_rows as i32) {
+            return Err(CudaCppError::message("invalid SFNN2 training feature index"));
+        }
+        if b.buckets.iter().any(|&i| i < 0 || i >= self.stacks as i32)
             || b.targets.iter().any(|v| !v.is_finite())
             || b.entry_weights.iter().any(|v| !v.is_finite() || *v < 0.0)
         {
@@ -334,8 +338,8 @@ impl Runner {
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(mode == 2)?;
-            let output = if mode == 1 { packed.forward_integer(ctx, batch.stm, batch.nstm)? }
-                else { packed.forward(ctx, batch.stm, batch.nstm)? };
+            let output = if mode == 1 { packed.forward_integer_validated(ctx, batch.stm, batch.nstm)? }
+                else { packed.forward_validated(ctx, batch.stm, batch.nstm)? };
             self.ft_out.copy_from(ctx, output)?;
             if mode == 1 && cache { packed.write_integer_cache(ctx, &self.ft_cache)?; }
             packed.discard_pending();
@@ -519,7 +523,7 @@ impl Runner {
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(qat)?;
-            let output = packed.forward(ctx, batch.stm, batch.nstm)?;
+            let output = packed.forward_validated(ctx, batch.stm, batch.nstm)?;
             self.ft_out.copy_from(ctx, output)?;
         } else { sfnn2_ft::forward_backward_factorized_layout(
             ctx,
