@@ -5012,6 +5012,14 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     threat_lr_mult: f32,
 
+    /// Number of FT units receiving ThreatFull input; omitted uses the full FT width.
+    #[arg(long)]
+    sfnn_threat_width: Option<usize>,
+
+    /// Share a ThreatFull factorizer by attacker/target side and piece class.
+    #[arg(long)]
+    sfnn_threat_factorizer: bool,
+
     /// Additional L2 bias LR multiplier, relative to the base learning rate.
     #[arg(long, default_value = "1.0")]
     sfnn_l2_bias_lr_mult: f32,
@@ -6477,6 +6485,10 @@ impl Args {
         }
         if self.sfnn_saturation_penalty != 0.0 && !eval_type.uses_layerstack() {
             return Err("--sfnn-saturation-penalty applies to SFNN / LayerStack eval types only".to_string());
+        }
+        if (self.sfnn_threat_width.is_some() || self.sfnn_threat_factorizer)
+            && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
+            return Err("Threat width/factorizer options require an SFNNv20 CYF ThreatFull architecture".into());
         }
         if !(self.sfnn_l1_lr_mult.is_finite() && self.sfnn_l1_lr_mult >= 0.0) {
             return Err(format!("--sfnn-l1-lr-mult must be finite and non-negative (got {})", self.sfnn_l1_lr_mult));

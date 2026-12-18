@@ -1457,6 +1457,27 @@ class GridSearchTests(unittest.TestCase):
                          "  batches_per_update: saved=1, requested=4")
         self.assertIn("saved=null, requested=<not specified>", grid.settings_diff({"x": None}, {}))
 
+    def test_resume_rejects_changed_threat_layout_without_writing(self):
+        _, old = self.saved_scale_grid()
+        before = (self.output / grid.MANIFEST).read_bytes()
+        for setting, value in (("sfnn_threat_width", 256), ("sfnn_threat_factorizer", True)):
+            requested = json.loads(json.dumps(old))
+            for trial in requested["trials"]:
+                trial["settings"][setting] = value
+            with self.assertRaisesRegex(ValueError, f"checkpoint-incompatible settings changed: {setting}"):
+                grid.plan_resume(self.output, old, requested)
+            self.assertEqual(before, (self.output / grid.MANIFEST).read_bytes())
+
+    def test_threat_options_validate_width_and_architecture(self):
+        arch = "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8"
+        base = {**self.common, "arch": arch, "sfnn_threat_width": 256, "sfnn_threat_factorizer": True}
+        grid.check_settings(base)
+        for width in (0, 3, 1026, True):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**base, "sfnn_threat_width": width})
+        with self.assertRaises(ValueError):
+            grid.check_settings({**base, "arch": self.common["arch"]})
+
     def test_resume_shortens_unfinished_epoch_budget_and_retains_original_settings(self):
         argv, old = self.saved_scale_grid()
         for trial in old["trials"]:

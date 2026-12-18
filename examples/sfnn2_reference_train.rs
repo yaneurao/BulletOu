@@ -271,8 +271,7 @@ fn make_sfnn2_runner(
 }
 
 /// Build a compact Threat runner from a fresh initialization or a validated
-/// packed checkpoint. This is not dispatched by the scheduled trainer yet.
-#[allow(dead_code)]
+/// packed checkpoint.
 fn make_sfnn2_packed_runner(
     ctx: &Context, arch: ReferenceArch, batch: usize, active: usize, seed: u64,
     threat_width: usize, threat_factorizer: bool, pair: bool,
@@ -477,6 +476,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "batch-size", "batches-per-update", "save-rate", "save-epoch-end", "validation-rate", "quantized-validation-rate",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
+        "sfnn-threat-width", "sfnn-threat-factorizer",
         "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
@@ -547,6 +547,17 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
 #[allow(dead_code)]
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
     let arch = ReferenceArch::parse(&identity_args.arch)?;
+    let packed_layout = if args.sfnn_threat_width.is_some() || args.sfnn_threat_factorizer {
+        if !arch.is_cyf() { return Err("sfnn_threat_width and sfnn_threat_factorizer require CYF ThreatFull".into()); }
+        let width = args.sfnn_threat_width.unwrap_or(arch.width());
+        if width == 0 || width % 2 != 0 || width > arch.width() {
+            return Err("sfnn_threat_width must be a positive even number at most the FT width".into());
+        }
+        Some((width, args.sfnn_threat_factorizer))
+    } else { None };
+    if let Some((width, factorizer)) = packed_layout {
+        eprintln!("  SFNN2 Threat: width={width}/{} factorizer={} (full-width nn.bin export)", arch.width(), factorizer);
+    }
     validate_sfnn2_factorizer_settings(args)?;
     if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
         || args.initial_state.is_some() || args.initial_dataloader_pos.is_some() || args.transfer_radam_momentum
@@ -575,7 +586,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             .ok_or("invalid SFNN2 checkpoint directory name")?;
         Ok::<_, String>(args_at_epoch(args, epoch)?.teacher)
     }).transpose()?;
-    let mut restored = if let Some(path) = previous.as_ref() {
+    let (mut restored, mut packed_restored) = if let Some(path) = previous.as_ref() {
         let optimizer_path = path.join("sfnn2-optimizer.txt");
         let saved_optimizer = match std::fs::read_to_string(&optimizer_path) {
             Ok(value) => value.trim().to_owned(),
@@ -597,8 +608,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         let mut checkpoint_identity = identity_args.clone();
         checkpoint_identity.teacher = saved_teacher_name.as_ref().unwrap().clone();
-        Some(load_numbered_checkpoint(path, &checkpoint_identity)?)
-    } else { None };
+        let (state, packed) = load_numbered_checkpoint_impl(path, &checkpoint_identity, packed_layout)?;
+        (Some(state), packed)
+    } else { (None, None) };
     let prior_steps = restored.as_ref().map_or(0, |state| state.optimizer_step);
     let saved_cursor = restored.as_ref().map(|state| {
         let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor).map_err(|e| e.to_string())?;
@@ -709,8 +721,14 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, segment_end - segment_start, |sample| {
         let b = sample.batch;
         if runner.is_none() {
-            runner = Some(make_sfnn2_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
-                identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?);
+            runner = Some(if let Some((width, factorizer)) = packed_layout {
+                restored.take();
+                make_sfnn2_packed_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
+                    identity_args.seed, width, factorizer, sfnn2_pair_setting(args)?, packed_restored.take().as_ref())?
+            } else {
+                make_sfnn2_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
+                    identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?
+            });
         }
         let step = losses.len() + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
@@ -816,14 +834,26 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             };
             let dir = if chunk.save_checkpoint {
                 let cursor = sample.dataloader_pos.ok_or("SFNN2 teacher cursor missing at checkpoint")?;
-                let state = make_checkpoint(segment_args, arch, identity, r, &ctx, b.layout.max_active, cursor,
-                    chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
-                let dir = write_numbered_checkpoint(epoch_args, segment_args, &state, log, None, |path| {
-                    let mut weights = state.snapshot.weights.clone();
-                    clip_export_ft(&mut weights[0], arch.rows(), 1629, arch.width(),
-                        if arch.is_cyf() { sfnn2_file::FT_ROWS } else { arch.rows() })?;
-                    export_nn_bin(path, &weights, arch)
-                })?;
+                let dir = if packed_layout.is_some() {
+                    if *identity != input_identity(segment_args)? {
+                        return Err("teacher or progress.bin changed; packed checkpoint not saved".into());
+                    }
+                    let saved_cursor = serde_json::to_vec(&SavedCursor { identity: identity.clone(),
+                        cursor: sfnn2_cursor::encode(cursor).map_err(str::to_owned)?.to_vec() }).map_err(|e| e.to_string())?;
+                    let state = r.packed_checkpoint(&ctx, chunk.epoch as u64, chunk.superbatch as u64,
+                        prior_steps + step as u64, saved_cursor).map_err(|e| e.to_string())?;
+                    write_numbered_checkpoint_impl(epoch_args, segment_args, &state.dense, Some(&state), log, None,
+                        |path| export_packed_nn_bin(path, &state, arch))?
+                } else {
+                    let state = make_checkpoint(segment_args, arch, identity, r, &ctx, b.layout.max_active, cursor,
+                        chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
+                    write_numbered_checkpoint(epoch_args, segment_args, &state, log, None, |path| {
+                        let mut weights = state.snapshot.weights.clone();
+                        clip_export_ft(&mut weights[0], arch.rows(), 1629, arch.width(),
+                            if arch.is_cyf() { sfnn2_file::FT_ROWS } else { arch.rows() })?;
+                        export_nn_bin(path, &weights, arch)
+                    })?
+                };
                 last_saved = Some(dir.clone());
                 Some(dir)
             } else { None };
@@ -1304,6 +1334,21 @@ fn write_numbered_checkpoint(
     quantized_metrics: Option<TestMetrics>,
     export: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
+    write_numbered_checkpoint_impl(args, identity_args, state, None, log, quantized_metrics, export)
+}
+
+fn write_numbered_checkpoint_impl(
+    args: &Args,
+    identity_args: &ReferenceArgs,
+    state: &sfnn2_checkpoint::Checkpoint,
+    packed: Option<&bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>,
+    log: CudaCppCheckpointLog,
+    quantized_metrics: Option<TestMetrics>,
+    export: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    if packed.is_some_and(|p| &p.dense != state) {
+        return Err("packed and dense checkpoint metadata differ".into());
+    }
     if !matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
         return Err("SFNN2 checkpoint requires an SFNN2 training architecture".into());
     }
@@ -1330,18 +1375,25 @@ fn write_numbered_checkpoint(
     }
     let expected_arch = args.train_arch().unwrap().cli_name();
     let reference_arch = ReferenceArch::parse(&identity_args.arch)?;
+    let requested_packed = args.sfnn_threat_width.is_some() || args.sfnn_threat_factorizer;
+    if requested_packed != packed.is_some() || packed.is_some_and(|p|
+        !reference_arch.is_cyf() || p.ft.shape.threat_width != args.sfnn_threat_width.unwrap_or(reference_arch.width()) ||
+        p.ft.shape.threat_factorizer != args.sfnn_threat_factorizer || p.ft.shape.piece_rows != sfnn2_file::FT_ROWS ||
+        p.ft.shape.ek_rows != 1296 || p.ft.shape.shared_piece_rows != 1629) {
+        return Err("SFNN2 checkpoint Threat layout differs from its settings".into());
+    }
     if !identity_args.arch.eq_ignore_ascii_case(&expected_arch)
         || args.teacher != identity_args.teacher
         || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
         || effective_batch_size(args) != state.shape.batch
         || state.shape.active != reference_arch.feature().max_active()
-        || state.shape.rows != reference_arch.rows() + 1629
+        || state.shape.rows != if packed.is_some() { 1 } else { reference_arch.rows() + 1629 }
         || state.shape.width != reference_arch.width()
         || state.shape.stacks != reference_arch.stacks()
         || state.snapshot.weights.len() != if sfnn2_pair_setting(args)? { 12 } else { 10 }
-        || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer {
+        || state.snapshot.ft_factorizer != if packed.is_some() { None } else { Some(sfnn2_ft::Factorizer {
             base: reference_arch.rows(), virtual_rows: 1629, alpha: 1.0,
-        })
+        }) }
     {
         return Err("SFNN2 checkpoint settings do not match its input identity".into());
     }
@@ -1363,7 +1415,11 @@ fn write_numbered_checkpoint(
     }
     let (output, name, dir, tmp) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
     let write_result = (|| -> Result<(), String> {
-        state.save_new(&tmp.join("state.bin")).map_err(|e| format!("failed to save SFNN2 checkpoint state: {e}"))?;
+        if let Some(packed) = packed {
+            packed.save_new(&tmp.join("state.bin"))
+        } else {
+            state.save_new(&tmp.join("state.bin"))
+        }.map_err(|e| format!("failed to save SFNN2 checkpoint state: {e}"))?;
         std::fs::write(tmp.join("dataloader_pos.txt"), format!("{},{}\n", cursor.byte_offset, cursor.plies))
             .map_err(|e| format!("failed to save SFNN2 teacher cursor: {e}"))?;
         std::fs::write(tmp.join("teacher.txt"), format!("{}\n", args.teacher))
@@ -1427,6 +1483,12 @@ fn sfnn2_learn_log_row(args: &Args, log: CudaCppCheckpointLog, quantized: Option
 /// scheduled runner uses a numbered checkpoint.
 #[allow(dead_code)]
 fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_checkpoint::Checkpoint, String> {
+    let (state, _) = load_numbered_checkpoint_impl(dir, args, None)?;
+    Ok(state)
+}
+
+fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout: Option<(usize, bool)>)
+    -> Result<(sfnn2_checkpoint::Checkpoint, Option<bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>), String> {
     if !is_complete_checkpoint_dir(dir) {
         return Err(format!("incomplete SFNN2 checkpoint {}", dir.display()));
     }
@@ -1450,8 +1512,19 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
     {
         return Err("SFNN2 checkpoint progress.bin or epoch length does not match".into());
     }
-    let state = sfnn2_checkpoint::Checkpoint::load(&dir.join("state.bin"))
-        .map_err(|e| format!("SFNN2 checkpoint state: {e}"))?;
+    let packed = if let Some((width, factorizer)) = packed_layout {
+        let shape = bulletou_cuda_cpp::sfnn2_packed_checkpoint::peek_ft_shape(&dir.join("state.bin"))
+            .map_err(|e| format!("SFNN2 packed checkpoint header: {e}"))?;
+        if shape.threat_width != width || shape.threat_factorizer != factorizer {
+            return Err("SFNN2 packed checkpoint Threat layout differs".into());
+        }
+        Some(bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint::load(&dir.join("state.bin"))
+            .map_err(|e| format!("SFNN2 packed checkpoint state: {e}"))?)
+    } else { None };
+    let state = if let Some(p) = &packed { p.dense.clone() } else {
+        sfnn2_checkpoint::Checkpoint::load(&dir.join("state.bin"))
+            .map_err(|e| format!("SFNN2 checkpoint state: {e}"))?
+    };
     let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor)
         .map_err(|_| "SFNN2 checkpoint input identity is missing or invalid".to_string())?;
     let cursor = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
@@ -1469,16 +1542,19 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
         .ok_or("SFNN2 checkpoint position count overflow")?;
     if state.epoch != epoch as u64 || state.superbatch != superbatch as u64
         || state.shape.batch != args.batch_size || state.shape.active != arch.feature().max_active()
-        || state.shape.rows != arch.rows() + 1629
+        || state.shape.rows != if packed.is_some() { 1 } else { arch.rows() + 1629 }
         || state.shape.width != arch.width() || state.shape.stacks != arch.stacks()
         || !matches!(state.snapshot.weights.len(), 10 | 12)
-        || state.snapshot.ft_factorizer != Some(sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 })
+        || state.snapshot.ft_factorizer != if packed.is_some() { None } else { Some(sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 }) }
+        || packed.as_ref().zip(packed_layout).is_some_and(|(p, (width, factorizer))|
+            p.ft.shape.threat_width != width || p.ft.shape.threat_factorizer != factorizer ||
+            p.ft.shape.piece_rows != sfnn2_file::FT_ROWS || p.ft.shape.ek_rows != 1296 || p.ft.shape.shared_piece_rows != 1629)
         || cursor != sidecar_cursor || saved.identity != identity
         || recorded_positions != Some(expected_positions) || recorded_batch != Some(saved_batches)
     {
         return Err("SFNN2 checkpoint state, position or input identity does not match its sidecars".into());
     }
-    Ok(state)
+    Ok((state, packed))
 }
 
 fn print_reference_validation(step: u64, v: ReferenceValidation) {
@@ -1838,7 +1914,6 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 }
 
 /// Export a compact-FT checkpoint into the existing full-width engine format.
-#[allow(dead_code)]
 fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint,
     arch: ReferenceArch) -> Result<(), String> {
     use std::io::Write;
@@ -1911,6 +1986,93 @@ mod tests {
         let raw = bulletou_lib::sfnn2_reference::integer_forward(&[a, b].concat(), 16, 32,
             &bucket.w1, &bucket.b1, &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3).unwrap();
         assert_eq!(after, raw as f32 / 16384.0);
+    }
+
+    #[test]
+    #[ignore = "CUDA and real input fixture; writes temporary full-sized checkpoints"]
+    fn packed_cyf_scheduled_save_validate_and_resume() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-packed-scheduled-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", CYF_ARCH, "--sfnn-progress-bin", progress.to_str().unwrap(),
+            "--batch-size", "32", "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
+            "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false", "--teacher-shuffle-buffer-sbs", "0",
+            "--buffer-mb", "1", "--threads", "2", "--loader-threads", "2", "--batch-queue-size", "1", "--optimizer", "adamw",
+            "--lr", "0.001", "--lr-min", "0.0001", "--loss", "stockfish-2026", "--score-drop-abs", "0", "--sfnn-threat-width", "32",
+            "--sfnn-threat-factorizer", "--sfnn-l1-factorizer", "pair", "--all-optim", "--sfnn-qat", "true",
+            "--test-teacher", &teacher, "--test-positions", "17", "--test-sample", "sequential",
+            "--validation-rate", "1", "--quantized-validation-rate", "1", "--verbose",
+        ]).unwrap();
+        let enabled = |name: &str| std::env::var(name).map_or(true, |value| value != "false");
+        args.all_optim = enabled("BULLETOU_PACKED_TEST_ALL_OPTIM");
+        args.sfnn_qat = enabled("BULLETOU_PACKED_TEST_QAT");
+        args.sfnn_threat_factorizer = enabled("BULLETOU_PACKED_TEST_FACTORIZER");
+        let factorizer = args.sfnn_threat_factorizer;
+        let identity = ReferenceArgs { arch: CYF_ARCH.into(), teacher: teacher.clone(), progress_bin: progress,
+            steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1, score_drop_abs: 0,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None, test_teacher: Some(teacher),
+            test_positions: 17, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None, trace_updates: false };
+        let first_losses = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(first_losses.len(), 1);
+        let first = root.join("0001-0001sb");
+        assert!(is_complete_checkpoint_dir(&first));
+        assert!(first.join("nn.bin").is_file());
+        let (_, packed) = load_numbered_checkpoint_impl(&first, &identity, Some((32, factorizer))).unwrap();
+        assert_eq!(packed.unwrap().ft.optimizer_step, 1);
+        assert!(load_numbered_checkpoint_impl(&first, &identity, Some((64, factorizer))).is_err());
+        args.resume = Some(true); args.max_epochs = Some(2);
+        let resumed_losses = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(resumed_losses.len(), 1);
+        let second = root.join("0002-0001sb");
+        assert!(is_complete_checkpoint_dir(&second));
+        assert_eq!(load_numbered_checkpoint_impl(&second, &identity, Some((32, factorizer))).unwrap().1.unwrap().ft.optimizer_step, 2);
+        let mut continuous = args.clone();
+        continuous.resume = Some(false); continuous.output = Some(root.join("continuous"));
+        continuous.save_rate = Some(0); continuous.save_epoch_end = false;
+        let losses = run_scheduled_batches(&continuous, &identity).unwrap();
+        assert_eq!(losses.len(), 2);
+        assert!((losses[0] - first_losses[0]).abs() < 1e-6);
+        assert!((losses[1] - resumed_losses[0]).abs() < 1e-6);
+        assert!(root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "GPU throughput measurement with real teacher; no checkpoint"]
+    fn packed_cyf_real_teacher_four_batches() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let batch_size = std::env::var("BULLETOU_PACKED_SPEED_BATCH").ok()
+            .map(|s| s.parse::<usize>().unwrap()).unwrap_or(4096);
+        let batch_text = batch_size.to_string();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-packed-speed-{}-{nonce}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", &teacher, "--arch", CYF_ARCH, "--sfnn-progress-bin", progress.to_str().unwrap(),
+            "--batch-size", &batch_text, "--positions-per-superbatch", &batch_text, "--superbatches", "4", "--max-epochs", "1",
+            "--save-rate", "0", "--save-epoch-end", "false", "--output", root.to_str().unwrap(), "--resume", "false",
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "64", "--threads", "4", "--loader-threads", "2",
+            "--batch-queue-size", "1", "--optimizer", "adamw", "--lr", "0.001", "--lr-min", "0.0001",
+            "--loss", "stockfish-2026", "--sfnn-threat-width", "256", "--sfnn-threat-factorizer",
+            "--sfnn-l1-factorizer", "pair", "--all-optim", "--sfnn-qat", "true",
+        ]).unwrap();
+        if std::env::var_os("BULLETOU_PACKED_SPEED_FULL_WIDTH").is_some() {
+            args.sfnn_threat_width = None;
+            args.sfnn_threat_factorizer = false;
+        }
+        let identity = ReferenceArgs { arch: CYF_ARCH.into(), teacher, progress_bin: progress,
+            steps: 4, batch_size, lr: 0.001, device: 0, seed: 1, score_drop_abs: 0,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None, test_teacher: None,
+            test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None, trace_updates: false };
+        let losses = run_scheduled_batches(&args, &identity).unwrap();
+        assert_eq!(losses.len(), 4);
+        assert!(losses.iter().all(|x| x.is_finite()));
+        if root.exists() {
+            assert!(root.starts_with(std::env::temp_dir()));
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
     #[test]
     fn periodic_ft_clip_uses_global_update_count_across_resume() {

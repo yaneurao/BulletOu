@@ -12,6 +12,35 @@ fn number(r: &mut impl Read) -> io::Result<u64> {
     let mut b = [0; 8]; r.read_exact(&mut b)?; Ok(u64::from_le_bytes(b))
 }
 
+/// Read and validate the packed layout before allocating checkpoint tensors.
+pub fn peek_ft_shape(path: &Path) -> io::Result<crate::sfnn2_threat::PackedFtShape> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut magic = [0; 8]; file.read_exact(&mut magic)?;
+    if &magic != MAGIC { return Err(invalid("invalid packed checkpoint magic")); }
+    let dense_len = number(&mut file)?;
+    let ft_len = number(&mut file)?;
+    if HEADER.checked_add(dense_len).and_then(|n| n.checked_add(ft_len)) != Some(size) {
+        return Err(invalid("packed checkpoint length mismatch"));
+    }
+    validate_dense_frame(&mut file, dense_len)?;
+    file.seek(SeekFrom::Start(HEADER + dense_len))?;
+    file.read_exact(&mut magic)?;
+    if &magic != b"BOPTFT01" { return Err(invalid("invalid packed FT frame magic")); }
+    let mut fields = [0u64; 9];
+    for field in &mut fields { *field = number(&mut file)?; }
+    let dim = |i| usize::try_from(fields[i]).map_err(|_| invalid("packed FT dimension overflow"));
+    let flag = |i| match fields[i] { 0 => Ok(false), 1 => Ok(true), _ => Err(invalid("invalid packed FT flag")) };
+    let shape = crate::sfnn2_threat::PackedFtShape { batch: dim(0)?, active: dim(1)?, width: dim(2)?,
+        threat_width: dim(3)?, piece_rows: dim(4)?, ek_rows: dim(5)?, shared_piece_rows: dim(6)?,
+        threat_factorizer: flag(7)?, fake_quant: flag(8)? };
+    let n = shape.weight_elements().map_err(|_| invalid("invalid packed FT shape"))?;
+    if sfnn2_threat_checkpoint::file_size(n, shape.width)? != ft_len {
+        return Err(invalid("packed FT frame length mismatch"));
+    }
+    Ok(shape)
+}
+
 /// The dense checkpoint uses an all-zero, one-row FT placeholder. The actual
 /// FT, including its bias and optimizer, lives exclusively in `ft`.
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +179,7 @@ mod tests {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-packed-complete-{}-{nonce}.bin", std::process::id()));
         state.save_new(&path).unwrap();
+        assert_eq!(peek_ft_shape(&path).unwrap(), state.ft.shape);
         assert_eq!(PackedCheckpoint::load(&path).unwrap(), state);
         assert!(state.save_new(&path).is_err());
         state.ft.optimizer_step += 1;
@@ -167,6 +197,7 @@ mod tests {
         bytes[HEADER as usize + 40] = 0xff; // corrupt dense dimension, before allocation
         fs::write(&path, &bytes).unwrap();
         assert!(PackedCheckpoint::load(&path).is_err());
+        assert!(peek_ft_shape(&path).is_err());
         bytes.pop();
         fs::write(&path, &bytes).unwrap();
         assert!(PackedCheckpoint::load(&path).is_err());

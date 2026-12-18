@@ -57,6 +57,7 @@ COMMON_COLUMNS = (
     "sfnn_init_ft_glorot", "sfnn_init_ft_shared_zero", "sfnn_init_l2_glorot", "sfnn_init_l3_glorot",
     "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
+    "sfnn_threat_width", "sfnn_threat_factorizer",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
     "sfnn_l1_revive", "sfnn_l1_revive_lr_suppress_sb", "sfnn_l1_initial_lr_suppress_sb",
@@ -313,6 +314,19 @@ def check_settings(settings: dict) -> None:
         scalar(value)
         if key == "settings_file":
             raise ValueError("nested settings_file is not supported")
+    threat_width = settings.get("sfnn_threat_width")
+    threat_factorizer = settings.get("sfnn_threat_factorizer", False)
+    if threat_width is not None and (type(threat_width) is not int or threat_width <= 0 or threat_width % 2):
+        raise ValueError("sfnn_threat_width must be a positive even integer")
+    if type(threat_factorizer) is not bool:
+        raise ValueError("sfnn_threat_factorizer must be true/false")
+    if threat_width is not None or threat_factorizer:
+        arch = str(settings.get("arch", "")).upper()
+        if not arch.startswith(("SFNNV20_", "SFNN2_")) or "_CYF_THREATFULL_NEE_CYF_EK_" not in arch:
+            raise ValueError("Threat width/factorizer requires an SFNNv20 CYF ThreatFull NEE CYF_EK architecture")
+        match = re.search(r"_(\d+)_16_32_PROGRESS8$", arch)
+        if match and threat_width is not None and threat_width > int(match.group(1)):
+            raise ValueError("sfnn_threat_width cannot exceed the FT width")
     if settings.get("backend", "cuda-cpp") != "cuda-cpp":
         raise ValueError("grid_search.py currently supports the cuda-cpp production schedule")
     if settings.get("cuda_cpp_train_steps") is not None:
@@ -908,8 +922,8 @@ def plan_resume(root: Path, stored: dict, requested: dict) -> tuple[dict, set[in
             raise ValueError(f"existing grid manifest differs: no unique existing condition for {candidate['parameters']}")
         trial = matches[0]
         old, new = trial["settings"]["max_epochs"], candidate["settings"]["max_epochs"]
-        defaults = {"backend": "cuda-cpp", "sfnn_ft_factorizer": True}
-        layout_keys = ["arch", "backend"]
+        defaults = {"backend": "cuda-cpp", "sfnn_ft_factorizer": True, "sfnn_threat_factorizer": False}
+        layout_keys = ["arch", "backend", "sfnn_threat_width", "sfnn_threat_factorizer"]
         if not str(candidate["settings"].get("arch", "")).startswith("SFNN_halfka2_"):
             layout_keys.append("sfnn_ft_factorizer")
         directory = trial_dir(root, trial)

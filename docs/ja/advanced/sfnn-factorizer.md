@@ -676,3 +676,16 @@ W_effective =
 形式は tatara / YaneuraOu PR #326 と同じ、`f64 little-endian[81][1548]` です。ヘッダー・bias はなく、1,003,104 bytes 固定です。`nn.bin` にも埋め込みません。重みの順序・推論式・移行時の注意は [進行度分類器のファイル形式](progress-training.md#ファイル形式と推論式) を参照してください。
 
 `progress.bin` は `count.bin` に埋め込まれていません。差し替えて使いたい場合があるため、BulletOu は `count.bin` と `progress.bin` の由来が同じかどうかを強制チェックしません。
+
+## SFNNv20のThreat部分幅とfactorizer
+
+CYF ThreatFull NEE CYF_EKを使うSFNNv20では、学習設定に次を指定できます。
+
+```json
+"sfnn_threat_width": 256,
+"sfnn_threat_factorizer": true
+```
+
+Threat幅は正の偶数で、FT幅以下にします。Threat特徴はFT前半・後半のそれぞれ先頭 `sfnn_threat_width / 2` unitに加算され、残りのunitには加算されません。factorizerは利かせる側・駒種・利き先の側・駒種の組み合わせごとに共有重みを持ちます。`sfnn_threat_factorizer` だけを指定した場合、Threat幅はFT幅と同じです。両方省略した場合は従来の学習経路を使います。
+
+Threat幅とfactorizerの有無はcheckpointの形状に含まれます。異なる設定へ同じcheckpointから再開することはできません。`nn.bin` は既存の全幅形式で出力されるため、やねうら王側の評価値の互換性を保ちますが、部分幅による推論速度の改善はありません。

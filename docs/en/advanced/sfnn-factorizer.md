@@ -661,3 +661,16 @@ Counts are stored as `u32`, so one bucket cannot exceed 4,294,967,295 occurrence
 The format is `f64 little-endian[81][1548]`, matching tatara / YaneuraOu PR #326: no header or bias, exactly 1,003,104 bytes. It is not embedded in `nn.bin`. See [file format and inference](progress-training.md#file-format-and-inference).
 
 The file is intentionally separate from `count.bin`. BulletOu does not enforce that the two files were produced together, so you can swap progress classifiers during experiments.
+
+## SFNNv20 partial Threat width and factorizer
+
+For SFNNv20 with CYF ThreatFull NEE CYF_EK, the training settings can include:
+
+```json
+"sfnn_threat_width": 256,
+"sfnn_threat_factorizer": true
+```
+
+The Threat width must be positive, even, and no larger than the FT width. Threat features contribute to the first half of the selected width in each FT half; the remaining units receive no Threat contribution. The factorizer shares weights by attacker side, attacker piece class, target side, and target piece class. If only `sfnn_threat_factorizer` is specified, the Threat width equals the FT width. Omitting both options uses the existing training path.
+
+The width and factorizer are part of the checkpoint layout and cannot be changed when resuming that checkpoint. The exported `nn.bin` uses the existing full-width format for YaneuraOu compatibility; it does not gain partial-width inference speed.
