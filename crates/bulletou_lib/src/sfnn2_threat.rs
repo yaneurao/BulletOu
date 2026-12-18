@@ -221,6 +221,45 @@ pub fn clip_row(physical: &mut [f32], shared: Option<&[f32]>) -> Result<(), &'st
     Ok(())
 }
 
+/// Apply the SFNNv20 pairwise clipped activation to both perspectives.
+pub fn activate_ft(first: &[f32], second: &[f32], output: &mut [f32], fake_quant: bool) -> Result<(), &'static str> {
+    let width = first.len();
+    if width == 0 || width % 2 != 0 || second.len() != width || output.len() != width
+        || first.iter().chain(second).any(|v| !v.is_finite()) {
+        return Err("invalid partial Threat FT activation buffers");
+    }
+    let half = width / 2;
+    let cap = 255.0 / 256.0;
+    for (side, input) in [first, second].into_iter().enumerate() {
+        for unit in 0..half {
+            let value = input[unit].clamp(0.0, cap) * input[unit + half].clamp(0.0, cap);
+            output[side * half + unit] = if fake_quant { (value * 128.0 + 1e-5).floor() / 128.0 } else { value };
+        }
+    }
+    Ok(())
+}
+
+/// Backpropagate through the clipped activation; quantization uses identity STE.
+pub fn activate_ft_backward(first: &[f32], second: &[f32], upstream: &[f32],
+    first_grad: &mut [f32], second_grad: &mut [f32]) -> Result<(), &'static str> {
+    let width = first.len();
+    if width == 0 || width % 2 != 0 || second.len() != width || upstream.len() != width
+        || first_grad.len() != width || second_grad.len() != width
+        || first.iter().chain(second).any(|v| !v.is_finite()) {
+        return Err("invalid partial Threat FT activation gradient buffers");
+    }
+    let half = width / 2;
+    let cap = 255.0 / 256.0;
+    for (side, (input, grad)) in [(first, first_grad), (second, second_grad)].into_iter().enumerate() {
+        for unit in 0..half {
+            let x = input[unit]; let y = input[unit + half]; let g = upstream[side * half + unit];
+            grad[unit] = if x > 0.0 && x < cap { g * y.clamp(0.0, cap) } else { 0.0 };
+            grad[unit + half] = if y > 0.0 && y < cap { g * x.clamp(0.0, cap) } else { 0.0 };
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +415,21 @@ mod tests {
         layout.accumulate_features_mode(&weights, &[0.5/256.0, 0.0, 0.0, 0.0], &[0, 1], &mut out, true).unwrap();
         assert_eq!(out[0], 1.0 + 4.0 / 256.0);
         assert_eq!(out[1..], [0.0; 3]);
+    }
+
+    #[test]
+    fn pairwise_ft_activation_and_gradient_respect_clamps() {
+        let first = [0.5, -1.0, 0.25, 2.0];
+        let second = [0.25, 0.5, 0.5, 0.25];
+        let mut out = [0.0; 4];
+        activate_ft(&first, &second, &mut out, false).unwrap();
+        assert_eq!(out, [0.125, 0.0, 0.125, 0.125]);
+        let (mut a, mut b) = ([0.0; 4], [0.0; 4]);
+        activate_ft_backward(&first, &second, &[1.0, 2.0, 3.0, 4.0], &mut a, &mut b).unwrap();
+        assert_eq!(a, [0.25, 0.0, 0.5, 0.0]);
+        assert_eq!(b, [1.5, 1.0, 0.75, 2.0]);
+        activate_ft(&first, &second, &mut out, true).unwrap();
+        assert_eq!(out, [0.125, 0.0, 0.125, 0.125]);
+        assert!(activate_ft(&[f32::NAN, 0.0], &[0.0; 2], &mut [0.0; 2], true).is_err());
     }
 }

@@ -34,6 +34,11 @@ unsafe extern "C" {
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
         ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+    fn bulletou_sfnn2_packed_ft_activation(ctx: *mut ffi::BulletOuCudaCppContext,
+        first: *mut ffi::BulletOuCudaCppF32Buffer, second: *mut ffi::BulletOuCudaCppF32Buffer,
+        upstream: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
+        first_grad: *mut ffi::BulletOuCudaCppF32Buffer, second_grad: *mut ffi::BulletOuCudaCppF32Buffer,
+        batch: usize, width: usize, fake_quant: i32) -> i32;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -63,6 +68,18 @@ pub fn ft_backward(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gra
     check(unsafe { bulletou_sfnn2_packed_ft_backward(ctx.as_ptr(), indices.as_ptr(), upstream.as_ptr(),
         gradients.as_ptr(), bias_gradient.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
         s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
+}
+
+pub fn activate(ctx: &Context, first: &F32Buffer, second: &F32Buffer, output: &F32Buffer,
+    batch: usize, width: usize, fake_quant: bool) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_packed_ft_activation(ctx.as_ptr(), first.as_ptr(), second.as_ptr(),
+        std::ptr::null_mut(), output.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), batch, width, i32::from(fake_quant)) })
+}
+
+pub fn activation_backward(ctx: &Context, first: &F32Buffer, second: &F32Buffer, upstream: &F32Buffer,
+    first_grad: &F32Buffer, second_grad: &F32Buffer, batch: usize, width: usize) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_packed_ft_activation(ctx.as_ptr(), first.as_ptr(), second.as_ptr(),
+        upstream.as_ptr(), std::ptr::null_mut(), first_grad.as_ptr(), second_grad.as_ptr(), batch, width, 0) })
 }
 
 /// A contiguous interval of physical rows and its shared rows in one buffer.
@@ -232,5 +249,22 @@ mod tests {
         bias.upload(&ctx, &[0.5/256.0,0.0,0.0,0.0]).unwrap();
         ft_accumulate(&ctx, &indices, &weights, &bias, &out, PackedFtShape { fake_quant: true, ..s }).unwrap();
         assert_eq!(out.download(&ctx).unwrap(), vec![1.0 + 4.0/256.0,0.0,0.0,0.0]);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_ft_activation_matches_reference_at_clamps() {
+        let ctx = Context::new(0).unwrap();
+        let first = F32Buffer::from_host(&ctx, &[0.5,-1.0,0.25,2.0]).unwrap();
+        let second = F32Buffer::from_host(&ctx, &[0.25,0.5,0.5,0.25]).unwrap();
+        let output = F32Buffer::new(&ctx, 4).unwrap();
+        activate(&ctx, &first, &second, &output, 1, 4, true).unwrap();
+        assert_eq!(output.download(&ctx).unwrap(), vec![0.125,0.0,0.125,0.125]);
+        let upstream = F32Buffer::from_host(&ctx, &[1.0,2.0,3.0,4.0]).unwrap();
+        let first_grad = F32Buffer::new(&ctx, 4).unwrap();
+        let second_grad = F32Buffer::new(&ctx, 4).unwrap();
+        activation_backward(&ctx, &first, &second, &upstream, &first_grad, &second_grad, 1, 4).unwrap();
+        assert_eq!(first_grad.download(&ctx).unwrap(), vec![0.25,0.0,0.5,0.0]);
+        assert_eq!(second_grad.download(&ctx).unwrap(), vec![1.5,1.0,0.75,2.0]);
     }
 }

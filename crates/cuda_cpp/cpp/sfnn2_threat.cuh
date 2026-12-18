@@ -172,6 +172,59 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     return check_kernel_launch("SFNN2 packed FT backward");
 }
 
+__global__ void sfnn2_packed_ft_activation_kernel(const float* first, const float* second,
+    const float* upstream, float* output, float* first_grad, float* second_grad,
+    size_t batch, size_t width, int fake_quant) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * width) return;
+    const size_t sample = i / width, col = i % width, half = width / 2;
+    const bool other = col >= half;
+    const size_t unit = col % half;
+    const float* input = (other ? second : first) + sample * width;
+    const float x = input[unit], y = input[unit + half];
+    if (!isfinite(x) || !isfinite(y)) {
+        if (output) output[i] = NAN;
+        else { float* grad = (other ? second_grad : first_grad) + sample * width; grad[unit] = NAN; grad[unit + half] = NAN; }
+        return;
+    }
+    const float cap = 255.0f / 256.0f;
+    const float cx = fminf(cap, fmaxf(0.0f, x)), cy = fminf(cap, fmaxf(0.0f, y));
+    if (output) {
+        const float value = cx * cy;
+        output[i] = fake_quant ? floorf(value * 128.0f + 1e-5f) / 128.0f : value;
+    } else {
+        float* grad = (other ? second_grad : first_grad) + sample * width;
+        const float g = upstream[i];
+        grad[unit] = (x > 0.0f && x < cap) ? g * cy : 0.0f;
+        grad[unit + half] = (y > 0.0f && y < cap) ? g * cx : 0.0f;
+    }
+}
+
+extern "C" int bulletou_sfnn2_packed_ft_activation(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* first, BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
+    BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* first_grad, BulletOuCudaCppF32Buffer* second_grad,
+    size_t batch, size_t width, int fake_quant) {
+    const bool forward = output != nullptr;
+    if (!ctx || !batch || batch > 65536 || !width || width > 4096 || width % 2 ||
+        (fake_quant != 0 && fake_quant != 1) ||
+        (forward ? (upstream || first_grad || second_grad || output == first || output == second) :
+            (!upstream || !first_grad || !second_grad || first_grad == second_grad ||
+             first_grad == first || first_grad == second || first_grad == upstream ||
+             second_grad == first || second_grad == second || second_grad == upstream)) || set_context_device(ctx))
+        return fail_message("invalid SFNN2 packed FT activation arguments");
+    const size_t n = batch * width;
+    if (validate_buffer(ctx,first,n,"packed FT first") || validate_buffer(ctx,second,n,"packed FT second") ||
+        (forward ? validate_buffer(ctx,output,n,"packed FT activation") :
+            (validate_buffer(ctx,upstream,n,"packed FT upstream") || validate_buffer(ctx,first_grad,n,"packed FT first gradient") ||
+             validate_buffer(ctx,second_grad,n,"packed FT second gradient")))) return -1;
+    int blocks = 0;
+    if (block_count_1d(n,256,&blocks,"SFNN2 packed FT activation")) return -1;
+    sfnn2_packed_ft_activation_kernel<<<blocks,256,0,ctx->stream>>>(first->ptr,second->ptr,
+        upstream ? upstream->ptr : nullptr,output ? output->ptr : nullptr,first_grad ? first_grad->ptr : nullptr,
+        second_grad ? second_grad->ptr : nullptr,batch,width,fake_quant);
+    return check_kernel_launch("SFNN2 packed FT activation");
+}
+
 static int sfnn2_threat_validate(BulletOuCudaCppContext* ctx, size_t first, size_t rows,
     size_t width, size_t threat_width) {
     if (!ctx || !rows || first >= 216720 || rows > 216720 - first || !width || width > 4096 ||
