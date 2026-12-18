@@ -76,6 +76,71 @@ impl PackedLayout {
         }
         Ok(())
     }
+
+    /// Unquantized FT preactivation for one perspective. Input row indices use
+    /// piece, Threat, EK order; negative indices are padding. This scalar oracle
+    /// includes both piece and Threat factorizer contributions.
+    pub fn accumulate_features(&self, weights: &[f32], bias: &[f32], indices: &[i32], output: &mut [f32]) -> Result<(), &'static str> {
+        let rows = self.piece_rows.checked_add(THREAT_ROWS).and_then(|n| n.checked_add(self.ek_rows))
+            .ok_or("partial Threat feature count overflow")?;
+        if weights.len() != self.elements || bias.len() != self.width || output.len() != self.width
+            || indices.iter().any(|&i| i >= 0 && i as usize >= rows) {
+            return Err("invalid partial Threat feature buffers");
+        }
+        output.copy_from_slice(bias);
+        for &index in indices {
+            if index < 0 { continue; }
+            let row = index as usize;
+            if row < self.piece_rows {
+                let physical = row * self.width;
+                let shared = (self.shared_piece_rows > 0).then(|| self.shared_piece_offset + (row % self.shared_piece_rows) * self.width);
+                for col in 0..self.width {
+                    output[col] += weights[physical + col] + shared.map_or(0.0, |start| weights[start + col]);
+                }
+            } else if row < self.piece_rows + THREAT_ROWS {
+                let threat = row - self.piece_rows;
+                for col in 0..self.threat_width {
+                    let (physical, shared) = self.threat_weight_offsets(threat, col).unwrap();
+                    let full = full_column(self.width, self.threat_width, col).unwrap();
+                    output[full] += weights[physical] + shared.map_or(0.0, |i| weights[i]);
+                }
+            } else {
+                let offset = self.ek_offset + (row - self.piece_rows - THREAT_ROWS) * self.width;
+                for col in 0..self.width { output[col] += weights[offset + col]; }
+            }
+        }
+        Ok(())
+    }
+
+    /// Accumulate the gradient of one perspective's FT preactivation.
+    pub fn accumulate_feature_gradients(&self, gradients: &mut [f32], bias_gradient: &mut [f32],
+        indices: &[i32], upstream: &[f32]) -> Result<(), &'static str> {
+        let rows = self.piece_rows.checked_add(THREAT_ROWS).and_then(|n| n.checked_add(self.ek_rows))
+            .ok_or("partial Threat feature count overflow")?;
+        if gradients.len() != self.elements || bias_gradient.len() != self.width || upstream.len() != self.width
+            || indices.iter().any(|&i| i >= 0 && i as usize >= rows) {
+            return Err("invalid partial Threat gradient buffers");
+        }
+        for col in 0..self.width { bias_gradient[col] += upstream[col]; }
+        for &index in indices {
+            if index < 0 { continue; }
+            let row = index as usize;
+            if row < self.piece_rows {
+                let physical = row * self.width;
+                let shared = (self.shared_piece_rows > 0).then(|| self.shared_piece_offset + (row % self.shared_piece_rows) * self.width);
+                for col in 0..self.width {
+                    gradients[physical + col] += upstream[col];
+                    if let Some(start) = shared { gradients[start + col] += upstream[col]; }
+                }
+            } else if row < self.piece_rows + THREAT_ROWS {
+                self.accumulate_threat_gradient(gradients, row - self.piece_rows, upstream)?;
+            } else {
+                let offset = self.ek_offset + (row - self.piece_rows - THREAT_ROWS) * self.width;
+                for col in 0..self.width { gradients[offset + col] += upstream[col]; }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Pair ordinal for a ThreatFull row, excluding its piece-square offset.
@@ -251,5 +316,44 @@ mod tests {
         clip_row(&mut plain, None).unwrap();
         assert_eq!(plain, [limit, -limit]);
         assert!(clip_row(&mut plain, Some(&[0.0])).is_err());
+    }
+
+    #[test]
+    fn ft_accumulation_combines_piece_threat_ek_and_padding() {
+        let layout = PackedLayout::new(4, 2, 2, 1, 1, true).unwrap();
+        let mut weights = vec![0.0; layout.elements];
+        weights[..8].copy_from_slice(&[1.0; 8]);
+        weights[layout.shared_piece_offset..layout.shared_piece_offset+4].fill(2.0);
+        weights[layout.threat_offset..layout.threat_offset+4].fill(3.0);
+        weights[layout.shared_threat_offset..layout.shared_threat_offset+2].fill(4.0);
+        weights[layout.ek_offset..layout.ek_offset+4].fill(5.0);
+        let mut output = [0.0; 4];
+        layout.accumulate_features(&weights, &[1.0; 4], &[0,1,2,3,(2+THREAT_ROWS) as i32,-1], &mut output).unwrap();
+        assert_eq!(output, [26.0,12.0,26.0,12.0]);
+        assert!(layout.accumulate_features(&weights, &[1.0; 4], &[(3+THREAT_ROWS) as i32], &mut output).is_err());
+        let mut gradients = vec![0.0; layout.elements];
+        let mut bias_grad = [0.0; 4];
+        layout.accumulate_feature_gradients(&mut gradients, &mut bias_grad,
+            &[0,1,2,3,(2+THREAT_ROWS) as i32,-1], &[1.0,2.0,3.0,4.0]).unwrap();
+        assert_eq!(bias_grad, [1.0,2.0,3.0,4.0]);
+        assert_eq!(&gradients[layout.shared_piece_offset..layout.shared_piece_offset+4], &[2.0,4.0,6.0,8.0]);
+        assert_eq!(&gradients[layout.shared_threat_offset..layout.shared_threat_offset+2], &[2.0,6.0]);
+        assert_eq!(&gradients[layout.ek_offset..layout.ek_offset+4], &[1.0,2.0,3.0,4.0]);
+        let indices = [0,1,2,3,(2+THREAT_ROWS) as i32,-1];
+        let upstream = [1.0,2.0,3.0,4.0];
+        let objective = |w: &[f32]| {
+            let mut values = [0.0; 4];
+            layout.accumulate_features(w, &[1.0; 4], &indices, &mut values).unwrap();
+            values.iter().zip(upstream).map(|(v,g)| v*g).sum::<f32>()
+        };
+        for index in [0, layout.threat_offset, layout.ek_offset, layout.shared_piece_offset, layout.shared_threat_offset] {
+            let old = weights[index];
+            weights[index] = old + 0.01;
+            let plus = objective(&weights);
+            weights[index] = old - 0.01;
+            let minus = objective(&weights);
+            weights[index] = old;
+            assert!(((plus - minus) / 0.02 - gradients[index]).abs() < 0.002);
+        }
     }
 }
