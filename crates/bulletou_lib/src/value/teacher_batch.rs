@@ -5,7 +5,11 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fmt,
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 use rayon::prelude::*;
@@ -2941,6 +2945,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
     let rscale = 1.0 / config.scale;
     let layerstack_bucket = config.layerstack_bucket;
     let wrm_score_table = config.win_rate_model.then(|| win_rate_model_score_table(config.wrm_target));
+    let zero_records = AtomicUsize::new(0);
 
     let fill_chunk = |chunk_index: usize,
                       data_chunk: &[PackedSfenValue],
@@ -2952,7 +2957,16 @@ fn prepare_sfnn_fast_batch_from_board_features(
                       mut progress_base_chunk: Option<&mut [i32]>,
                       mut progress_active_chunk: Option<&mut [i32]>| {
         let mut progress_indices = Vec::<usize>::with_capacity(SHOGI_SFNN_PROGRESS_MAX_ACTIVE);
+        let mut skipped = 0usize;
         for (i, pos) in data_chunk.iter().enumerate() {
+            // An all-zero PackedSfenValue cannot encode a valid position: both
+            // king squares are zero. Keep the source slot (and thus the exact
+            // dataloader cursor) but exclude it from loss and gradients.
+            if pos.as_bytes().iter().all(|&v| v == 0) {
+                skipped += 1;
+                targets_chunk[i] = 0.5;
+                continue;
+            }
             let board = pos.decode();
             let sparse_offset = max_active * i;
             let (stm_count, nstm_count) = fill_features(
@@ -3023,6 +3037,9 @@ fn prepare_sfnn_fast_batch_from_board_features(
                 _ => 0.5,
             };
             targets_chunk[i] = target_blend * result + (1.0 - target_blend) * score;
+        }
+        if skipped != 0 {
+            zero_records.fetch_add(skipped, Ordering::Relaxed);
         }
         let _ = chunk_index;
     };
@@ -3140,6 +3157,10 @@ fn prepare_sfnn_fast_batch_from_board_features(
         }
     }
 
+    let skipped = zero_records.load(Ordering::Relaxed);
+    if skipped != 0 {
+        eprintln!("  WARN: ignored {skipped} all-zero teacher records in this batch (zero loss weight; source positions retained)");
+    }
     batch
 }
 
@@ -3147,6 +3168,61 @@ fn prepare_sfnn_fast_batch_from_board_features(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn zero_psv_records_keep_source_cursor_and_do_not_contribute() {
+        use crate::game::inputs::ShogiHalfKaHm2;
+        use crate::game::outputs::{ShogiSfnnHandBucketKind, ShogiSfnnKingBucketKind, ShogiSfnnProgressBucketKind};
+        let mut valid = PackedSfenValue::default();
+        valid.as_bytes_mut()[0] = 8;
+        valid.as_bytes_mut()[1] = 76;
+        for i in 0..54 {
+            let bit = 94 + i * 3 + 1;
+            valid.as_bytes_mut()[bit / 8] |= 1 << (bit % 8);
+        }
+        assert_ne!(valid.as_bytes(), &[0; 40]);
+        let zero = PackedSfenValue::default();
+        let path = tmp_teacher_path("zero_record", "bin");
+        let mut bytes = Vec::new();
+        for pos in [valid, zero, valid, valid] {
+            bytes.extend_from_slice(pos.as_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+        for queue in [1, 2] {
+            for deferred_progress in [false, true] {
+                let mut cfg = sfnn_config();
+                cfg.teacher = path.to_str().unwrap();
+                cfg.batch_size = 2;
+                cfg.threads = 2;
+                cfg.queue_depth = queue;
+                cfg.layerstack_bucket = ShogiSfnnLayerStackBucketKind::new(
+                    ShogiSfnnHandBucketKind::None,
+                    ShogiSfnnKingBucketKind::KingRank9,
+                    ShogiSfnnProgressBucketKind::Progress8,
+                );
+                if !deferred_progress {
+                    cfg.hard_progress_params = Some(ShogiSfnnProgressQ16Params::zero());
+                }
+                let mut batches = Vec::new();
+                for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2, "halfkahm2", &cfg, 2, |b| {
+                    batches.push(b); Ok::<(),String>(())
+                }).unwrap();
+                assert_eq!(batches.len(), 2);
+                let first = &batches[0].batch;
+                assert_eq!(first.weights, vec![1.0, 0.0]);
+                assert_eq!(first.targets[1], 0.5);
+                assert!(first.stm[40..80].iter().all(|&x| x == -1));
+                assert!(first.nstm[40..80].iter().all(|&x| x == -1));
+                assert_eq!(batches[0].dataloader_pos, Some(TeacherDataloaderPos { byte_offset: 80, plies: 0 }));
+                assert_eq!(batches[1].dataloader_pos, Some(TeacherDataloaderPos { byte_offset: 0, plies: 0 }));
+                assert_eq!(batches[1].batch.weights, vec![1.0, 1.0]);
+                if let Some(progress) = &first.progress {
+                    assert!(progress.active_indices[progress.max_active..2 * progress.max_active].iter().all(|&x| x == -1));
+                }
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn sfnn_feature_validation_preserves_range_checks() {
