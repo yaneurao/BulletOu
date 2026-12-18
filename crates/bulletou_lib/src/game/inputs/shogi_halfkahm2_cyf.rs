@@ -6,8 +6,8 @@ use super::shogi_halfka_hm2::{fill_halfka_hm2_feature_indices_from_board, HALFKA
 use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_attack, normalize_sq, Occupied, ThreatClass, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
 use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
 
-const THREAT_WIDTHS: [usize; 9] = [72, 324, 112, 328, 416, 816, 1296, 1104, 1552];
-pub const CYF_THREAT_INPUTS: usize = 216_720;
+const THREAT_WIDTHS: [usize; 9] = crate::sfnn2_threat::ATTACK_COUNTS;
+pub const CYF_THREAT_INPUTS: usize = crate::sfnn2_threat::THREAT_ROWS;
 const THREAT_INPUTS: usize = CYF_THREAT_INPUTS;
 const EK_START: usize = HALFKA_HM2_DIMENSIONS + THREAT_INPUTS;
 pub const CYF_INPUTS: usize = EK_START + 16 * 81;

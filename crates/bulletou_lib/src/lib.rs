@@ -34,6 +34,8 @@ pub mod sfnn2_init;
 pub mod stockfish_2026_loss;
 /// SFNN2 v1 inference file interchange.
 pub mod sfnn2_file;
+/// Threat row and partial-width layout shared by SFNNv20 training and export.
+pub mod sfnn2_threat;
 
 // TODO: Remove these re-exports as they are exported in the `trainer` module
 pub use trainer::{

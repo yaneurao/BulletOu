@@ -9,6 +9,7 @@
 ## FT8・CYFと量子化
 
 - [Stockfish SFNNv20の実際の学習レシピ（2026-12-09）](ft8/stockfish-sfnnv20-training-recipe-20261209.md) — AdamW、学習率、warmup、epochと参照PR。
+- [SFNNv20 Threat部分幅とfactorizerの設計](ft8/sfnnv20-partial-threat-design.md) — 入力行・共有重み・列対応と実装状況。
 - [SFNN グループ別weight decay](ft8/stockfish-grouped-weight-decay.md)
 - [FTの特徴グループ別学習率](ft8/stockfish-ft-learning-rates.md)
 
