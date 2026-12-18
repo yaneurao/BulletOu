@@ -1066,6 +1066,48 @@ mod tests {
             assert_eq!(runner.snapshot_packed(&ctx).unwrap(), restored.snapshot_packed(&ctx).unwrap());
         }
     }
+
+    #[test]
+    #[ignore = "requires CUDA; experimental packed Threat runner"]
+    fn packed_and_full_width_updates_match_without_factorizers() {
+        let ctx = Context::new(0).unwrap();
+        let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 4,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut ft = vec![0.0; shape.weight_elements().unwrap()];
+        ft[..8].copy_from_slice(&[0.1, 0.05, 0.15, 0.05, 0.02, 0.03, 0.04, 0.05]);
+        let bias = [0.2, 0.3, 0.25, 0.2];
+        let l1 = [0.01; 64]; let b1 = [0.15; 16]; let l2 = [0.02; 1024];
+        let b2 = [0.1; 32]; let l3 = [0.01; 96]; let b3 = [0.0; 1];
+        let init = || InitialWeights { ft: &ft, ft_bias: &bias, l1: &l1, l1_bias: &b1,
+            l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
+        let batch = || Batch { stm: &[0, 1], nstm: &[0, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
+        for (qat, half, adamw) in [(false,false,false), (true,false,true), (false,true,false), (true,true,true)] {
+            let packed = Runner::new_with_packed_threat(&ctx, shape, 1, &ft, &bias, init()).unwrap();
+            let full = Runner::new(&ctx, 1, 2, 216721, 4, 1, init()).unwrap();
+            for runner in [&packed, &full] {
+                runner.set_ft_half_gradients(half);
+                runner.set_ft_half_moments(&ctx, half).unwrap();
+            }
+            for step in 1..=3 {
+                let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.001, ..Default::default() },
+                    lookahead_period: u64::MAX, ..Default::default() };
+                let a = packed.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
+                    1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
+                let b = full.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
+                    1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
+                assert!((a.mean-b.mean).abs() < 1e-7);
+            }
+            let (dense, packed_ft) = packed.snapshot_packed(&ctx).unwrap();
+            let full_state = full.snapshot(&ctx).unwrap();
+            for (a,b) in packed_ft.weights.iter().zip(&full_state.weights[0]) {
+                assert!((a-b).abs() < 1e-7, "FT mismatch qat={qat} half={half} adamw={adamw}");
+            }
+            for (a,b) in packed_ft.bias.iter().zip(&full_state.weights[1]) { assert!((a-b).abs() < 1e-7); }
+            for i in 2..8 {
+                for (a,b) in dense.weights[i].iter().zip(&full_state.weights[i]) { assert!((a-b).abs() < 1e-7); }
+            }
+        }
+    }
     #[test]
     fn float_ft_cache_fallback_and_qat_transition() {
         let ctx=Context::new(0).unwrap();
