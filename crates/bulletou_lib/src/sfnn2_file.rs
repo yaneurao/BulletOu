@@ -76,6 +76,28 @@ pub fn quantize(value: f32, scale: f32, max: i32) -> io::Result<i32> {
     }
     Ok(rounded as i32)
 }
+
+/// Stream folded compact FT rows as full-width i8 rows for the existing
+/// SFNNv20 format. This does not write the header or dense layers; callers
+/// should write into a staged file because an invalid row may fail midway.
+pub fn write_packed_ft_rows(w: &mut impl Write, layout: crate::sfnn2_threat::PackedLayout,
+    weights: &[f32]) -> io::Result<()> {
+    let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
+        layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
+    if layout != expected || weights.len() != layout.elements {
+        return Err(invalid("invalid packed SFNN2 FT export layout"));
+    }
+    let rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
+        .and_then(|n| n.checked_add(layout.ek_rows)).ok_or_else(|| invalid("packed SFNN2 FT row count overflow"))?;
+    let mut folded = vec![0.0; layout.width];
+    let mut bytes = vec![0u8; layout.width];
+    for row in 0..rows {
+        layout.folded_physical_row(weights, row, &mut folded).map_err(invalid)?;
+        for (out, value) in bytes.iter_mut().zip(&folded) { *out = quantize(*value, 256.0, 127)? as i8 as u8; }
+        w.write_all(&bytes)?;
+    }
+    Ok(())
+}
 fn put_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
@@ -352,6 +374,25 @@ impl CyfNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_ft_export_folds_shared_rows_and_zero_fills_unused_columns() {
+        use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS};
+        let layout = PackedLayout::new(4, 2, 1, 1, 1, true).unwrap();
+        let mut weights = vec![0.0; layout.elements];
+        weights[0] = 1.0 / 256.0;
+        weights[layout.shared_piece_offset] = 2.0 / 256.0;
+        weights[layout.threat_offset] = 3.0 / 256.0;
+        weights[layout.shared_threat_offset] = 4.0 / 256.0;
+        weights[layout.ek_offset] = -5.0 / 256.0;
+        let mut bytes = Vec::new();
+        write_packed_ft_rows(&mut bytes, layout, &weights).unwrap();
+        assert_eq!(bytes.len(), (1 + THREAT_ROWS + 1) * 4);
+        assert_eq!(&bytes[..4], &[3,0,0,0]);
+        assert_eq!(&bytes[4..8], &[7,0,0,0]);
+        assert_eq!(&bytes[(1+THREAT_ROWS)*4..], &[(-5i8) as u8,0,0,0]);
+        weights[0] = 1.0;
+        assert!(write_packed_ft_rows(&mut Vec::new(), layout, &weights).is_err());
+    }
     #[test]
     fn variable_ft_width_roundtrips_factorized_weights() {
         for width in [1024, 1536, 2048, 2304] {

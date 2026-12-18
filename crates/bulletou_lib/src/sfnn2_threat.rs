@@ -84,6 +84,30 @@ impl PackedLayout {
         Ok(())
     }
 
+    /// Expand one physical FT row after folding its factorizer. This permits
+    /// streaming export into an existing full-width engine format without
+    /// allocating a full expanded weight matrix.
+    pub fn folded_physical_row(&self, weights: &[f32], row: usize, output: &mut [f32]) -> Result<(), &'static str> {
+        let rows = self.piece_rows.checked_add(THREAT_ROWS).and_then(|n| n.checked_add(self.ek_rows))
+            .ok_or("partial Threat feature count overflow")?;
+        if weights.len() != self.elements || output.len() != self.width || row >= rows {
+            return Err("invalid packed FT export buffers");
+        }
+        if row < self.piece_rows {
+            let physical = row * self.width;
+            let shared = (self.shared_piece_rows > 0).then(|| self.shared_piece_offset + (row % self.shared_piece_rows) * self.width);
+            for col in 0..self.width {
+                output[col] = weights[physical + col] + shared.map_or(0.0, |start| weights[start + col]);
+            }
+        } else if row < self.piece_rows + THREAT_ROWS {
+            self.expand_threat_row(weights, row - self.piece_rows, output)?;
+        } else {
+            let offset = self.ek_offset + (row - self.piece_rows - THREAT_ROWS) * self.width;
+            output.copy_from_slice(&weights[offset..offset+self.width]);
+        }
+        Ok(())
+    }
+
     /// Accumulate a full-width row gradient into packed physical and shared rows.
     pub fn accumulate_threat_gradient(&self, gradients: &mut [f32], row: usize, upstream: &[f32]) -> Result<(), &'static str> {
         if gradients.len() != self.elements || upstream.len() != self.width || row >= THREAT_ROWS {
@@ -405,6 +429,13 @@ mod tests {
         let mut output = [0.0; 4];
         layout.accumulate_features(&weights, &[1.0; 4], &[0,1,2,3,(2+THREAT_ROWS) as i32,-1], &mut output).unwrap();
         assert_eq!(output, [26.0,12.0,26.0,12.0]);
+        layout.folded_physical_row(&weights, 0, &mut output).unwrap();
+        assert_eq!(output, [3.0; 4]);
+        layout.folded_physical_row(&weights, 2, &mut output).unwrap();
+        assert_eq!(output, [7.0,0.0,7.0,0.0]);
+        layout.folded_physical_row(&weights, 2+THREAT_ROWS, &mut output).unwrap();
+        assert_eq!(output, [5.0; 4]);
+        assert!(layout.folded_physical_row(&weights, 3+THREAT_ROWS, &mut output).is_err());
         assert!(layout.accumulate_features(&weights, &[1.0; 4], &[(3+THREAT_ROWS) as i32], &mut output).is_err());
         let mut gradients = vec![0.0; layout.elements];
         let mut bias_grad = [0.0; 4];
