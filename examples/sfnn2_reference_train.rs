@@ -1775,12 +1775,7 @@ fn validate_reference(
     reference_metrics(&float, &quantized, &scores, &outcomes, loss_config, collect_diagnostics)
 }
 
-fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
-    use std::io::Write;
-    if !matches!(groups.len(), 10 | 12) {
-        return Err("SFNN2 reference expects FT and L1 factorizers".into());
-    }
-    let fold = |residual: &[f32], shared: &[f32], axis: &[f32], stride: usize| -> Result<Vec<f32>, String> {
+fn fold_sfnn2_pair_l1(arch: ReferenceArch, residual: &[f32], shared: &[f32], axis: &[f32], stride: usize) -> Result<Vec<f32>, String> {
         let stacks = arch.stacks(); let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else if stacks == 2048 { 828 } else { 8 };
         if residual.len() != stacks*stride || shared.len() != stride || axis.len() != axes*stride {
             return Err("invalid SFNN2 pair L1 export shape".into());
@@ -1799,10 +1794,16 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
             }
         }
         Ok(out)
-    };
+}
+
+fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
+    use std::io::Write;
+    if !matches!(groups.len(), 10 | 12) {
+        return Err("SFNN2 reference expects FT and L1 factorizers".into());
+    }
     let folded = if groups.len() == 12 {
-        Some((fold(&groups[2], &groups[8], &groups[10], 16*arch.width())?,
-            fold(&groups[3], &groups[9], &groups[11], 16)?))
+        Some((fold_sfnn2_pair_l1(arch, &groups[2], &groups[8], &groups[10], 16*arch.width())?,
+            fold_sfnn2_pair_l1(arch, &groups[3], &groups[9], &groups[11], 16)?))
     } else { None };
     let w = sfnn2_file::FloatWeights {
         ft: &groups[0],
@@ -1836,6 +1837,47 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
     Ok(())
 }
 
+/// Export a compact-FT checkpoint into the existing full-width engine format.
+#[allow(dead_code)]
+fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint,
+    arch: ReferenceArch) -> Result<(), String> {
+    use std::io::Write;
+    let s = state.ft.shape;
+    if !arch.is_cyf() || s.width != arch.width() || s.piece_rows != sfnn2_file::FT_ROWS ||
+        s.ek_rows != 1296 || s.shared_piece_rows != 1629 || state.dense.shape.stacks != arch.stacks() {
+        return Err("packed Threat export architecture differs from checkpoint".into());
+    }
+    let groups = &state.dense.snapshot.weights;
+    if !matches!(groups.len(), 10 | 12) { return Err("packed Threat export requires shared or pair L1".into()); }
+    let folded = if groups.len() == 12 {
+        Some((fold_sfnn2_pair_l1(arch, &groups[2], &groups[8], &groups[10], 16*arch.width())?,
+            fold_sfnn2_pair_l1(arch, &groups[3], &groups[9], &groups[11], 16)?))
+    } else { None };
+    let weights = sfnn2_file::FloatWeights { ft: &state.ft.weights, ft_bias: &state.ft.bias,
+        l1: folded.as_ref().map_or(&groups[2], |v| &v.0),
+        l1_bias: folded.as_ref().map_or(&groups[3], |v| &v.1), l2: &groups[4], l2_bias: &groups[5],
+        output: &groups[6], output_bias: &groups[7] };
+    let shared = sfnn2_file::SharedL1 { weights: &groups[8], bias: &groups[9] };
+    let layout = bulletou_lib::sfnn2_threat::PackedLayout::new(s.width, s.threat_width,
+        s.piece_rows, s.ek_rows, s.shared_piece_rows, s.threat_factorizer).map_err(str::to_owned)?;
+    let mut name = path.file_name().ok_or("invalid nn.bin path")?.to_os_string(); name.push(".partial");
+    let partial = path.with_file_name(name);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| e.to_string())?;
+    let result = (|| -> std::io::Result<()> {
+        let mut out = std::io::BufWriter::new(file);
+        sfnn2_file::write_packed_network_from_float_clipped(&mut out, &arch.name(), layout, &weights,
+            folded.is_none().then_some(&shared), arch.stacks())?;
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+        std::fs::hard_link(&partial, path)
+    })();
+    let cleanup = std::fs::remove_file(&partial);
+    result.map_err(|e| e.to_string())?;
+    cleanup.map_err(|e| format!("nn.bin saved, but partial cleanup failed: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1855,6 +1897,20 @@ mod tests {
         let after = runner.forward(&ctx, batch(), true).unwrap()[0];
         assert!(before.is_finite() && after.is_finite() && loss.mean.is_finite());
         assert_ne!(before, after);
+        let checkpoint = runner.packed_checkpoint(&ctx, 1, 1, 1, vec![1, 2, 3]).unwrap();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-packed-cyf-{}-{nonce}.bin", std::process::id()));
+        export_packed_nn_bin(&path, &checkpoint, ReferenceArch::Cyf).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let network = sfnn2_file::Network::read_layout(std::io::BufReader::new(file),
+            &ReferenceArch::Cyf.name(), ReferenceArch::Cyf.rows(), 8, 1024).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let a = bulletou_lib::sfnn2_reference::integer_ft(1024, &network.ft_weights, &network.ft_bias, &[0, 73305]).unwrap();
+        let b = bulletou_lib::sfnn2_reference::integer_ft(1024, &network.ft_weights, &network.ft_bias, &[0]).unwrap();
+        let bucket = &network.buckets[0];
+        let raw = bulletou_lib::sfnn2_reference::integer_forward(&[a, b].concat(), 16, 32,
+            &bucket.w1, &bucket.b1, &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3).unwrap();
+        assert_eq!(after, raw as f32 / 16384.0);
     }
     #[test]
     fn periodic_ft_clip_uses_global_update_count_across_resume() {

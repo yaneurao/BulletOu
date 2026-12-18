@@ -115,6 +115,11 @@ pub fn quantize(value: f32, scale: f32, max: i32) -> io::Result<i32> {
 /// should write into a staged file because an invalid row may fail midway.
 pub fn write_packed_ft_rows(w: &mut impl Write, layout: crate::sfnn2_threat::PackedLayout,
     weights: &[f32]) -> io::Result<()> {
+    write_packed_ft_rows_impl(w, layout, weights, false)
+}
+
+fn write_packed_ft_rows_impl(w: &mut impl Write, layout: crate::sfnn2_threat::PackedLayout,
+    weights: &[f32], clip: bool) -> io::Result<()> {
     let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
         layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
     if layout != expected || weights.len() != layout.elements {
@@ -126,7 +131,11 @@ pub fn write_packed_ft_rows(w: &mut impl Write, layout: crate::sfnn2_threat::Pac
     let mut bytes = vec![0u8; layout.width];
     for row in 0..rows {
         layout.folded_physical_row(weights, row, &mut folded).map_err(invalid)?;
-        for (out, value) in bytes.iter_mut().zip(&folded) { *out = quantize(*value, 256.0, 127)? as i8 as u8; }
+        for (out, value) in bytes.iter_mut().zip(&folded) {
+            if !value.is_finite() { return Err(invalid("non-finite packed FT weight")); }
+            let value = if clip { value.clamp(-127.0 / 256.0, 127.0 / 256.0) } else { *value };
+            *out = quantize(value, 256.0, 127)? as i8 as u8;
+        }
         w.write_all(&bytes)?;
     }
     Ok(())
@@ -137,6 +146,11 @@ pub fn write_packed_ft_rows(w: &mut impl Write, layout: crate::sfnn2_threat::Pac
 /// A full-width file preserves compatibility but not partial-width inference speed.
 pub fn write_packed_network(mut w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
     weights: &[f32], ft_bias: &[i16], buckets: &[Bucket]) -> io::Result<()> {
+    write_packed_network_impl(&mut w, arch, layout, weights, ft_bias, buckets, false)
+}
+
+fn write_packed_network_impl(mut w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
+    weights: &[f32], ft_bias: &[i16], buckets: &[Bucket], clip: bool) -> io::Result<()> {
     let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
         layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
     let rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
@@ -160,7 +174,7 @@ pub fn write_packed_network(mut w: impl Write, arch: &str, layout: crate::sfnn2_
     w.write_all(arch.as_bytes())?;
     put_u32(&mut w, FT_HASH)?;
     for &v in ft_bias { w.write_all(&v.to_le_bytes())?; }
-    write_packed_ft_rows(&mut w, layout, weights)?;
+    write_packed_ft_rows_impl(&mut w, layout, weights, clip)?;
     for b in buckets {
         put_u32(&mut w, NETWORK_HASH)?;
         put_i32s(&mut w, &b.b1)?;
@@ -179,6 +193,14 @@ pub fn write_packed_network_from_float(w: impl Write, arch: &str, layout: crate:
     weights: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>, stacks: usize) -> io::Result<()> {
     let (ft_bias, buckets) = quantize_auxiliary(weights, shared_l1, stacks, layout.width)?;
     write_packed_network(w, arch, layout, weights.ft, &ft_bias, &buckets)
+}
+
+/// As above, project only the exported FT effective weights into int8 range.
+/// The live optimizer state and factorizer tensors are not modified.
+pub fn write_packed_network_from_float_clipped(w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
+    weights: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>, stacks: usize) -> io::Result<()> {
+    let (ft_bias, buckets) = quantize_auxiliary(weights, shared_l1, stacks, layout.width)?;
+    write_packed_network_impl(w, arch, layout, weights.ft, &ft_bias, &buckets, true)
 }
 fn put_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -459,6 +481,12 @@ mod tests {
         assert_eq!(&bytes[(1+THREAT_ROWS)*4..], &[(-5i8) as u8,0,0,0]);
         weights[0] = 1.0;
         assert!(write_packed_ft_rows(&mut Vec::new(), layout, &weights).is_err());
+        let mut clipped = Vec::new();
+        write_packed_ft_rows_impl(&mut clipped, layout, &weights, true).unwrap();
+        assert_eq!(clipped[0], 127);
+        assert_eq!(weights[0], 1.0);
+        weights[0] = f32::NAN;
+        assert!(write_packed_ft_rows_impl(&mut Vec::new(), layout, &weights, true).is_err());
     }
     #[test]
     fn packed_network_export_reads_as_existing_full_width_format() {
