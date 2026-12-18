@@ -266,14 +266,16 @@ impl PackedFtRunner {
     }
 
     pub fn forward(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
-        self.ready = false;
-        self.gradient_ready = false;
+        if self.gradient_ready {
+            return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
+        }
         let n = self.shape.batch * self.shape.active;
         let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
         if first.len() != n || second.len() != n ||
             first.iter().chain(second).any(|&i| i >= 0 && i as usize >= rows) {
             return Err(CudaCppError::message("invalid packed Threat FT input indices"));
         }
+        self.ready = false;
         self.first_indices.upload(ctx, first)?;
         self.second_indices.upload(ctx, second)?;
         ft_accumulate(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape)?;
@@ -286,20 +288,29 @@ impl PackedFtRunner {
     /// Engine-style integer FT validation. This forward does not prepare a
     /// training backward pass; clipped int8 rows and int16 wrapping are used.
     pub fn forward_integer(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
-        self.ready = false;
-        self.gradient_ready = false;
+        if self.gradient_ready {
+            return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
+        }
         let n = self.shape.batch * self.shape.active;
         let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
         if first.len() != n || second.len() != n ||
             first.iter().chain(second).any(|&i| i >= 0 && i as usize >= rows) {
             return Err(CudaCppError::message("invalid packed Threat FT input indices"));
         }
+        self.ready = false;
         self.first_indices.upload(ctx, first)?;
         self.second_indices.upload(ctx, second)?;
         ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape, 2)?;
         ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, self.shape, 2)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, true)?;
         Ok(&self.output)
+    }
+
+    /// Explicitly abandon the latest training forward or unapplied gradients.
+    /// The next backward clears the gradient buffers before writing them.
+    pub fn discard_pending(&mut self) {
+        self.ready = false;
+        self.gradient_ready = false;
     }
 
     /// Clears and computes packed weight/bias gradients for the latest forward.
@@ -583,6 +594,8 @@ mod tests {
                                 - expected_grad[74*4 + col]).abs() < 1e-6);
                         }
                     }
+                    assert!(runner.forward_integer(&ctx, &first, &second).is_err());
+                    runner.discard_pending();
                     let integer_out = runner.forward_integer(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
                     sfnn2_ft::forward_backward_factorized_mode(&ctx, &indices_a, &indices_b, &full_weights,
                         &bias, &full_out, None, 2, 4, rows, 4, 1, None, None, None, false).unwrap();
@@ -823,6 +836,7 @@ mod tests {
         assert!(runner.backward(&ctx, &upstream).is_err());
         let output = runner.forward(&ctx, &[0,1], &[0,-1]).unwrap().download(&ctx).unwrap();
         assert_eq!(output, vec![0.390625,0.140625,0.140625,0.140625]);
+        assert!(runner.forward(&ctx, &[], &[]).is_err());
         let (grad, bias) = runner.backward(&ctx, &upstream).unwrap();
         let values = grad.download(&ctx).unwrap();
         assert_eq!(bias.download(&ctx).unwrap(), vec![1.0,0.75,1.0,0.75]);
@@ -831,6 +845,7 @@ mod tests {
         assert_eq!(&values[threat..threat+2], &[0.625,0.625]);
         assert_eq!(&values[shared_threat..shared_threat+2], &[0.625,0.625]);
         assert!(runner.backward(&ctx, &upstream).is_err());
+        assert!(runner.forward(&ctx, &[0,1], &[0,-1]).is_err());
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.0, threat_lr_mult: 1.0,
             physical_decay: 0.0, shared_decay: 0.0 };
         let params = RAdamUpdateParams { learning_rate: 0.01, ..Default::default() };
