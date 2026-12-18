@@ -1,0 +1,84 @@
+// Reference CUDA operations for compact SFNNv20 Threat rows.
+// These are deliberately separate from the production FT kernels until the
+// packed optimizer and checkpoint paths are connected and verified.
+#pragma once
+
+__device__ __forceinline__ size_t sfnn2_threat_pair(size_t row) {
+    const size_t side = row / 108360;
+    size_t remaining = row % 108360;
+    const int counts[9] = {72, 324, 112, 328, 416, 816, 1296, 1104, 1552};
+    #pragma unroll
+    for (int c = 0; c < 9; ++c) {
+        const size_t size = static_cast<size_t>(counts[c]) * 18;
+        if (remaining < size) return side * 162 + c * 18 + remaining / counts[c];
+        remaining -= size;
+    }
+    return 324; // caller validates row < 216720
+}
+
+__global__ void sfnn2_threat_expand_kernel(const float* physical, const float* shared,
+    float* output, size_t first_row, size_t rows, size_t width, size_t threat_width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows * width) return;
+    const size_t row = i / width, col = i % width;
+    const size_t half = width / 2, threat_half = threat_width / 2;
+    const size_t within = col % half;
+    if (within >= threat_half) { output[i] = 0.0f; return; }
+    const size_t compact = within + (col >= half ? threat_half : 0);
+    float value = physical[row * threat_width + compact];
+    if (shared) value += shared[sfnn2_threat_pair(first_row + row) * threat_width + compact];
+    output[i] = value;
+}
+
+// Physical rows are disjoint; atomic addition is required for shared rows.
+// Both gradient buffers are accumulated into, not cleared by the kernel.
+__global__ void sfnn2_threat_gradient_kernel(const float* upstream, float* physical,
+    float* shared, size_t first_row, size_t rows, size_t width, size_t threat_width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows * threat_width) return;
+    const size_t row = i / threat_width, col = i % threat_width;
+    const size_t half = threat_width / 2;
+    const size_t full_col = col < half ? col : width / 2 + col - half;
+    const float grad = upstream[row * width + full_col];
+    physical[i] += grad;
+    if (shared) atomicAdd(shared + sfnn2_threat_pair(first_row + row) * threat_width + col, grad);
+}
+
+static int sfnn2_threat_validate(BulletOuCudaCppContext* ctx, size_t first, size_t rows,
+    size_t width, size_t threat_width) {
+    if (!ctx || !rows || first >= 216720 || rows > 216720 - first || !width || width > 4096 ||
+        width % 2 || !threat_width || threat_width > width || threat_width % 2 || set_context_device(ctx))
+        return fail_message("invalid SFNN2 partial Threat shape");
+    return 0;
+}
+
+extern "C" int bulletou_sfnn2_threat_expand(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* physical, BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* output,
+    size_t first, size_t rows, size_t width, size_t threat_width) {
+    if (physical == output || (shared && shared == output)) return fail_message("overlapping SFNN2 Threat buffers");
+    if (sfnn2_threat_validate(ctx,first,rows,width,threat_width) ||
+        validate_buffer(ctx,physical,rows*threat_width,"Threat physical") ||
+        (shared && validate_buffer(ctx,shared,324*threat_width,"Threat shared")) ||
+        validate_buffer(ctx,output,rows*width,"Threat output")) return -1;
+    int blocks = 0;
+    if (block_count_1d(rows*width,256,&blocks,"SFNN2 Threat expansion")) return -1;
+    sfnn2_threat_expand_kernel<<<blocks,256,0,ctx->stream>>>(physical->ptr,shared ? shared->ptr : nullptr,
+        output->ptr,first,rows,width,threat_width);
+    return check_kernel_launch("SFNN2 Threat expansion");
+}
+
+extern "C" int bulletou_sfnn2_threat_accumulate(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* physical, BulletOuCudaCppF32Buffer* shared,
+    size_t first, size_t rows, size_t width, size_t threat_width) {
+    if (upstream == physical || (shared && (shared == upstream || shared == physical)))
+        return fail_message("overlapping SFNN2 Threat gradient buffers");
+    if (sfnn2_threat_validate(ctx,first,rows,width,threat_width) ||
+        validate_buffer(ctx,upstream,rows*width,"Threat upstream") ||
+        validate_buffer(ctx,physical,rows*threat_width,"Threat physical gradient") ||
+        (shared && validate_buffer(ctx,shared,324*threat_width,"Threat shared gradient"))) return -1;
+    int blocks = 0;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 Threat gradient")) return -1;
+    sfnn2_threat_gradient_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,physical->ptr,
+        shared ? shared->ptr : nullptr,first,rows,width,threat_width);
+    return check_kernel_launch("SFNN2 Threat gradient");
+}
