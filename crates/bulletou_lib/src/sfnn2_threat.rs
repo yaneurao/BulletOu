@@ -5,6 +5,79 @@ pub const ATTACK_COUNTS: [usize; 9] = [72, 324, 112, 328, 416, 816, 1296, 1104, 
 pub const THREAT_ROWS: usize = 216_720;
 pub const THREAT_PAIRS: usize = 2 * 9 * 2 * 9;
 
+/// Offsets in the packed FT weight and optimizer arrays, measured in f32s.
+/// The order is physical piece, physical Threat, physical EK, shared piece,
+/// shared Threat. Threat and shared Threat use the compact column width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedLayout {
+    pub width: usize,
+    pub threat_width: usize,
+    pub piece_rows: usize,
+    pub ek_rows: usize,
+    pub shared_piece_rows: usize,
+    pub threat_factorizer: bool,
+    pub threat_offset: usize,
+    pub ek_offset: usize,
+    pub shared_piece_offset: usize,
+    pub shared_threat_offset: usize,
+    pub elements: usize,
+}
+
+impl PackedLayout {
+    pub fn new(width: usize, threat_width: usize, piece_rows: usize, ek_rows: usize,
+        shared_piece_rows: usize, threat_factorizer: bool) -> Result<Self, &'static str> {
+        if full_column(width, threat_width, 0).is_none() || piece_rows == 0 {
+            return Err("invalid partial Threat layout dimensions");
+        }
+        let mul = |a: usize, b: usize| a.checked_mul(b).ok_or("partial Threat layout overflow");
+        let add = |a: usize, b: usize| a.checked_add(b).ok_or("partial Threat layout overflow");
+        let threat_offset = mul(piece_rows, width)?;
+        let ek_offset = add(threat_offset, mul(THREAT_ROWS, threat_width)?)?;
+        let shared_piece_offset = add(ek_offset, mul(ek_rows, width)?)?;
+        let shared_threat_offset = add(shared_piece_offset, mul(shared_piece_rows, width)?)?;
+        let elements = add(shared_threat_offset, if threat_factorizer { mul(THREAT_PAIRS, threat_width)? } else { 0 })?;
+        Ok(Self { width, threat_width, piece_rows, ek_rows, shared_piece_rows, threat_factorizer,
+            threat_offset, ek_offset, shared_piece_offset, shared_threat_offset, elements })
+    }
+
+    /// Return the physical and, when enabled, shared weight offsets for a row.
+    pub fn threat_weight_offsets(&self, row: usize, column: usize) -> Option<(usize, Option<usize>)> {
+        if column >= self.threat_width { return None; }
+        let pair = threat_pair(row)?;
+        let physical = self.threat_offset + row * self.threat_width + column;
+        let shared = self.threat_factorizer.then(|| self.shared_threat_offset + pair * self.threat_width + column);
+        Some((physical, shared))
+    }
+
+    /// Expand a folded compact Threat row to the full FT width.
+    pub fn expand_threat_row(&self, weights: &[f32], row: usize, output: &mut [f32]) -> Result<(), &'static str> {
+        if weights.len() != self.elements || output.len() != self.width || row >= THREAT_ROWS {
+            return Err("invalid partial Threat row buffers");
+        }
+        output.fill(0.0);
+        for column in 0..self.threat_width {
+            let (physical, shared) = self.threat_weight_offsets(row, column).unwrap();
+            let factor = shared.map_or(0.0, |i| weights[i]);
+            output[full_column(self.width, self.threat_width, column).unwrap()] = weights[physical] + factor;
+        }
+        Ok(())
+    }
+
+    /// Accumulate a full-width row gradient into packed physical and shared rows.
+    pub fn accumulate_threat_gradient(&self, gradients: &mut [f32], row: usize, upstream: &[f32]) -> Result<(), &'static str> {
+        if gradients.len() != self.elements || upstream.len() != self.width || row >= THREAT_ROWS {
+            return Err("invalid partial Threat gradient buffers");
+        }
+        for column in 0..self.threat_width {
+            let (physical, shared) = self.threat_weight_offsets(row, column).unwrap();
+            let gradient = upstream[full_column(self.width, self.threat_width, column).unwrap()];
+            gradients[physical] += gradient;
+            if let Some(shared) = shared { gradients[shared] += gradient; }
+        }
+        Ok(())
+    }
+}
+
 /// Pair ordinal for a ThreatFull row, excluding its piece-square offset.
 /// The same ordinal is used for the shared Threat factorizer row.
 pub fn threat_pair(row: usize) -> Option<usize> {
@@ -105,5 +178,48 @@ mod tests {
         assert_eq!(physical, [2.0, 4.0, 6.0, 8.0]);
         assert_eq!(shared, physical);
         assert!(fold_row(&[0.0], &[0.0], &mut full).is_err());
+    }
+
+    #[test]
+    fn packed_layout_places_threat_and_shared_rows_without_overlap() {
+        let layout = PackedLayout::new(8, 4, 3, 2, 5, true).unwrap();
+        assert_eq!(layout.threat_offset, 24);
+        assert_eq!(layout.ek_offset, 24 + THREAT_ROWS * 4);
+        assert_eq!(layout.shared_piece_offset, layout.ek_offset + 16);
+        assert_eq!(layout.shared_threat_offset, layout.shared_piece_offset + 40);
+        assert_eq!(layout.elements, layout.shared_threat_offset + THREAT_PAIRS * 4);
+        let (first, first_shared) = layout.threat_weight_offsets(0, 0).unwrap();
+        assert_eq!((first, first_shared), (layout.threat_offset, Some(layout.shared_threat_offset)));
+        let (last, last_shared) = layout.threat_weight_offsets(THREAT_ROWS - 1, 3).unwrap();
+        assert_eq!(last + 1, layout.ek_offset);
+        assert_eq!(last_shared.unwrap() + 1, layout.elements);
+        assert_eq!(layout.threat_weight_offsets(THREAT_ROWS, 0), None);
+        assert_eq!(layout.threat_weight_offsets(0, 4), None);
+        let no_factor = PackedLayout::new(8, 4, 3, 0, 0, false).unwrap();
+        assert_eq!(no_factor.threat_weight_offsets(0, 0).unwrap().1, None);
+        assert_eq!(no_factor.elements, no_factor.shared_threat_offset);
+        assert!(PackedLayout::new(usize::MAX - 1, 2, 2, 0, 0, false).is_err());
+    }
+
+    #[test]
+    fn packed_shared_pair_is_folded_and_collects_both_rows_gradients() {
+        let layout = PackedLayout::new(4, 2, 1, 0, 1, true).unwrap();
+        let mut weights = vec![0.0; layout.elements];
+        let (a, shared) = layout.threat_weight_offsets(0, 0).unwrap();
+        let (b, shared_b) = layout.threat_weight_offsets(1, 0).unwrap();
+        assert_eq!(shared, shared_b);
+        weights[a] = 2.0;
+        weights[b] = 3.0;
+        weights[shared.unwrap()] = 5.0;
+        let mut output = [0.0; 4];
+        layout.expand_threat_row(&weights, 0, &mut output).unwrap();
+        assert_eq!(output, [7.0, 0.0, 0.0, 0.0]);
+        layout.expand_threat_row(&weights, 1, &mut output).unwrap();
+        assert_eq!(output, [8.0, 0.0, 0.0, 0.0]);
+        let mut gradients = vec![0.0; layout.elements];
+        layout.accumulate_threat_gradient(&mut gradients, 0, &[2.0, 100.0, 0.0, 100.0]).unwrap();
+        layout.accumulate_threat_gradient(&mut gradients, 1, &[3.0, 100.0, 0.0, 100.0]).unwrap();
+        assert_eq!((gradients[a], gradients[b], gradients[shared.unwrap()]), (2.0, 3.0, 5.0));
+        assert!(layout.expand_threat_row(&weights[..weights.len()-1], 0, &mut output).is_err());
     }
 }
