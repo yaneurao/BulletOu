@@ -403,3 +403,64 @@ extern "C" int bulletou_sfnn2_packed_ft_clip(BulletOuCudaCppContext* ctx, Bullet
     if (check_kernel_launch("SFNN2 packed FT piece clip")) return -1;
     return bulletou_sfnn2_threat_clip_packed(ctx,weights,0,216720,width,threat_width,threat_offset,shared_offset,has_threat_shared);
 }
+
+__global__ void sfnn2_packed_ft_range_stats_kernel(const float* weights, unsigned long long* counts,
+    unsigned* max_bits, size_t width, size_t threat_width, size_t piece_rows, size_t ek_rows,
+    size_t shared_piece_rows, int has_threat_shared) {
+    __shared__ unsigned raw[256], rounded[256], maximum[256];
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t threat_offset = piece_rows * width;
+    const size_t ek_offset = threat_offset + 216720 * threat_width;
+    const size_t shared_piece_offset = ek_offset + ek_rows * width;
+    const size_t shared_threat_offset = shared_piece_offset + shared_piece_rows * width;
+    unsigned r = 0, q = 0, m = 0;
+    if (i < shared_piece_offset) {
+        float value = weights[i];
+        if (i < threat_offset && shared_piece_rows) {
+            const size_t row = i / width, col = i % width;
+            value = __fadd_rn(value, weights[shared_piece_offset + (row % shared_piece_rows) * width + col]);
+        } else if (i >= threat_offset && i < ek_offset && has_threat_shared) {
+            const size_t index = i - threat_offset, row = index / threat_width, col = index % threat_width;
+            value = __fadd_rn(value, weights[shared_threat_offset + sfnn2_threat_pair(row) * threat_width + col]);
+        }
+        const float magnitude = fabsf(value);
+        r = !isfinite(value) || magnitude > 127.0f / 256.0f;
+        const float quant = nearbyintf(value * 256.0f);
+        q = !isfinite(quant) || quant < -127.0f || quant > 127.0f;
+        m = isfinite(magnitude) ? __float_as_uint(magnitude) : 0x7f800000u;
+    }
+    raw[threadIdx.x] = r; rounded[threadIdx.x] = q; maximum[threadIdx.x] = m;
+    __syncthreads();
+    for (int k = 128; k > 0; k >>= 1) {
+        if (threadIdx.x < k) {
+            raw[threadIdx.x] += raw[threadIdx.x+k]; rounded[threadIdx.x] += rounded[threadIdx.x+k];
+            maximum[threadIdx.x] = max(maximum[threadIdx.x], maximum[threadIdx.x+k]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        atomicAdd(counts, static_cast<unsigned long long>(raw[0]));
+        atomicAdd(counts+1, static_cast<unsigned long long>(rounded[0]));
+        atomicMax(max_bits, maximum[0]);
+    }
+}
+
+extern "C" int bulletou_sfnn2_packed_ft_range_stats(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* out, size_t width,
+    size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    if (!ctx || !width || width > 4096 || width % 2 || !threat_width || threat_width > width || threat_width % 2 ||
+        !piece_rows || piece_rows > 783280 || ek_rows > 783280-piece_rows || shared_piece_rows > 1000000 ||
+        (has_threat_shared != 0 && has_threat_shared != 1) || set_context_device(ctx))
+        return fail_message("invalid packed Threat range statistics shape");
+    const size_t physical = piece_rows*width + 216720*threat_width + ek_rows*width;
+    const size_t elements = physical + shared_piece_rows*width + (has_threat_shared ? 324*threat_width : 0);
+    if (validate_buffer(ctx,weights,elements,"packed FT weights") || validate_buffer(ctx,out,5,"packed FT range stats")) return -1;
+    auto status = cudaMemsetAsync(out->ptr,0,5*sizeof(float),ctx->stream);
+    if (status != cudaSuccess) return fail("clear packed FT range stats",status);
+    int blocks = 0;
+    if (block_count_1d(physical,256,&blocks,"packed FT range stats")) return -1;
+    sfnn2_packed_ft_range_stats_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,
+        reinterpret_cast<unsigned long long*>(out->ptr),reinterpret_cast<unsigned*>(out->ptr)+4,
+        width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared);
+    return check_kernel_launch("packed FT range stats");
+}

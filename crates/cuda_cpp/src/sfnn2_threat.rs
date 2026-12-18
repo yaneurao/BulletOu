@@ -45,6 +45,10 @@ unsafe extern "C" {
     fn bulletou_sfnn2_packed_integer_cache(ctx: *mut ffi::BulletOuCudaCppContext,
         first: *mut ffi::BulletOuCudaCppF32Buffer, second: *mut ffi::BulletOuCudaCppF32Buffer,
         cache: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, width: usize) -> i32;
+    fn bulletou_sfnn2_packed_ft_range_stats(ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *mut ffi::BulletOuCudaCppF32Buffer, out: *mut ffi::BulletOuCudaCppF32Buffer,
+        width: usize, threat_width: usize, piece_rows: usize, ek_rows: usize,
+        shared_piece_rows: usize, has_threat_shared: i32) -> i32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +263,17 @@ impl PackedFtRunner {
         let s = self.shape;
         check(unsafe { bulletou_sfnn2_packed_ft_clip(ctx.as_ptr(), self.weights.as_ptr(), s.width,
             s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
+    }
+
+    pub fn range_stats(&self, ctx: &Context) -> Result<sfnn2_ft::FtRangeStats> {
+        let s = self.shape;
+        let out = F32Buffer::new(ctx, 5)?;
+        check(unsafe { bulletou_sfnn2_packed_ft_range_stats(ctx.as_ptr(), self.weights.as_ptr(), out.as_ptr(),
+            s.width, s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })?;
+        let v = out.download(ctx)?;
+        let u64_at = |i: usize| u64::from(v[i].to_bits()) | (u64::from(v[i + 1].to_bits()) << 32);
+        Ok(sfnn2_ft::FtRangeStats { raw_exceeded: u64_at(0), quantized_exceeded: u64_at(2), max_abs: v[4],
+            total: ((s.piece_rows + 216720 + s.ek_rows) * s.width) as u64 })
     }
 
     /// Construct a fresh component from a validated in-memory snapshot.
@@ -1059,7 +1074,15 @@ mod tests {
         weights[0] = 1.0; weights[threat] = -1.0; weights[ek] = 1.0;
         weights[shared_piece] = 0.25; weights[shared_threat] = -0.25;
         let mut runner = PackedFtRunner::new(&ctx, s, &weights, &[0.0; 4]).unwrap();
+        let before = runner.range_stats(&ctx).unwrap();
+        assert_eq!(before.raw_exceeded, 3);
+        assert_eq!(before.quantized_exceeded, 3);
+        assert_eq!(before.max_abs, 1.25);
+        assert_eq!(before.total, 216722 * 4);
         runner.clip_weights(&ctx).unwrap();
+        let after = runner.range_stats(&ctx).unwrap();
+        assert_eq!(after.raw_exceeded, 0);
+        assert_eq!(after.quantized_exceeded, 0);
         let clipped = runner.snapshot(&ctx).unwrap().weights;
         let limit = 127.0/256.0;
         assert_eq!(clipped[0] + clipped[shared_piece], limit);

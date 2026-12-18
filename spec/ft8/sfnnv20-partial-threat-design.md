@@ -22,7 +22,7 @@ CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその�
 
 試験用の統合checkpoint `BOPACK01` は、圧縮FTとdense層の全重み・optimizer状態、教師位置、epoch・superbatch・更新回数を一つのファイルに保存する。dense側のFT領域はゼロの仮領域とし、実際のFTは圧縮形式にのみ持つ。保存時は一時ファイルを完成させてから公開し、既存ファイルは上書きしない。読込時は二つの形状と更新回数、ファイル長、各領域のチェックサムを検査する。共有L1・pair L1での保存復元と、GPU上でのFP16 momentの保存前後の次の更新の一致を確認した。本番学習のcheckpointにはまだ接続していない。
 
-`Runner::new_with_packed_threat` により、実験用runnerでは圧縮FTをdense層のforward・backward・RAdam/AdamW更新につなげられる。QAT、FP16勾配・momentの切替、圧縮FTとdense層のメモリ内保存・復元、整数FTの飽和率集計を小規模GPUテストで確認した。本番の設定解析・学習ループ、統合checkpointのファイル保存・復元は未接続。この経路は正確さを優先した実装であり、大規模学習での速度は未検証。
+`Runner::new_with_packed_threat` により、実験用runnerでは圧縮FTをdense層のforward・backward・RAdam/AdamW更新につなげられる。QAT、FP16勾配・momentの切替、圧縮FTとdense層のファイル保存・復元後の次の更新、整数FTの飽和率集計、実効FT重みの範囲集計を小規模GPUテストで確認した。本番の設定解析・学習ループには未接続。この経路は正確さを優先した実装であり、大規模学習での速度は未検証。
 
 圧縮配列の基準順序は、駒配置、Threat、EK、駒配置の共有行、Threatの共有行とする。駒配置・EK・駒配置共有行は幅 `L`、Threat・Threat共有行は幅 `T`。重みとoptimizer stateの各配列はこの順序を用いる。checkpoint互換性と本番CUDA経路への接続は未実装。
 

@@ -709,7 +709,7 @@ impl Runner {
 
     /// Statistics are over all physical FT weight cells, after factorizer folding.
     pub fn ft_range_stats(&self, ctx: &Context) -> Result<sfnn2_ft::FtRangeStats> {
-        if self.packed_ft.is_some() { return Err(CudaCppError::message("packed Threat FT range stats are not connected yet")); }
+        if let Some(packed) = &self.packed_ft { return packed.borrow().range_stats(ctx); }
         let (base, virtual_rows, alpha) = self.factorizer.map_or((self.rows, 0, 0.0), |f| (f.base, f.virtual_rows, f.alpha));
         sfnn2_ft::range_stats(ctx, &self.weights[0], base, virtual_rows, self.width, alpha)
     }
@@ -955,7 +955,8 @@ mod tests {
         for (qat, half) in [(false, false), (true, false), (false, true), (true, true)] {
             let init = InitialWeights { ft: &[], ft_bias: &[], l1: &l1, l1_bias: &b1,
                 l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
-            let runner = Runner::new_with_packed_threat(&ctx, shape, 1, &packed, &bias, init).unwrap();
+            let runner = Runner::new_with_packed_threat(&ctx, shape, 1, &packed, &bias, init).unwrap()
+                .with_shared_l1(&ctx, &[0.0; 64], &[0.0; 16]).unwrap();
             runner.set_ft_half_gradients(half);
             runner.set_ft_half_moments(&ctx, half).unwrap();
             let batch = || Batch { stm: &[0, 1], nstm: &[0, -1], buckets: &[0], targets: &[0.8], entry_weights: &[1.0] };
@@ -974,10 +975,22 @@ mod tests {
                 assert!(values.iter().zip(before).any(|(a, b)| (a - b).abs() > 1e-7), "qat={qat}, group={i}");
             }
             let (saved_dense, saved_ft) = runner.snapshot_packed(&ctx).unwrap();
+            let checkpoint = crate::sfnn2_packed_checkpoint::PackedCheckpoint {
+                dense: crate::sfnn2_checkpoint::Checkpoint {
+                    shape: crate::sfnn2_checkpoint::Shape { batch: 1, active: 2, rows: 1, width: 4, stacks: 1 },
+                    epoch: 1, superbatch: 1, optimizer_step: 64, teacher_cursor: vec![7, 8, 9], snapshot: saved_dense,
+                }, ft: saved_ft,
+            };
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("bulletou-packed-runner-{}-{nonce}.bin", std::process::id()));
+            checkpoint.save_new(&path).unwrap();
+            let checkpoint = crate::sfnn2_packed_checkpoint::PackedCheckpoint::load(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
             let init = InitialWeights { ft: &[], ft_bias: &[], l1: &l1, l1_bias: &b1,
                 l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
-            let restored = Runner::new_with_packed_threat(&ctx, shape, 1, &packed, &bias, init).unwrap();
-            restored.restore_packed(&ctx, &saved_dense, &saved_ft).unwrap();
+            let restored = Runner::new_with_packed_threat(&ctx, shape, 1, &packed, &bias, init).unwrap()
+                .with_shared_l1(&ctx, &[0.0; 64], &[0.0; 16]).unwrap();
+            restored.restore_packed(&ctx, &checkpoint.dense.snapshot, &checkpoint.ft).unwrap();
             restored.set_ft_half_gradients(half);
             restored.set_ft_half_moments(&ctx, half).unwrap();
             let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 65, learning_rate: 0.005, ..Default::default() },
