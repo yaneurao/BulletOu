@@ -93,7 +93,11 @@ pub struct PackedFtRunner {
     ready: bool,
     gradient_ready: bool,
     optimizer_step: u64,
+    optimizer_kind: Option<PackedFtOptimizerKind>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedFtOptimizerKind { RAdam, AdamW }
 
 /// Per-group learning rates and decoupled decay for the reference optimizer.
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +117,7 @@ pub struct PackedFtSnapshot {
     pub weight_optimizer: RangerParamStateReadback,
     pub bias_optimizer: RangerParamStateReadback,
     pub optimizer_step: u64,
+    pub optimizer_kind: Option<PackedFtOptimizerKind>,
 }
 
 impl PackedFtRunner {
@@ -134,7 +139,7 @@ impl PackedFtRunner {
             bias_gradient: F32Buffer::new(ctx, shape.width)?,
             weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
-            ready: false, gradient_ready: false, optimizer_step: 0,
+            ready: false, gradient_ready: false, optimizer_step: 0, optimizer_kind: None,
         })
     }
 
@@ -144,7 +149,7 @@ impl PackedFtRunner {
         }
         Ok(PackedFtSnapshot { shape: self.shape, weights: self.weights.download(ctx)?, bias: self.bias.download(ctx)?,
             weight_optimizer: self.weight_optimizer.download(ctx)?, bias_optimizer: self.bias_optimizer.download(ctx)?,
-            optimizer_step: self.optimizer_step })
+            optimizer_step: self.optimizer_step, optimizer_kind: self.optimizer_kind })
     }
 
     /// Project effective physical FT weights to the i8 range, retaining shared rows.
@@ -164,7 +169,8 @@ impl PackedFtRunner {
             s.momentum.len() == n && s.velocity.len() == n && s.slow_params.len() == n &&
                 s.momentum.iter().chain(&s.velocity).chain(&s.slow_params).all(|v| v.is_finite())
         };
-        if state.optimizer_step == u64::MAX || !valid(&state.weight_optimizer, elements) ||
+        if state.optimizer_step == u64::MAX || (state.optimizer_step == 0) != state.optimizer_kind.is_none() ||
+            !valid(&state.weight_optimizer, elements) ||
             !valid(&state.bias_optimizer, state.shape.width) {
             return Err(CudaCppError::message("invalid packed Threat FT snapshot"));
         }
@@ -178,6 +184,7 @@ impl PackedFtRunner {
             slow_params: &state.bias_optimizer.slow_params,
         })?;
         runner.optimizer_step = state.optimizer_step;
+        runner.optimizer_kind = state.optimizer_kind;
         Ok(runner)
     }
 
@@ -221,6 +228,10 @@ impl PackedFtRunner {
         if !self.gradient_ready { return Err(CudaCppError::message("packed Threat FT update requires gradients")); }
         if radam.step == u64::MAX || self.optimizer_step.checked_add(1) != Some(radam.step) {
             return Err(CudaCppError::message("packed Threat FT optimizer step is not consecutive"));
+        }
+        let kind = if adamw { PackedFtOptimizerKind::AdamW } else { PackedFtOptimizerKind::RAdam };
+        if self.optimizer_kind.is_some_and(|existing| existing != kind) {
+            return Err(CudaCppError::message("packed Threat FT optimizer kind cannot change"));
         }
         if [groups.piece_lr_mult, groups.threat_lr_mult, groups.physical_decay, groups.shared_decay]
                 .into_iter().any(|v| !v.is_finite() || v < 0.0) {
@@ -270,6 +281,7 @@ impl PackedFtRunner {
             slow_params: &self.bias_optimizer.slow_params,
         }, None, adamw)?;
         self.optimizer_step = radam.step;
+        self.optimizer_kind = Some(kind);
         Ok(())
     }
 }
@@ -531,9 +543,17 @@ mod tests {
             current.step(&ctx, RAdamUpdateParams { step: 2, ..params }, groups, false).unwrap();
         }
         assert_eq!(runner.snapshot(&ctx).unwrap(), restored.snapshot(&ctx).unwrap());
+        runner.forward(&ctx, &[0,1], &[0,-1]).unwrap();
+        runner.backward(&ctx, &upstream).unwrap();
+        let third = RAdamUpdateParams { step: 3, ..params };
+        assert!(runner.step(&ctx, third, groups, true).is_err());
+        runner.step(&ctx, third, groups, false).unwrap();
         let mut bad = saved.clone();
         bad.weight_optimizer.momentum.pop();
         assert!(PackedFtRunner::from_snapshot(&ctx, &bad).is_err());
+        let mut bad_kind = saved.clone();
+        bad_kind.optimizer_kind = None;
+        assert!(PackedFtRunner::from_snapshot(&ctx, &bad_kind).is_err());
     }
 
     #[test]
