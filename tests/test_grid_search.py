@@ -17,6 +17,18 @@ import grid_search as grid
 
 
 class GridSearchTests(unittest.TestCase):
+    def test_sfnnv20_teacher_epoch_schedule(self):
+        schedule = {"epoch1": "old", "epoch9": "new", "epoch11": "old"}
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8", "teacher": schedule}
+        grid.check_settings(settings)
+        for epoch, expected in [(1, "old"), (8, "old"), (9, "new"), (10, "new"), (11, "old")]:
+            self.assertEqual(grid.resolve_epoch_settings(settings, epoch)["teacher"], expected)
+        for bad in ("", " ", 123, True):
+            with self.assertRaises(ValueError):
+                grid.resolve_epoch_settings({"teacher": {"epoch1": bad}}, 1)
+        with self.assertRaises(ValueError):
+            grid.check_settings({**settings, "arch": "SFNN_halfkahm2_1024_15_64_k3k3_progress8"})
+
     def test_gptq_epoch_schedule(self):
         settings = {"sfnn_gptq": {"epoch1": True, "epoch13": False}}
         self.assertTrue(grid.resolve_epoch_settings(settings, 12)["sfnn_gptq"])
@@ -1495,6 +1507,20 @@ class GridSearchTests(unittest.TestCase):
         merged, _ = grid.plan_resume(self.output, old, requested)
         self.assertTrue(all(t["settings"]["sfnn_ft_factorizer"] is False for t in merged["trials"]))
         self.assertEqual(before, (self.output / grid.MANIFEST).read_bytes())
+
+    def test_resume_adds_future_teacher_schedule_to_existing_trial(self):
+        self.common["arch"] = "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"
+        grid.atomic_json(self.settings_path, self.common)
+        argv, old = self.saved_scale_grid()
+        teacher = {"epoch1": self.common["teacher"], "epoch9": "E:/new-teacher"}
+        grid.atomic_json(self.settings_path, {**self.common, "teacher": teacher, "max_epochs": 10})
+        requested = grid.make_plan(grid.parse_args([*argv, "--resume"]))
+        merged, selected = grid.plan_resume(self.output, old, requested)
+        self.assertEqual(selected, {1, 2, 3})
+        for before, after in zip(old["trials"], merged["trials"]):
+            self.assertEqual(grid.trial_dir(self.output, before), grid.trial_dir(self.output, after))
+            self.assertEqual(after["settings"]["teacher"], teacher)
+            self.assertEqual(after["epoch_settings"]["1"]["settings"]["teacher"], self.common["teacher"])
 
     def test_resume_common_changes_preserve_historical_epochs_and_original_launch(self):
         argv, old = self.saved_scale_grid()

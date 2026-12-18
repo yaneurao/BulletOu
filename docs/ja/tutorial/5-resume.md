@@ -1,5 +1,20 @@
 # 5. 中断・再開
 
+## SFNNv20の教師をepoch間で切り替える
+
+`teacher` を次のように指定すると、epoch 9の開始時に新しい教師へ切り替わります。
+
+```json
+"teacher": {
+  "epoch1": "D:/old-teacher",
+  "epoch9": "E:/new-teacher"
+}
+```
+
+切り替え時は新しい教師を先頭から読みます。教師が変わらないepoch間、および同じ教師でcheckpointから再開するときは、保存された読み込み位置を引き継ぎます。以前使用した教師に戻す場合も先頭から読みます。checkpointを保存したepochの教師の設定は変更せずに残してください。checkpointの教師の内容やファイル構成を変えた場合は再開できません。
+
+このスケジュールはSFNNv20の学習で使用できます。`test_teacher` は切り替わりません。途中の教師変更を設定に追加しても、同じ出力フォルダと `--resume` で学習を継続できます。
+
 <a href="../../en/tutorial/5-resume.md"><img alt="Read in English" src="https://img.shields.io/badge/Lang-English-DC2626?style=flat-square"></a>
 
 学習を途中で止めても、同じ設定で再実行すれば最新 checkpoint から続きます。

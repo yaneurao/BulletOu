@@ -213,6 +213,7 @@ def positive_int(settings: dict, key: str) -> int:
 
 
 EPOCH_SETTING_KEYS = {
+    "teacher",
     "superbatches", "save_rate", "sfnn_l1_revive_lr_suppress_sb",
     "sfnn_l1_factorizer",
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
@@ -253,7 +254,10 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
         for name, item in value.items():
             if not re.fullmatch(r"epoch[1-9][0-9]*", name):
                 raise ValueError(f"{key}: invalid epoch key {name!r}")
-            if key in ("superbatches", "sfnn_ft_revive_batches"):
+            if key == "teacher":
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"{key}.{name} must be a nonempty path")
+            elif key in ("superbatches", "sfnn_ft_revive_batches"):
                 if type(item) is not int or item < 1:
                     raise ValueError(f"{key}.{name} must be a positive integer")
             elif key in ("save_rate", "sfnn_l1_revive_lr_suppress_sb"):
@@ -288,6 +292,8 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
 
 
 def check_settings(settings: dict) -> None:
+    if isinstance(settings.get("teacher"), dict) and not str(settings.get("arch", "")).lower().startswith("sfnnv20_"):
+        raise ValueError("teacher epoch schedule is currently supported only for SFNNv20")
     for key in settings:
         if key.replace("-", "_") == "optimizer_weight_decay":
             raise ValueError("optimizer_weight_decay was removed; use group-specific weight decay settings")

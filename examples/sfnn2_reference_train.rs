@@ -520,6 +520,12 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         None
     };
+    let saved_teacher_name = previous.as_ref().map(|path| {
+        let epoch = path.file_name().and_then(|v| v.to_str())
+            .and_then(parse_checkpoint_dir_name).map(|(epoch, _)| epoch)
+            .ok_or("invalid SFNN2 checkpoint directory name")?;
+        Ok::<_, String>(args_at_epoch(args, epoch)?.teacher)
+    }).transpose()?;
     let mut restored = if let Some(path) = previous.as_ref() {
         let optimizer_path = path.join("sfnn2-optimizer.txt");
         let saved_optimizer = match std::fs::read_to_string(&optimizer_path) {
@@ -540,12 +546,15 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if saved_loss != requested_loss {
             return Err(format!("SFNN2 checkpoint loss is {saved_loss}, requested {requested_loss}; changing loss on resume is not supported"));
         }
-        Some(load_numbered_checkpoint(path, identity_args)?)
+        let mut checkpoint_identity = identity_args.clone();
+        checkpoint_identity.teacher = saved_teacher_name.as_ref().unwrap().clone();
+        Some(load_numbered_checkpoint(path, &checkpoint_identity)?)
     } else { None };
     let prior_steps = restored.as_ref().map_or(0, |state| state.optimizer_step);
-    let cursor = restored.as_ref().map(|state| {
+    let saved_cursor = restored.as_ref().map(|state| {
         let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor).map_err(|e| e.to_string())?;
-        sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)
+        let cursor = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
+        Ok::<_, String>((saved.identity, cursor))
     }).transpose()?;
     let schedule = cuda_cpp_run_schedule(args)?;
     validate_teacher_shuffle_buffer(args, schedule.batches_per_superbatch)?;
@@ -570,12 +579,31 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         return Err("SFNN2 schedule and checkpoint optimizer step disagree".into());
     }
     if schedule.total_steps == 0 { return Ok(Vec::new()); }
-    let identity = input_identity(identity_args)?;
-    let paths = expand_teacher(&identity_args.teacher)?;
-    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let format = infer_data_format(&path_refs)?;
     let queue_depth = cuda_cpp_effective_batch_queue_size(args);
-    validate_sfnn2_prefetch(format, queue_depth)?;
+    // A contiguous run of the same teacher uses one loader. A change starts
+    // a new loader at offset zero, even if that teacher was used previously.
+    let mut segments: Vec<(usize, usize, ReferenceArgs, ReferenceIdentity)> = Vec::new();
+    let mut last_epoch = None;
+    for chunk in &schedule.chunks {
+        if last_epoch == Some(chunk.epoch) {
+            segments.last_mut().unwrap().1 = chunk.cumulative_steps;
+            continue;
+        }
+        last_epoch = Some(chunk.epoch);
+        let mut segment_args = identity_args.clone();
+        segment_args.teacher = args_at_epoch(args, chunk.epoch)?.teacher;
+        let identity = input_identity(&segment_args)?;
+        let paths = expand_teacher(&segment_args.teacher)?;
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        validate_sfnn2_prefetch(infer_data_format(&refs)?, queue_depth)?;
+        if let Some(last) = segments.last_mut().filter(|last|
+            last.2.teacher == segment_args.teacher && last.3.teacher == identity.teacher) {
+            last.1 = chunk.cumulative_steps;
+        } else {
+            let start = chunk.cumulative_steps - chunk.steps;
+            segments.push((start, chunk.cumulative_steps, segment_args, identity));
+        }
+    }
     let progress = read_sfnn_progress_params_from_progress_bin(&identity_args.progress_bin)?;
     let loss_config = scheduled_loss(args)?;
     let layerstack = arch.layerstack()?;
@@ -592,10 +620,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if positions.is_empty() { return Err("SFNN2 validation teacher has no positions".into()); }
         Some(positions)
     } else { None };
-    let config = SfnnTeacherBatchConfig {
+    let base_config = SfnnTeacherBatchConfig {
         teacher: &identity_args.teacher, batch_size: identity_args.batch_size,
-        batch_index: usize::try_from(prior_steps).map_err(|_| "SFNN2 batch index overflow")?,
-        dataloader_resume_pos: cursor, layerstack_bucket: layerstack.bucket_kind(),
+        batch_index: 0,
+        dataloader_resume_pos: None, layerstack_bucket: layerstack.bucket_kind(),
         buffer_mb: args.buffer_mb, loader_threads: cuda_cpp_effective_loader_threads(args),
         threads: cuda_cpp_effective_teacher_threads(args), queue_depth,
         lambda: 1.0, scale: 400.0,
@@ -618,7 +646,18 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let wall_started = std::time::Instant::now();
     let mut train_elapsed = std::time::Duration::ZERO;
     let mut progress_meter = CudaCppProgressMeter::default();
-    let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, schedule.total_steps, |sample| {
+    for (segment_start, segment_end, segment_args, identity) in &segments {
+        let saved_position = saved_cursor.as_ref().filter(|(saved, _)|
+            *segment_start == 0 && saved_teacher_name.as_deref() == Some(segment_args.teacher.as_str())
+                && saved.teacher == identity.teacher).map(|(_, pos)| *pos);
+        let mut config = base_config.clone();
+        config.teacher = &segment_args.teacher;
+        config.batch_index = usize::try_from(prior_steps).map_err(|_| "SFNN2 batch index overflow")?
+            .checked_add(*segment_start).ok_or("SFNN2 batch index overflow")?;
+        config.dataloader_resume_pos = Some(saved_position.unwrap_or(
+            bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 }));
+        eprintln!("  [teacher] {}: {}", if saved_position.is_some() { "resume" } else { "start" }, segment_args.teacher);
+        let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, segment_end - segment_start, |sample| {
         let b = sample.batch;
         if runner.is_none() {
             runner = Some(make_sfnn2_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
@@ -728,9 +767,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             };
             let dir = if chunk.save_checkpoint {
                 let cursor = sample.dataloader_pos.ok_or("SFNN2 teacher cursor missing at checkpoint")?;
-                let state = make_checkpoint(identity_args, arch, &identity, r, &ctx, b.layout.max_active, cursor,
+                let state = make_checkpoint(segment_args, arch, identity, r, &ctx, b.layout.max_active, cursor,
                     chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
-                let dir = write_numbered_checkpoint(args, identity_args, &state, log, None, |path| {
+                let dir = write_numbered_checkpoint(epoch_args, segment_args, &state, log, None, |path| {
                     let mut weights = state.snapshot.weights.clone();
                     clip_export_ft(&mut weights[0], arch.rows(), 1629, arch.width(),
                         if arch.is_cyf() { sfnn2_file::FT_ROWS } else { arch.rows() })?;
@@ -759,16 +798,18 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     update_sfnn2_checkpoint_metrics(&dir, &output, chunk.epoch, chunk.superbatch, metrics,
                         chunk.run_validation, chunk.run_quantized_validation)?;
                 } else {
-                    append_sfnn2_validation_summary(args, log, metrics, chunk.run_validation, chunk.run_quantized_validation)?;
+                    append_sfnn2_validation_summary(epoch_args, log, metrics, chunk.run_validation, chunk.run_quantized_validation)?;
                 }
             }
         }
         Ok(())
     });
-    result.map_err(|e| match &last_saved {
-        Some(path) => format!("last checkpoint saved at {}; {e}", path.display()),
-        None => e,
-    })?;
+        result.map_err(|e| match &last_saved {
+            Some(path) => format!("last checkpoint saved at {}; {e}", path.display()),
+            None => e,
+        })?;
+        if losses.len() != *segment_end { return Err("SFNN2 teacher ended before the scheduled segment".into()); }
+    }
     if losses.len() != schedule.total_steps { return Err("SFNN2 teacher ended before the scheduled steps".into()); }
     Ok(losses)
 }
@@ -2227,6 +2268,69 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    #[ignore = "requires BULLETOU_SFNN2_TEST_TEACHER (HCPE), BULLETOU_SFNN2_PROGRESS and CUDA; writes temporary checkpoints"]
+    fn scheduled_teacher_switch_starts_at_zero_and_resumes() {
+        let source = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let progress = PathBuf::from(std::env::var("BULLETOU_SFNN2_PROGRESS").unwrap());
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("bulletou-teacher-switch-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let record_size = bulletou_lib::value::loader::hcpe::HCPE_RECORD_SIZE;
+        let mut records = vec![0u8; record_size * 256];
+        std::io::Read::read_exact(&mut std::fs::File::open(source).unwrap(), &mut records).unwrap();
+        let a = root.join("a.hcpe");
+        let b = root.join("b.hcpe");
+        std::fs::write(&a, &records[..record_size * 128]).unwrap();
+        std::fs::write(&b, &records[record_size * 128..]).unwrap();
+        let a = a.to_str().unwrap();
+        let b = b.to_str().unwrap();
+        let output = root.join("output");
+        let settings_path = root.join("settings.json");
+        std::fs::write(&settings_path, serde_json::json!({
+            "arch": sfnn2_file::ARCH, "teacher": {"epoch1": a, "epoch2": b, "epoch4": a}
+        }).to_string()).unwrap();
+        let mut cli = vec![std::ffi::OsString::from("bulletou")];
+        cli.extend(bulletou_settings_json_args(&settings_path).unwrap());
+        let parsed = Args::try_parse_from(cli).unwrap();
+        for (epoch, expected) in [(1, a), (2, b), (3, b), (4, a)] {
+            assert_eq!(args_at_epoch(&parsed, epoch).unwrap().teacher, expected);
+        }
+        let mut args = Args::try_parse_from([
+            "bulletou", "--teacher", a, "--arch", sfnn2_file::ARCH,
+            "--sfnn-progress-bin", progress.to_str().unwrap(), "--batch-size", "32",
+            "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
+            "--save-rate", "1", "--output", output.to_str().unwrap(), "--resume", "false",
+            "--teacher-shuffle-buffer-sbs", "0", "--buffer-mb", "1", "--threads", "2",
+            "--loader-threads", "2", "--batch-queue-size", "1", "--optimizer", "radam",
+            "--lr", "0.001", "--lr-min", "0.0001", "--score-drop-abs", "0",
+        ]).unwrap();
+        let identity = ReferenceArgs {
+            arch: sfnn2_file::ARCH.into(), teacher: a.into(), progress_bin: progress,
+            steps: 1, batch_size: 32, lr: 0.001, device: 0, seed: 1, score_drop_abs: 0,
+            checkpoint_out: None, nn_bin_out: None, resume_from: None, test_teacher: None,
+            test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
+            trace_updates: false,
+        };
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        args.resume = Some(true);
+        args.epoch_settings_json = Some(serde_json::json!({"teacher": {"epoch1": a, "epoch2": b, "epoch4": a}}).to_string());
+        args.max_epochs = Some(2);
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 1);
+        args.max_epochs = Some(4);
+        assert_eq!(run_scheduled_batches(&args, &identity).unwrap().len(), 2);
+        for (epoch, teacher, records_read) in [(1, a, 32), (2, b, 32), (3, b, 64), (4, a, 32)] {
+            let dir = output.join(format!("{epoch:04}-0001sb"));
+            assert_eq!(std::fs::read_to_string(dir.join("teacher.txt")).unwrap().trim(), teacher);
+            let pos = read_dataloader_pos_file(&dir.join("dataloader_pos.txt")).unwrap();
+            assert_eq!(pos.byte_offset, (records_read * record_size) as u64);
+            assert_eq!(pos.plies, 0);
+        }
+        let summary = std::fs::read_to_string(output.join(SUMMARY_LEARN_LOG_NAME)).unwrap();
+        for epoch in 1..=4 { assert!(summary.contains(&format!("{epoch:04}-0001sb"))); }
+        assert!(root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS; writes ~2.5 GiB"]
     fn actual_adamw_saves_and_resumes_without_optimizer_mismatch() {

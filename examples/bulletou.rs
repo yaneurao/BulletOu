@@ -4375,6 +4375,7 @@ fn bulletou_settings_json_args(path: &std::path::Path) -> Result<Vec<std::ffi::O
 }
 
 const EPOCH_SETTING_KEYS: &[&str] = &[
+    "teacher",
     "superbatches", "save_rate", "warmup", "sfnn_qat", "sfnn_l1_revive_lr_suppress_sb",
     "sfnn_l1_revive_contribution_threshold", "sfnn_l2_revive_contribution_threshold",
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
@@ -4406,6 +4407,12 @@ fn validate_epoch_setting(key: &str, value: &serde_json::Value) -> Result<(), St
         let epoch = name.strip_prefix("epoch").and_then(|s| s.parse::<usize>().ok()).filter(|&e| e > 0);
         if epoch.is_none() || name != &format!("epoch{}", epoch.unwrap()) {
             return Err(format!("invalid epoch key `{name}` in `{key}`; use epoch1, epoch2, ..."));
+        }
+        if key == "teacher" {
+            if !v.as_str().is_some_and(|path| !path.trim().is_empty()) {
+                return Err(format!("teacher.{name} must be a nonempty path"));
+            }
+            continue;
         }
         if key == "sfnn_l1_factorizer" {
             if !matches!(v.as_str(), Some("axis" | "shared" | "pair")) {
@@ -4490,8 +4497,13 @@ fn production_resume_start(args: &Args) -> (usize, usize, bool) {
     let Some((epoch, sb)) = progress else {
         return (if args.warmup_sb > 0 { 0 } else { 1 }, 1, false);
     };
+    let saved_epoch_teacher = args.epoch_settings_json.as_ref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|settings| settings.get("teacher").and_then(|v| epoch_setting_value(v, epoch.max(1)).ok())
+            .and_then(|v| v.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| args.teacher.clone());
     let teacher_changed = read_latest_saved_teacher(&output)
-        .is_some_and(|prev| prev.trim() != resolve_teacher_for_log(&args.teacher).trim());
+        .is_some_and(|prev| prev.trim() != resolve_teacher_for_log(&saved_epoch_teacher).trim());
     let epoch_sbs = configured_epoch_superbatches(args, epoch);
     let saved_sbs = latest_complete_checkpoint_dir_raw(&output)
         .and_then(|dir| saved_epoch_superbatches(&dir, epoch)).unwrap_or(epoch_sbs);
@@ -4521,6 +4533,10 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
     for (key, schedule) in &schedules {
         validate_epoch_setting(key, schedule)?;
         let value = epoch_setting_value_for(key, schedule, epoch)?;
+        if key == "teacher" {
+            resolved.teacher = value.as_str().unwrap().to_owned();
+            continue;
+        }
         if resolved.optimizer == OptimizerKind::Sgd && matches!(key.as_str(), "ft_bucket_lr_mult" | "threat_lr_mult") {
             let first = epoch_setting_value_for(key, schedule, 1)?;
             if schedule.as_object().is_some_and(|entries| entries.values().any(|v| v != first)) {
@@ -4546,6 +4562,9 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
             sfnn_saturation_threshold, optimizer_weight_clip, ft_weight_decay, virtual_ft_weight_decay, dense_weight_decay, factorized_weight_decay, bce_error_weight_k);
     }
     resolved.apply_all_optim();
+    if schedules.contains_key("teacher") && !matches!(resolved.train_arch(), Some(TrainArch::Sfnn2(_))) {
+        return Err("teacher epoch schedule is currently supported only for SFNNv20".into());
+    }
     if matches!(resolved.optimizer, OptimizerKind::Sgd | OptimizerKind::TataraSgd) && (resolved.sfnn_norm_loss_strength != 0.0 || resolved.sfnn_l1_center ||
         resolved.sfnn_l2_l3_center) {
         return Err(format!("SGD does not support norm loss or centering at epoch {epoch}"));

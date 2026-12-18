@@ -1,5 +1,20 @@
 # 5. Stop and resume
 
+## Switching teachers between SFNNv20 epochs
+
+Use an epoch schedule to switch the training teacher at the start of epoch 9:
+
+```json
+"teacher": {
+  "epoch1": "D:/old-teacher",
+  "epoch9": "E:/new-teacher"
+}
+```
+
+Each switch starts reading the new teacher from the beginning, including when returning to an earlier teacher. Consecutive epochs with the same teacher and checkpoint resumes within that teacher retain the saved position. Keep the teacher setting for the checkpoint's epoch unchanged; changing the checkpoint teacher's files prevents resume.
+
+This schedule is supported for SFNNv20 training; `test_teacher` is unchanged. Continue in the same output directory with `--resume` after adding a future teacher switch.
+
 <a href="../../ja/tutorial/5-resume.md"><img alt="日本語で読む" src="https://img.shields.io/badge/Lang-日本語-DC2626?style=flat-square"></a>
 
 If training stops, rerun the same command with the same settings. BulletOu continues from the latest checkpoint.
