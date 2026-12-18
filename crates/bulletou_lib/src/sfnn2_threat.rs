@@ -5,6 +5,14 @@ pub const ATTACK_COUNTS: [usize; 9] = [72, 324, 112, 328, 416, 816, 1296, 1104, 
 pub const THREAT_ROWS: usize = 216_720;
 pub const THREAT_PAIRS: usize = 2 * 9 * 2 * 9;
 
+/// Packed FT optimizer groups. Only real piece/Threat rows receive the
+/// corresponding physical learning-rate multiplier; shared rows use base LR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizerGroup { Piece, Threat, Ek, SharedPiece, SharedThreat }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptimizerRange { pub group: OptimizerGroup, pub start: usize, pub end: usize }
+
 /// Offsets in the packed FT weight and optimizer arrays, measured in f32s.
 /// The order is physical piece, physical Threat, physical EK, shared piece,
 /// shared Threat. Threat and shared Threat use the compact column width.
@@ -47,6 +55,19 @@ impl PackedLayout {
         let physical = self.threat_offset + row * self.threat_width + column;
         let shared = self.threat_factorizer.then(|| self.shared_threat_offset + pair * self.threat_width + column);
         Some((physical, shared))
+    }
+
+    /// Nonempty contiguous groups covering the packed weight/state arrays.
+    pub fn optimizer_ranges(&self) -> Vec<OptimizerRange> {
+        let intervals = [
+            (OptimizerGroup::Piece, 0, self.threat_offset),
+            (OptimizerGroup::Threat, self.threat_offset, self.ek_offset),
+            (OptimizerGroup::Ek, self.ek_offset, self.shared_piece_offset),
+            (OptimizerGroup::SharedPiece, self.shared_piece_offset, self.shared_threat_offset),
+            (OptimizerGroup::SharedThreat, self.shared_threat_offset, self.elements),
+        ];
+        intervals.into_iter().filter_map(|(group, start, end)|
+            (start != end).then_some(OptimizerRange { group, start, end })).collect()
     }
 
     /// Expand a folded compact Threat row to the full FT width.
@@ -315,6 +336,12 @@ mod tests {
         assert_eq!(layout.shared_piece_offset, layout.ek_offset + 16);
         assert_eq!(layout.shared_threat_offset, layout.shared_piece_offset + 40);
         assert_eq!(layout.elements, layout.shared_threat_offset + THREAT_PAIRS * 4);
+        let ranges = layout.optimizer_ranges();
+        assert_eq!(ranges.iter().map(|r| r.group).collect::<Vec<_>>(), vec![OptimizerGroup::Piece,
+            OptimizerGroup::Threat, OptimizerGroup::Ek, OptimizerGroup::SharedPiece, OptimizerGroup::SharedThreat]);
+        assert_eq!(ranges[0].start, 0);
+        assert!(ranges.windows(2).all(|r| r[0].end == r[1].start));
+        assert_eq!(ranges.last().unwrap().end, layout.elements);
         let (first, first_shared) = layout.threat_weight_offsets(0, 0).unwrap();
         assert_eq!((first, first_shared), (layout.threat_offset, Some(layout.shared_threat_offset)));
         let (last, last_shared) = layout.threat_weight_offsets(THREAT_ROWS - 1, 3).unwrap();
@@ -325,6 +352,8 @@ mod tests {
         let no_factor = PackedLayout::new(8, 4, 3, 0, 0, false).unwrap();
         assert_eq!(no_factor.threat_weight_offsets(0, 0).unwrap().1, None);
         assert_eq!(no_factor.elements, no_factor.shared_threat_offset);
+        assert_eq!(no_factor.optimizer_ranges().iter().map(|r| r.group).collect::<Vec<_>>(),
+            vec![OptimizerGroup::Piece, OptimizerGroup::Threat]);
         assert!(PackedLayout::new(usize::MAX - 1, 2, 2, 0, 0, false).is_err());
     }
 
