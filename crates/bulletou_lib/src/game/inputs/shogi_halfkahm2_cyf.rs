@@ -186,6 +186,55 @@ mod tests {
         assert_eq!(score(&stm[..removed]), 2);
     }
     #[test]
+    fn threat_factorizer_pairs_match_enumerated_edges_and_nee() {
+        use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS, threat_pair};
+
+        let mut board = ShogiBoard::default();
+        board.black_king_sq = Square(35);
+        board.white_king_sq = Square(36);
+        for (sq, color, kind) in [
+            (35, Color::Black, PieceType::King),
+            (36, Color::White, PieceType::King),
+            (23, Color::Black, PieceType::Pawn),
+            (22, Color::White, PieceType::Silver),
+            (21, Color::White, PieceType::Pawn),
+        ] {
+            board.board[sq] = Piece::new(color, kind);
+        }
+        let layout = PackedLayout::new(4, 2, HALFKA_HM2_DIMENSIONS, 0, 0, true).unwrap();
+        let own_edge = 884;
+        let enemy_edge = 108360 + 12 * 72 + 19;
+        assert_eq!(threat_pair(own_edge), Some(12));
+        assert_eq!(threat_pair(enemy_edge), Some(174));
+
+        let mut weights = vec![0.0; layout.elements];
+        let (own, own_shared) = layout.threat_weight_offsets(own_edge, 0).unwrap();
+        let (enemy, enemy_shared) = layout.threat_weight_offsets(enemy_edge, 0).unwrap();
+        weights[own] = 1.0;
+        weights[own_shared.unwrap()] = 2.0;
+        weights[enemy] = 4.0;
+        weights[enemy_shared.unwrap()] = 8.0;
+
+        for (nee, expected) in [(false, 15.0), (true, 3.0)] {
+            let mut stm = [-1; CYF_MAX_ACTIVE];
+            let mut nstm = [-1; CYF_MAX_ACTIVE];
+            let (count, _) = fill_halfkahm2_cyf_options(&board, &mut stm, &mut nstm, true, nee, false);
+            let mut output = [0.0; 4];
+            layout.accumulate_features(&weights, &[0.0; 4], &stm[..count], &mut output).unwrap();
+            assert_eq!(output, [expected, 0.0, 0.0, 0.0]);
+            let mut gradients = vec![0.0; layout.elements];
+            let mut bias_gradient = [0.0; 4];
+            layout.accumulate_feature_gradients(&mut gradients, &mut bias_gradient, &stm[..count], &[1.0, 0.0, 0.0, 0.0]).unwrap();
+            assert_eq!(gradients[own], 1.0);
+            assert_eq!(gradients[own_shared.unwrap()], 1.0);
+            assert_eq!(gradients[enemy], if nee { 0.0 } else { 1.0 });
+            assert_eq!(gradients[enemy_shared.unwrap()], if nee { 0.0 } else { 1.0 });
+            assert_eq!(bias_gradient, [1.0, 0.0, 0.0, 0.0]);
+            assert!(stm[..count].iter().filter(|&&i| i >= HALFKA_HM2_DIMENSIONS as i32)
+                .all(|&i| (i as usize) < HALFKA_HM2_DIMENSIONS + THREAT_ROWS));
+        }
+    }
+    #[test]
     fn independent_switches_select_rows_and_bounds() {
         let mut board = ShogiBoard::default(); board.black_king_sq = Square(35); board.white_king_sq = Square(36);
         for (sq, color, kind) in [(35,Color::Black,PieceType::King),(36,Color::White,PieceType::King),
