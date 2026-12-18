@@ -1004,6 +1004,68 @@ mod tests {
             assert_eq!(runner.snapshot_packed(&ctx).unwrap(), before_rejected_step);
         }
     }
+
+    #[test]
+    #[ignore = "requires CUDA; experimental packed Threat runner"]
+    fn packed_threat_pair_adamw_checkpoint_resume() {
+        let ctx = Context::new(0).unwrap();
+        let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+        let mut packed = vec![0.0; shape.weight_elements().unwrap()];
+        packed[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
+        packed[4..6].copy_from_slice(&[0.05, 0.1]);
+        let bias = [0.2, 0.3, 0.25, 0.2];
+        let l1 = vec![0.01; 8*64]; let b1 = vec![0.15; 8*16]; let l2 = vec![0.02; 8*1024];
+        let b2 = vec![0.1; 8*32]; let l3 = vec![0.01; 8*96]; let b3 = vec![0.0; 8];
+        let make = || {
+            let init = InitialWeights { ft: &[], ft_bias: &[], l1: &l1, l1_bias: &b1,
+                l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
+            Runner::new_with_packed_threat(&ctx, shape, 8, &packed, &bias, init).unwrap()
+                .with_shared_l1(&ctx, &[0.0;64], &[0.0;16]).unwrap()
+                .with_pair_l1(&ctx, &[0.0;8*64], &[0.0;8*16]).unwrap()
+        };
+        for half in [false, true] {
+            let runner = make();
+            runner.set_ft_half_gradients(half);
+            runner.set_ft_half_moments(&ctx, half).unwrap();
+            let batch = || Batch { stm: &[0, 1], nstm: &[0, -1], buckets: &[3], targets: &[0.8], entry_weights: &[1.0] };
+            let lrs = LayerLrMultipliers { ft_bucket: 0.25, threat: 0.5,
+                weight_decays: Some(WeightDecayGroups { ft: 0.02, virtual_ft: 0.01, dense: 0.005, factorized: 0.01 }),
+                ..Default::default() };
+            let mut losses = Vec::new();
+            for step in 1..=32 {
+                let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.005, ..Default::default() },
+                    lookahead_period: u64::MAX, ..Default::default() };
+                losses.push(runner.step_with_qat_lrs_optimizer(&ctx, batch(), params,
+                    ScalarLossKind::BceWithLogits, 1.0, true, lrs, true).unwrap().mean);
+            }
+            assert!(losses[31] < losses[0]);
+            let (dense, ft) = runner.snapshot_packed(&ctx).unwrap();
+            assert!(dense.weights[10].iter().any(|&v| v != 0.0));
+            let checkpoint = crate::sfnn2_packed_checkpoint::PackedCheckpoint {
+                dense: crate::sfnn2_checkpoint::Checkpoint {
+                    shape: crate::sfnn2_checkpoint::Shape { batch: 1, active: 2, rows: 1, width: 4, stacks: 8 },
+                    epoch: 1, superbatch: 1, optimizer_step: 32, teacher_cursor: vec![7, 8, 9], snapshot: dense,
+                }, ft,
+            };
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("bulletou-packed-pair-{}-{nonce}.bin", std::process::id()));
+            checkpoint.save_new(&path).unwrap();
+            let checkpoint = crate::sfnn2_packed_checkpoint::PackedCheckpoint::load(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let restored = make();
+            restored.restore_packed(&ctx, &checkpoint.dense.snapshot, &checkpoint.ft).unwrap();
+            restored.set_ft_half_gradients(half);
+            restored.set_ft_half_moments(&ctx, half).unwrap();
+            let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 33, learning_rate: 0.005, ..Default::default() },
+                lookahead_period: u64::MAX, ..Default::default() };
+            for current in [&runner, &restored] {
+                current.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
+                    1.0, true, lrs, true).unwrap();
+            }
+            assert_eq!(runner.snapshot_packed(&ctx).unwrap(), restored.snapshot_packed(&ctx).unwrap());
+        }
+    }
     #[test]
     fn float_ft_cache_fallback_and_qat_transition() {
         let ctx=Context::new(0).unwrap();
