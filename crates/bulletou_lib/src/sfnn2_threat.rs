@@ -81,13 +81,20 @@ impl PackedLayout {
     /// piece, Threat, EK order; negative indices are padding. This scalar oracle
     /// includes both piece and Threat factorizer contributions.
     pub fn accumulate_features(&self, weights: &[f32], bias: &[f32], indices: &[i32], output: &mut [f32]) -> Result<(), &'static str> {
+        self.accumulate_features_mode(weights, bias, indices, output, false)
+    }
+
+    /// SFNNv20 fake-quantization rounds each folded row and bias to 1/256,
+    /// without clipping out-of-range weights. Backward uses the identity STE.
+    pub fn accumulate_features_mode(&self, weights: &[f32], bias: &[f32], indices: &[i32], output: &mut [f32], fake_quant: bool) -> Result<(), &'static str> {
         let rows = self.piece_rows.checked_add(THREAT_ROWS).and_then(|n| n.checked_add(self.ek_rows))
             .ok_or("partial Threat feature count overflow")?;
         if weights.len() != self.elements || bias.len() != self.width || output.len() != self.width
             || indices.iter().any(|&i| i >= 0 && i as usize >= rows) {
             return Err("invalid partial Threat feature buffers");
         }
-        output.copy_from_slice(bias);
+        let round = |v: f32| if fake_quant { (v * 256.0).round_ties_even() / 256.0 } else { v };
+        for col in 0..self.width { output[col] = round(bias[col]); }
         for &index in indices {
             if index < 0 { continue; }
             let row = index as usize;
@@ -95,18 +102,18 @@ impl PackedLayout {
                 let physical = row * self.width;
                 let shared = (self.shared_piece_rows > 0).then(|| self.shared_piece_offset + (row % self.shared_piece_rows) * self.width);
                 for col in 0..self.width {
-                    output[col] += weights[physical + col] + shared.map_or(0.0, |start| weights[start + col]);
+                    output[col] += round(weights[physical + col] + shared.map_or(0.0, |start| weights[start + col]));
                 }
             } else if row < self.piece_rows + THREAT_ROWS {
                 let threat = row - self.piece_rows;
                 for col in 0..self.threat_width {
                     let (physical, shared) = self.threat_weight_offsets(threat, col).unwrap();
                     let full = full_column(self.width, self.threat_width, col).unwrap();
-                    output[full] += weights[physical] + shared.map_or(0.0, |i| weights[i]);
+                    output[full] += round(weights[physical] + shared.map_or(0.0, |i| weights[i]));
                 }
             } else {
                 let offset = self.ek_offset + (row - self.piece_rows - THREAT_ROWS) * self.width;
-                for col in 0..self.width { output[col] += weights[offset + col]; }
+                for col in 0..self.width { output[col] += round(weights[offset + col]); }
             }
         }
         Ok(())
@@ -355,5 +362,19 @@ mod tests {
             weights[index] = old;
             assert!(((plus - minus) / 0.02 - gradients[index]).abs() < 0.002);
         }
+    }
+
+    #[test]
+    fn fake_quantization_rounds_folded_weights_without_clipping() {
+        let layout = PackedLayout::new(4, 2, 1, 0, 1, true).unwrap();
+        let mut weights = vec![0.0; layout.elements];
+        weights[0] = 1.0;
+        weights[layout.shared_piece_offset] = 1.5 / 256.0;
+        weights[layout.threat_offset] = 0.5 / 256.0;
+        weights[layout.shared_threat_offset] = 1.0 / 256.0;
+        let mut out = [0.0; 4];
+        layout.accumulate_features_mode(&weights, &[0.5/256.0, 0.0, 0.0, 0.0], &[0, 1], &mut out, true).unwrap();
+        assert_eq!(out[0], 1.0 + 4.0 / 256.0);
+        assert_eq!(out[1..], [0.0; 3]);
     }
 }

@@ -28,7 +28,7 @@ unsafe extern "C" {
         indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
-        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, fake_quant: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -46,14 +46,15 @@ pub struct PackedFtShape {
     pub ek_rows: usize,
     pub shared_piece_rows: usize,
     pub threat_factorizer: bool,
+    pub fake_quant: bool,
 }
 
-/// Unquantized preactivation for one perspective. This is a reference path.
+/// Preactivation for one perspective, optionally using SFNNv20 fake quantization.
 pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
     output: &F32Buffer, s: PackedFtShape) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_accumulate(ctx.as_ptr(), indices.as_ptr(), weights.as_ptr(),
         bias.as_ptr(), output.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
-        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), i32::from(s.fake_quant)) })
 }
 
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
@@ -192,7 +193,7 @@ mod tests {
     fn packed_ft_accumulates_piece_threat_and_ek() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 6, width: 4, threat_width: 2,
-            piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true };
+            piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
         let threat = 8;
         let ek = threat + 216720*2;
         let shared_piece = ek + 4;
@@ -221,5 +222,15 @@ mod tests {
         indices.upload(&ctx, &[0,1,2,3,216723,-1]).unwrap();
         ft_accumulate(&ctx, &indices, &weights, &bias, &out, s).unwrap();
         assert!(out.download(&ctx).unwrap().iter().all(|x| x.is_nan()));
+        host.fill(0.0);
+        host[0] = 1.0;
+        host[shared_piece] = 1.5 / 256.0;
+        host[threat] = 0.5 / 256.0;
+        host[shared_threat] = 1.0 / 256.0;
+        weights.upload(&ctx, &host).unwrap();
+        indices.upload(&ctx, &[0,2,-1,-1,-1,-1]).unwrap();
+        bias.upload(&ctx, &[0.5/256.0,0.0,0.0,0.0]).unwrap();
+        ft_accumulate(&ctx, &indices, &weights, &bias, &out, PackedFtShape { fake_quant: true, ..s }).unwrap();
+        assert_eq!(out.download(&ctx).unwrap(), vec![1.0 + 4.0/256.0,0.0,0.0,0.0]);
     }
 }
