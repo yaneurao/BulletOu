@@ -41,7 +41,7 @@ unsafe extern "C" {
         batch: usize, width: usize, fake_quant: i32) -> i32;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedFtShape {
     pub batch: usize,
     pub active: usize,
@@ -85,7 +85,31 @@ pub struct PackedFtRunner {
     second_gradient: F32Buffer,
     gradients: F32Buffer,
     bias_gradient: F32Buffer,
+    weight_optimizer: RangerParamState,
+    bias_optimizer: RangerParamState,
     ready: bool,
+    gradient_ready: bool,
+    optimizer_step: u64,
+}
+
+/// Per-group learning rates and decoupled decay for the reference optimizer.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedFtOptimizerGroups {
+    pub piece_lr_mult: f32,
+    pub threat_lr_mult: f32,
+    pub physical_decay: f32,
+    pub shared_decay: f32,
+}
+
+/// In-memory FT state; this is not yet a production checkpoint format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedFtSnapshot {
+    pub shape: PackedFtShape,
+    pub weights: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub weight_optimizer: RangerParamStateReadback,
+    pub bias_optimizer: RangerParamStateReadback,
+    pub optimizer_step: u64,
 }
 
 impl PackedFtRunner {
@@ -104,12 +128,49 @@ impl PackedFtRunner {
             first: F32Buffer::new(ctx, batch_width)?, second: F32Buffer::new(ctx, batch_width)?,
             output: F32Buffer::new(ctx, batch_width)?, first_gradient: F32Buffer::new(ctx, batch_width)?,
             second_gradient: F32Buffer::new(ctx, batch_width)?, gradients: F32Buffer::new(ctx, elements)?,
-            bias_gradient: F32Buffer::new(ctx, shape.width)?, ready: false,
+            bias_gradient: F32Buffer::new(ctx, shape.width)?,
+            weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
+            bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
+            ready: false, gradient_ready: false, optimizer_step: 0,
         })
+    }
+
+    pub fn snapshot(&self, ctx: &Context) -> Result<PackedFtSnapshot> {
+        if self.ready || self.gradient_ready {
+            return Err(CudaCppError::message("packed Threat FT snapshot requires a completed update"));
+        }
+        Ok(PackedFtSnapshot { shape: self.shape, weights: self.weights.download(ctx)?, bias: self.bias.download(ctx)?,
+            weight_optimizer: self.weight_optimizer.download(ctx)?, bias_optimizer: self.bias_optimizer.download(ctx)?,
+            optimizer_step: self.optimizer_step })
+    }
+
+    /// Construct a fresh component from a validated in-memory snapshot.
+    pub fn from_snapshot(ctx: &Context, state: &PackedFtSnapshot) -> Result<Self> {
+        let elements = state.shape.weight_elements()?;
+        let valid = |s: &RangerParamStateReadback, n: usize| {
+            s.momentum.len() == n && s.velocity.len() == n && s.slow_params.len() == n &&
+                s.momentum.iter().chain(&s.velocity).chain(&s.slow_params).all(|v| v.is_finite())
+        };
+        if state.optimizer_step == u64::MAX || !valid(&state.weight_optimizer, elements) ||
+            !valid(&state.bias_optimizer, state.shape.width) {
+            return Err(CudaCppError::message("invalid packed Threat FT snapshot"));
+        }
+        let mut runner = Self::new(ctx, state.shape, &state.weights, &state.bias)?;
+        runner.weight_optimizer.upload(ctx, elements, RangerParamHostState {
+            momentum: &state.weight_optimizer.momentum, velocity: &state.weight_optimizer.velocity,
+            slow_params: &state.weight_optimizer.slow_params,
+        })?;
+        runner.bias_optimizer.upload(ctx, state.shape.width, RangerParamHostState {
+            momentum: &state.bias_optimizer.momentum, velocity: &state.bias_optimizer.velocity,
+            slow_params: &state.bias_optimizer.slow_params,
+        })?;
+        runner.optimizer_step = state.optimizer_step;
+        Ok(runner)
     }
 
     pub fn forward(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
         self.ready = false;
+        self.gradient_ready = false;
         let n = self.shape.batch * self.shape.active;
         let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
         if first.len() != n || second.len() != n ||
@@ -129,13 +190,74 @@ impl PackedFtRunner {
     pub fn backward(&mut self, ctx: &Context, upstream: &F32Buffer) -> Result<(&F32Buffer, &F32Buffer)> {
         if !self.ready { return Err(CudaCppError::message("packed Threat FT backward requires a forward")); }
         self.ready = false;
+        self.gradient_ready = false;
         self.gradients.fill(ctx, 0.0)?;
         self.bias_gradient.fill(ctx, 0.0)?;
         activation_backward(ctx, &self.first, &self.second, upstream, &self.first_gradient, &self.second_gradient,
             self.shape.batch, self.shape.width)?;
         ft_backward(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape)?;
         ft_backward(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape)?;
+        self.gradient_ready = true;
         Ok((&self.gradients, &self.bias_gradient))
+    }
+
+    /// Apply RAdam or AdamW to all packed groups. FP32 optimizer state only;
+    /// this reference operation does not yet implement checkpoint/resume.
+    pub fn step(&mut self, ctx: &Context, radam: RAdamUpdateParams,
+        groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
+        if !self.gradient_ready { return Err(CudaCppError::message("packed Threat FT update requires gradients")); }
+        if radam.step == u64::MAX || self.optimizer_step.checked_add(1) != Some(radam.step) {
+            return Err(CudaCppError::message("packed Threat FT optimizer step is not consecutive"));
+        }
+        if [groups.piece_lr_mult, groups.threat_lr_mult, groups.physical_decay, groups.shared_decay]
+                .into_iter().any(|v| !v.is_finite() || v < 0.0) {
+            return Err(CudaCppError::message("unsupported packed Threat FT optimizer settings"));
+        }
+        let params = RangerUpdateParams { radam, lookahead_period: u64::MAX, ..Default::default() };
+        params.validate()?;
+        let s = self.shape;
+        let p = s.piece_rows * s.width;
+        let t = p + 216720 * s.threat_width;
+        let e = t + s.ek_rows * s.width;
+        let v = e + s.shared_piece_rows * s.width;
+        let end = s.weight_elements()?;
+        let ranges = [(0, p, groups.piece_lr_mult, groups.physical_decay),
+            (p, t, groups.threat_lr_mult, groups.physical_decay),
+            (t, e, 1.0, groups.physical_decay), (e, v, 1.0, groups.shared_decay),
+            (v, end, 1.0, groups.shared_decay)];
+        // Validate all ranges before the first device mutation.
+        for &(start, end, multiplier, decay) in &ranges {
+            if start == end { continue; }
+            if (end - start) % 4 == 0 && start % 4 != 0 {
+                return Err(CudaCppError::message("unaligned packed Threat optimizer range"));
+            }
+            let mut p = params;
+            p.radam.learning_rate *= multiplier;
+            p.radam.decay = grouped_decay_for_kernel(p, decay, adamw);
+            p.validate()?;
+            if adamw { p.radam.adamw_kernel_params()?; }
+        }
+        self.gradient_ready = false;
+        for (start, end, multiplier, decay) in ranges {
+            if start == end { continue; }
+            let mut p = params;
+            p.radam.learning_rate *= multiplier;
+            p.radam.decay = grouped_decay_for_kernel(p, decay, adamw);
+            ranger_update_device_range(ctx, p, RangerDeviceStateMut {
+                gradients: &self.gradients, weights: &self.weights,
+                momentum: &self.weight_optimizer.momentum, velocity: &self.weight_optimizer.velocity,
+                slow_params: &self.weight_optimizer.slow_params,
+            }, None, adamw, start, end - start)?;
+        }
+        let mut bias_params = params;
+        bias_params.radam.decay = 0.0;
+        ranger_update_device_with_half_moments_mode(ctx, bias_params, RangerDeviceStateMut {
+            gradients: &self.bias_gradient, weights: &self.bias,
+            momentum: &self.bias_optimizer.momentum, velocity: &self.bias_optimizer.velocity,
+            slow_params: &self.bias_optimizer.slow_params,
+        }, None, adamw)?;
+        self.optimizer_step = radam.step;
+        Ok(())
     }
 }
 
@@ -376,5 +498,28 @@ mod tests {
         assert_eq!(&values[threat..threat+2], &[0.625,0.625]);
         assert_eq!(&values[shared_threat..shared_threat+2], &[0.625,0.625]);
         assert!(runner.backward(&ctx, &upstream).is_err());
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.0, threat_lr_mult: 1.0,
+            physical_decay: 0.0, shared_decay: 0.0 };
+        let params = RAdamUpdateParams { learning_rate: 0.01, ..Default::default() };
+        runner.step(&ctx, params, groups, false).unwrap();
+        let after = runner.weights.download(&ctx).unwrap();
+        assert_eq!(&after[..4], &weights[..4]);
+        assert!(after[threat] < weights[threat]);
+        assert!(after[shared_piece] < weights[shared_piece]);
+        assert!(after[shared_threat] < weights[shared_threat]);
+        assert!(runner.step(&ctx, params, groups, false).is_err());
+        let saved = runner.snapshot(&ctx).unwrap();
+        assert_eq!(saved.optimizer_step, 1);
+        let mut restored = PackedFtRunner::from_snapshot(&ctx, &saved).unwrap();
+        assert_eq!(restored.snapshot(&ctx).unwrap(), saved);
+        for current in [&mut runner, &mut restored] {
+            current.forward(&ctx, &[0,1], &[0,-1]).unwrap();
+            current.backward(&ctx, &upstream).unwrap();
+            current.step(&ctx, RAdamUpdateParams { step: 2, ..params }, groups, false).unwrap();
+        }
+        assert_eq!(runner.snapshot(&ctx).unwrap(), restored.snapshot(&ctx).unwrap());
+        let mut bad = saved.clone();
+        bad.weight_optimizer.momentum.pop();
+        assert!(PackedFtRunner::from_snapshot(&ctx, &bad).is_err());
     }
 }
