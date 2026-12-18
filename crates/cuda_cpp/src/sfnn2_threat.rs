@@ -54,6 +54,91 @@ pub struct PackedFtShape {
     pub fake_quant: bool,
 }
 
+impl PackedFtShape {
+    fn weight_elements(self) -> Result<usize> {
+        if self.batch == 0 || self.batch > 65536 || self.active == 0 || self.active > 4096 ||
+            self.width == 0 || self.width > 4096 || self.width % 2 != 0 || self.threat_width == 0 ||
+            self.threat_width > self.width || self.threat_width % 2 != 0 || self.piece_rows == 0 ||
+            self.piece_rows > 783280 || self.ek_rows > 783280 - self.piece_rows || self.shared_piece_rows > 1_000_000 {
+            return Err(CudaCppError::message("invalid packed Threat FT shape"));
+        }
+        let lengths = [(self.piece_rows, self.width), (216720, self.threat_width),
+            (self.ek_rows, self.width), (self.shared_piece_rows, self.width),
+            (if self.threat_factorizer { 324 } else { 0 }, self.threat_width)];
+        lengths.into_iter().try_fold(0usize, |n, (r, w)|
+            r.checked_mul(w).and_then(|v| n.checked_add(v)).ok_or_else(|| CudaCppError::message("packed Threat FT size overflow")))
+    }
+}
+
+/// Isolated correctness-first FT component. This is not connected to the
+/// production SFNNv20 runner or its optimizer/checkpoint paths.
+pub struct PackedFtRunner {
+    shape: PackedFtShape,
+    weights: F32Buffer,
+    bias: F32Buffer,
+    first_indices: I32Buffer,
+    second_indices: I32Buffer,
+    first: F32Buffer,
+    second: F32Buffer,
+    output: F32Buffer,
+    first_gradient: F32Buffer,
+    second_gradient: F32Buffer,
+    gradients: F32Buffer,
+    bias_gradient: F32Buffer,
+    ready: bool,
+}
+
+impl PackedFtRunner {
+    pub fn new(ctx: &Context, shape: PackedFtShape, weights: &[f32], bias: &[f32]) -> Result<Self> {
+        let elements = shape.weight_elements()?;
+        if weights.len() != elements || bias.len() != shape.width ||
+            weights.iter().chain(bias).any(|v| !v.is_finite()) {
+            return Err(CudaCppError::message("invalid packed Threat FT initial weights"));
+        }
+        let batch_width = shape.batch * shape.width;
+        Ok(Self {
+            shape,
+            weights: F32Buffer::from_host(ctx, weights)?, bias: F32Buffer::from_host(ctx, bias)?,
+            first_indices: I32Buffer::new(ctx, shape.batch * shape.active)?,
+            second_indices: I32Buffer::new(ctx, shape.batch * shape.active)?,
+            first: F32Buffer::new(ctx, batch_width)?, second: F32Buffer::new(ctx, batch_width)?,
+            output: F32Buffer::new(ctx, batch_width)?, first_gradient: F32Buffer::new(ctx, batch_width)?,
+            second_gradient: F32Buffer::new(ctx, batch_width)?, gradients: F32Buffer::new(ctx, elements)?,
+            bias_gradient: F32Buffer::new(ctx, shape.width)?, ready: false,
+        })
+    }
+
+    pub fn forward(&mut self, ctx: &Context, first: &[i32], second: &[i32]) -> Result<&F32Buffer> {
+        self.ready = false;
+        let n = self.shape.batch * self.shape.active;
+        let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
+        if first.len() != n || second.len() != n ||
+            first.iter().chain(second).any(|&i| i >= 0 && i as usize >= rows) {
+            return Err(CudaCppError::message("invalid packed Threat FT input indices"));
+        }
+        self.first_indices.upload(ctx, first)?;
+        self.second_indices.upload(ctx, second)?;
+        ft_accumulate(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, self.shape)?;
+        ft_accumulate(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, self.shape)?;
+        activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, self.shape.fake_quant)?;
+        self.ready = true;
+        Ok(&self.output)
+    }
+
+    /// Clears and computes packed weight/bias gradients for the latest forward.
+    pub fn backward(&mut self, ctx: &Context, upstream: &F32Buffer) -> Result<(&F32Buffer, &F32Buffer)> {
+        if !self.ready { return Err(CudaCppError::message("packed Threat FT backward requires a forward")); }
+        self.ready = false;
+        self.gradients.fill(ctx, 0.0)?;
+        self.bias_gradient.fill(ctx, 0.0)?;
+        activation_backward(ctx, &self.first, &self.second, upstream, &self.first_gradient, &self.second_gradient,
+            self.shape.batch, self.shape.width)?;
+        ft_backward(ctx, &self.first_indices, &self.first_gradient, &self.gradients, &self.bias_gradient, self.shape)?;
+        ft_backward(ctx, &self.second_indices, &self.second_gradient, &self.gradients, &self.bias_gradient, self.shape)?;
+        Ok((&self.gradients, &self.bias_gradient))
+    }
+}
+
 /// Preactivation for one perspective, optionally using SFNNv20 fake quantization.
 pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
     output: &F32Buffer, s: PackedFtShape) -> Result<()> {
@@ -266,5 +351,30 @@ mod tests {
         activation_backward(&ctx, &first, &second, &upstream, &first_grad, &second_grad, 1, 4).unwrap();
         assert_eq!(first_grad.download(&ctx).unwrap(), vec![0.25,0.0,0.5,0.0]);
         assert_eq!(second_grad.download(&ctx).unwrap(), vec![1.5,1.0,0.75,2.0]);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_ft_runner_chains_forward_and_backward() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let threat = 4; let shared_piece = threat + 216720 * 2; let shared_threat = shared_piece + 4;
+        let mut weights = vec![0.0; s.weight_elements().unwrap()];
+        weights[..4].fill(0.125); weights[threat..threat+2].fill(0.125);
+        weights[shared_piece..shared_piece+4].fill(0.125); weights[shared_threat..shared_threat+2].fill(0.125);
+        let mut runner = PackedFtRunner::new(&ctx, s, &weights, &[0.125; 4]).unwrap();
+        let upstream = F32Buffer::from_host(&ctx, &[1.0; 4]).unwrap();
+        assert!(runner.backward(&ctx, &upstream).is_err());
+        let output = runner.forward(&ctx, &[0,1], &[0,-1]).unwrap().download(&ctx).unwrap();
+        assert_eq!(output, vec![0.390625,0.140625,0.140625,0.140625]);
+        let (grad, bias) = runner.backward(&ctx, &upstream).unwrap();
+        let values = grad.download(&ctx).unwrap();
+        assert_eq!(bias.download(&ctx).unwrap(), vec![1.0,0.75,1.0,0.75]);
+        assert_eq!(&values[..4], &[1.0,0.75,1.0,0.75]);
+        assert_eq!(&values[shared_piece..shared_piece+4], &[1.0,0.75,1.0,0.75]);
+        assert_eq!(&values[threat..threat+2], &[0.625,0.625]);
+        assert_eq!(&values[shared_threat..shared_threat+2], &[0.625,0.625]);
+        assert!(runner.backward(&ctx, &upstream).is_err());
     }
 }
