@@ -10,6 +10,16 @@ unsafe extern "C" {
         upstream: *mut ffi::BulletOuCudaCppF32Buffer, physical: *mut ffi::BulletOuCudaCppF32Buffer,
         shared: *mut ffi::BulletOuCudaCppF32Buffer, first: usize, rows: usize,
         width: usize, threat_width: usize) -> i32;
+    fn bulletou_sfnn2_threat_clip(ctx: *mut ffi::BulletOuCudaCppContext,
+        physical: *mut ffi::BulletOuCudaCppF32Buffer, shared: *mut ffi::BulletOuCudaCppF32Buffer,
+        first: usize, rows: usize, width: usize, threat_width: usize) -> i32;
+}
+
+/// Clip each folded weight to the SFNNv20 i8 interval, changing physical rows only.
+pub fn clip(ctx: &Context, physical: &F32Buffer, shared: Option<&F32Buffer>,
+    first: usize, rows: usize, width: usize, threat_width: usize) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_threat_clip(ctx.as_ptr(), physical.as_ptr(),
+        shared.map_or(std::ptr::null_mut(), |v| v.as_ptr()), first, rows, width, threat_width) })
 }
 
 /// Expand a contiguous slice of compact Threat rows into full-width folded rows.
@@ -64,5 +74,10 @@ mod tests {
         assert_eq!(physical_grad.download(&ctx).unwrap(), vec![2.0; 16]);
         assert!(expand(&ctx, &physical, None, &output, 70, 4, 8, 3).is_err());
         assert!(expand(&ctx, &physical, Some(&shared), &output, 216719, 4, 8, 4).is_err());
+        clip(&ctx, &physical, Some(&shared), 70, 4, 8, 4).unwrap();
+        expand(&ctx, &physical, Some(&shared), &output, 70, 4, 8, 4).unwrap();
+        let limit = 127.0 / 256.0;
+        assert_eq!(&output.download(&ctx).unwrap()[..8], &[limit,limit,0.0,0.0,limit,limit,0.0,0.0]);
+        assert_eq!(shared.download(&ctx).unwrap(), shared_values);
     }
 }

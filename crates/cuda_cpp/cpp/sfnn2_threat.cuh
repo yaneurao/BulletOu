@@ -44,6 +44,18 @@ __global__ void sfnn2_threat_gradient_kernel(const float* upstream, float* physi
     if (shared) atomicAdd(shared + sfnn2_threat_pair(first_row + row) * threat_width + col, grad);
 }
 
+// Project the effective weight while retaining the shared factorizer value.
+__global__ void sfnn2_threat_clip_kernel(float* physical, const float* shared,
+    size_t first_row, size_t rows, size_t threat_width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows * threat_width) return;
+    const size_t row = i / threat_width, col = i % threat_width;
+    const float factor = shared ? shared[sfnn2_threat_pair(first_row + row) * threat_width + col] : 0.0f;
+    const float effective = __fadd_rn(physical[i], factor);
+    const float limit = 127.0f / 256.0f;
+    physical[i] = __fsub_rn(fminf(limit, fmaxf(-limit, effective)), factor);
+}
+
 static int sfnn2_threat_validate(BulletOuCudaCppContext* ctx, size_t first, size_t rows,
     size_t width, size_t threat_width) {
     if (!ctx || !rows || first >= 216720 || rows > 216720 - first || !width || width > 4096 ||
@@ -81,4 +93,18 @@ extern "C" int bulletou_sfnn2_threat_accumulate(BulletOuCudaCppContext* ctx,
     sfnn2_threat_gradient_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,physical->ptr,
         shared ? shared->ptr : nullptr,first,rows,width,threat_width);
     return check_kernel_launch("SFNN2 Threat gradient");
+}
+
+extern "C" int bulletou_sfnn2_threat_clip(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* physical, BulletOuCudaCppF32Buffer* shared,
+    size_t first, size_t rows, size_t width, size_t threat_width) {
+    if (shared && shared == physical) return fail_message("overlapping SFNN2 Threat clip buffers");
+    if (sfnn2_threat_validate(ctx,first,rows,width,threat_width) ||
+        validate_buffer(ctx,physical,rows*threat_width,"Threat clip physical") ||
+        (shared && validate_buffer(ctx,shared,324*threat_width,"Threat clip shared"))) return -1;
+    int blocks = 0;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 Threat clip")) return -1;
+    sfnn2_threat_clip_kernel<<<blocks,256,0,ctx->stream>>>(physical->ptr,
+        shared ? shared->ptr : nullptr,first,rows,threat_width);
+    return check_kernel_launch("SFNN2 Threat clip");
 }

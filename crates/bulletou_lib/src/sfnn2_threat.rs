@@ -133,6 +133,22 @@ pub fn accumulate_row_gradient(full: &[f32], physical: &mut [f32], shared: &mut 
     Ok(())
 }
 
+/// Project the effective row into the SFNNv20 i8 interval, preserving shared weights.
+pub fn clip_row(physical: &mut [f32], shared: Option<&[f32]>) -> Result<(), &'static str> {
+    if physical.is_empty() || shared.is_some_and(|s| s.len() != physical.len()) {
+        return Err("invalid Threat clip dimensions");
+    }
+    if physical.iter().chain(shared.into_iter().flatten()).any(|x| !x.is_finite()) {
+        return Err("non-finite Threat clip weight");
+    }
+    const LIMIT: f32 = 127.0 / 256.0;
+    for (i, weight) in physical.iter_mut().enumerate() {
+        let factor = shared.map_or(0.0, |s| s[i]);
+        *weight = (*weight + factor).clamp(-LIMIT, LIMIT) - factor;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,5 +237,19 @@ mod tests {
         layout.accumulate_threat_gradient(&mut gradients, 1, &[3.0, 100.0, 0.0, 100.0]).unwrap();
         assert_eq!((gradients[a], gradients[b], gradients[shared.unwrap()]), (2.0, 3.0, 5.0));
         assert!(layout.expand_threat_row(&weights[..weights.len()-1], 0, &mut output).is_err());
+    }
+
+    #[test]
+    fn clip_preserves_shared_and_projects_effective_values() {
+        let shared = [0.25, -0.25, 0.125];
+        let mut physical = [1.0, -1.0, 0.125];
+        clip_row(&mut physical, Some(&shared)).unwrap();
+        let limit = 127.0 / 256.0;
+        assert_eq!(physical, [limit - 0.25, -limit + 0.25, 0.125]);
+        assert_eq!(shared, [0.25, -0.25, 0.125]);
+        let mut plain = [1.0, -1.0];
+        clip_row(&mut plain, None).unwrap();
+        assert_eq!(plain, [limit, -limit]);
+        assert!(clip_row(&mut plain, Some(&[0.0])).is_err());
     }
 }
