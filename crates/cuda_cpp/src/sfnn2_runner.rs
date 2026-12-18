@@ -251,7 +251,6 @@ impl Runner {
     ) -> Result<Self> {
         let rows = shape.piece_rows.checked_add(216720).and_then(|n| n.checked_add(shape.ek_rows))
             .ok_or_else(|| CudaCppError::message("packed Threat FT rows overflow"))?;
-        let packed = sfnn2_threat::PackedFtRunner::new(ctx, shape, packed_weights, packed_bias)?;
         let placeholder = vec![0.0; shape.width];
         let init = InitialWeights { ft: &placeholder, ft_bias: &placeholder, l1: dense.l1,
             l1_bias: dense.l1_bias, l2: dense.l2, l2_bias: dense.l2_bias,
@@ -259,11 +258,16 @@ impl Runner {
         let mut runner = Self::new(ctx, shape.batch, shape.active, 1, shape.width, stacks, init)?;
         runner.rows = rows;
         runner.transpose_ft = false;
+        // PackedFtRunner owns the sparse input buffers; do not retain the
+        // duplicate buffers allocated by the ordinary constructor.
+        runner.stm = I32Buffer::new(ctx, 0)?;
+        runner.nstm = I32Buffer::new(ctx, 0)?;
+        let packed = sfnn2_threat::PackedFtRunner::new(ctx, shape, packed_weights, packed_bias)?;
         runner.packed_ft = Some(RefCell::new(packed));
         Ok(runner)
     }
 
-    fn validate_batch(&self, b: &Batch<'_>) -> Result<()> {
+    fn validate_batch(&self, b: &Batch<'_>) -> Result<Option<usize>> {
         if b.stm.len() != self.batch * self.active
             || b.nstm.len() != self.batch * self.active
             || b.buckets.len() != self.batch
@@ -273,18 +277,18 @@ impl Runner {
             return Err(CudaCppError::message("invalid SFNN2 training batch shape"));
         }
         let physical_rows = self.factorizer.map_or(self.rows, |f| f.base);
-        if let Some(packed) = &self.packed_ft {
-            packed.borrow().validate_indices(b.stm, b.nstm)?;
+        let packed_active = if let Some(packed) = &self.packed_ft {
+            Some(packed.borrow().validate_indices(b.stm, b.nstm)?)
         } else if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= physical_rows as i32) {
             return Err(CudaCppError::message("invalid SFNN2 training feature index"));
-        }
+        } else { None };
         if b.buckets.iter().any(|&i| i < 0 || i >= self.stacks as i32)
             || b.targets.iter().any(|v| !v.is_finite())
             || b.entry_weights.iter().any(|v| !v.is_finite() || *v < 0.0)
         {
             return Err(CudaCppError::message("invalid SFNN2 training batch value"));
         }
-        Ok(())
+        Ok(packed_active)
     }
 
     fn dense_weights(&self) -> sfnn2_dense::Weights<'_> {
@@ -322,10 +326,12 @@ impl Runner {
     }
 
     fn forward_impl_mode(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool) -> Result<Vec<f32>> {
-        self.validate_batch(&batch)?;
+        let packed_active = self.validate_batch(&batch)?;
         self.prepare_pair_l1(ctx)?;
-        self.stm.upload(ctx, batch.stm)?;
-        self.nstm.upload(ctx, batch.nstm)?;
+        if self.packed_ft.is_none() {
+            self.stm.upload(ctx, batch.stm)?;
+            self.nstm.upload(ctx, batch.nstm)?;
+        }
         self.buckets.upload(ctx, batch.buckets)?;
         if mode == 2 {
             if self.packed_ft.is_none() {
@@ -338,8 +344,9 @@ impl Runner {
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(mode == 2)?;
-            let output = if mode == 1 { packed.forward_integer_validated(ctx, batch.stm, batch.nstm)? }
-                else { packed.forward_validated(ctx, batch.stm, batch.nstm)? };
+            let active = packed_active.expect("packed batch active width");
+            let output = if mode == 1 { packed.forward_integer_validated(ctx, batch.stm, batch.nstm, active)? }
+                else { packed.forward_validated(ctx, batch.stm, batch.nstm, active)? };
             self.ft_out.copy_from(ctx, output)?;
             if mode == 1 && cache { packed.write_integer_cache(ctx, &self.ft_cache)?; }
             packed.discard_pending();
@@ -441,7 +448,7 @@ impl Runner {
             || (lrs.weight_decays.is_none() && params.radam.decay != 0.0)) {
             return Err(CudaCppError::message("unsupported packed Threat optimizer or FP16 gradients"));
         }
-        self.validate_batch(&batch)?;
+        let packed_active = self.validate_batch(&batch)?;
         self.prepare_pair_l1(ctx)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
@@ -489,8 +496,10 @@ impl Runner {
         if !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
             return Err(CudaCppError::message("invalid SFNN2 output scale"));
         }
-        self.stm.upload(ctx, batch.stm)?;
-        self.nstm.upload(ctx, batch.nstm)?;
+        if self.packed_ft.is_none() {
+            self.stm.upload(ctx, batch.stm)?;
+            self.nstm.upload(ctx, batch.nstm)?;
+        }
         self.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
@@ -523,7 +532,7 @@ impl Runner {
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(qat)?;
-            let output = packed.forward_validated(ctx, batch.stm, batch.nstm)?;
+            let output = packed.forward_validated(ctx, batch.stm, batch.nstm, packed_active.expect("packed batch active width"))?;
             self.ft_out.copy_from(ctx, output)?;
         } else { sfnn2_ft::forward_backward_factorized_layout(
             ctx,
@@ -726,6 +735,9 @@ impl Runner {
 
     /// Read selected master-weight cells without downloading a full tensor.
     pub fn probe_weights(&self, ctx: &Context, group: usize, offsets: &[usize]) -> Result<Vec<f32>> {
+        if self.packed_ft.is_some() && group < 2 {
+            return Err(CudaCppError::message("use packed FT snapshot for packed Threat weight probes"));
+        }
         let weights = self.weights.get(group).ok_or_else(|| CudaCppError::message("invalid SFNN2 probe group"))?;
         sfnn2_ft::probe(ctx, weights, offsets)
     }
