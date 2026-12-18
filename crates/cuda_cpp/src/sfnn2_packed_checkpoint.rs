@@ -18,9 +18,10 @@ fn number(r: &mut impl Read) -> io::Result<u64> {
 pub struct PackedCheckpoint { pub dense: Checkpoint, pub ft: PackedFtSnapshot }
 
 impl PackedCheckpoint {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         self.ft.validate().map_err(|_| invalid("invalid packed FT state"))?;
         let d = &self.dense;
+        d.validate()?;
         let s = self.ft.shape;
         if d.shape.rows != 1 || d.shape.batch != s.batch || d.shape.active != s.active ||
             d.shape.width != s.width || d.optimizer_step != self.ft.optimizer_step ||

@@ -824,6 +824,30 @@ impl Runner {
         Ok((self.snapshot_dense(ctx)?, ft))
     }
 
+    /// Create a self-contained packed checkpoint at the current update.
+    pub fn packed_checkpoint(&self, ctx: &Context, epoch: u64, superbatch: u64,
+        optimizer_step: u64, teacher_cursor: Vec<u8>) -> Result<sfnn2_packed_checkpoint::PackedCheckpoint> {
+        let (snapshot, ft) = self.snapshot_packed(ctx)?;
+        let checkpoint = sfnn2_packed_checkpoint::PackedCheckpoint {
+            dense: sfnn2_checkpoint::Checkpoint {
+                shape: sfnn2_checkpoint::Shape { batch: self.batch, active: self.active, rows: 1,
+                    width: self.width, stacks: self.stacks },
+                epoch, superbatch, optimizer_step, teacher_cursor, snapshot,
+            }, ft,
+        };
+        checkpoint.validate().map_err(|e| CudaCppError::message(e.to_string()))?;
+        Ok(checkpoint)
+    }
+
+    pub fn restore_packed_checkpoint(&self, ctx: &Context,
+        checkpoint: &sfnn2_packed_checkpoint::PackedCheckpoint) -> Result<()> {
+        checkpoint.validate().map_err(|e| CudaCppError::message(e.to_string()))?;
+        if checkpoint.dense.shape.stacks != self.stacks {
+            return Err(CudaCppError::message("packed Threat checkpoint dense layout differs"));
+        }
+        self.restore_packed(ctx, &checkpoint.dense.snapshot, &checkpoint.ft)
+    }
+
     /// Checks all lengths and values before touching device state.
     pub fn restore(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
         if self.packed_ft.is_some() { return Err(CudaCppError::message("packed Threat checkpoint is not connected yet")); }
@@ -1040,21 +1064,17 @@ mod tests {
                     ScalarLossKind::BceWithLogits, 1.0, true, lrs, true).unwrap().mean);
             }
             assert!(losses[31] < losses[0]);
-            let (dense, ft) = runner.snapshot_packed(&ctx).unwrap();
+            let (dense, _) = runner.snapshot_packed(&ctx).unwrap();
             assert!(dense.weights[10].iter().any(|&v| v != 0.0));
-            let checkpoint = crate::sfnn2_packed_checkpoint::PackedCheckpoint {
-                dense: crate::sfnn2_checkpoint::Checkpoint {
-                    shape: crate::sfnn2_checkpoint::Shape { batch: 1, active: 2, rows: 1, width: 4, stacks: 8 },
-                    epoch: 1, superbatch: 1, optimizer_step: 32, teacher_cursor: vec![7, 8, 9], snapshot: dense,
-                }, ft,
-            };
+            assert!(runner.packed_checkpoint(&ctx, 1, 1, 31, vec![7, 8, 9]).is_err());
+            let checkpoint = runner.packed_checkpoint(&ctx, 1, 1, 32, vec![7, 8, 9]).unwrap();
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let path = std::env::temp_dir().join(format!("bulletou-packed-pair-{}-{nonce}.bin", std::process::id()));
             checkpoint.save_new(&path).unwrap();
             let checkpoint = crate::sfnn2_packed_checkpoint::PackedCheckpoint::load(&path).unwrap();
             std::fs::remove_file(path).unwrap();
             let restored = make();
-            restored.restore_packed(&ctx, &checkpoint.dense.snapshot, &checkpoint.ft).unwrap();
+            restored.restore_packed_checkpoint(&ctx, &checkpoint).unwrap();
             restored.set_ft_half_gradients(half);
             restored.set_ft_half_moments(&ctx, half).unwrap();
             let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 33, learning_rate: 0.005, ..Default::default() },

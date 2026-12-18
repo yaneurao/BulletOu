@@ -136,7 +136,7 @@ impl Checkpoint {
         }
         h
     }
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         let mut lengths = self.shape.lengths()?.to_vec();
         if matches!(self.snapshot.weights.len(), 10 | 12) && self.snapshot.optimizer.len() == self.snapshot.weights.len() {
             lengths.extend([16 * self.shape.width, 16]);

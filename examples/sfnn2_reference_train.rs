@@ -270,6 +270,55 @@ fn make_sfnn2_runner(
     Ok(runner)
 }
 
+/// Build a compact Threat runner from a fresh initialization or a validated
+/// packed checkpoint. This is not dispatched by the scheduled trainer yet.
+#[allow(dead_code)]
+fn make_sfnn2_packed_runner(
+    ctx: &Context, arch: ReferenceArch, batch: usize, active: usize, seed: u64,
+    threat_width: usize, threat_factorizer: bool, pair: bool,
+    state: Option<&bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>,
+) -> Result<sfnn2_runner::Runner, String> {
+    use bulletou_cuda_cpp::sfnn2_threat::PackedFtShape;
+    use bulletou_lib::sfnn2_threat::PackedLayout;
+    if !arch.is_cyf() { return Err("partial Threat requires a CYF ThreatFull architecture".into()); }
+    let piece_rows = sfnn2_file::FT_ROWS;
+    let ek_rows = 1296;
+    let layout = PackedLayout::new(arch.width(), threat_width, piece_rows, ek_rows, 1629, threat_factorizer)
+        .map_err(str::to_owned)?;
+    let shape = PackedFtShape { batch, active, width: arch.width(), threat_width, piece_rows, ek_rows,
+        shared_piece_rows: 1629, threat_factorizer, fake_quant: false };
+    let initial;
+    let groups = if let Some(state) = state {
+        if state.dense.shape.batch != batch || state.dense.shape.active != active ||
+            state.dense.shape.width != arch.width() || state.dense.shape.stacks != arch.stacks() ||
+            state.dense.snapshot.weights.len() != if pair { 12 } else { 10 } {
+            return Err("packed Threat checkpoint architecture or L1 factorizer differs".into());
+        }
+        let mut expected = shape; expected.fake_quant = state.ft.shape.fake_quant;
+        if state.ft.shape != expected { return Err("packed Threat checkpoint FT layout differs".into()); }
+        &state.dense.snapshot.weights
+    } else {
+        let mut model = sfnn2_init::InitialModel::new_with_partial_threat(sfnn2_init::Shape {
+            physical_rows: arch.rows(), virtual_rows: 1629, width: arch.width(),
+            stacks: arch.stacks(), shared_l1: true,
+        }, layout, seed).map_err(str::to_owned)?;
+        if pair {
+            model.groups.push(vec![0.0; 8 * 16 * arch.width()]);
+            model.groups.push(vec![0.0; 8 * 16]);
+        }
+        initial = model.groups;
+        &initial
+    };
+    let (ft, bias) = state.map_or((&groups[0][..], &groups[1][..]), |s| (&s.ft.weights[..], &s.ft.bias[..]));
+    let init = sfnn2_runner::InitialWeights { ft: &[], ft_bias: &[], l1: &groups[2], l1_bias: &groups[3],
+        l2: &groups[4], l2_bias: &groups[5], output: &groups[6], output_bias: &groups[7] };
+    let mut runner = sfnn2_runner::Runner::new_with_packed_threat(ctx, shape, arch.stacks(), ft, bias, init)
+        .map_err(|e| e.to_string())?.with_shared_l1(ctx, &groups[8], &groups[9]).map_err(|e| e.to_string())?;
+    if pair { runner = runner.with_pair_l1(ctx, &groups[10], &groups[11]).map_err(|e| e.to_string())?; }
+    if let Some(state) = state { runner.restore_packed_checkpoint(ctx, state).map_err(|e| e.to_string())?; }
+    Ok(runner)
+}
+
 fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdateParams, String> {
     if !args.optimizer_weight_decay.is_finite() || args.optimizer_weight_decay < 0.0 {
         return Err("SFNN2 RAdam weight decay must be finite and non-negative".into());
@@ -1790,6 +1839,23 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "CUDA test allocates a full FT1024 CYF model"]
+    fn packed_cyf_ft1024_runner_builds_and_updates() {
+        let ctx = Context::new(0).unwrap();
+        let runner = make_sfnn2_packed_runner(&ctx, ReferenceArch::Cyf, 1, 2, 1, 32, true, true, None).unwrap();
+        let batch = || sfnn2_runner::Batch { stm: &[0, 73305], nstm: &[0, -1], buckets: &[0],
+            targets: &[0.8], entry_weights: &[1.0] };
+        let before = runner.forward(&ctx, batch(), true).unwrap()[0];
+        let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 1, learning_rate: 0.001, ..Default::default() },
+            lookahead_period: u64::MAX, ..Default::default() };
+        let loss = runner.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
+            1.0, true, sfnn2_runner::LayerLrMultipliers::default(), true).unwrap();
+        let after = runner.forward(&ctx, batch(), true).unwrap()[0];
+        assert!(before.is_finite() && after.is_finite() && loss.mean.is_finite());
+        assert_ne!(before, after);
+    }
     #[test]
     fn periodic_ft_clip_uses_global_update_count_across_resume() {
         assert!(!periodic_ft_clip_due(0,16384));
