@@ -20,6 +20,8 @@ CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその�
 
 圧縮配列の基準順序は、駒配置、Threat、EK、駒配置の共有行、Threatの共有行とする。駒配置・EK・駒配置共有行は幅 `L`、Threat・Threat共有行は幅 `T`。重みとoptimizer stateの各配列はこの順序を用いる。現在の全幅レイアウトとの変換、checkpoint互換性、CUDA経路への接続は未実装。
 
+`InitialModel::new_with_partial_threat` は、この圧縮配列を直接初期化する。駒・Threat・EKはそれぞれの入力行数のfan-inによる乱数幅を使い、共有行は0で初期化する。本番学習器からの呼び出しは未接続。
+
 optimizerへの接続時は、この5領域の境界を `PackedLayout::optimizer_ranges` で得る。駒配置の実特徴行には `ft_bucket_lr_mult`、Threatの実特徴行には `threat_lr_mult` を使い、共有行には基本FT学習率を使う。実特徴行と共有行のweight decayも既存の `ft_weight_decay`・`virtual_ft_weight_decay` に分ける。これは領域の定義であり、optimizer本体はまだ未接続。
 
 ## 残作業

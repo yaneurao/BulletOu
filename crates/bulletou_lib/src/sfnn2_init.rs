@@ -34,6 +34,48 @@ impl Random {
 }
 
 impl InitialModel {
+    /// Stockfish-style initial values in the experimental compact Threat layout.
+    /// Shared FT and L1 factorizer rows start at zero, as in the full-width path.
+    pub fn new_with_partial_threat(shape: Shape, layout: crate::sfnn2_threat::PackedLayout,
+        seed: u64) -> Result<Self, &'static str> {
+        if layout != crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
+            layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer)? {
+            return Err("invalid partial Threat initialization layout");
+        }
+        let physical_rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
+            .and_then(|n| n.checked_add(layout.ek_rows)).ok_or("invalid partial Threat initialization shape")?;
+        if shape.physical_rows != physical_rows || shape.virtual_rows != layout.shared_piece_rows ||
+            shape.width != layout.width || shape.physical_rows > 1_000_000 ||
+            shape.virtual_rows > 1_000_000 - shape.physical_rows ||
+            shape.stacks == 0 || shape.stacks > 4096 || shape.width > 4096 {
+            return Err("invalid partial Threat initialization shape");
+        }
+        let mut rng = Random(seed);
+        let mut ft = Vec::with_capacity(layout.elements);
+        for (rows, width) in [(layout.piece_rows, layout.width),
+            (crate::sfnn2_threat::THREAT_ROWS, layout.threat_width), (layout.ek_rows, layout.width)] {
+            if rows == 0 { continue; }
+            let limit = 1.0 / (rows as f32).sqrt();
+            ft.extend((0..rows * width).map(|_| rng.uniform(limit)));
+        }
+        ft.resize(layout.elements, 0.0);
+        let ft_bias = rng.vec(shape.width, 1.0 / (physical_rows as f32).sqrt());
+        let l1_limit = 1.0 / (shape.width as f32).sqrt();
+        let l2_limit = 1.0 / 32.0_f32.sqrt();
+        let out_limit = 1.0 / 96.0_f32.sqrt();
+        let l1 = rng.vec(16 * shape.width, l1_limit).repeat(shape.stacks);
+        let b1 = rng.vec(16, l1_limit).repeat(shape.stacks);
+        let l2 = rng.vec(32 * 32, l2_limit).repeat(shape.stacks);
+        let b2 = rng.vec(32, l2_limit).repeat(shape.stacks);
+        let output = rng.vec(96, out_limit).repeat(shape.stacks);
+        let mut groups = vec![ft, ft_bias, l1, b1, l2, b2, output, vec![0.0; shape.stacks]];
+        if shape.shared_l1 {
+            groups.push(vec![0.0; 16 * shape.width]);
+            groups.push(vec![0.0; 16]);
+        }
+        Ok(Self { groups })
+    }
+
     pub fn new(shape: Shape, seed: u64) -> Result<Self, &'static str> {
         if shape.physical_rows == 0
             || shape.physical_rows > 1_000_000
@@ -81,6 +123,28 @@ impl InitialModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_threat_initialization_uses_compact_blocks_and_zero_shared_rows() {
+        use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS};
+        let layout = PackedLayout::new(4, 2, 10, 2, 3, true).unwrap();
+        let shape = Shape { physical_rows: 10 + THREAT_ROWS + 2, virtual_rows: 3,
+            width: 4, stacks: 2, shared_l1: true };
+        let model = InitialModel::new_with_partial_threat(shape, layout, 17).unwrap();
+        assert_eq!(model.groups[0].len(), layout.elements);
+        assert!(model.groups[0][layout.shared_piece_offset..].iter().all(|&v| v == 0.0));
+        for (start, end, rows) in [(0, layout.threat_offset, layout.piece_rows),
+            (layout.threat_offset, layout.ek_offset, THREAT_ROWS),
+            (layout.ek_offset, layout.shared_piece_offset, layout.ek_rows)] {
+            let limit = 1.0 / (rows as f32).sqrt();
+            assert!(model.groups[0][start..end].iter().all(|v| v.abs() <= limit));
+            assert!(model.groups[0][start..end].iter().any(|&v| v != 0.0));
+        }
+        assert_eq!(&model.groups[2][..64], &model.groups[2][64..]);
+        assert_eq!(model.groups, InitialModel::new_with_partial_threat(shape, layout, 17).unwrap().groups);
+        let mut bad = layout; bad.elements -= 1;
+        assert!(InitialModel::new_with_partial_threat(shape, bad, 17).is_err());
+        assert!(InitialModel::new_with_partial_threat(Shape { width: 8, ..shape }, layout, 17).is_err());
+    }
     #[test]
     fn initial_distributions_follow_stockfish_uniform_fan_in() {
         let shape = Shape { physical_rows: 4096, virtual_rows: 16, width: 128, stacks: 2, shared_l1: true };
