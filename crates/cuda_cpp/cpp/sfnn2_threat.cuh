@@ -108,3 +108,57 @@ extern "C" int bulletou_sfnn2_threat_clip(BulletOuCudaCppContext* ctx,
         shared ? shared->ptr : nullptr,first,rows,threat_width);
     return check_kernel_launch("SFNN2 Threat clip");
 }
+
+// The trainer stores physical and shared rows in one packed parameter buffer.
+// Check both ranges, including overflow and overlap, before taking device offsets.
+static int sfnn2_threat_validate_packed(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* packed,
+    size_t first, size_t rows, size_t width, size_t threat_width, size_t physical_offset,
+    size_t shared_offset, int has_shared) {
+    if (sfnn2_threat_validate(ctx, first, rows, width, threat_width)) return -1;
+    const size_t physical_count = rows * threat_width, shared_count = 324 * threat_width;
+    if ((has_shared != 0 && has_shared != 1) || physical_offset > SIZE_MAX - physical_count ||
+        (has_shared && shared_offset > SIZE_MAX - shared_count))
+        return fail_message("invalid SFNN2 packed Threat offsets");
+    const size_t physical_end = physical_offset + physical_count;
+    const size_t shared_end = has_shared ? shared_offset + shared_count : 0;
+    if (has_shared && physical_offset < shared_end && shared_offset < physical_end)
+        return fail_message("overlapping SFNN2 packed Threat ranges");
+    return validate_buffer(ctx, packed, physical_end > shared_end ? physical_end : shared_end, "packed Threat");
+}
+
+extern "C" int bulletou_sfnn2_threat_expand_packed(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* packed, BulletOuCudaCppF32Buffer* output, size_t first, size_t rows,
+    size_t width, size_t threat_width, size_t physical_offset, size_t shared_offset, int has_shared) {
+    if (packed == output) return fail_message("overlapping SFNN2 packed Threat output");
+    if (sfnn2_threat_validate_packed(ctx,packed,first,rows,width,threat_width,physical_offset,shared_offset,has_shared) ||
+        validate_buffer(ctx,output,rows*width,"Threat output")) return -1;
+    int blocks = 0;
+    if (block_count_1d(rows*width,256,&blocks,"SFNN2 packed Threat expansion")) return -1;
+    sfnn2_threat_expand_kernel<<<blocks,256,0,ctx->stream>>>(packed->ptr + physical_offset,
+        has_shared ? packed->ptr + shared_offset : nullptr,output->ptr,first,rows,width,threat_width);
+    return check_kernel_launch("SFNN2 packed Threat expansion");
+}
+
+extern "C" int bulletou_sfnn2_threat_accumulate_packed(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* packed, size_t first, size_t rows,
+    size_t width, size_t threat_width, size_t physical_offset, size_t shared_offset, int has_shared) {
+    if (packed == upstream) return fail_message("overlapping SFNN2 packed Threat upstream");
+    if (sfnn2_threat_validate_packed(ctx,packed,first,rows,width,threat_width,physical_offset,shared_offset,has_shared) ||
+        validate_buffer(ctx,upstream,rows*width,"Threat upstream")) return -1;
+    int blocks = 0;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 packed Threat gradient")) return -1;
+    sfnn2_threat_gradient_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,packed->ptr + physical_offset,
+        has_shared ? packed->ptr + shared_offset : nullptr,first,rows,width,threat_width);
+    return check_kernel_launch("SFNN2 packed Threat gradient");
+}
+
+extern "C" int bulletou_sfnn2_threat_clip_packed(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* packed, size_t first, size_t rows, size_t width, size_t threat_width,
+    size_t physical_offset, size_t shared_offset, int has_shared) {
+    if (sfnn2_threat_validate_packed(ctx,packed,first,rows,width,threat_width,physical_offset,shared_offset,has_shared)) return -1;
+    int blocks = 0;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 packed Threat clip")) return -1;
+    sfnn2_threat_clip_kernel<<<blocks,256,0,ctx->stream>>>(packed->ptr + physical_offset,
+        has_shared ? packed->ptr + shared_offset : nullptr,first,rows,threat_width);
+    return check_kernel_launch("SFNN2 packed Threat clip");
+}

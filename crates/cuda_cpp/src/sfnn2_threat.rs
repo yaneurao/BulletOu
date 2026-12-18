@@ -13,6 +13,48 @@ unsafe extern "C" {
     fn bulletou_sfnn2_threat_clip(ctx: *mut ffi::BulletOuCudaCppContext,
         physical: *mut ffi::BulletOuCudaCppF32Buffer, shared: *mut ffi::BulletOuCudaCppF32Buffer,
         first: usize, rows: usize, width: usize, threat_width: usize) -> i32;
+    fn bulletou_sfnn2_threat_expand_packed(ctx: *mut ffi::BulletOuCudaCppContext,
+        packed: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
+        first: usize, rows: usize, width: usize, threat_width: usize,
+        physical_offset: usize, shared_offset: usize, has_shared: i32) -> i32;
+    fn bulletou_sfnn2_threat_accumulate_packed(ctx: *mut ffi::BulletOuCudaCppContext,
+        upstream: *mut ffi::BulletOuCudaCppF32Buffer, packed: *mut ffi::BulletOuCudaCppF32Buffer,
+        first: usize, rows: usize, width: usize, threat_width: usize,
+        physical_offset: usize, shared_offset: usize, has_shared: i32) -> i32;
+    fn bulletou_sfnn2_threat_clip_packed(ctx: *mut ffi::BulletOuCudaCppContext,
+        packed: *mut ffi::BulletOuCudaCppF32Buffer, first: usize, rows: usize, width: usize,
+        threat_width: usize, physical_offset: usize, shared_offset: usize, has_shared: i32) -> i32;
+}
+
+/// A contiguous interval of physical rows and its shared rows in one buffer.
+/// `physical_offset` points to the interval's first row, already including
+/// `first * threat_width`; `shared_offset` points to pair zero.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedRows {
+    pub first: usize,
+    pub rows: usize,
+    pub width: usize,
+    pub threat_width: usize,
+    pub physical_offset: usize,
+    pub shared_offset: Option<usize>,
+}
+
+pub fn expand_packed(ctx: &Context, packed: &F32Buffer, output: &F32Buffer, s: PackedRows) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_threat_expand_packed(ctx.as_ptr(), packed.as_ptr(), output.as_ptr(),
+        s.first, s.rows, s.width, s.threat_width, s.physical_offset,
+        s.shared_offset.unwrap_or(0), i32::from(s.shared_offset.is_some())) })
+}
+
+pub fn accumulate_packed(ctx: &Context, upstream: &F32Buffer, packed: &F32Buffer, s: PackedRows) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_threat_accumulate_packed(ctx.as_ptr(), upstream.as_ptr(), packed.as_ptr(),
+        s.first, s.rows, s.width, s.threat_width, s.physical_offset,
+        s.shared_offset.unwrap_or(0), i32::from(s.shared_offset.is_some())) })
+}
+
+pub fn clip_packed(ctx: &Context, packed: &F32Buffer, s: PackedRows) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_threat_clip_packed(ctx.as_ptr(), packed.as_ptr(), s.first, s.rows,
+        s.width, s.threat_width, s.physical_offset, s.shared_offset.unwrap_or(0),
+        i32::from(s.shared_offset.is_some())) })
 }
 
 /// Clip each folded weight to the SFNNv20 i8 interval, changing physical rows only.
@@ -79,5 +121,31 @@ mod tests {
         let limit = 127.0 / 256.0;
         assert_eq!(&output.download(&ctx).unwrap()[..8], &[limit,limit,0.0,0.0,limit,limit,0.0,0.0]);
         assert_eq!(shared.download(&ctx).unwrap(), shared_values);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_rows_support_shared_offsets_and_reject_overlap() {
+        let ctx = Context::new(0).unwrap();
+        let shape = PackedRows { first: 70, rows: 4, width: 8, threat_width: 4,
+            physical_offset: 3, shared_offset: Some(19) };
+        let mut host = vec![0.0; 19 + 324*4];
+        host[3..19].fill(1.0);
+        host[19..27].fill(2.0);
+        let weights = F32Buffer::from_host(&ctx, &host).unwrap();
+        let output = F32Buffer::new(&ctx, 32).unwrap();
+        expand_packed(&ctx, &weights, &output, shape).unwrap();
+        assert_eq!(&output.download(&ctx).unwrap()[..8], &[3.0,3.0,0.0,0.0,3.0,3.0,0.0,0.0]);
+        let upstream = F32Buffer::from_host(&ctx, &[1.0; 32]).unwrap();
+        let grads = F32Buffer::from_host(&ctx, &vec![0.0; host.len()]).unwrap();
+        accumulate_packed(&ctx, &upstream, &grads, shape).unwrap();
+        let got = grads.download(&ctx).unwrap();
+        assert_eq!(&got[3..19], &[1.0; 16]);
+        assert_eq!(&got[19..27], &[2.0; 8]);
+        assert!(expand_packed(&ctx, &weights, &output, PackedRows { shared_offset: Some(18), ..shape }).is_err());
+        assert!(expand_packed(&ctx, &weights, &output, PackedRows { physical_offset: usize::MAX, ..shape }).is_err());
+        clip_packed(&ctx, &weights, shape).unwrap();
+        expand_packed(&ctx, &weights, &output, shape).unwrap();
+        assert_eq!(output.download(&ctx).unwrap()[0], 127.0 / 256.0);
     }
 }
