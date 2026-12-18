@@ -34,10 +34,29 @@ fn read_floats(r: &mut impl Read, hash: &mut u64, count: usize) -> io::Result<Ve
     }
     Ok(values)
 }
-fn file_size(elements: usize, width: usize) -> io::Result<u64> {
+pub(crate) fn file_size(elements: usize, width: usize) -> io::Result<u64> {
     u64::try_from(elements.checked_add(width).ok_or_else(|| invalid("snapshot size overflow"))?)
         .ok().and_then(|n| n.checked_mul(16)).and_then(|n| n.checked_add(HEADER_BYTES))
         .ok_or_else(|| invalid("snapshot size overflow"))
+}
+
+pub(crate) fn write_to(mut w: impl Write, state: &PackedFtSnapshot) -> io::Result<()> {
+    state.validate().map_err(|_| invalid("invalid packed FT snapshot"))?;
+    let mut hash = OFFSET;
+    put(&mut w, &mut hash, MAGIC)?;
+    let s = state.shape;
+    for value in [s.batch as u64,s.active as u64,s.width as u64,s.threat_width as u64,
+        s.piece_rows as u64,s.ek_rows as u64,s.shared_piece_rows as u64,
+        u64::from(s.threat_factorizer),u64::from(s.fake_quant),state.optimizer_step,
+        match state.optimizer_kind { None => 0, Some(PackedFtOptimizerKind::RAdam) => 1, Some(PackedFtOptimizerKind::AdamW) => 2 }] {
+        put_u64(&mut w,&mut hash,value)?;
+    }
+    for values in [&state.weights,&state.weight_optimizer.momentum,&state.weight_optimizer.velocity,
+        &state.weight_optimizer.slow_params,&state.bias,&state.bias_optimizer.momentum,
+        &state.bias_optimizer.velocity,&state.bias_optimizer.slow_params] {
+        write_floats(&mut w,&mut hash,values)?;
+    }
+    w.write_all(&hash.to_le_bytes())
 }
 
 /// Persist a reference FT snapshot without replacing an existing destination.
@@ -54,21 +73,7 @@ pub fn save_new(path: &Path, state: &PackedFtSnapshot) -> io::Result<()> {
         let file = OpenOptions::new().write(true).create_new(true).open(&partial)?;
         created = true;
         let mut w = BufWriter::new(file);
-        let mut hash = OFFSET;
-        put(&mut w, &mut hash, MAGIC)?;
-        let s = state.shape;
-        for value in [s.batch as u64,s.active as u64,s.width as u64,s.threat_width as u64,
-            s.piece_rows as u64,s.ek_rows as u64,s.shared_piece_rows as u64,
-            u64::from(s.threat_factorizer),u64::from(s.fake_quant),state.optimizer_step,
-            match state.optimizer_kind { None => 0, Some(PackedFtOptimizerKind::RAdam) => 1, Some(PackedFtOptimizerKind::AdamW) => 2 }] {
-            put_u64(&mut w,&mut hash,value)?;
-        }
-        for values in [&state.weights,&state.weight_optimizer.momentum,&state.weight_optimizer.velocity,
-            &state.weight_optimizer.slow_params,&state.bias,&state.bias_optimizer.momentum,
-            &state.bias_optimizer.velocity,&state.bias_optimizer.slow_params] {
-            write_floats(&mut w,&mut hash,values)?;
-        }
-        w.write_all(&hash.to_le_bytes())?;
+        write_to(&mut w, state)?;
         w.flush()?;
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
@@ -88,7 +93,10 @@ pub fn save_new(path: &Path, state: &PackedFtSnapshot) -> io::Result<()> {
 pub fn load(path: &Path) -> io::Result<PackedFtSnapshot> {
     let file = fs::File::open(path)?;
     let actual_size = file.metadata()?.len();
-    let mut r = BufReader::new(file);
+    read_from(BufReader::new(file), actual_size)
+}
+
+pub(crate) fn read_from(mut r: impl Read, actual_size: u64) -> io::Result<PackedFtSnapshot> {
     let mut hash = OFFSET; let mut magic = [0;8]; get(&mut r,&mut hash,&mut magic)?;
     if &magic != MAGIC { return Err(invalid("invalid packed FT snapshot magic")); }
     let mut fields = [0u64;11];

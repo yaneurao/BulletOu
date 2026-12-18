@@ -24,7 +24,7 @@ pub struct Shape {
 }
 
 impl Shape {
-    fn lengths(self) -> io::Result<[usize; 8]> {
+    pub(crate) fn lengths(self) -> io::Result<[usize; 8]> {
         if self.batch == 0
             || self.batch > 16_777_216
             || self.active == 0
@@ -178,7 +178,7 @@ impl Checkpoint {
         Ok(())
     }
 
-    fn write_to(&self, mut w: impl Write) -> io::Result<()> {
+    pub(crate) fn write_to(&self, mut w: impl Write) -> io::Result<()> {
         self.validate()?;
         let magic = match (self.snapshot.ft_factorizer.is_some(), self.snapshot.weights.len()) {
             (false, 8) => MAGIC,

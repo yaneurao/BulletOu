@@ -20,6 +20,8 @@ CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその�
 
 独立した試験用FT snapshot形式 `BOPTFT01` も追加した。圧縮形状、optimizer種別・更新回数、FT重みとoptimizer状態を保存し、読込時に長さ・値・チェックサムを検証する。出力先が既存の場合は上書きしない。この形式は教師位置やdense層を含まず、本番学習のcheckpointではない。
 
+試験用の統合checkpoint `BOPACK01` は、圧縮FTとdense層の全重み・optimizer状態、教師位置、epoch・superbatch・更新回数を一つのファイルに保存する。dense側のFT領域はゼロの仮領域とし、実際のFTは圧縮形式にのみ持つ。保存時は一時ファイルを完成させてから公開し、既存ファイルは上書きしない。読込時は二つの形状と更新回数、ファイル長、各領域のチェックサムを検査する。共有L1・pair L1での保存復元と、GPU上でのFP16 momentの保存前後の次の更新の一致を確認した。本番学習のcheckpointにはまだ接続していない。
+
 圧縮配列の基準順序は、駒配置、Threat、EK、駒配置の共有行、Threatの共有行とする。駒配置・EK・駒配置共有行は幅 `L`、Threat・Threat共有行は幅 `T`。重みとoptimizer stateの各配列はこの順序を用いる。checkpoint互換性と本番CUDA経路への接続は未実装。
 
 `write_packed_network_from_float` は共有重みを合成し、Threatの未使用列を0にした全幅i8行とdense層を既存形式に逐次出力する互換書き出し部品。既存の読込処理での読み戻しと、圧縮状態のfake quantizationと書き出し後の整数FT計算の一致をCPUテストで確認済み。実際のやねうら王での一致確認と本番の保存処理への接続はまだない。途中で量子化エラーになり得るため、一時ファイルへの書き出しが必要。

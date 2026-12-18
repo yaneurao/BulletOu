@@ -935,6 +935,49 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_full_checkpoint_restores_gpu_training_state() {
+        use crate::{sfnn2_checkpoint::{Checkpoint, Shape}, sfnn2_packed_checkpoint::PackedCheckpoint,
+            sfnn2_runner::Snapshot};
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let mut weights = vec![0.0; s.weight_elements().unwrap()];
+        weights[..4].fill(0.125); weights[4..6].fill(0.125);
+        let mut original = PackedFtRunner::new(&ctx, s, &weights, &[0.125; 4]).unwrap();
+        original.set_half_moments(&ctx, true).unwrap();
+        let upstream = F32Buffer::from_host(&ctx, &[0.0001; 4]).unwrap();
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+            physical_decay: 0.02, shared_decay: 0.01 };
+        let params = RAdamUpdateParams { learning_rate: 0.001, ..Default::default() };
+        original.forward(&ctx, &[0, 1], &[0, -1]).unwrap();
+        original.backward(&ctx, &upstream).unwrap();
+        original.step(&ctx, params, groups, true).unwrap();
+        let shape = Shape { batch: 1, active: 2, rows: 1, width: 4, stacks: 8 };
+        let mut lengths = shape.lengths().unwrap().to_vec(); lengths.extend([16 * shape.width, 16]);
+        let dense_weights = lengths.iter().map(|&n| vec![0.0; n]).collect();
+        let dense_optimizer = lengths.iter().map(|&n| RangerParamStateReadback {
+            momentum: vec![0.0; n], velocity: vec![0.0; n], slow_params: vec![0.0; n] }).collect();
+        let dense = Checkpoint { shape, epoch: 2, superbatch: 3, optimizer_step: 1, teacher_cursor: vec![7, 8, 9],
+            snapshot: Snapshot { weights: dense_weights, optimizer: dense_optimizer, ft_factorizer: None } };
+        let saved = PackedCheckpoint { dense, ft: original.snapshot(&ctx).unwrap() };
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-packed-gpu-{}-{nonce}.bin", std::process::id()));
+        saved.save_new(&path).unwrap();
+        let loaded = PackedCheckpoint::load(&path).unwrap();
+        assert_eq!(loaded, saved);
+        std::fs::remove_file(path).unwrap();
+        let mut restored = PackedFtRunner::from_snapshot(&ctx, &loaded.ft).unwrap();
+        restored.set_half_moments(&ctx, true).unwrap();
+        for runner in [&mut original, &mut restored] {
+            runner.forward(&ctx, &[0, 1], &[0, -1]).unwrap();
+            runner.backward(&ctx, &upstream).unwrap();
+            runner.step(&ctx, RAdamUpdateParams { step: 2, ..params }, groups, true).unwrap();
+        }
+        assert_eq!(original.snapshot(&ctx).unwrap(), restored.snapshot(&ctx).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
     fn packed_ft_runner_clip_preserves_shared_rows() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 1, width: 4, threat_width: 2,
