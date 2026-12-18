@@ -24,6 +24,31 @@ unsafe extern "C" {
     fn bulletou_sfnn2_threat_clip_packed(ctx: *mut ffi::BulletOuCudaCppContext,
         packed: *mut ffi::BulletOuCudaCppF32Buffer, first: usize, rows: usize, width: usize,
         threat_width: usize, physical_offset: usize, shared_offset: usize, has_shared: i32) -> i32;
+    fn bulletou_sfnn2_packed_ft_accumulate(ctx: *mut ffi::BulletOuCudaCppContext,
+        indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
+        bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
+        batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
+        ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PackedFtShape {
+    pub batch: usize,
+    pub active: usize,
+    pub width: usize,
+    pub threat_width: usize,
+    pub piece_rows: usize,
+    pub ek_rows: usize,
+    pub shared_piece_rows: usize,
+    pub threat_factorizer: bool,
+}
+
+/// Unquantized preactivation for one perspective. This is a reference path.
+pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
+    output: &F32Buffer, s: PackedFtShape) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_packed_ft_accumulate(ctx.as_ptr(), indices.as_ptr(), weights.as_ptr(),
+        bias.as_ptr(), output.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
 }
 
 /// A contiguous interval of physical rows and its shared rows in one buffer.
@@ -147,5 +172,32 @@ mod tests {
         clip_packed(&ctx, &weights, shape).unwrap();
         expand_packed(&ctx, &weights, &output, shape).unwrap();
         assert_eq!(output.download(&ctx).unwrap()[0], 127.0 / 256.0);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_ft_accumulates_piece_threat_and_ek() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 6, width: 4, threat_width: 2,
+            piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true };
+        let threat = 8;
+        let ek = threat + 216720*2;
+        let shared_piece = ek + 4;
+        let shared_threat = shared_piece + 4;
+        let mut host = vec![0.0; shared_threat + 324*2];
+        host[..8].fill(1.0);
+        host[threat..threat+4].fill(3.0);
+        host[ek..ek+4].fill(5.0);
+        host[shared_piece..shared_piece+4].fill(2.0);
+        host[shared_threat..shared_threat+2].fill(4.0);
+        let weights = F32Buffer::from_host(&ctx, &host).unwrap();
+        let indices = I32Buffer::from_host(&ctx, &[0,1,2,3,216722,-1]).unwrap();
+        let bias = F32Buffer::from_host(&ctx, &[1.0; 4]).unwrap();
+        let out = F32Buffer::new(&ctx, 4).unwrap();
+        ft_accumulate(&ctx, &indices, &weights, &bias, &out, s).unwrap();
+        assert_eq!(out.download(&ctx).unwrap(), vec![26.0,12.0,26.0,12.0]);
+        indices.upload(&ctx, &[0,1,2,3,216723,-1]).unwrap();
+        ft_accumulate(&ctx, &indices, &weights, &bias, &out, s).unwrap();
+        assert!(out.download(&ctx).unwrap().iter().all(|x| x.is_nan()));
     }
 }
