@@ -39,6 +39,9 @@ unsafe extern "C" {
         upstream: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
         first_grad: *mut ffi::BulletOuCudaCppF32Buffer, second_grad: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, width: usize, fake_quant: i32) -> i32;
+    fn bulletou_sfnn2_packed_ft_clip(ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *mut ffi::BulletOuCudaCppF32Buffer, width: usize, threat_width: usize,
+        piece_rows: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +145,16 @@ impl PackedFtRunner {
         Ok(PackedFtSnapshot { shape: self.shape, weights: self.weights.download(ctx)?, bias: self.bias.download(ctx)?,
             weight_optimizer: self.weight_optimizer.download(ctx)?, bias_optimizer: self.bias_optimizer.download(ctx)?,
             optimizer_step: self.optimizer_step })
+    }
+
+    /// Project effective physical FT weights to the i8 range, retaining shared rows.
+    pub fn clip_weights(&mut self, ctx: &Context) -> Result<()> {
+        if self.ready || self.gradient_ready {
+            return Err(CudaCppError::message("packed Threat FT clip requires a completed update"));
+        }
+        let s = self.shape;
+        check(unsafe { bulletou_sfnn2_packed_ft_clip(ctx.as_ptr(), self.weights.as_ptr(), s.width,
+            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
     }
 
     /// Construct a fresh component from a validated in-memory snapshot.
@@ -521,5 +534,26 @@ mod tests {
         let mut bad = saved.clone();
         bad.weight_optimizer.momentum.pop();
         assert!(PackedFtRunner::from_snapshot(&ctx, &bad).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_ft_runner_clip_preserves_shared_rows() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 1, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let threat = 4; let ek = threat + 216720*2; let shared_piece = ek + 4; let shared_threat = shared_piece + 4;
+        let mut weights = vec![0.0; s.weight_elements().unwrap()];
+        weights[0] = 1.0; weights[threat] = -1.0; weights[ek] = 1.0;
+        weights[shared_piece] = 0.25; weights[shared_threat] = -0.25;
+        let mut runner = PackedFtRunner::new(&ctx, s, &weights, &[0.0; 4]).unwrap();
+        runner.clip_weights(&ctx).unwrap();
+        let clipped = runner.snapshot(&ctx).unwrap().weights;
+        let limit = 127.0/256.0;
+        assert_eq!(clipped[0] + clipped[shared_piece], limit);
+        assert_eq!(clipped[threat] + clipped[shared_threat], -limit);
+        assert_eq!(clipped[ek], limit);
+        assert_eq!(clipped[shared_piece], 0.25);
+        assert_eq!(clipped[shared_threat], -0.25);
     }
 }

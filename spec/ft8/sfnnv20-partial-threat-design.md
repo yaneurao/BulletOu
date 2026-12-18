@@ -14,7 +14,7 @@ FT幅を `L`、Threat幅を `T` とすると、どちらも正の偶数で `T <=
 
 CPU基準実装には、駒・Threat・EKを含むFT累積・活性化とその逆伝播がある。各種類の物理行と共有行について有限差分で勾配を検証している。CUDA側にもFT累積・活性化と逆伝播の基準カーネルがあり、fake quantizationを選べる。逆伝播はatomic加算による正しさ優先の実装で、FP16最適化と整数推論は未実装。
 
-`PackedFtRunner` は、圧縮FTの両視点の累積・活性化・逆伝播を連結する独立した基準部品。最新のforwardで使った入力を保持し、異なる入力によるbackwardを防ぐ。FP32 RAdam/AdamWのグループ別更新と、更新状態を含むメモリ内snapshotもあるが、GPUでの検証は未実施。ファイル形式のcheckpoint・本番runnerとは未接続。実効重みclipの本番タイミングへの接続とFP16 optimizer stateも未対応。
+`PackedFtRunner` は、圧縮FTの両視点の累積・活性化・逆伝播を連結する独立した基準部品。最新のforwardで使った入力を保持し、異なる入力によるbackwardを防ぐ。FP32 RAdam/AdamWのグループ別更新、全FT実効重みのclip、更新状態を含むメモリ内snapshotもあるが、GPUでの検証は未実施。ファイル形式のcheckpoint・本番runnerとは未接続。実効重みclipの本番タイミングへの接続とFP16 optimizer stateも未対応。
 
 圧縮配列の基準順序は、駒配置、Threat、EK、駒配置の共有行、Threatの共有行とする。駒配置・EK・駒配置共有行は幅 `L`、Threat・Threat共有行は幅 `T`。重みとoptimizer stateの各配列はこの順序を用いる。現在の全幅レイアウトとの変換、checkpoint互換性、CUDA経路への接続は未実装。
 

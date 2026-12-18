@@ -331,3 +331,35 @@ extern "C" int bulletou_sfnn2_threat_clip_packed(BulletOuCudaCppContext* ctx,
         has_shared ? packed->ptr + shared_offset : nullptr,first,rows,threat_width);
     return check_kernel_launch("SFNN2 packed Threat clip");
 }
+
+__global__ void sfnn2_packed_piece_ek_clip_kernel(float* weights, size_t width, size_t threat_width,
+    size_t piece_rows, size_t ek_rows, size_t shared_piece_rows) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= (piece_rows + ek_rows) * width) return;
+    const size_t row = i / width, col = i % width;
+    const size_t ek_offset = piece_rows * width + 216720 * threat_width;
+    const size_t shared_piece_offset = ek_offset + ek_rows * width;
+    const bool piece = row < piece_rows;
+    const size_t physical = piece ? i : ek_offset + (row - piece_rows) * width + col;
+    const float factor = piece && shared_piece_rows ? weights[shared_piece_offset + (row % shared_piece_rows) * width + col] : 0.0f;
+    const float effective = __fadd_rn(weights[physical], factor);
+    const float limit = 127.0f / 256.0f;
+    weights[physical] = __fsub_rn(fminf(limit, fmaxf(-limit, effective)), factor);
+}
+
+extern "C" int bulletou_sfnn2_packed_ft_clip(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
+    size_t width, size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    if (!ctx || !width || width > 4096 || width % 2 || !threat_width || threat_width > width || threat_width % 2 ||
+        !piece_rows || piece_rows > 783280 || ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
+        (has_threat_shared != 0 && has_threat_shared != 1) || set_context_device(ctx))
+        return fail_message("invalid SFNN2 packed FT clip dimensions");
+    const size_t threat_offset = piece_rows * width;
+    const size_t shared_offset = threat_offset + 216720 * threat_width + ek_rows * width + shared_piece_rows * width;
+    const size_t elements = shared_offset + (has_threat_shared ? 324 * threat_width : 0);
+    if (validate_buffer(ctx,weights,elements,"packed FT clip weights")) return -1;
+    int blocks = 0;
+    if (block_count_1d((piece_rows+ek_rows)*width,256,&blocks,"SFNN2 packed FT piece clip")) return -1;
+    sfnn2_packed_piece_ek_clip_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,width,threat_width,piece_rows,ek_rows,shared_piece_rows);
+    if (check_kernel_launch("SFNN2 packed FT piece clip")) return -1;
+    return bulletou_sfnn2_threat_clip_packed(ctx,weights,0,216720,width,threat_width,threat_offset,shared_offset,has_threat_shared);
+}
