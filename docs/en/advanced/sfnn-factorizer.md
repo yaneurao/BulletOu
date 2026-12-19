@@ -673,4 +673,4 @@ For SFNNv20 with CYF ThreatFull NEE CYF_EK, the training settings can include:
 
 The Threat width must be positive, even, and no larger than the FT width. Threat features contribute to the first half of the selected width in each FT half; the remaining units receive no Threat contribution. The factorizer shares weights by attacker side, attacker piece class, target side, and target piece class. If only `sfnn_threat_factorizer` is specified, the Threat width equals the FT width. Omitting both options uses the existing training path.
 
-The width and factorizer are part of the checkpoint layout and cannot be changed when resuming that checkpoint. The exported `nn.bin` uses the existing full-width format for YaneuraOu compatibility; it does not gain partial-width inference speed.
+The width and factorizer are part of the checkpoint layout and cannot be changed when resuming that checkpoint. For partial width, `nn.bin` records `,ThreatWidth=T` in its architecture string and stores compact Threat rows. Loading it requires corresponding YaneuraOu support; full-width export retains the existing format.

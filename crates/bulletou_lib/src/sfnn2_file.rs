@@ -120,6 +120,11 @@ pub fn write_packed_ft_rows(w: &mut impl Write, layout: crate::sfnn2_threat::Pac
 
 fn write_packed_ft_rows_impl(w: &mut impl Write, layout: crate::sfnn2_threat::PackedLayout,
     weights: &[f32], clip: bool) -> io::Result<()> {
+    write_packed_ft_rows_format(w, layout, weights, clip, false)
+}
+
+fn write_packed_ft_rows_format(w: &mut impl Write, layout: crate::sfnn2_threat::PackedLayout,
+    weights: &[f32], clip: bool, compact: bool) -> io::Result<()> {
     let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
         layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
     if layout != expected || weights.len() != layout.elements {
@@ -136,7 +141,13 @@ fn write_packed_ft_rows_impl(w: &mut impl Write, layout: crate::sfnn2_threat::Pa
             let value = if clip { value.clamp(-127.0 / 256.0, 127.0 / 256.0) } else { *value };
             *out = quantize(value, 256.0, 127)? as i8 as u8;
         }
-        w.write_all(&bytes)?;
+        if compact && row >= layout.piece_rows && row < layout.piece_rows + crate::sfnn2_threat::THREAT_ROWS {
+            let half = layout.threat_width / 2;
+            w.write_all(&bytes[..half])?;
+            w.write_all(&bytes[layout.width / 2..layout.width / 2 + half])?;
+        } else {
+            w.write_all(&bytes)?;
+        }
     }
     Ok(())
 }
@@ -146,11 +157,11 @@ fn write_packed_ft_rows_impl(w: &mut impl Write, layout: crate::sfnn2_threat::Pa
 /// A full-width file preserves compatibility but not partial-width inference speed.
 pub fn write_packed_network(mut w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
     weights: &[f32], ft_bias: &[i16], buckets: &[Bucket]) -> io::Result<()> {
-    write_packed_network_impl(&mut w, arch, layout, weights, ft_bias, buckets, false)
+    write_packed_network_impl(&mut w, arch, layout, weights, ft_bias, buckets, false, false)
 }
 
 fn write_packed_network_impl(mut w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
-    weights: &[f32], ft_bias: &[i16], buckets: &[Bucket], clip: bool) -> io::Result<()> {
+    weights: &[f32], ft_bias: &[i16], buckets: &[Bucket], clip: bool, compact: bool) -> io::Result<()> {
     let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
         layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
     let rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
@@ -168,13 +179,17 @@ fn write_packed_network_impl(mut w: impl Write, arch: &str, layout: crate::sfnn2
             return Err(invalid("invalid packed SFNN2 dense bucket"));
         }
     }
+    if arch.contains(",ThreatWidth=") { return Err(invalid("duplicate ThreatWidth in architecture")); }
+    let arch = if compact && layout.threat_width != layout.width {
+        format!("{arch},ThreatWidth={}", layout.threat_width)
+    } else { arch.to_owned() };
     put_u32(&mut w, VERSION)?;
     put_u32(&mut w, NETWORK_HASH)?;
     put_u32(&mut w, arch.len() as u32)?;
     w.write_all(arch.as_bytes())?;
     put_u32(&mut w, FT_HASH)?;
     for &v in ft_bias { w.write_all(&v.to_le_bytes())?; }
-    write_packed_ft_rows_impl(&mut w, layout, weights, clip)?;
+    write_packed_ft_rows_format(&mut w, layout, weights, clip, compact)?;
     for b in buckets {
         put_u32(&mut w, NETWORK_HASH)?;
         put_i32s(&mut w, &b.b1)?;
@@ -200,7 +215,15 @@ pub fn write_packed_network_from_float(w: impl Write, arch: &str, layout: crate:
 pub fn write_packed_network_from_float_clipped(w: impl Write, arch: &str, layout: crate::sfnn2_threat::PackedLayout,
     weights: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>, stacks: usize) -> io::Result<()> {
     let (ft_bias, buckets) = quantize_auxiliary(weights, shared_l1, stacks, layout.width)?;
-    write_packed_network_impl(w, arch, layout, weights.ft, &ft_bias, &buckets, true)
+    write_packed_network_impl(w, arch, layout, weights.ft, &ft_bias, &buckets, true, false)
+}
+
+/// Export partial Threat rows compactly and record their width in the header.
+pub fn write_compact_threat_network_from_float_clipped(w: impl Write, arch: &str,
+    layout: crate::sfnn2_threat::PackedLayout, weights: &FloatWeights<'_>,
+    shared_l1: Option<&SharedL1<'_>>, stacks: usize) -> io::Result<()> {
+    let (ft_bias, buckets) = quantize_auxiliary(weights, shared_l1, stacks, layout.width)?;
+    write_packed_network_impl(w, arch, layout, weights.ft, &ft_bias, &buckets, true, true)
 }
 fn put_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -389,12 +412,22 @@ impl Network {
         }
         let legacy = expected_arch.replacen("SFNNV20_", "SFNN2_", 1);
         let arch_len = get_u32(&mut r)? as usize;
-        if arch_len != expected_arch.len() && arch_len != legacy.len() {
+        if arch_len > expected_arch.len().max(legacy.len()) + 32 {
             return Err(invalid("invalid SFNN2 header"));
         }
         let mut arch = vec![0u8; arch_len];
         r.read_exact(&mut arch)?;
-        if (arch != expected_arch.as_bytes() && arch != legacy.as_bytes()) || get_u32(&mut r)? != FT_HASH {
+        let arch = std::str::from_utf8(&arch).map_err(|_| invalid("invalid SFNN2 architecture"))?;
+        let (base_arch, threat_width) = if let Some((base, token)) = arch.split_once(",ThreatWidth=") {
+            if rows != CYF_FT_ROWS || !expected_arch.contains("_CYF_THREATFULL_") || token.is_empty()
+                || !token.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid("invalid ThreatWidth architecture"));
+            }
+            let n: usize = token.parse().map_err(|_| invalid("invalid ThreatWidth"))?;
+            if n == 0 || n >= width || n % 2 != 0 { return Err(invalid("invalid ThreatWidth")); }
+            (base, Some(n))
+        } else { (arch, None) };
+        if (base_arch != expected_arch && base_arch != legacy) || get_u32(&mut r)? != FT_HASH {
             return Err(invalid("invalid SFNN2 architecture or FT hash"));
         }
         let mut ft_bias = Vec::with_capacity(width);
@@ -403,7 +436,20 @@ impl Network {
             r.read_exact(&mut bytes)?;
             ft_bias.push(i16::from_le_bytes(bytes));
         }
-        let ft_weights = get_i8s(&mut r, rows * width)?;
+        let ft_weights = if let Some(t) = threat_width {
+            let mut weights = vec![0i8; rows * width];
+            let piece_len = FT_ROWS * width;
+            weights[..piece_len].copy_from_slice(&get_i8s(&mut r, piece_len)?);
+            for row in 0..crate::sfnn2_threat::THREAT_ROWS {
+                let compact = get_i8s(&mut r, t)?;
+                let start = piece_len + row * width;
+                weights[start..start+t/2].copy_from_slice(&compact[..t/2]);
+                weights[start+width/2..start+width/2+t/2].copy_from_slice(&compact[t/2..]);
+            }
+            let offset = piece_len + crate::sfnn2_threat::THREAT_ROWS * width;
+            weights[offset..].copy_from_slice(&get_i8s(&mut r, rows * width - offset)?);
+            weights
+        } else { get_i8s(&mut r, rows * width)? };
         let mut buckets = Vec::with_capacity(stacks);
         for _ in 0..stacks {
             if get_u32(&mut r)? != NETWORK_HASH {
@@ -447,6 +493,44 @@ impl CyfNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_threat_network_roundtrips_and_preserves_full_width_format() {
+        use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS};
+        let layout = PackedLayout::new(4, 2, FT_ROWS, 1296, 1629, true).unwrap();
+        let mut weights = vec![0.0; layout.elements];
+        weights[0] = 1.0 / 256.0;
+        weights[layout.threat_offset] = 3.0 / 256.0;
+        weights[layout.threat_offset + 1] = -4.0 / 256.0;
+        weights[layout.shared_threat_offset] = 2.0 / 256.0;
+        weights[layout.ek_offset] = 5.0 / 256.0;
+        let bucket = Bucket { b1: vec![0;16], w1: vec![0;64], b2: vec![0;32],
+            w2: vec![0;1024], b3: 7, w3: vec![0;96] };
+        let arch = "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_4_16_32_PROGRESS8";
+        let mut full = Vec::new();
+        write_packed_network(&mut full, arch, layout, &weights, &[1,2,3,4], std::slice::from_ref(&bucket)).unwrap();
+        let mut compact = Vec::new();
+        write_packed_network_impl(&mut compact, arch, layout, &weights, &[1,2,3,4], &[bucket], false, true).unwrap();
+        assert_eq!(full.len() - compact.len(), THREAT_ROWS * 2 - ",ThreatWidth=2".len());
+        assert!(compact.windows(",ThreatWidth=2".len()).any(|x| x == b",ThreatWidth=2"));
+        let full_net = Network::read_layout(&full[..], arch, CYF_FT_ROWS, 1, 4).unwrap();
+        let compact_net = Network::read_layout(&compact[..], arch, CYF_FT_ROWS, 1, 4).unwrap();
+        assert_eq!(compact_net, full_net);
+        assert_eq!(&compact_net.ft_weights[FT_ROWS*4..FT_ROWS*4+4], &[5,0,-4,0]);
+        assert!(Network::read_layout(&compact[..compact.len()-1], arch, CYF_FT_ROWS, 1, 4).is_err());
+        let mut malformed = compact.clone();
+        let pos = malformed.windows(13).position(|x| x == b"ThreatWidth=2").unwrap();
+        malformed[pos+12] = b'3';
+        assert!(Network::read_layout(&malformed[..], arch, CYF_FT_ROWS, 1, 4).is_err());
+        let full_layout = PackedLayout::new(4, 4, 1, 0, 1, false).unwrap();
+        let full_weights = vec![0.0; full_layout.elements];
+        let bucket = Bucket { b1: vec![0;16], w1: vec![0;64], b2: vec![0;32],
+            w2: vec![0;1024], b3: 0, w3: vec![0;96] };
+        let mut original = Vec::new();
+        let mut new_format = Vec::new();
+        write_packed_network(&mut original, arch, full_layout, &full_weights, &[0;4], std::slice::from_ref(&bucket)).unwrap();
+        write_packed_network_impl(&mut new_format, arch, full_layout, &full_weights, &[0;4], &[bucket], false, true).unwrap();
+        assert_eq!(original, new_format);
+    }
     #[test]
     fn auxiliary_quantization_preserves_layer_scales_and_shared_l1() {
         let ft_bias = vec![1.0/256.0; 4];

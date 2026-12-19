@@ -556,7 +556,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         Some((width, args.sfnn_threat_factorizer))
     } else { None };
     if let Some((width, factorizer)) = packed_layout {
-        eprintln!("  SFNN2 Threat: width={width}/{} factorizer={} (full-width nn.bin export)", arch.width(), factorizer);
+        let export = if width == arch.width() { "full-width nn.bin" } else { "partial-width nn.bin requires engine support" };
+        eprintln!("  SFNN2 Threat: width={width}/{} factorizer={} ({export})", arch.width(), factorizer);
     }
     validate_sfnn2_factorizer_settings(args)?;
     if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
@@ -1498,8 +1499,14 @@ fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout
     let expected_size = 12 + arch.name().len() + 4 + 2*arch.width() + arch.rows()*arch.width()
         + arch.stacks()*(4 + 16*4 + 16*arch.width() + 32*4 + 32*32 + 4 + 96);
     let legacy_size = expected_size - ("SFNNV20".len() - "SFNN2".len());
+    let compact_size = packed_layout.and_then(|(width, _)| {
+        if width == 0 || width >= arch.width() || width % 2 != 0 { return None; }
+        Some(expected_size - bulletou_lib::sfnn2_threat::THREAT_ROWS * (arch.width() - width)
+            + format!(",ThreatWidth={width}").len())
+    });
     match std::fs::metadata(dir.join("nn.bin")) {
-        Ok(metadata) if !metadata.is_file() || (metadata.len() != expected_size as u64 && metadata.len() != legacy_size as u64) =>
+        Ok(metadata) if !metadata.is_file() || (metadata.len() != expected_size as u64 && metadata.len() != legacy_size as u64
+            && compact_size.is_none_or(|size| metadata.len() != size as u64)) =>
             return Err("SFNN2 checkpoint nn.bin has an invalid size".into()),
         Ok(_) => {},
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, // Export failure must not lose the saved training state.
@@ -1913,7 +1920,7 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
     Ok(())
 }
 
-/// Export a compact-FT checkpoint into the existing full-width engine format.
+/// Export compact Threat rows, recording partial width in the network header.
 fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint,
     arch: ReferenceArch) -> Result<(), String> {
     use std::io::Write;
@@ -1940,7 +1947,7 @@ fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_che
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| e.to_string())?;
     let result = (|| -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(file);
-        sfnn2_file::write_packed_network_from_float_clipped(&mut out, &arch.name(), layout, &weights,
+        sfnn2_file::write_compact_threat_network_from_float_clipped(&mut out, &arch.name(), layout, &weights,
             folded.is_none().then_some(&shared), arch.stacks())?;
         out.flush()?;
         out.get_ref().sync_all()?;

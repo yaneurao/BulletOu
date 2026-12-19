@@ -688,4 +688,4 @@ CYF ThreatFull NEE CYF_EKを使うSFNNv20では、学習設定に次を指定で
 
 Threat幅は正の偶数で、FT幅以下にします。Threat特徴はFT前半・後半のそれぞれ先頭 `sfnn_threat_width / 2` unitに加算され、残りのunitには加算されません。factorizerは利かせる側・駒種・利き先の側・駒種の組み合わせごとに共有重みを持ちます。`sfnn_threat_factorizer` だけを指定した場合、Threat幅はFT幅と同じです。両方省略した場合は従来の学習経路を使います。
 
-Threat幅とfactorizerの有無はcheckpointの形状に含まれます。異なる設定へ同じcheckpointから再開することはできません。`nn.bin` は既存の全幅形式で出力されるため、やねうら王側の評価値の互換性を保ちますが、部分幅による推論速度の改善はありません。
+Threat幅とfactorizerの有無はcheckpointの形状に含まれます。異なる設定へ同じcheckpointから再開することはできません。部分幅の `nn.bin` はヘッダーに `,ThreatWidth=T` を追加し、Threatの重みを幅Tで保存します。対応したやねうら王側の読み込み実装が必要です。全幅の場合は従来形式です。
