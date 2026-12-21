@@ -54,3 +54,5 @@ Threatの共有重み位置を事前計算したGPU上の表から読む試作�
 Nsight Computeの合成入力プロファイルでは、Threatキャッシュ生成カーネルの所要時間は約0.78 ms、DRAM throughputは装置のピーク比84.38%。駒キャッシュ生成は約0.70 ms、DRAM throughputは95.21%だった。これらは各カーネル1回のプロファイル値であり、実学習4 sbの時間ではない。キャッシュ生成のさらなる改善には演算削減だけでなくメモリ転送量の削減が必要と考えられる。
 
 同じ合成入力、FT1536、Threat512、`all_optim=false`の後方計算カーネルは約12.73 ms、DRAM throughputは88.90%だった。駒特徴はinverse gatherを使う一方、Threat特徴はatomic加算している。Threatもinverse gatherする案は今後の調査候補だが、Threat幅の列配置、FP16 gradient時の丸め・範囲超過数、factorizer勾配、両視点と保存・再開の整合性の確認が必要。実装・速度比較は未実施。
+
+追加の合成測定で、駒40・Threat 0のbatch全体のbackwardは17.49 ms、駒0・Threat40では30.71 msだった。各1回、両視点・activation backward・shared gradient集約を含み、入力の構成が違うため単純な差分をThreat処理時間とはみなせない。教師局面による実学習の4 sb測定ではない。
