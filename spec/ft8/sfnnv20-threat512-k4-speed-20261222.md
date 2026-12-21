@@ -182,3 +182,21 @@ true?4 sb??FP16 optimizer moment?????96,819???????1024??????????????????????????
 | 2304 | 61.6 ms | 46.7 ms |
 
 FT1024/2048/2304?40M?????????????????????????????fallback??????????
+## QAT Threat重みのキャッシュ（2026-12-22）
+
+駒特徴に加えてThreat特徴も、factorizer合成後のQAT重みをFP16に正確に格納できる場合だけキャッシュする。正確に表現できない値やNaNは元のFP32重みから計算する。キャッシュはforwardのたびに更新する。FT1024/1536/2048/2304、Threat幅512、`all_optim`の両方が対象で、それ以外のThreat幅は既存経路を使う。
+
+FT1536ではThreatキャッシュが約212 MiB、駒キャッシュと合わせて約426 MiBで、CUDA contextの破棄まで保持する。確保後に空きが1 GiB未満になる場合や確保に失敗した場合はキャッシュを使用しない。`BULLETOU_PACKED_THREAT_CACHE_REFERENCE`でThreatのみ、`BULLETOU_PACKED_PIECE_CACHE_REFERENCE`で両方を無効にできる。実際にGPUメモリを枯渇させた試験はしていない。
+
+FT1536、Threat512、QAT有効、各sb 39,976,960局面の実測。平均ではなく4 sb目の値。比較元は駒キャッシュのみを使用した同条件の計測。
+
+| all_optim | 駒キャッシュのみ train | 駒＋Threatキャッシュ train | 駒＋Threatキャッシュ pos/s |
+|---|---:|---:|---:|
+| false | 47.3秒 | 46.1秒 | 867,280 |
+| true | 44.7秒 | 43.5秒 | 918,386 |
+
+`all_optim=true`では4 sb目にFP16 optimizer momentの範囲超過が102,697件あり、精度への影響に注意が必要。4 sb目の検証局面は1024件であり、棋力を比較する実験ではない。
+
+合成入力、batch 65536、両視点のforwardとキャッシュ作成を含む測定では、FT1536でキャッシュなし45.06 ms、駒のみ35.52 ms、両方29.81 ms。両方使用時のFT1024/1536/2048/2304はそれぞれ22.46/29.51/37.02/41.80 msだった。他のFT幅の40M局面での実測は行っていない。
+
+batch 65536の実データテストで、キャッシュなし・駒のみ・両方のfake quant forwardが一致した。factorizerの有無や範囲外値、NaNなどもGPUテストで確認した。保存・再開と連続学習を比較し、`all_optim`のfalse→true、true→false、QATのfalse→trueでloss差が1e-6未満だった。書き出したnn.binのCPU整数推論とGPU整数推論も照合した。
