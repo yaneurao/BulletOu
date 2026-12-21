@@ -1,0 +1,42 @@
+# SFNNv20 Threat512・k4k4 学習速度の復元記録（2026-12-22）
+
+[元のメモ](sfnnv20-threat512-k4-speed-20261222.md)の日本語の一部が `?` に置き換わっていたため、実験ログから条件と測定値を記録し直した。失われた文章は推測で補っていない。
+
+archは `SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_64_k4k4`、Threat幅512、Threat factorizer有効、L1 pair factorizer、AdamW。GPUはGeForce RTX 4090、教師は `D:/sojoteam_datasets`。batch 65,536、1 sbは610 batchで39,976,960局面。表は各実験の **4 sb目**。検証局面は1024件であり、棋力を比較する実験ではない。作業時点でのログは `C:/shogi/tmp/k4-h64-*.log`。
+
+## QAT有効時
+
+| 経路・変更 | all_optim | train秒 | wall秒 | 局面/秒 |
+|---|---|---:|---:|---:|
+| 初期 | false | 143.5 | 162.7 | 278,553 |
+| 初期 | true | 141.5 | 160.4 | 282,586 |
+| active幅を詰める | false | 98.9 | 102.4 | 404,143 |
+| active幅を詰める | true | 97.8 | 101.2 | 408,762 |
+| index検査のAVX2化 | false | 79.2 | 82.4 | 504,668 |
+| index検査のAVX2化 | true | 78.9 | 82.0 | 506,976 |
+| index作業領域の再利用 | false | 75.7 | 78.8 | 528,125 |
+| index作業領域の再利用 | true | 75.7 | 78.8 | 528,115 |
+| compact入力stride対応 | false | 60.6 | 63.8 | 659,596 |
+| compact入力stride対応 | true | 59.8 | 63.0 | 668,374 |
+| 駒勾配のinverse gather | false | 51.8 | 54.1 | 771,757 |
+| 駒勾配のinverse gather | true | 49.3 | 51.5 | 811,370 |
+| 駒QAT重みキャッシュ | false | 47.3 | 50.5 | 844,386 |
+| 駒QAT重みキャッシュ | true | 44.7 | 47.9 | 893,557 |
+| 駒＋Threat QAT重みキャッシュ | false | 46.1 | 49.3 | 867,280 |
+| 駒＋Threat QAT重みキャッシュ | true | 43.5 | 46.7 | 918,386 |
+
+最後の`all_optim=true`では、4 sb目にFP16 optimizer momentの範囲超過が102,697件あった。
+
+## warmup時
+
+QAT無効、`all_optim=false`の4 sb目。条件が異なるため上のQAT有効時と直接比較しない。
+
+| 実験ログ | train秒 | wall秒 | 局面/秒 |
+|---|---:|---:|---:|
+| warmup-validation | 101.0 | 114.4 | 395,866 |
+| warmup-compact-validation | 102.6 | 111.8 | 389,596 |
+| warmup-piece-gather | 53.9 | 61.1 | 741,810 |
+
+## 後続調査
+
+2026-12-22の合成入力（FT1536、Threat512、batch 65536、駒40・Threat40、入力stride 256、`all_optim=false`）では、index検証7.29 ms、compact化と転送9.38 msだった。合成入力の測定であり、実学習のボトルネックと断定できない。学習runnerは検証を1回実行し、その結果をforwardに渡しているため、検証の二重実行は確認されなかった。
