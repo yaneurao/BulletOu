@@ -2953,6 +2953,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
     let wrm_score_table = config.win_rate_model.then(|| win_rate_model_score_table(config.wrm_target));
     let zero_records = AtomicUsize::new(0);
     let overflow = AtomicUsize::new(0);
+    let largest_row = AtomicUsize::new(0);
 
     let fill_chunk = |chunk_index: usize,
                       data_chunk: &[PackedSfenValue],
@@ -2965,6 +2966,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
                       mut progress_active_chunk: Option<&mut [i32]>| {
         let mut progress_indices = Vec::<usize>::with_capacity(SHOGI_SFNN_PROGRESS_MAX_ACTIVE);
         let mut skipped = 0usize;
+        let mut local_largest_row = 0usize;
         for (i, pos) in data_chunk.iter().enumerate() {
             // An all-zero PackedSfenValue cannot encode a valid position: both
             // king squares are zero. Keep the source slot (and thus the exact
@@ -2993,6 +2995,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
                 "SFNN/{input_label} STM feature index exceeded input size");
             assert!(sfnn_feature_indices_valid(&nstm_chunk[sparse_offset..sparse_offset + nstm_count], input_size),
                 "SFNN/{input_label} NSTM feature index exceeded input size");
+            if compact { local_largest_row = local_largest_row.max(stm_count).max(nstm_count); }
 
             if progress_enabled {
                 let base_bucket = layerstack_bucket.hand_king_bucket_from_board(&board);
@@ -3052,6 +3055,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
         if skipped != 0 {
             zero_records.fetch_add(skipped, Ordering::Relaxed);
         }
+        if compact { largest_row.fetch_max(local_largest_row, Ordering::Relaxed); }
         let _ = chunk_index;
     };
 
@@ -3173,6 +3177,20 @@ fn prepare_sfnn_fast_batch_from_board_features(
         fallback.compact_sparse = false;
         return prepare_sfnn_fast_batch_from_board_features(input_label, data, &fallback, pool,
             fill_features, input_size, full_max_active);
+    }
+    if compact {
+        let stride = largest_row.load(Ordering::Relaxed).max(1);
+        if stride < max_active {
+            for row in 1..batch_size {
+                let src = row * max_active;
+                let dst = row * stride;
+                batch.stm.copy_within(src..src + stride, dst);
+                batch.nstm.copy_within(src..src + stride, dst);
+            }
+            batch.stm.truncate(batch_size * stride);
+            batch.nstm.truncate(batch_size * stride);
+            batch.layout.max_active = stride;
+        }
     }
     let skipped = zero_records.load(Ordering::Relaxed);
     if skipped != 0 {
@@ -3344,23 +3362,60 @@ mod tests {
         cfg.compact_sparse = true;
         let compact = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
             fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
-        assert_eq!(compact.layout.max_active, 256);
+        let stride = compact.layout.max_active;
+        assert!((1..=256).contains(&stride));
         for i in 0..data.len() {
             for (a, b) in [(&compact.stm, &full.stm), (&compact.nstm, &full.nstm)] {
                 let row = &b[i*CYF_MAX_ACTIVE..(i+1)*CYF_MAX_ACTIVE];
-                assert_eq!(&a[i*256..(i+1)*256], &row[..256]);
-                assert!(row[256..].iter().all(|&v| v == -1));
+                assert_eq!(&a[i*stride..(i+1)*stride], &row[..stride]);
+                assert!(row[stride..].iter().all(|&v| v == -1));
             }
         }
         assert_eq!(compact.targets, full.targets);
         assert_eq!(compact.weights, full.weights);
         assert_eq!(compact.buckets, full.buckets);
+        let empty = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &[PackedSfenValue::default()], &cfg, None,
+            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
+        assert_eq!(empty.layout.max_active, 1);
+        assert_eq!(empty.stm, [-1]); assert_eq!(empty.nstm, [-1]);
+        assert_eq!(empty.weights, [0.0]);
         let retry = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
             crowded, CYF_INPUTS, CYF_MAX_ACTIVE);
         assert_eq!(retry.layout.max_active, CYF_MAX_ACTIVE);
         assert_eq!(retry.stm[299], 299);
         assert_eq!(retry.nstm[299], 0);
         assert_eq!(retry.weights[1], 0.0);
+    }
+
+    #[test]
+    #[ignore = "requires real HCPE fixture and large validation batch"]
+    fn compact_cyf_real_batch_matches_full() {
+        use crate::game::inputs::{CYF_INPUTS, CYF_MAX_ACTIVE, fill_halfkahm2_cyf_indices};
+        let path = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let loader = HcpeDataLoader::new_concat_multiple(&[path.as_str()], 8, (|_| true) as fn(&PackedSfenValue) -> bool)
+            .with_buffer_records(65_536).with_loader_threads(1).with_single_epoch(true);
+        let mut data = Vec::new();
+        loader.map_chunks(0, |chunk| { data.extend_from_slice(chunk); data.len() >= 65_536 });
+        data.truncate(65_536);
+        assert_eq!(data.len(), 65_536);
+        let mut config = sfnn_config(); config.batch_size = data.len(); config.threads = 1;
+        let full = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &config, None,
+            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
+        config.compact_sparse = true; config.threads = 4;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let compact = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &config, Some(&pool),
+            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
+        let stride = compact.layout.max_active;
+        assert!((1..=256).contains(&stride));
+        assert_eq!(compact.targets, full.targets); assert_eq!(compact.weights, full.weights);
+        assert_eq!(compact.buckets, full.buckets);
+        for i in 0..data.len() {
+            for (a,b) in [(&compact.stm,&full.stm),(&compact.nstm,&full.nstm)] {
+                let expected = &b[i*CYF_MAX_ACTIVE..(i+1)*CYF_MAX_ACTIVE];
+                assert_eq!(&a[i*stride..(i+1)*stride], &expected[..stride], "position {i}");
+                assert!(expected[stride..].iter().all(|&v| v == -1), "position {i}");
+            }
+        }
     }
 
     fn tmp_teacher_path(name: &str, ext: &str) -> std::path::PathBuf {

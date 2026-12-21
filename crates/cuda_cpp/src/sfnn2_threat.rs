@@ -406,6 +406,9 @@ impl PackedFtRunner {
         if active == input_active {
             self.first_indices.upload(ctx, first)?;
             self.second_indices.upload(ctx, second)?;
+            // Host slices are borrowed only for this call; complete DMA before
+            // returning so callers may immediately reuse or drop their batch.
+            ctx.synchronize()?;
         } else {
             let compact = |input: &[i32], result: &mut Vec<i32>| {
                 result.clear();
@@ -817,7 +820,9 @@ mod tests {
         let half = std::env::var("BULLETOU_PACKED_PROFILE_HALF").map_or(true, |v| v != "false");
         let s = PackedFtShape { batch, active: 1602, width, threat_width,
             piece_rows: 73305, ek_rows: 1296, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: true };
-        let input_active = 256;
+        let input_active = std::env::var("BULLETOU_PACKED_PROFILE_INPUT_ACTIVE").ok()
+            .map(|v| v.parse().unwrap()).unwrap_or(256);
+        assert!((80..=s.active).contains(&input_active));
         let mut indices = vec![-1; batch * input_active];
         for (sample, row) in indices.chunks_exact_mut(input_active).enumerate() {
             for (i, entry) in row[..40].iter_mut().enumerate() { *entry = ((sample*37 + i*97) % s.piece_rows) as i32; }
