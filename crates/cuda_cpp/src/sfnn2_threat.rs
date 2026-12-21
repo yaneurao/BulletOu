@@ -1,6 +1,56 @@
 //! Reference CUDA operations for compact Threat weights. Not connected to Runner yet.
 use super::*;
 
+fn validate_sparse_row_scalar(row: &[i32], rows: usize) -> Option<usize> {
+    let count = row.iter().rposition(|&index| index != -1).map_or(0, |i| i + 1);
+    if row[..count].iter().any(|&index| index < 0 || index as usize >= rows) { None } else { Some(count) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn validate_sparse_row_avx2(row: &[i32], rows: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+    // The caller checks AVX2 support. Loads are unaligned and performed only
+    // for complete eight-element chunks within the slice.
+    unsafe {
+        let pad = _mm256_set1_epi32(-1);
+        let upper = _mm256_set1_epi32((rows - 1) as i32);
+        let mut count = 0;
+        let mut saw_padding = false;
+        let mut offset = 0;
+        while offset + 8 <= row.len() {
+            let v = _mm256_loadu_si256(row.as_ptr().add(offset).cast());
+            let pads = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, pad))) as u32;
+            if saw_padding {
+                if pads != 255 { return None; }
+            } else {
+                let bad = _mm256_or_si256(_mm256_cmpgt_epi32(pad, v), _mm256_cmpgt_epi32(v, upper));
+                if _mm256_movemask_ps(_mm256_castsi256_ps(bad)) != 0 { return None; }
+                let present = (!pads) & 255;
+                if present & (present + 1) != 0 { return None; }
+                count += present.count_ones() as usize;
+                saw_padding = pads != 0;
+            }
+            offset += 8;
+        }
+        for &value in &row[offset..] {
+            if value == -1 { saw_padding = true; }
+            else if saw_padding || value < 0 || value as usize >= rows { return None; }
+            else { count += 1; }
+        }
+        Some(count)
+    }
+}
+
+fn validate_sparse_row(row: &[i32], rows: usize) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if rows > 0 && rows <= i32::MAX as usize && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: support is checked above; the implementation bounds its loads.
+        return unsafe { validate_sparse_row_avx2(row, rows) };
+    }
+    validate_sparse_row_scalar(row, rows)
+}
+
 unsafe extern "C" {
     fn bulletou_sfnn2_threat_expand(ctx: *mut ffi::BulletOuCudaCppContext,
         physical: *mut ffi::BulletOuCudaCppF32Buffer, shared: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -165,10 +215,8 @@ impl PackedFtRunner {
         }
         let mut max_active = 0;
         for sample in first.chunks_exact(input_active).chain(second.chunks_exact(input_active)) {
-            let count = sample.iter().rposition(|&index| index != -1).map_or(0, |i| i + 1);
-            if sample[..count].iter().any(|&index| index < 0 || index as usize >= rows) {
-                return Err(CudaCppError::message("packed Threat FT indices require trailing -1 padding"));
-            }
+            let count = validate_sparse_row(sample, rows)
+                .ok_or_else(|| CudaCppError::message("packed Threat FT indices require trailing -1 padding"))?;
             max_active = max_active.max(count);
         }
         Ok(max_active.max(1))
@@ -619,6 +667,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sparse_row_validation_matches_scalar_for_boundaries_and_invalid_rows() {
+        for len in 0..=260 {
+            for count in 0..=len {
+                let mut row = vec![-1; len];
+                for (i, x) in row[..count].iter_mut().enumerate() { *x = (i % 97) as i32; }
+                assert_eq!(validate_sparse_row(&row, 97), Some(count));
+                for index in [0, count.saturating_sub(1), count, len.saturating_sub(1)] {
+                    if index >= len { continue; }
+                    for value in [-2, 97, i32::MIN, i32::MAX, 0, -1] {
+                        let saved = row[index]; row[index] = value;
+                        assert_eq!(validate_sparse_row(&row, 97), validate_sparse_row_scalar(&row, 97),
+                            "len={len} count={count} index={index} value={value}");
+                        row[index] = saved;
+                    }
+                }
+            }
+        }
+        assert_eq!(validate_sparse_row(&[-1, -1], 0), Some(0));
+        assert_eq!(validate_sparse_row(&[0, -1], 0), None);
+    }
+
+    #[test]
     #[ignore = "requires CUDA; packed shared-gradient reduction"]
     fn packed_shared_reduction_covers_every_threat_pair() {
         let ctx = Context::new(0).unwrap();
@@ -747,6 +817,12 @@ mod tests {
         runner.set_half_moments(&ctx, half).unwrap(); runner.set_half_gradients(half);
         let upstream = F32Buffer::from_host(&ctx, &vec![0.000001; batch*s.width]).unwrap();
         ctx.synchronize().unwrap();
+        let start = std::time::Instant::now();
+        let active = runner.validate_indices(&indices, &indices).unwrap();
+        let validation = start.elapsed();
+        let start = std::time::Instant::now();
+        runner.upload_indices(&ctx, &indices, &indices, active).unwrap(); ctx.synchronize().unwrap();
+        eprintln!("packed FT indices: validation={validation:?}, compact+upload={:?}, active={active}", start.elapsed());
         let start = std::time::Instant::now();
         runner.forward(&ctx, &indices, &indices).unwrap(); ctx.synchronize().unwrap();
         let forward = start.elapsed();
