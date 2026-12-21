@@ -352,7 +352,7 @@ impl PackedFtRunner {
         let v = out.download(ctx)?;
         let u64_at = |i: usize| u64::from(v[i].to_bits()) | (u64::from(v[i + 1].to_bits()) << 32);
         Ok(sfnn2_ft::FtRangeStats { raw_exceeded: u64_at(0), quantized_exceeded: u64_at(2), max_abs: v[4],
-            total: ((s.piece_rows + 216720 + s.ek_rows) * s.width) as u64 })
+            total: ((s.piece_rows + s.ek_rows) * s.width + 216720 * s.threat_width) as u64 })
     }
 
     /// Construct a fresh component from a validated in-memory snapshot.
@@ -1620,11 +1620,12 @@ mod tests {
         assert_eq!(before.raw_exceeded, 3);
         assert_eq!(before.quantized_exceeded, 3);
         assert_eq!(before.max_abs, 1.25);
-        assert_eq!(before.total, 216722 * 4);
+        assert_eq!(before.total, 2 * 4 + 216720 * 2);
         runner.clip_weights(&ctx).unwrap();
         let after = runner.range_stats(&ctx).unwrap();
         assert_eq!(after.raw_exceeded, 0);
         assert_eq!(after.quantized_exceeded, 0);
+        assert_eq!(after.total, before.total);
         let clipped = runner.snapshot(&ctx).unwrap().weights;
         let limit = 127.0/256.0;
         assert_eq!(clipped[0] + clipped[shared_piece], limit);
