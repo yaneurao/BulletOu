@@ -2084,8 +2084,11 @@ mod tests {
         let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root=std::env::temp_dir().join(format!("bulletou-k4-1536-h64-{}-{nonce}",std::process::id()));
         let arch=ReferenceArch::Cyf1536H64K4.name();
+        let batch_size: usize = std::env::var("BULLETOU_PACKED_TEST_BATCH").ok().map(|v| v.parse().unwrap()).unwrap_or(1024);
+        assert!(batch_size >= 4);
+        let batch_arg = batch_size.to_string();
         let mut args=Args::try_parse_from(["bulletou","--teacher",&teacher,"--arch",&arch,
-            "--batch-size","4","--positions-per-superbatch","4","--superbatches","1","--max-epochs","1",
+            "--batch-size",&batch_arg,"--positions-per-superbatch",&batch_arg,"--superbatches","1","--max-epochs","1",
             "--save-rate","1","--output",root.to_str().unwrap(),"--resume","false","--teacher-shuffle-buffer-sbs","0",
             "--buffer-mb","1","--threads","2","--loader-threads","2","--batch-queue-size","1","--optimizer","adamw",
             "--lr","0.001","--lr-min","0.0001","--loss","stockfish-2026","--score-drop-abs","0",
@@ -2093,7 +2096,12 @@ mod tests {
             "--test-teacher",&teacher,"--test-positions","5","--test-sample","sequential",
             "--validation-rate","1","--quantized-validation-rate","1"]).unwrap();
         args.all_optim=std::env::var("BULLETOU_PACKED_TEST_ALL_OPTIM").map_or(true,|v| v!="false");
-        let identity=ReferenceArgs {arch:arch.clone(),teacher:teacher.clone(),progress_bin:PathBuf::new(),steps:2,batch_size:4,
+        args.epoch_settings_json = match std::env::var("BULLETOU_PACKED_TEST_SWITCH").as_deref() {
+            Ok("true-false") => Some(r#"{"all_optim":{"epoch1":true,"epoch2":false}}"#.into()),
+            Ok("false-true") => Some(r#"{"all_optim":{"epoch1":false,"epoch2":true}}"#.into()),
+            _ => None,
+        };
+        let identity=ReferenceArgs {arch:arch.clone(),teacher:teacher.clone(),progress_bin:PathBuf::new(),steps:2,batch_size,
             lr:0.001,device:0,seed:1,score_drop_abs:0,checkpoint_out:None,nn_bin_out:None,resume_from:None,
             test_teacher:Some(teacher),test_positions:5,validation_every:0,checkpoint_every:0,checkpoint_dir:None,trace_updates:false};
         let first=run_scheduled_batches(&args,&identity).unwrap(); assert_eq!(first.len(),1);
@@ -2106,10 +2114,14 @@ mod tests {
         let net=sfnn2_file::Network::read_layout_with_h2(std::io::BufReader::new(std::fs::File::open(checkpoint.join("nn.bin")).unwrap()),
             &arch,ReferenceArch::Cyf1536H64K4.rows(),16,1536,64).unwrap();
         let positions=read_teacher_positions_prefix(&identity.teacher,4).unwrap();
-        let features=build_sfnn_validation_fast_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None).unwrap();
+        let mut features=build_sfnn_validation_fast_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None).unwrap();
         let ctx=Context::new(0).unwrap();
-        let runner=make_sfnn2_packed_runner(&ctx,ReferenceArch::Cyf1536H64K4,4,features.layout.max_active,1,512,true,true,Some(&packed)).unwrap();
-        let short=build_packed_validation_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None,256).unwrap();
+        let runner=make_sfnn2_packed_runner(&ctx,ReferenceArch::Cyf1536H64K4,batch_size,features.layout.max_active,1,512,true,true,Some(&packed)).unwrap();
+        let mut short=build_packed_validation_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None,256).unwrap();
+        for b in [&mut features, &mut short] {
+            b.stm.resize(batch_size*b.layout.max_active,-1); b.nstm.resize(batch_size*b.layout.max_active,-1);
+            b.buckets.resize(batch_size,0); b.targets.resize(batch_size,0.0); b.weights.resize(batch_size,0.0);
+        }
         fn batch(b: &bulletou_lib::value::FastBatchHost) -> sfnn2_runner::Batch<'_> {
             sfnn2_runner::Batch {stm:&b.stm,nstm:&b.nstm,buckets:&b.buckets,targets:&b.targets,entry_weights:&b.weights}
         }
@@ -2132,6 +2144,13 @@ mod tests {
         args.resume=Some(true); args.max_epochs=Some(2);
         let second=run_scheduled_batches(&args,&identity).unwrap(); assert_eq!(second.len(),1);
         assert!(root.join("0002-0001sb").join("nn.bin").is_file());
+        let mut continuous = args.clone();
+        continuous.resume = Some(false); continuous.output = Some(root.join("continuous"));
+        continuous.save_rate = Some(0); continuous.save_epoch_end = false;
+        let uninterrupted = run_scheduled_batches(&continuous, &identity).unwrap();
+        assert_eq!(uninterrupted.len(), 2);
+        assert!((uninterrupted[0]-first[0]).abs() < 1e-6);
+        assert!((uninterrupted[1]-second[0]).abs() < 1e-6);
         assert!(root.starts_with(std::env::temp_dir())); std::fs::remove_dir_all(root).unwrap();
     }
 

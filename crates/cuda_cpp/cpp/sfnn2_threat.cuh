@@ -128,7 +128,8 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
 __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float* upstream,
     float* gradients, float* bias_gradient, size_t batch, size_t active, size_t width,
     size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared,
-    int half_grad, unsigned long long* half_grad_counts, int trailing_padding, int defer_shared) {
+    int half_grad, unsigned long long* half_grad_counts, int trailing_padding, int defer_shared, int gather_piece,
+    __half* gathered_half_grad) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= batch * width) return;
     const size_t sample = i / width, col = i % width;
@@ -139,12 +140,18 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
     const float bias_grad = upstream[i];
     atomicAdd(bias_gradient + col, bias_grad);
     const float scale = 16384.0f * static_cast<float>(batch);
-    const float grad = half_grad ? __half2float(sfnn_scaled_half_gradient(bias_grad, scale, half_grad_counts)) / scale : bias_grad;
+    float grad = bias_grad;
+    if (half_grad) {
+        const __half rounded = sfnn_scaled_half_gradient(bias_grad, scale, half_grad_counts);
+        if (gathered_half_grad) gathered_half_grad[i] = rounded;
+        grad = __half2float(rounded) / scale;
+    }
     for (size_t a = 0; a < active; ++a) {
         const int index = indices[sample * active + a];
         if (index < 0) { if (trailing_padding) break; else continue; }
         const size_t row = static_cast<size_t>(index);
         if (row < piece_rows) {
+            if (gather_piece) continue;
             atomicAdd(gradients + row * width + col, grad);
             if (shared_piece_rows && !defer_shared) atomicAdd(gradients + shared_piece_offset + (row % shared_piece_rows) * width + col, grad);
         } else if (row < piece_rows + 216720) {
@@ -182,11 +189,62 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         validate_buffer(ctx,bias_gradient,width,"packed FT bias gradient")) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 packed FT backward")) return -1;
-    if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
+    const bool supported_width = width == 1024 || width == 1536 || width == 2048 || width == 2304;
+    bool gather_piece = defer_shared && trailing_padding && piece_rows == 73305 && supported_width && batch >= 1024
+        && active <= 256 && std::getenv("BULLETOU_PACKED_PIECE_SCATTER") == nullptr;
+    if (gather_piece) {
+        const size_t prefix_blocks = (piece_rows + 1023) / 1024;
+        size_t requested = 0;
+        const auto charge = [&](size_t capacity, size_t need, size_t size) {
+            if (capacity < need) requested += need * size;
+        };
+        charge(ctx->sfnn_inverse_counts_len, piece_rows, sizeof(int));
+        charge(ctx->sfnn_inverse_offsets_len, piece_rows + 1, sizeof(int));
+        charge(ctx->sfnn_inverse_block_sums_len, prefix_blocks, sizeof(int));
+        charge(ctx->sfnn_inverse_block_offsets_len, prefix_blocks + 1, sizeof(int));
+        charge(ctx->sfnn_inverse_write_counters_len, piece_rows, sizeof(int));
+        charge(ctx->sfnn_inverse_positions_len, batch * active, sizeof(int));
+        if (half_grad) charge(ctx->sfnn_ft_half_grads_len, 2 * ((batch * width + 1) / 2), sizeof(__half));
+        if (requested) {
+            size_t available = 0, total = 0;
+            const cudaError_t status = cudaMemGetInfo(&available, &total);
+            if (status != cudaSuccess) return fail("packed FT workspace memory query", status);
+            // Retain headroom for subsequent allocations. The original scatter
+            // kernel remains available when the temporary workspace is too large.
+            if (available < requested || available - requested < 512ULL * 1024 * 1024) gather_piece = false;
+        }
+        if (gather_piece && ensure_sfnn_inverse_index_scratch(ctx, piece_rows, batch * active, prefix_blocks)) return -1;
+    }
+    if (half_grad) {
+        const int status = prepare_sfnn_ft_half_gradients(ctx, gather_piece ? (batch * width + 1) / 2 : 0);
+        if (status != 0) {
+            if (!gather_piece || status != static_cast<int>(cudaErrorMemoryAllocation)) return status;
+            cudaGetLastError();
+            gather_piece = false;
+            if (prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
+        }
+    }
     sfnn2_packed_ft_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,upstream->ptr,gradients->ptr,
         bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,
-        half_grad,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,trailing_padding,defer_shared);
-    return check_kernel_launch("SFNN2 packed FT backward");
+        half_grad,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,trailing_padding,defer_shared,gather_piece,
+        gather_piece && half_grad ? ctx->sfnn_ft_half_grads : nullptr);
+    if (check_kernel_launch("SFNN2 packed FT backward")) return -1;
+    if (gather_piece) {
+        if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, piece_rows)) return -1;
+        const dim3 gather_block(64,4);
+        if (half_grad) {
+            const dim3 gather_grid((piece_rows + 3) / 4, (width + 127) / 128);
+            sfnn_half_grad_gather2<<<gather_grid,gather_block,0,ctx->stream>>>(ctx->sfnn_ft_half_grads,
+                ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets,gradients->ptr,piece_rows,width,
+                1.0f/(16384.0f*static_cast<float>(batch)));
+        } else {
+            const dim3 gather_grid((piece_rows + 3) / 4, (width + 63) / 64);
+            sfnn_inverse_gather_l0w_gradients_kernel<<<gather_grid,gather_block,0,ctx->stream>>>(upstream->ptr,
+                ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets,gradients->ptr,piece_rows,width,1,true);
+        }
+        return check_kernel_launch("packed FT inverse piece gather");
+    }
+    return 0;
 }
 
 // The shared gradient is the sum of the physical-row gradients. Reducing it

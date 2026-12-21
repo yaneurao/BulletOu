@@ -695,6 +695,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CUDA experiment: full-sized packed piece gradient comparison"]
+    fn packed_piece_inverse_gather_matches_scatter() {
+        let ctx = Context::new(0).unwrap();
+        let batch = std::env::var("BULLETOU_PACKED_GATHER_TEST_BATCH").ok().map(|v| v.parse().unwrap()).unwrap_or(1024);
+        let width = std::env::var("BULLETOU_PACKED_GATHER_TEST_WIDTH").ok().map(|v| v.parse().unwrap()).unwrap_or(1536);
+        assert!((1024..=65536).contains(&batch));
+        assert!([1024, 1536, 2048, 2304].contains(&width));
+        let s = PackedFtShape { batch, active: 4, width, threat_width: 2,
+            piece_rows: 73305, ek_rows: 0, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: false };
+        let mut indices = Vec::with_capacity(s.batch * s.active);
+        let mut upstream = Vec::with_capacity(s.batch * s.width);
+        for sample in 0..s.batch {
+            if batch == 1024 {
+                indices.extend_from_slice(if sample % 2 == 0 { &[0, 1, 0, 73305] } else { &[2, 1, -1, -1] });
+            } else {
+                let a = ((sample * 37) % 8192) as i32; let b = ((sample * 181 + 3) % 8192) as i32;
+                let row = if sample % 2 == 0 { [a, b, a, 73305] } else { [a, b, -1, -1] };
+                indices.extend_from_slice(&row);
+            }
+            for col in 0..s.width {
+                upstream.push(((sample % 17) as f32 - 8.0) * 1e-6 + (col % 7) as f32 * 1e-7);
+            }
+        }
+        upstream[0] = 1.0; // FP16 scaled gradient clips; its counter must remain identical.
+        upstream[1] = f32::NAN; // Non-finite propagation and its counter must also match.
+        let indices = I32Buffer::from_host(&ctx, &indices).unwrap();
+        let upstream = F32Buffer::from_host(&ctx, &upstream).unwrap();
+        let gradients = F32Buffer::new(&ctx, s.weight_elements().unwrap()).unwrap();
+        let bias = F32Buffer::new(&ctx, s.width).unwrap();
+        for half in [false, true] {
+            let _ = ctx.take_ft_half_grad_counts().unwrap();
+            gradients.fill(&ctx, 0.0).unwrap(); bias.fill(&ctx, 0.0).unwrap();
+            unsafe { std::env::set_var("BULLETOU_PACKED_PIECE_SCATTER", "1"); }
+            ft_backward_mode(&ctx, &indices, &upstream, &gradients, &bias, s, half, true, true).unwrap();
+            check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), gradients.as_ptr(), s.width,
+                s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap();
+            let expected = gradients.download(&ctx).unwrap();
+            let expected_bias = bias.download(&ctx).unwrap();
+            let expected_counts = ctx.take_ft_half_grad_counts().unwrap();
+            gradients.fill(&ctx, 0.0).unwrap(); bias.fill(&ctx, 0.0).unwrap();
+            unsafe { std::env::remove_var("BULLETOU_PACKED_PIECE_SCATTER"); }
+            ft_backward_mode(&ctx, &indices, &upstream, &gradients, &bias, s, half, true, true).unwrap();
+            check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), gradients.as_ptr(), s.width,
+                s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap();
+            let actual = gradients.download(&ctx).unwrap();
+            let actual_bias = bias.download(&ctx).unwrap();
+            assert_eq!(ctx.take_ft_half_grad_counts().unwrap(), expected_counts, "half={half}");
+            if half { assert_eq!(expected_counts, [1, 1]); }
+            let max_diff = |a: &[f32], b: &[f32]| a.iter().zip(b).filter_map(|(x,y)| {
+                let d = (x-y).abs(); d.is_finite().then_some(d)
+            }).fold(0.0_f32, f32::max);
+            eprintln!("piece gather batch={} half={half}: gradient max abs diff={} bias max abs diff={}",
+                s.batch, max_diff(&actual, &expected), max_diff(&actual_bias, &expected_bias));
+            let same = |a: &f32, b: &f32| (a.is_nan() && b.is_nan()) || (a-b).abs() < 1e-7 + b.abs()*1e-5;
+            for (a,b) in actual.iter().zip(&expected) { assert!(same(a,b), "half={half} {a} != {b}"); }
+            for (a,b) in actual_bias.iter().zip(&expected_bias) {
+                assert!((a.is_nan() && b.is_nan()) || (a-b).abs() < 2e-7 + b.abs()*2e-5, "bias half={half} {a} != {b}");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires CUDA; packed shared-gradient reduction"]
     fn packed_shared_reduction_covers_every_threat_pair() {
         let ctx = Context::new(0).unwrap();
