@@ -892,6 +892,7 @@ pub enum ShogiSfnnKingBucketKind {
     None,
     #[default]
     KingRank9,
+    KingRank16,
     KingRank25,
     King8ByKing8,
     KingRank81,
@@ -907,6 +908,7 @@ impl ShogiSfnnKingBucketKind {
         match self {
             Self::None => 1,
             Self::KingRank9 => 9,
+            Self::KingRank16 => 16,
             Self::KingRank25 => 25,
             Self::King8ByKing8 => 64,
             Self::KingRank81 => 81,
@@ -921,6 +923,7 @@ impl ShogiSfnnKingBucketKind {
         match self {
             Self::None => 0,
             Self::KingRank9 => 3,
+            Self::KingRank16 => 4,
             Self::KingRank25 => 5,
             Self::King8ByKing8 => 8,
             Self::KingRank81 => 9,
@@ -935,6 +938,7 @@ impl ShogiSfnnKingBucketKind {
         match self {
             Self::None => 0,
             Self::KingRank9 => ShogiKingRankBucket::<9>.bucket(pos),
+            Self::KingRank16 => self.bucket_from_board(&pos.decode()),
             Self::KingRank25 => self.bucket_from_board(&pos.decode()),
             Self::King8ByKing8 => self.bucket_from_board(&pos.decode()),
             Self::KingRank81 => ShogiKingRankBucket::<81>.bucket(pos),
@@ -965,6 +969,10 @@ impl ShogiSfnnKingBucketKind {
         match self {
             Self::None => 0,
             Self::KingRank9 => shogi_king_rank_bucket_from_perspective_squares::<9>(f_sq, e_sq),
+            Self::KingRank16 => {
+                let single = |sq: Square| { let rank = usize::from(sq.rank().min(8)); if rank < 3 { 0 } else if rank < 7 { 1 } else { rank - 5 } };
+                single(f_sq) * 4 + single(e_sq)
+            },
             Self::KingRank25 => {
                 let single = |sq: Square| { let rank = usize::from(sq.rank().min(8)); if rank < 6 { rank / 3 } else { rank - 4 } };
                 single(f_sq) * 5 + single(e_sq)
@@ -2863,6 +2871,25 @@ mod tests {
             let pos = psv_with_kings(stm, black, white);
             assert_eq!(kind.bucket(&pos), kind.bucket_from_perspective(stm, black, white));
         }
+    }
+
+    #[test]
+    fn test_k4k4_all_squares_and_perspectives() {
+        let kind = ShogiSfnnKingBucketKind::KingRank16;
+        assert_eq!(kind.axis_dim(), 4);
+        assert_eq!(kind.bucket_count(), 16);
+        let class = |r: u8| -> usize { match r { 0..=2 => 0, 3..=6 => 1, 7 => 2, _ => 3 } };
+        for br in 0..9 { for wr in 0..9 { for file in 0..9 {
+            let black = Square::new(file, br);
+            let white = Square::new((file + 1) % 9, wr);
+            for stm in [Color::Black, Color::White] {
+                let pos = psv_with_kings(stm, black, white);
+                let (b, w) = (class(br), class(8-wr));
+                let expected = if stm == Color::Black { b*4+w } else { w*4+b };
+                assert_eq!(kind.bucket(&pos), expected);
+                assert_eq!(kind.bucket_from_perspective(stm, black, white), expected);
+            }
+        }}}
     }
 
     #[test]

@@ -380,6 +380,7 @@ impl LayerStackMode {
                 match king {
                     ShogiSfnnKingBucketKind::None => {}
                     ShogiSfnnKingBucketKind::KingRank9 => parts.push("k3k3"),
+                    ShogiSfnnKingBucketKind::KingRank16 => parts.push("k4k4"),
                     ShogiSfnnKingBucketKind::KingRank25 => parts.push("k5k5"),
                     ShogiSfnnKingBucketKind::King8ByKing8 => parts.push("k8k8"),
                     ShogiSfnnKingBucketKind::KingRank81 => parts.push("k9k9"),
@@ -554,6 +555,7 @@ fn parse_sfnn_layerstack_spec(raw: &str, arch: &str) -> Result<LayerStackMode, S
     let normalized = raw
         .to_ascii_lowercase()
         .replace("king3_by_king3", "k3k3")
+        .replace("king4_by_king4", "k4k4")
         .replace("king5_by_king5", "k5k5")
         .replace("king8_by_king8", "k8k8")
         .replace("king9_by_king9", "k9k9")
@@ -586,12 +588,13 @@ fn parse_sfnn_layerstack_spec(raw: &str, arch: &str) -> Result<LayerStackMode, S
                     _ => unreachable!(),
                 };
             }
-            "k3k3" | "k5k5" | "k8k8" | "k9k9" | "k9k9z" | "k13k13z" | "k21k21" | "k21k21z" | "k29k29" => {
+            "k3k3" | "k4k4" | "k5k5" | "k8k8" | "k9k9" | "k9k9z" | "k13k13z" | "k21k21" | "k21k21z" | "k29k29" => {
                 if king != ShogiSfnnKingBucketKind::None {
                     return Err(format!("invalid arch `{arch}`: duplicate SFNN king bucket token in `{raw}`"));
                 }
                 king = match token {
                     "k3k3" => ShogiSfnnKingBucketKind::KingRank9,
+                    "k4k4" => ShogiSfnnKingBucketKind::KingRank16,
                     "k5k5" => ShogiSfnnKingBucketKind::KingRank25,
                     "k8k8" => ShogiSfnnKingBucketKind::King8ByKing8,
                     "k9k9" => ShogiSfnnKingBucketKind::KingRank81,
@@ -949,7 +952,15 @@ impl std::fmt::Display for NnueArch {
     }
 }
 
-const SFNN_LAYERSTACK_EXPECTED: &str = "[hand4|hand16|hand64|hand64z|hand256|hand1024] [k3k3|k5k5|k8k8|k9k9|k9k9z|k13k13z|k21k21|k21k21z|k29k29] [progress2|progress3|progress4|progress8|progress16|progress32]";
+const SFNN_LAYERSTACK_EXPECTED: &str = "[hand4|hand16|hand64|hand64z|hand256|hand1024] [k3k3|k4k4|k5k5|k8k8|k9k9|k9k9z|k13k13z|k21k21|k21k21z|k29k29] [progress2|progress3|progress4|progress8|progress16|progress32]";
+
+#[test]
+fn k4k4_layerstack_parsing() {
+    for name in ["k4k4", "king4_by_king4"] {
+        let mode = parse_sfnn_layerstack_spec(name, "test").unwrap();
+        assert_eq!(mode.num_stacks(), 16);
+    }
+}
 
 #[cfg(test)]
 #[test]
