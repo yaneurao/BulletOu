@@ -360,6 +360,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for qat in [0, 2] {
         for inputs in [1024, 1536, 2048, 2304] {
+        for h2 in if inputs == 1536 { vec![32,64] } else { vec![32] } {
             let (batch, stacks) = (1025, 4);
             let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
             let mut host_x: Vec<f32> = (0..batch * inputs).map(|i| (i % 17) as f32 / 128.0).collect();
@@ -374,17 +375,17 @@ mod tests {
             w1_host[0] = 2.1;
             let w1 = f(&w1_host);
             let b1 = f(&vec![0.1; stacks*16]);
-            let w2 = f(&vec![0.03; stacks*32*32]);
-            let b2 = f(&vec![0.04; stacks*32]);
-            let w3 = f(&vec![0.02; stacks*96]);
+            let w2 = f(&vec![0.03; stacks*32*h2]);
+            let b2 = f(&vec![0.04; stacks*h2]);
+            let w3 = f(&vec![0.02; stacks*(32+2*h2)]);
             let b3 = f(&vec![0.0; stacks]);
             let upstream = f(&(0..batch).map(|i| ((i % 13) as f32 - 6.0) / 128.0).collect::<Vec<_>>());
             let output = F32Buffer::new(&ctx, batch).unwrap();
-            let cache = F32Buffer::new(&ctx, batch * 145).unwrap();
+            let cache = F32Buffer::new(&ctx, batch * (49+3*h2)).unwrap();
             let quant = F32Buffer::new(&ctx, (stacks*16*inputs+3)/4).unwrap();
             prepare_l1_mode(&ctx, &w1, None, &quant, inputs, stacks, true).unwrap();
-            let make_grads = || [batch*inputs, stacks*16*inputs, stacks*16, stacks*32*32,
-                stacks*32, stacks*96, stacks].map(|n| F32Buffer::new(&ctx,n).unwrap());
+            let make_grads = || [batch*inputs, stacks*16*inputs, stacks*16, stacks*32*h2,
+                stacks*h2, stacks*(32+2*h2), stacks].map(|n| F32Buffer::new(&ctx,n).unwrap());
             let fast = make_grads();
             let reference = make_grads();
             let run = |grads: Option<&[F32Buffer; 7]>, cached| forward_backward_shared_mode(
@@ -401,6 +402,7 @@ mod tests {
                     assert!((x-y).abs() < 0.0001*(1.0+y.abs()), "layer={layer} i={i} fast={x} reference={y}");
                 }
             }
+        }
         }
         }
     }

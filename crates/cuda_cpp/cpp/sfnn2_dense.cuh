@@ -249,7 +249,7 @@ __global__ void sfnn2_dense_reference_kernel(
 // weights are shared by all positions in the same bucket.
 __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed char* quant,
     const float* cache, const int* offsets, const int* positions, const int* tiles,
-    float* gx, size_t inputs) {
+    float* gx, size_t inputs, size_t cache_stride) {
     __shared__ float ws[16][33], ds[16][17];
     __shared__ int samples[16];
     const int bucket = tiles[2*blockIdx.y];
@@ -265,14 +265,14 @@ __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed cha
     if (tid < 256) {
         const unsigned sample_slot = tid / 16, unit = tid % 16;
         const int sample = samples[sample_slot];
-        ds[sample_slot][unit] = sample >= 0 && isfinite(cache[static_cast<size_t>(sample)*145+144])
-            ? cache[static_cast<size_t>(sample)*145+unit] : 0.0f;
+        ds[sample_slot][unit] = sample >= 0 && isfinite(cache[static_cast<size_t>(sample)*cache_stride+cache_stride-1])
+            ? cache[static_cast<size_t>(sample)*cache_stride+unit] : 0.0f;
     }
     __syncthreads();
     const int sample = samples[row];
     if (sample < 0 || j >= inputs) return;
     float value = 0.0f;
-    if (isfinite(cache[static_cast<size_t>(sample)*145+144])) {
+    if (isfinite(cache[static_cast<size_t>(sample)*cache_stride+cache_stride-1])) {
         #pragma unroll
         for (unsigned i=0; i<16; ++i) value += ds[row][i]*ws[i][col];
     }
@@ -285,7 +285,7 @@ __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed cha
 // partial sums to the gradient buffer, which the caller has already cleared.
 template<int Parts>
 __global__ void sfnn2_l1_grad_tiled(const float* x, const float* cache,
-    const int* offsets, const int* positions, float* gw, size_t batch, size_t inputs) {
+    const int* offsets, const int* positions, float* gw, size_t batch, size_t inputs, size_t cache_stride) {
     __shared__ float xs[32][33];
     __shared__ float ds[32][17];
     __shared__ int samples[32];
@@ -313,13 +313,13 @@ __global__ void sfnn2_l1_grad_tiled(const float* x, const float* cache,
             const unsigned column = k / 32, slot = k % 32;
             const int sample = samples[slot];
             const size_t input = static_cast<size_t>(blockIdx.x)*32 + column;
-            xs[slot][column] = sample >= 0 && input < inputs && isfinite(cache[static_cast<size_t>(sample)*145+144])
+            xs[slot][column] = sample >= 0 && input < inputs && isfinite(cache[static_cast<size_t>(sample)*cache_stride+cache_stride-1])
                 ? x[input*batch+static_cast<size_t>(sample)] : 0.0f;
         }
         const unsigned slot = tid / 16, u = tid % 16;
         const int sample = samples[slot];
-        ds[slot][u] = sample >= 0 && isfinite(cache[static_cast<size_t>(sample)*145+144])
-            ? cache[static_cast<size_t>(sample)*145+u] : 0.0f;
+        ds[slot][u] = sample >= 0 && isfinite(cache[static_cast<size_t>(sample)*cache_stride+cache_stride-1])
+            ? cache[static_cast<size_t>(sample)*cache_stride+u] : 0.0f;
         __syncthreads();
         #pragma unroll
         for (unsigned s = 0; s < 32; ++s) sum += ds[s][unit] * xs[s][col];
@@ -365,7 +365,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     }
     int blocks=0;
     if (block_count_1d(batch,128,&blocks,"SFNN2 dense reference")) return -1;
-    const bool tiled_l1 = h2 == 32 && upstream && cache && (qat == 0 || qat == 2) && transposed && !shared_w && !gshared_w &&
+    const bool tiled_l1 = upstream && cache && (qat == 0 || qat == 2) && transposed && !shared_w && !gshared_w &&
         (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
     const bool tiled_gx = tiled_l1 && (qat == 0 || quant_w1) && (batch+15)/16+stacks <= 65535 &&
         std::getenv("BULLETOU_SFNN2_GX_REFERENCE") == nullptr;
@@ -395,16 +395,16 @@ extern "C" int bulletou_sfnn2_dense_reference(
         const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),eight_l1 ? 8 : four_l1 ? 4 : split_l1 ? 2 : 1);
         if (eight_l1)
             sfnn2_l1_grad_tiled<8><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
         else if (four_l1)
             sfnn2_l1_grad_tiled<4><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
         else if (split_l1)
             sfnn2_l1_grad_tiled<2><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
         else
             sfnn2_l1_grad_tiled<1><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
         if (check_kernel_launch("SFNN2 tiled L1 gradients")) return -1;
         if (tiled_gx) {
             const size_t max_tiles = (batch+15)/16 + stacks;
@@ -414,7 +414,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
             dense_qat_make_bucket_tiles<<<1,1,0,ctx->stream>>>(ctx->sfnn_inverse_offsets,ctx->dense_qat_bucket_tiles,stacks);
             const dim3 gx_grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(max_tiles));
             sfnn2_l1_input_grad_tiled<<<gx_grid,512,0,ctx->stream>>>(w1->ptr,quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr,
-                cache->ptr,ctx->sfnn_inverse_offsets,ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,gx->ptr,inputs);
+                cache->ptr,ctx->sfnn_inverse_offsets,ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,gx->ptr,inputs,cache_stride);
             return check_kernel_launch("SFNN2 tiled L1 input gradients");
         }
         return 0;
