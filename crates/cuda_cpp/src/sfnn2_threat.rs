@@ -916,13 +916,20 @@ mod tests {
         let measure = |f: &mut dyn FnMut()| {
             let start = std::time::Instant::now(); f(); ctx.synchronize().unwrap(); start.elapsed()
         };
+        let shape = PackedFtShape { active, ..s };
+        let forward_first = measure(&mut || ft_accumulate_mode(&ctx, &runner.first_indices, &runner.weights,
+            &runner.bias, &runner.first, shape, i32::from(shape.fake_quant), true).unwrap());
+        let forward_second = measure(&mut || ft_accumulate_mode(&ctx, &runner.second_indices, &runner.weights,
+            &runner.bias, &runner.second, shape, i32::from(shape.fake_quant), true).unwrap());
+        let forward_activation = measure(&mut || activate(&ctx, &runner.first, &runner.second, &runner.output,
+            batch, width, shape.fake_quant).unwrap());
+        eprintln!("packed FT forward detail: first={forward_first:?} second={forward_second:?} activation={forward_activation:?}");
         let clear = measure(&mut || { runner.gradients.fill(&ctx, 0.0).unwrap(); runner.bias_gradient.fill(&ctx, 0.0).unwrap(); });
         let activation = measure(&mut || activation_backward(&ctx, &runner.first, &runner.second, &upstream,
             &runner.first_gradient, &runner.second_gradient, batch, width).unwrap());
         let mut first_sample = vec![0.0; width];
         runner.first_gradient.download_prefix(&ctx, &mut first_sample).unwrap();
         eprintln!("packed FT first sample zero gradients={}/{}", first_sample.iter().filter(|&&v| v == 0.0).count(), width);
-        let shape = PackedFtShape { active, ..s };
         let first = measure(&mut || ft_backward_mode(&ctx, &runner.first_indices, &runner.first_gradient,
             &runner.gradients, &runner.bias_gradient, shape, half, true, true).unwrap());
         let second = measure(&mut || ft_backward_mode(&ctx, &runner.second_indices, &runner.second_gradient,
