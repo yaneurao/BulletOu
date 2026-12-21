@@ -79,10 +79,10 @@ unsafe extern "C" {
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
         ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, fake_quant: i32, trailing_padding: i32,
-        use_piece_cache: i32) -> i32;
+        use_piece_cache: i32, use_threat_cache: i32) -> i32;
     fn bulletou_sfnn2_packed_prepare_piece_cache(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, piece_rows: usize, width: usize,
-        threat_width: usize, ek_rows: usize, shared_piece_rows: usize, enabled: *mut i32) -> i32;
+        threat_width: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, enabled: *mut i32) -> i32;
     fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -437,13 +437,14 @@ impl PackedFtRunner {
         self.ready = false;
         self.upload_indices(ctx, first, second, active)?;
         let shape = PackedFtShape { active, ..self.shape };
-        let mut use_piece_cache = 0;
+        let mut cache_flags = 0;
         if shape.fake_quant {
             check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(), self.weights.as_ptr(), shape.batch,
-                shape.piece_rows, shape.width, shape.threat_width, shape.ek_rows, shape.shared_piece_rows, &mut use_piece_cache) })?;
+                shape.piece_rows, shape.width, shape.threat_width, shape.ek_rows, shape.shared_piece_rows,
+                i32::from(shape.threat_factorizer), &mut cache_flags) })?;
         }
-        ft_accumulate_mode_cached(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, i32::from(shape.fake_quant), true, use_piece_cache != 0)?;
-        ft_accumulate_mode_cached(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, i32::from(shape.fake_quant), true, use_piece_cache != 0)?;
+        ft_accumulate_mode_cached(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, i32::from(shape.fake_quant), true, cache_flags)?;
+        ft_accumulate_mode_cached(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, i32::from(shape.fake_quant), true, cache_flags)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, self.shape.fake_quant)?;
         self.ready = true;
         Ok(&self.output)
@@ -592,14 +593,15 @@ pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bi
 
 fn ft_accumulate_mode(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
     output: &F32Buffer, s: PackedFtShape, mode: i32, trailing_padding: bool) -> Result<()> {
-    ft_accumulate_mode_cached(ctx, indices, weights, bias, output, s, mode, trailing_padding, false)
+    ft_accumulate_mode_cached(ctx, indices, weights, bias, output, s, mode, trailing_padding, 0)
 }
 
 fn ft_accumulate_mode_cached(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
-    output: &F32Buffer, s: PackedFtShape, mode: i32, trailing_padding: bool, use_piece_cache: bool) -> Result<()> {
+    output: &F32Buffer, s: PackedFtShape, mode: i32, trailing_padding: bool, cache_flags: i32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_packed_ft_accumulate(ctx.as_ptr(), indices.as_ptr(), weights.as_ptr(),
         bias.as_ptr(), output.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
-        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), mode, i32::from(trailing_padding), i32::from(use_piece_cache)) })
+        s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), mode, i32::from(trailing_padding),
+        i32::from(cache_flags & 1 != 0), i32::from(cache_flags & 2 != 0)) })
 }
 
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
@@ -712,6 +714,16 @@ mod tests {
             output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, active: usize, width: usize,
             threat_width: usize, piece_rows: usize, ek_rows: usize, shared_piece_rows: usize,
             has_threat_shared: i32) -> i32;
+        fn bulletou_test_packed_half_threat_cache(ctx: *mut ffi::BulletOuCudaCppContext,
+            weights: *mut ffi::BulletOuCudaCppF32Buffer, cache: *mut ffi::BulletOuCudaCppF32Buffer,
+            piece_rows: usize, width: usize, threat_width: usize, ek_rows: usize, shared_piece_rows: usize,
+            has_threat_shared: i32) -> i32;
+        fn bulletou_test_packed_ft_both_cached(ctx: *mut ffi::BulletOuCudaCppContext,
+            indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
+            bias: *mut ffi::BulletOuCudaCppF32Buffer, piece_cache: *mut ffi::BulletOuCudaCppF32Buffer,
+            threat_cache: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
+            batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize, ek_rows: usize,
+            shared_piece_rows: usize, has_threat_shared: i32) -> i32;
     }
 
     #[test]
@@ -724,10 +736,14 @@ mod tests {
             let mut host: Vec<f32> = (0..s.weight_elements().unwrap()).map(|i| ((i % 271) as f32-135.0)/173.0).collect();
             host[0] = 9.00390625; host[1] = 1e8; host[2] = f32::NAN; host[3] = f32::INFINITY;
             host[4] = -0.0;
+            let threat = s.piece_rows*s.width + 5*s.threat_width;
+            host[threat] = 9.00390625; host[threat+1] = 1e8;
+            host[threat+2] = f32::NAN; host[threat+3] = f32::NEG_INFINITY;
             let weights = F32Buffer::from_host(&ctx,&host).unwrap();
             let bias = F32Buffer::from_host(&ctx,&[0.1,-0.2,0.3,-0.4,-0.0,-0.6,0.7,-0.8]).unwrap();
             let indices = I32Buffer::from_host(&ctx,&[0,1,7,216722, 0,-1,-1,-1, 7,0,216722,-1]).unwrap();
             let cache = F32Buffer::new(&ctx,(s.piece_rows*s.width+1)/2).unwrap();
+            let threat_cache = F32Buffer::new(&ctx,(216720*s.threat_width+1)/2).unwrap();
             let reference = F32Buffer::new(&ctx,s.batch*s.width).unwrap();
             let actual = F32Buffer::new(&ctx,s.batch*s.width).unwrap();
             ft_accumulate_mode(&ctx,&indices,&weights,&bias,&reference,s,1,true).unwrap();
@@ -738,6 +754,14 @@ mod tests {
                 s.shared_piece_rows,i32::from(shared)) }).unwrap();
             for (a,b) in actual.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()) {
                 assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"shared={shared} {a} != {b}");
+            }
+            check(unsafe { bulletou_test_packed_half_threat_cache(ctx.as_ptr(),weights.as_ptr(),threat_cache.as_ptr(),
+                s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,i32::from(shared)) }).unwrap();
+            check(unsafe { bulletou_test_packed_ft_both_cached(ctx.as_ptr(),indices.as_ptr(),weights.as_ptr(),bias.as_ptr(),
+                cache.as_ptr(),threat_cache.as_ptr(),actual.as_ptr(),s.batch,s.active,s.width,s.threat_width,
+                s.piece_rows,s.ek_rows,s.shared_piece_rows,i32::from(shared)) }).unwrap();
+            for (a,b) in actual.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()) {
+                assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"threat shared={shared} {a} != {b}");
             }
         }
     }
@@ -755,9 +779,11 @@ mod tests {
             for (i,entry) in row[40..].iter_mut().enumerate() { *entry = (s.piece_rows + (sample*43 + i*113) % 216720) as i32; }
         }
         let indices = I32Buffer::from_host(&ctx,&host).unwrap();
-        let weights = F32Buffer::from_host(&ctx,&vec![0.001; s.weight_elements().unwrap()]).unwrap();
+        let mut host_weights = vec![0.001; s.weight_elements().unwrap()];
+        let weights = F32Buffer::from_host(&ctx,&host_weights).unwrap();
         let bias = F32Buffer::from_host(&ctx,&vec![0.1; s.width]).unwrap();
         let cache = F32Buffer::new(&ctx,(s.piece_rows*s.width+1)/2).unwrap();
+        let threat_cache = F32Buffer::new(&ctx,(216720*s.threat_width+1)/2).unwrap();
         let reference = F32Buffer::new(&ctx,s.batch*s.width).unwrap();
         let actual = F32Buffer::new(&ctx,s.batch*s.width).unwrap();
         let direct = || ft_accumulate_mode(&ctx,&indices,&weights,&bias,&reference,s,1,true).unwrap();
@@ -766,30 +792,45 @@ mod tests {
         let cached = || check(unsafe { bulletou_test_packed_ft_half_cached(ctx.as_ptr(),indices.as_ptr(),weights.as_ptr(),bias.as_ptr(),
             cache.as_ptr(),actual.as_ptr(),s.batch,s.active,s.width,s.threat_width,s.piece_rows,s.ek_rows,
             s.shared_piece_rows,1) }).unwrap();
+        let prepare_threat = || check(unsafe { bulletou_test_packed_half_threat_cache(ctx.as_ptr(),weights.as_ptr(),threat_cache.as_ptr(),
+            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,1) }).unwrap();
+        let both_cached = || check(unsafe { bulletou_test_packed_ft_both_cached(ctx.as_ptr(),indices.as_ptr(),weights.as_ptr(),bias.as_ptr(),
+            cache.as_ptr(),threat_cache.as_ptr(),actual.as_ptr(),s.batch,s.active,s.width,s.threat_width,s.piece_rows,s.ek_rows,
+            s.shared_piece_rows,1) }).unwrap();
         direct(); prepare(); cached(); ctx.synchronize().unwrap();
         let start=std::time::Instant::now(); direct(); direct(); ctx.synchronize().unwrap(); let direct_time=start.elapsed();
         let start=std::time::Instant::now(); prepare(); cached(); cached(); ctx.synchronize().unwrap(); let cache_time=start.elapsed();
+        prepare_threat(); both_cached(); ctx.synchronize().unwrap();
+        let start=std::time::Instant::now(); prepare(); prepare_threat(); both_cached(); both_cached(); ctx.synchronize().unwrap(); let both_time=start.elapsed();
         let mut expected=vec![0.0;s.width*8]; let mut got=expected.clone();
         reference.download_prefix(&ctx,&mut expected).unwrap(); actual.download_prefix(&ctx,&mut got).unwrap();
         assert_eq!(expected,got);
-        eprintln!("half piece cache: direct two perspectives={direct_time:?}, cache plus two perspectives={cache_time:?}");
+        eprintln!("half caches: direct two perspectives={direct_time:?}, piece cache={cache_time:?}, piece+threat caches={both_time:?}");
         let mut enabled=0;
         check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(),weights.as_ptr(),s.batch,
-            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,&mut enabled) }).unwrap();
-        assert_eq!(enabled,1);
-        ft_accumulate_mode_cached(&ctx,&indices,&weights,&bias,&actual,s,1,true,true).unwrap();
+            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,1,&mut enabled) }).unwrap();
+        assert_eq!(enabled,3);
+        ft_accumulate_mode_cached(&ctx,&indices,&weights,&bias,&actual,s,1,true,enabled).unwrap();
         actual.download_prefix(&ctx,&mut got).unwrap(); assert_eq!(expected,got);
-        weights.upload(&ctx,&[0.4]).unwrap();
+        host_weights[0]=0.4; host_weights[s.piece_rows*s.width]=0.5;
+        weights.upload(&ctx,&host_weights).unwrap();
         direct();
         check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(),weights.as_ptr(),s.batch,
-            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,&mut enabled) }).unwrap();
-        ft_accumulate_mode_cached(&ctx,&indices,&weights,&bias,&actual,s,1,true,true).unwrap();
+            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,1,&mut enabled) }).unwrap();
+        ft_accumulate_mode_cached(&ctx,&indices,&weights,&bias,&actual,s,1,true,enabled).unwrap();
         let before = expected[0];
         reference.download_prefix(&ctx,&mut expected).unwrap(); actual.download_prefix(&ctx,&mut got).unwrap();
         assert_eq!(expected,got); assert_ne!(before,expected[0]);
+        set_native_test_env("BULLETOU_PACKED_THREAT_CACHE_REFERENCE",true);
+        check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(),weights.as_ptr(),s.batch,
+            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,1,&mut enabled) }).unwrap();
+        set_native_test_env("BULLETOU_PACKED_THREAT_CACHE_REFERENCE",false);
+        assert_eq!(enabled,1);
+        ft_accumulate_mode_cached(&ctx,&indices,&weights,&bias,&actual,s,1,true,enabled).unwrap();
+        actual.download_prefix(&ctx,&mut got).unwrap(); assert_eq!(expected,got);
         set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",true);
         check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(),weights.as_ptr(),s.batch,
-            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,&mut enabled) }).unwrap();
+            s.piece_rows,s.width,s.threat_width,s.ek_rows,s.shared_piece_rows,1,&mut enabled) }).unwrap();
         set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",false);
         assert_eq!(enabled,0);
     }

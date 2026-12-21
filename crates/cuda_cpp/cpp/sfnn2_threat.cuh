@@ -64,11 +64,11 @@ __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
     if (mode == 1) return nearbyintf(value * 256.0f) / 256.0f;
     return value;
 }
-template<bool HALF_PIECE_CACHE>
+template<bool HALF_PIECE_CACHE, bool HALF_THREAT_CACHE>
 __global__ void sfnn2_packed_ft_accumulate_kernel(const int* indices, const float* weights, const float* bias,
     float* output, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int fake_quant, int trailing_padding,
-    const __half* piece_cache) {
+    const __half* piece_cache, const __half* threat_cache) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= batch * width) return;
     const size_t sample = i / width, col = i % width;
@@ -98,9 +98,16 @@ __global__ void sfnn2_packed_ft_accumulate_kernel(const int* indices, const floa
             if (within >= th) continue;
             const size_t compact = within + (col >= width / 2 ? th : 0);
             const size_t threat_row = row - piece_rows;
-            float value = weights[threat_offset + threat_row * threat_width + compact];
-            if (has_threat_shared) value += weights[shared_threat_offset + sfnn2_threat_pair(threat_row) * threat_width + compact];
-            sum += sfnn2_packed_weight(value, fake_quant);
+            bool fallback = true;
+            if constexpr (HALF_THREAT_CACHE) {
+                const __half cached = threat_cache[threat_row * threat_width + compact];
+                if (__half_as_ushort(cached) != 0x7e00u) { sum += __half2float(cached); fallback = false; }
+            }
+            if (fallback) {
+                float value = weights[threat_offset + threat_row * threat_width + compact];
+                if (has_threat_shared) value += weights[shared_threat_offset + sfnn2_threat_pair(threat_row) * threat_width + compact];
+                sum += sfnn2_packed_weight(value, fake_quant);
+            }
         } else if (row < piece_rows + 216720 + ek_rows) {
             const float value = weights[ek_offset + (row - piece_rows - 216720) * width + col];
             sum += sfnn2_packed_weight(value, fake_quant);
@@ -113,13 +120,15 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias,
     BulletOuCudaCppF32Buffer* output, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int fake_quant, int trailing_padding,
-    int use_piece_cache) {
+    int use_piece_cache, int use_threat_cache) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
         (has_threat_shared != 0 && has_threat_shared != 1) || (fake_quant < 0 || fake_quant > 2) ||
         (trailing_padding != 0 && trailing_padding != 1) || (use_piece_cache != 0 && use_piece_cache != 1) ||
+        (use_threat_cache != 0 && use_threat_cache != 1) || (use_threat_cache && !use_piece_cache) ||
         (use_piece_cache && (fake_quant != 1 || !ctx->sfnn2_packed_piece_cache || ctx->sfnn2_packed_piece_cache_len < piece_rows * width)) ||
+        (use_threat_cache && (!ctx->sfnn2_packed_threat_cache || ctx->sfnn2_packed_threat_cache_len < 216720 * threat_width)) ||
         weights == output || bias == output || set_context_device(ctx))
         return fail_message("invalid SFNN2 packed FT dimensions");
     const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width +
@@ -129,10 +138,12 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
         validate_buffer(ctx,output,batch*width,"packed FT output")) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"SFNN2 packed FT accumulation")) return -1;
-    if (use_piece_cache) sfnn2_packed_ft_accumulate_kernel<true><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
-        output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,fake_quant,trailing_padding,ctx->sfnn2_packed_piece_cache);
-    else sfnn2_packed_ft_accumulate_kernel<false><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
-        output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,fake_quant,trailing_padding,nullptr);
+    if (use_threat_cache) sfnn2_packed_ft_accumulate_kernel<true,true><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
+        output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,fake_quant,trailing_padding,ctx->sfnn2_packed_piece_cache,ctx->sfnn2_packed_threat_cache);
+    else if (use_piece_cache) sfnn2_packed_ft_accumulate_kernel<true,false><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
+        output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,fake_quant,trailing_padding,ctx->sfnn2_packed_piece_cache,nullptr);
+    else sfnn2_packed_ft_accumulate_kernel<false,false><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
+        output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,fake_quant,trailing_padding,nullptr,nullptr);
     return check_kernel_launch("SFNN2 packed FT accumulation");
 }
 
@@ -150,16 +161,21 @@ __global__ void sfnn2_packed_half_piece_cache_kernel(const float* weights, __hal
         ? packed : __ushort_as_half(0x7e00u);
 }
 
+__global__ void sfnn2_packed_half_threat_cache_kernel(const float* weights, __half* cache,
+    size_t piece_rows, size_t width, size_t threat_width, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared);
+
 extern "C" int bulletou_sfnn2_packed_prepare_piece_cache(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* weights, size_t batch, size_t piece_rows, size_t width,
-    size_t threat_width, size_t ek_rows, size_t shared_piece_rows, int* enabled) {
-    if (!ctx || !enabled || set_context_device(ctx)) return fail_message("invalid packed piece cache arguments");
+    size_t threat_width, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int* enabled) {
+    if (!ctx || !enabled || (has_threat_shared != 0 && has_threat_shared != 1) || set_context_device(ctx))
+        return fail_message("invalid packed piece cache arguments");
     *enabled = 0;
     const bool supported_width = width == 1024 || width == 1536 || width == 2048 || width == 2304;
     if (batch != 65536 || piece_rows != 73305 || !supported_width ||
         std::getenv("BULLETOU_PACKED_PIECE_CACHE_REFERENCE") != nullptr) return 0;
     const size_t n = piece_rows * width;
-    const size_t needed_weights = n + 216720 * threat_width + ek_rows * width + shared_piece_rows * width;
+    const size_t needed_weights = n + 216720 * threat_width + ek_rows * width + shared_piece_rows * width
+        + (has_threat_shared ? 324 * threat_width : 0);
     if (validate_buffer(ctx,weights,needed_weights,"packed FT weights")) return -1;
     if (ctx->sfnn2_packed_piece_cache_len < n) {
         if (ctx->sfnn2_packed_piece_cache) {
@@ -183,6 +199,29 @@ extern "C" int bulletou_sfnn2_packed_prepare_piece_cache(BulletOuCudaCppContext*
         piece_rows,width,threat_width,ek_rows,shared_piece_rows);
     if (check_kernel_launch("packed piece cache")) return -1;
     *enabled = 1;
+    if (threat_width != 512 || std::getenv("BULLETOU_PACKED_THREAT_CACHE_REFERENCE") != nullptr) return 0;
+    const size_t threat_n = 216720 * threat_width;
+    if (ctx->sfnn2_packed_threat_cache_len < threat_n) {
+        if (ctx->sfnn2_packed_threat_cache) {
+            const cudaError_t status = cudaFree(ctx->sfnn2_packed_threat_cache);
+            if (status != cudaSuccess) return fail("release packed threat cache", status);
+            ctx->sfnn2_packed_threat_cache = nullptr; ctx->sfnn2_packed_threat_cache_len = 0;
+        }
+        size_t available = 0, total = 0;
+        cudaError_t status = cudaMemGetInfo(&available, &total);
+        if (status != cudaSuccess) return fail("packed threat cache memory query", status);
+        const size_t bytes = threat_n * sizeof(__half);
+        if (available < bytes || available - bytes < 1024ULL * 1024 * 1024) return 0;
+        status = cudaMalloc(reinterpret_cast<void**>(&ctx->sfnn2_packed_threat_cache), bytes);
+        if (status == cudaErrorMemoryAllocation) { cudaGetLastError(); return 0; }
+        if (status != cudaSuccess) return fail("allocate packed threat cache", status);
+        ctx->sfnn2_packed_threat_cache_len = threat_n;
+    }
+    if (block_count_1d(threat_n, 256, &blocks, "packed threat cache")) return -1;
+    sfnn2_packed_half_threat_cache_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,ctx->sfnn2_packed_threat_cache,
+        piece_rows,width,threat_width,ek_rows,shared_piece_rows,has_threat_shared);
+    if (check_kernel_launch("packed threat cache")) return -1;
+    *enabled = 3;
     return 0;
 }
 
@@ -212,10 +251,59 @@ extern "C" int bulletou_test_packed_ft_half_cached(BulletOuCudaCppContext* ctx,
         validate_buffer(ctx,output,batch*width,"packed FT output")) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"packed half cached FT")) return -1;
-    sfnn2_packed_ft_accumulate_kernel<true><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
+    sfnn2_packed_ft_accumulate_kernel<true,false><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
         output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,1,1,
-        reinterpret_cast<const __half*>(cache->ptr));
+        reinterpret_cast<const __half*>(cache->ptr),nullptr);
     return check_kernel_launch("packed half cached FT test");
+}
+
+__global__ void sfnn2_packed_half_threat_cache_kernel(const float* weights, __half* cache,
+    size_t piece_rows, size_t width, size_t threat_width, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= 216720 * threat_width) return;
+    const size_t row = i / threat_width, col = i % threat_width;
+    const size_t threat_offset = piece_rows * width;
+    const size_t shared_offset = threat_offset + 216720 * threat_width + ek_rows * width + shared_piece_rows * width;
+    float value = weights[threat_offset + i];
+    if (has_threat_shared) value += weights[shared_offset + sfnn2_threat_pair(row) * threat_width + col];
+    const float quantized = sfnn2_packed_weight(value, 1);
+    const __half packed = __float2half_rn(quantized);
+    cache[i] = !isnan(quantized) && __float_as_uint(__half2float(packed)) == __float_as_uint(quantized)
+        ? packed : __ushort_as_half(0x7e00u);
+}
+
+extern "C" int bulletou_test_packed_half_threat_cache(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* cache,
+    size_t piece_rows, size_t width, size_t threat_width, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width + shared_piece_rows * width
+        + (has_threat_shared ? 324 * threat_width : 0);
+    if (!ctx || set_context_device(ctx) || validate_buffer(ctx, weights, elements, "packed FT weights") ||
+        validate_buffer(ctx, cache, (216720 * threat_width + 1)/2, "packed half threat cache")) return -1;
+    int blocks = 0;
+    if (block_count_1d(216720 * threat_width, 256, &blocks, "packed half threat cache")) return -1;
+    sfnn2_packed_half_threat_cache_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,reinterpret_cast<__half*>(cache->ptr),
+        piece_rows,width,threat_width,ek_rows,shared_piece_rows,has_threat_shared);
+    return check_kernel_launch("packed half threat cache test");
+}
+
+extern "C" int bulletou_test_packed_ft_both_cached(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* bias,
+    BulletOuCudaCppF32Buffer* piece_cache, BulletOuCudaCppF32Buffer* threat_cache, BulletOuCudaCppF32Buffer* output,
+    size_t batch, size_t active, size_t width, size_t threat_width, size_t piece_rows, size_t ek_rows,
+    size_t shared_piece_rows, int has_threat_shared) {
+    const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width + shared_piece_rows * width
+        + (has_threat_shared ? 324 * threat_width : 0);
+    if (!ctx || set_context_device(ctx) || validate_i32_buffer(ctx, indices, batch*active, "packed FT indices") ||
+        validate_buffer(ctx, weights, elements, "packed FT weights") || validate_buffer(ctx, bias, width, "packed FT bias") ||
+        validate_buffer(ctx, piece_cache, (piece_rows*width+1)/2, "packed half piece cache") ||
+        validate_buffer(ctx, threat_cache, (216720*threat_width+1)/2, "packed half threat cache") ||
+        validate_buffer(ctx, output, batch*width, "packed FT output")) return -1;
+    int blocks = 0;
+    if (block_count_1d(batch*width,256,&blocks,"packed both cached FT")) return -1;
+    sfnn2_packed_ft_accumulate_kernel<true,true><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
+        output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,1,1,
+        reinterpret_cast<const __half*>(piece_cache->ptr),reinterpret_cast<const __half*>(threat_cache->ptr));
+    return check_kernel_launch("packed both cached FT test");
 }
 
 // Gradient of unquantized preactivation; caller clears gradient buffers first.

@@ -2149,7 +2149,11 @@ mod tests {
             set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",true);
             let direct = runner.forward_fake_quant(&ctx,batch(&short)).unwrap();
             set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",false);
-            assert_eq!(direct, runner.forward_fake_quant(&ctx,batch(&short)).unwrap());
+            set_native_test_env("BULLETOU_PACKED_THREAT_CACHE_REFERENCE",true);
+            let piece_only = runner.forward_fake_quant(&ctx,batch(&short)).unwrap();
+            set_native_test_env("BULLETOU_PACKED_THREAT_CACHE_REFERENCE",false);
+            let both = runner.forward_fake_quant(&ctx,batch(&short)).unwrap();
+            assert_eq!(direct, piece_only); assert_eq!(direct, both);
         }
         let gpu=runner.forward(&ctx,sfnn2_runner::Batch {stm:&features.stm,nstm:&features.nstm,buckets:&features.buckets,
             targets:&features.targets,entry_weights:&features.weights},true).unwrap();
