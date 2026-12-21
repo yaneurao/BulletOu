@@ -274,6 +274,8 @@ impl Runner {
         Ok(runner)
     }
 
+    pub fn has_packed_ft(&self) -> bool { self.packed_ft.is_some() }
+
     fn validate_batch(&self, b: &Batch<'_>) -> Result<Option<usize>> {
         if (self.packed_ft.is_none() && (b.stm.len() != self.batch * self.active || b.nstm.len() != self.batch * self.active))
             || b.buckets.len() != self.batch

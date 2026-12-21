@@ -1783,14 +1783,58 @@ fn filter_validation_scores(positions: &mut Vec<bulletou_lib::shogi::PackedSfenV
     if cap != 0 { positions.retain(|p| score_is_included(p.score(), cap)); }
 }
 
+fn build_packed_validation_batch(
+    feature: CudaCppSfnnFeatureKind, layerstack: LayerStackMode,
+    positions: &[bulletou_lib::shogi::PackedSfenValue],
+    progress: Option<&ShogiSfnnProgressQ16Params>, limit: usize,
+) -> Result<bulletou_lib::value::FastBatchHost, String> {
+    use bulletou_lib::value::{FastBatchHost, FastBatchLayout};
+    let options = match feature {
+        CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed =>
+            ShogiHalfKaHm2CyfOptions::new(true, true, true),
+        CudaCppSfnnFeatureKind::CyfVariant(a) => CudaCppSfnnFeatureKind::options(a),
+        _ => return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress),
+    };
+    if positions.is_empty() || limit == 0 { return Err("invalid packed validation batch size".into()); }
+    let max_active = limit.min(feature.max_active());
+    let sparse_len = positions.len().checked_mul(max_active).ok_or("validation sparse batch length overflow")?;
+    let mut stm = vec![-1; sparse_len];
+    let mut nstm = vec![-1; sparse_len];
+    let mut buckets = vec![0; positions.len()];
+    for (i, pos) in positions.iter().enumerate() {
+        let board = pos.decode();
+        let row = i * max_active;
+        let (a,b) = options.fill(&board, &mut stm[row..row+max_active], &mut nstm[row..row+max_active]);
+        if a > max_active || b > max_active {
+            return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress);
+        }
+        if stm[row..row+a].iter().chain(&nstm[row..row+b]).any(|&v| v < 0 || v as usize >= feature.base_input_size()) {
+            return Err("packed validation feature index exceeded input size".into());
+        }
+        buckets[i] = layerstack.bucket_kind().bucket_from_board_with_progress_params(&board, progress) as i32;
+    }
+    let batch = FastBatchHost { layout: FastBatchLayout { batch_size: positions.len(), max_active, output_size: 1, hand_count_dim: 0 },
+        stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None };
+    batch.validate()?;
+    Ok(batch)
+}
+
+fn reference_validation_batch(runner: &sfnn2_runner::Runner, feature: CudaCppSfnnFeatureKind,
+    layerstack: LayerStackMode, positions: &[bulletou_lib::shogi::PackedSfenValue],
+    progress: Option<&ShogiSfnnProgressQ16Params>) -> Result<bulletou_lib::value::FastBatchHost, String> {
+    if runner.has_packed_ft() { build_packed_validation_batch(feature, layerstack, positions, progress, 256) }
+    else { build_sfnn_validation_fast_batch(feature, layerstack, positions, progress) }
+}
+
 fn validate_fake_sample(runner: &sfnn2_runner::Runner, ctx: &Context, batch_size: usize,
     max_active: usize, layerstack: LayerStackMode, feature: CudaCppSfnnFeatureKind,
     positions: &[bulletou_lib::shogi::PackedSfenValue], progress: Option<&ShogiSfnnProgressQ16Params>,
     loss_config: ReferenceLoss) -> Result<ReferenceValidation, String> {
     if positions.is_empty() || positions.len()>batch_size { return Err("invalid SFNN2 fake validation sample size".into()); }
-    let mut b=build_sfnn_validation_fast_batch(feature,layerstack,positions,progress)?;
-    if b.layout.max_active != max_active { return Err("validation sparse layout differs from training".into()); }
-    b.stm.resize(batch_size*max_active,-1); b.nstm.resize(batch_size*max_active,-1);
+    let mut b=reference_validation_batch(runner,feature,layerstack,positions,progress)?;
+    if b.layout.max_active > max_active { return Err("validation sparse layout exceeds training".into()); }
+    let stride = b.layout.max_active;
+    b.stm.resize(batch_size*stride,-1); b.nstm.resize(batch_size*stride,-1);
     b.buckets.resize(batch_size,0); b.targets.resize(batch_size,0.0); b.weights.resize(batch_size,0.0);
     let values=runner.forward_fake_quant(ctx,sfnn2_runner::Batch { stm:&b.stm,nstm:&b.nstm,
         buckets:&b.buckets,targets:&b.targets,entry_weights:&b.weights }).map_err(|e| e.to_string())?;
@@ -1815,12 +1859,13 @@ fn validate_reference(
     let mut quantized = Vec::with_capacity(positions.len());
     let mut saturation = sfnn2_runner::SaturationCounts::default();
     for chunk in positions.chunks(batch_size) {
-        let mut b = build_sfnn_validation_fast_batch(feature, layerstack, chunk, progress)?;
-        if b.layout.max_active != max_active {
-            return Err("validation sparse layout differs from training".into());
+        let mut b = reference_validation_batch(runner, feature, layerstack, chunk, progress)?;
+        if b.layout.max_active > max_active {
+            return Err("validation sparse layout exceeds training".into());
         }
-        b.stm.resize(batch_size * max_active, -1);
-        b.nstm.resize(batch_size * max_active, -1);
+        let stride = b.layout.max_active;
+        b.stm.resize(batch_size * stride, -1);
+        b.nstm.resize(batch_size * stride, -1);
         b.buckets.resize(batch_size, 0);
         b.targets.resize(batch_size, 0.0);
         b.weights.resize(batch_size, 0.0);
@@ -1980,6 +2025,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_validation_matches_full_and_retries_large_rows() {
+        let mut pos = bulletou_lib::shogi::PackedSfenValue::default();
+        pos.as_bytes_mut()[0] = 8; pos.as_bytes_mut()[1] = 76;
+        for i in 0..54 { let bit = 94 + i * 3 + 1; pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
+        let mut other = pos;
+        other.as_bytes_mut()[32..34].copy_from_slice(&(-600i16).to_le_bytes());
+        let positions = [pos, other];
+        let feature = ReferenceArch::Cyf1536H64K4.feature();
+        let layer = ReferenceArch::Cyf1536H64K4.layerstack().unwrap();
+        let full = build_sfnn_validation_fast_batch(feature, layer, &positions, None).unwrap();
+        let short = build_packed_validation_batch(feature, layer, &positions, None, 256).unwrap();
+        assert_eq!(short.layout.max_active, 256);
+        assert_eq!(short.buckets, full.buckets);
+        for i in 0..positions.len() {
+            for (a,b) in [(&short.stm, &full.stm), (&short.nstm, &full.nstm)] {
+                let row = &b[i*full.layout.max_active..(i+1)*full.layout.max_active];
+                assert_eq!(&a[i*256..(i+1)*256], &row[..256]);
+                assert!(row[256..].iter().all(|&v| v == -1));
+            }
+        }
+        let retry = build_packed_validation_batch(feature, layer, &positions, None, 1).unwrap();
+        assert_eq!(retry.layout.max_active, full.layout.max_active);
+        assert_eq!(retry.stm, full.stm); assert_eq!(retry.nstm, full.nstm);
+        assert_eq!(retry.buckets, full.buckets);
+    }
+
+    #[test]
+    #[ignore = "real validation fixture and 65536-position allocation"]
+    fn packed_validation_real_positions_match_and_timing() {
+        let teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let positions = read_teacher_positions_prefix(&teacher, 65_536).unwrap();
+        assert_eq!(positions.len(), 65_536);
+        let feature = ReferenceArch::Cyf1536H64K4.feature();
+        let layer = ReferenceArch::Cyf1536H64K4.layerstack().unwrap();
+        let started = std::time::Instant::now();
+        let full = build_sfnn_validation_fast_batch(feature, layer, &positions, None).unwrap();
+        let full_elapsed = started.elapsed();
+        let started = std::time::Instant::now();
+        let short = build_packed_validation_batch(feature, layer, &positions, None, 256).unwrap();
+        let short_elapsed = started.elapsed();
+        assert_eq!(short.layout.max_active, 256);
+        assert_eq!(short.buckets, full.buckets);
+        for i in 0..positions.len() {
+            for (a,b) in [(&short.stm, &full.stm), (&short.nstm, &full.nstm)] {
+                let row = &b[i*full.layout.max_active..(i+1)*full.layout.max_active];
+                assert_eq!(&a[i*256..(i+1)*256], &row[..256], "position {i}");
+                assert!(row[256..].iter().all(|&v| v == -1), "position {i}");
+            }
+        }
+        eprintln!("validation batch: full={full_elapsed:?}, compact={short_elapsed:?}, positions={}", positions.len());
+    }
+
+    #[test]
     #[ignore = "full FT1536 Threat512 CUDA integration; writes temporary checkpoints"]
     fn cyf_1536_16_64_k4_saved_training_resumes_without_progress() {
         let teacher=std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
@@ -2011,6 +2109,14 @@ mod tests {
         let features=build_sfnn_validation_fast_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None).unwrap();
         let ctx=Context::new(0).unwrap();
         let runner=make_sfnn2_packed_runner(&ctx,ReferenceArch::Cyf1536H64K4,4,features.layout.max_active,1,512,true,true,Some(&packed)).unwrap();
+        let short=build_packed_validation_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None,256).unwrap();
+        fn batch(b: &bulletou_lib::value::FastBatchHost) -> sfnn2_runner::Batch<'_> {
+            sfnn2_runner::Batch {stm:&b.stm,nstm:&b.nstm,buckets:&b.buckets,targets:&b.targets,entry_weights:&b.weights}
+        }
+        for quantized in [false,true] {
+            assert_eq!(runner.forward(&ctx,batch(&features),quantized).unwrap(),runner.forward(&ctx,batch(&short),quantized).unwrap());
+        }
+        assert_eq!(runner.forward_fake_quant(&ctx,batch(&features)).unwrap(),runner.forward_fake_quant(&ctx,batch(&short)).unwrap());
         let gpu=runner.forward(&ctx,sfnn2_runner::Batch {stm:&features.stm,nstm:&features.nstm,buckets:&features.buckets,
             targets:&features.targets,entry_weights:&features.weights},true).unwrap();
         for i in 0..4 {
