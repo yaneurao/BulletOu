@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn pair_fold_gradients_and_effective_clip_match_reference() {
         let ctx = Context::new(0).unwrap();
-        for stacks in [8usize, 72, 200, 512, 2048] {
+        for stacks in [8usize, 16, 72, 200, 512, 2048] {
             let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else if stacks == 2048 { 828 } else { 8 }; let stride = 3;
             let residual: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 7.0 - 3.0) * 0.4).collect();
             let shared = vec![0.1, -0.2, 0.3];
@@ -391,7 +391,8 @@ mod tests {
             let mut expected_s = vec![0.0; stride]; let mut expected_a = vec![0.0; axes*stride];
             for b in 0..stacks {
                 let p=b%8; let k=(b/8)%64; let h=b/512;
-                let terms = if stacks == 72 { vec![k/3,3+k%3,6+p*9+k,78+p] }
+                let terms = if stacks == 16 { vec![b/4,4+b%4] }
+                    else if stacks == 72 { vec![k/3,3+k%3,6+p*9+k,78+p] }
                     else if stacks == 200 { vec![k/5,5+k%5,10+p*25+k,210+p] }
                     else if stacks == 512 { vec![k/8,8+k%8,16+p*64+k,528+p] }
                     else if stacks == 2048 { vec![k/8,8+k%8,16+h/2,18+h%2,20+h*64+k,276+p*64+k,788+p*4+h,820+p] } else { vec![p] };

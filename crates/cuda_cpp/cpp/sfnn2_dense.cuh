@@ -483,6 +483,8 @@ extern "C" int bulletou_sfnn2_l1_clip_shared(BulletOuCudaCppContext* ctx, Bullet
 // `pair` uses the ordinary SFNN layout: king axes, king/progress pairs,
 // then progress axis. Progress-only architectures have only the latter.
 __device__ __forceinline__ int sfnn2_pair_term(size_t bucket, size_t stacks, int term) {
+    if (stacks == 16) return term == 0 ? static_cast<int>(bucket / 4)
+        : term == 1 ? 4 + static_cast<int>(bucket % 4) : -1;
     const int progress = static_cast<int>(bucket % 8);
     if (stacks == 8) return term == 0 ? progress : -1;
     if (stacks == 2048) {
@@ -546,6 +548,12 @@ __global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_g
         } else {
             for (size_t b = 0; b < stacks; ++b) sum += bucket_grad[b * stride + cell];
         }
+    } else if (stacks == 16) {
+        const size_t id = a - 1;
+        for (size_t k = 0; k < 4; ++k) {
+            const size_t bucket = id < 4 ? id * 4 + k : k * 4 + id - 4;
+            sum += bucket_grad[bucket * stride + cell];
+        }
     } else if (stacks == 8) {
         sum = bucket_grad[(a - 1) * stride + cell];
     } else if (stacks == 2048) {
@@ -596,7 +604,7 @@ __global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_g
 extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* residual,
     BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* axis, BulletOuCudaCppF32Buffer* out,
     size_t stride, size_t stacks, int mode) {
-    if (!ctx || !stride || (stacks != 8 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048) || mode < 0 || mode > 2)
+    if (!ctx || !stride || (stacks != 8 && stacks != 16 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048) || mode < 0 || mode > 2)
         return fail_message("invalid SFNN2 pair layout");
     const size_t axes = stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
     if (validate_buffer(ctx,residual,stacks*stride,"SFNN2 pair residual") ||
