@@ -12,6 +12,8 @@ const MAGIC_FT: &[u8; 8] = b"BOSF2S03";
 const MAGIC_FT_SHARED_L1: &[u8; 8] = b"BOSF2S04";
 const MAGIC_PAIR_L1: &[u8; 8] = b"BOSF2S05";
 const MAGIC_FT_PAIR_L1: &[u8; 8] = b"BOSF2S06";
+// Packed FT uses the dense-only checkpoint with pair factorization and 64 L2 units.
+const MAGIC_PAIR_L1_H2_64: &[u8; 8] = b"BOSF2S07";
 const MAX_CURSOR: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,11 +140,19 @@ impl Checkpoint {
     }
     pub(crate) fn validate(&self) -> io::Result<()> {
         let mut lengths = self.shape.lengths()?.to_vec();
+        if self.snapshot.weights.get(5).is_some_and(|b| b.len() == self.shape.stacks * 64) {
+            if self.snapshot.weights.len() != 12 || self.snapshot.ft_factorizer.is_some() {
+                return Err(invalid("unsupported SFNN2 64-unit checkpoint layout"));
+            }
+            lengths[4] = self.shape.stacks * 32 * 64;
+            lengths[5] = self.shape.stacks * 64;
+            lengths[6] = self.shape.stacks * 160;
+        }
         if matches!(self.snapshot.weights.len(), 10 | 12) && self.snapshot.optimizer.len() == self.snapshot.weights.len() {
             lengths.extend([16 * self.shape.width, 16]);
         }
         if self.snapshot.weights.len() == 12 {
-            let axes = match self.shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+            let axes = match self.shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
             lengths.extend([axes * 16 * self.shape.width, axes * 16]);
         }
         // Epoch zero is the production scheduler's independent warmup epoch.
@@ -185,6 +195,7 @@ impl Checkpoint {
             (false, 10) => MAGIC_SHARED_L1,
             (true, 8) => MAGIC_FT,
             (true, 10) => MAGIC_FT_SHARED_L1,
+            (false, 12) if self.snapshot.weights[5].len() == self.shape.stacks * 64 => MAGIC_PAIR_L1_H2_64,
             (false, 12) => MAGIC_PAIR_L1,
             (true, 12) => MAGIC_FT_PAIR_L1,
             _ => return Err(invalid("invalid SFNN2 group count")),
@@ -215,7 +226,7 @@ impl Checkpoint {
     pub fn read_from(mut r: impl Read) -> io::Result<Self> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1, MAGIC_PAIR_L1, MAGIC_FT_PAIR_L1].contains(&&magic) {
+        if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1, MAGIC_PAIR_L1, MAGIC_FT_PAIR_L1, MAGIC_PAIR_L1_H2_64].contains(&&magic) {
             return Err(invalid("invalid SFNN2 checkpoint magic"));
         }
         let mut dim = || -> io::Result<usize> {
@@ -223,11 +234,16 @@ impl Checkpoint {
         };
         let shape = Shape { batch: dim()?, active: dim()?, rows: dim()?, width: dim()?, stacks: dim()? };
         let mut lengths = shape.lengths()?.to_vec();
-        if &magic == MAGIC_SHARED_L1 || &magic == MAGIC_FT_SHARED_L1 || &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 {
+        if &magic == MAGIC_PAIR_L1_H2_64 {
+            lengths[4] = shape.stacks * 32 * 64;
+            lengths[5] = shape.stacks * 64;
+            lengths[6] = shape.stacks * 160;
+        }
+        if &magic == MAGIC_SHARED_L1 || &magic == MAGIC_FT_SHARED_L1 || &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 || &magic == MAGIC_PAIR_L1_H2_64 {
             lengths.extend([16 * shape.width, 16]);
         }
-        if &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 {
-            let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+        if &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 || &magic == MAGIC_PAIR_L1_H2_64 {
+            let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
             lengths.extend([axes * 16 * shape.width, axes * 16]);
         }
         let epoch = get_u64(&mut r)?;
@@ -310,6 +326,27 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k4_pair_h2_64_checkpoint_roundtrips_and_rejects_corruption() {
+        let shape = Shape { batch: 2, active: 3, rows: 1, width: 4, stacks: 16 };
+        let mut lengths = shape.lengths().unwrap().to_vec();
+        lengths[4] = 16*32*64; lengths[5] = 16*64; lengths[6] = 16*160;
+        lengths.extend([16*4, 16, 8*16*4, 8*16]);
+        let weights = lengths.iter().map(|&n| vec![0.25; n]).collect::<Vec<_>>();
+        let optimizer = lengths.iter().map(|&n| RangerParamStateReadback {
+            momentum: vec![0.5; n], velocity: vec![0.125; n], slow_params: vec![0.25; n],
+        }).collect();
+        let checkpoint = Checkpoint { shape, epoch: 1, superbatch: 2, optimizer_step: 3,
+            teacher_cursor: vec![1,2], snapshot: Snapshot { weights, optimizer, ft_factorizer: None } };
+        let mut data = Vec::new();
+        checkpoint.write_to(&mut data).unwrap();
+        assert_eq!(&data[..8], MAGIC_PAIR_L1_H2_64);
+        assert_eq!(Checkpoint::read_from(data.as_slice()).unwrap(), checkpoint);
+        let n = data.len(); data[n-9] ^= 1;
+        assert!(Checkpoint::read_from(data.as_slice()).is_err());
+        assert!(Checkpoint::read_from(&data[..n-1]).is_err());
+    }
 
     #[test]
     fn k5_pair_checkpoint_roundtrips() {
