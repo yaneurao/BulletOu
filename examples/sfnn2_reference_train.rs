@@ -2024,6 +2024,20 @@ fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_che
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    unsafe extern "C" { fn _putenv_s(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32; }
+
+    fn set_native_test_env(name: &str, enabled: bool) {
+        #[cfg(windows)] {
+            let name = std::ffi::CString::new(name).unwrap();
+            let value = std::ffi::CString::new(if enabled { "1" } else { "" }).unwrap();
+            assert_eq!(unsafe { _putenv_s(name.as_ptr(), value.as_ptr()) }, 0);
+        }
+        #[cfg(not(windows))] unsafe {
+            if enabled { std::env::set_var(name, "1"); } else { std::env::remove_var(name); }
+        }
+    }
+
     #[test]
     fn packed_validation_matches_full_and_retries_large_rows() {
         let mut pos = bulletou_lib::shogi::PackedSfenValue::default();
@@ -2099,6 +2113,8 @@ mod tests {
         args.epoch_settings_json = match std::env::var("BULLETOU_PACKED_TEST_SWITCH").as_deref() {
             Ok("true-false") => Some(r#"{"all_optim":{"epoch1":true,"epoch2":false}}"#.into()),
             Ok("false-true") => Some(r#"{"all_optim":{"epoch1":false,"epoch2":true}}"#.into()),
+            _ if std::env::var_os("BULLETOU_PACKED_TEST_QAT_SWITCH").is_some() =>
+                Some(r#"{"sfnn_qat":{"epoch1":false,"epoch2":true}}"#.into()),
             _ => None,
         };
         let identity=ReferenceArgs {arch:arch.clone(),teacher:teacher.clone(),progress_bin:PathBuf::new(),steps:2,batch_size,
@@ -2129,6 +2145,12 @@ mod tests {
             assert_eq!(runner.forward(&ctx,batch(&features),quantized).unwrap(),runner.forward(&ctx,batch(&short),quantized).unwrap());
         }
         assert_eq!(runner.forward_fake_quant(&ctx,batch(&features)).unwrap(),runner.forward_fake_quant(&ctx,batch(&short)).unwrap());
+        if batch_size == 65536 {
+            set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",true);
+            let direct = runner.forward_fake_quant(&ctx,batch(&short)).unwrap();
+            set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",false);
+            assert_eq!(direct, runner.forward_fake_quant(&ctx,batch(&short)).unwrap());
+        }
         let gpu=runner.forward(&ctx,sfnn2_runner::Batch {stm:&features.stm,nstm:&features.nstm,buckets:&features.buckets,
             targets:&features.targets,entry_weights:&features.weights},true).unwrap();
         for i in 0..4 {
