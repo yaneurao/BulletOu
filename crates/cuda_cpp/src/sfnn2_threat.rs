@@ -142,6 +142,8 @@ pub struct PackedFtRunner {
     bias: F32Buffer,
     first_indices: I32Buffer,
     second_indices: I32Buffer,
+    first_compact: Vec<i32>,
+    second_compact: Vec<i32>,
     first: F32Buffer,
     second: F32Buffer,
     output: F32Buffer,
@@ -242,6 +244,7 @@ impl PackedFtRunner {
             weights: F32Buffer::from_host(ctx, weights)?, bias: F32Buffer::from_host(ctx, bias)?,
             first_indices: I32Buffer::new(ctx, shape.batch * shape.active)?,
             second_indices: I32Buffer::new(ctx, shape.batch * shape.active)?,
+            first_compact: Vec::new(), second_compact: Vec::new(),
             first: F32Buffer::new(ctx, batch_width)?, second: F32Buffer::new(ctx, batch_width)?,
             output: F32Buffer::new(ctx, batch_width)?, first_gradient: F32Buffer::new(ctx, batch_width)?,
             second_gradient: F32Buffer::new(ctx, batch_width)?, gradients: F32Buffer::new(ctx, elements)?,
@@ -404,16 +407,16 @@ impl PackedFtRunner {
             self.first_indices.upload(ctx, first)?;
             self.second_indices.upload(ctx, second)?;
         } else {
-            let compact = |input: &[i32]| {
-                let mut result = Vec::with_capacity(self.shape.batch * active);
+            let compact = |input: &[i32], result: &mut Vec<i32>| {
+                result.clear();
+                result.reserve(self.shape.batch * active);
                 for sample in input.chunks_exact(input_active) { result.extend_from_slice(&sample[..active]); }
-                result
             };
-            let first_compact = compact(first);
-            let second_compact = compact(second);
-            self.first_indices.upload(ctx, &first_compact)?;
-            self.second_indices.upload(ctx, &second_compact)?;
-            // The temporary host vectors must remain alive until DMA completes.
+            compact(first, &mut self.first_compact);
+            compact(second, &mut self.second_compact);
+            self.first_indices.upload(ctx, &self.first_compact)?;
+            self.second_indices.upload(ctx, &self.second_compact)?;
+            // Do not reuse or resize host buffers before their DMA completes.
             ctx.synchronize()?;
         }
         self.last_active = active;
@@ -765,6 +768,14 @@ mod tests {
         let (empty_grad, empty_bias) = wide.backward(&ctx, &upstream).unwrap();
         assert!(empty_grad.download(&ctx).unwrap().iter().all(|&value| value == 0.0));
         assert!(empty_bias.download(&ctx).unwrap().iter().any(|&value| value != 0.0));
+        wide.discard_pending();
+        let a3 = [0,1,2,-1,-1,-1, 0,2,-1,-1,-1,-1];
+        let b3 = [0,2,-1,-1,-1,-1, 0,1,2,-1,-1,-1];
+        let compact_a3 = [0,1,2, 0,2,-1]; let compact_b3 = [0,2,-1, 0,1,2];
+        let mut three = PackedFtRunner::new(&ctx, PackedFtShape { active: 3, ..s }, &weights, &[0.2; 4]).unwrap();
+        assert_eq!(wide.forward_integer(&ctx, &a3, &b3).unwrap().download(&ctx).unwrap(),
+            three.forward_integer(&ctx, &compact_a3, &compact_b3).unwrap().download(&ctx).unwrap());
+        assert_eq!(wide.last_active, 3);
     }
 
     #[test]
@@ -820,9 +831,14 @@ mod tests {
         let start = std::time::Instant::now();
         let active = runner.validate_indices(&indices, &indices).unwrap();
         let validation = start.elapsed();
-        let start = std::time::Instant::now();
-        runner.upload_indices(&ctx, &indices, &indices, active).unwrap(); ctx.synchronize().unwrap();
-        eprintln!("packed FT indices: validation={validation:?}, compact+upload={:?}, active={active}", start.elapsed());
+        let mut uploads = Vec::new();
+        for _ in 0..9 {
+            let start = std::time::Instant::now();
+            runner.upload_indices(&ctx, &indices, &indices, active).unwrap(); ctx.synchronize().unwrap();
+            uploads.push(start.elapsed());
+        }
+        uploads.sort_unstable();
+        eprintln!("packed FT indices: validation={validation:?}, compact+upload median={:?}, active={active}", uploads[4]);
         let start = std::time::Instant::now();
         runner.forward(&ctx, &indices, &indices).unwrap(); ctx.synchronize().unwrap();
         let forward = start.elapsed();
