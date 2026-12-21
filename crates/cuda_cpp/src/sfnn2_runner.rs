@@ -11,7 +11,7 @@ unsafe extern "C" {
         mean: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize) -> i32;
     fn bulletou_sfnn2_saturation_counts(ctx: *mut ffi::BulletOuCudaCppContext,
         ft: *mut ffi::BulletOuCudaCppF32Buffer, dense: *mut ffi::BulletOuCudaCppF32Buffer,
-        out: *mut ffi::BulletOuCudaCppF32Buffer, positions: usize, width: usize) -> i32;
+        out: *mut ffi::BulletOuCudaCppF32Buffer, positions: usize, width: usize, h2: usize) -> i32;
 }
 
 pub struct InitialWeights<'a> {
@@ -73,7 +73,7 @@ pub struct Snapshot {
     pub ft_factorizer: Option<sfnn2_ft::Factorizer>,
 }
 
-/// Fixed 16-32 dense shape. Inputs contain physical FT row indexes; an optional
+/// 16-32 or 16-64 dense shape. Inputs contain physical FT row indexes; an optional
 /// factorizer supplies the corresponding virtual rows.
 pub struct Runner {
     batch: usize,
@@ -81,6 +81,7 @@ pub struct Runner {
     rows: usize,
     width: usize,
     stacks: usize,
+    h2: usize,
     factorizer: Option<sfnn2_ft::Factorizer>,
     packed_ft: Option<RefCell<sfnn2_threat::PackedFtRunner>>,
     stm: I32Buffer,
@@ -112,7 +113,7 @@ impl Runner {
     pub fn width(&self) -> usize { self.width }
     /// Adds the axis tensors after shared L1; stack layouts are 8 or 9×8.
     pub fn with_pair_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
-        let axes = match self.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 => 8, _ => return Err(CudaCppError::message("unsupported SFNN2 pair layout")) };
+        let axes = match self.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(CudaCppError::message("unsupported SFNN2 pair layout")) };
         if self.weights.len() != 10 || weights.len() != axes * 16 * self.width || bias.len() != axes * 16
             || weights.iter().chain(bias).any(|v| !v.is_finite()) {
             return Err(CudaCppError::message("invalid SFNN2 pair L1 tensors"));
@@ -196,8 +197,10 @@ impl Runner {
         }) {
             return Err(CudaCppError::message("invalid SFNN2 FT factorizer"));
         }
+        let h2 = init.l2_bias.len() / stacks;
+        if !matches!(h2, 32 | 64) { return Err(CudaCppError::message("unsupported SFNN2 L2 width")); }
         let sizes =
-            [rows * width, width, stacks * 16 * width, stacks * 16, stacks * 32 * 32, stacks * 32, stacks * 96, stacks];
+            [rows * width, width, stacks * 16 * width, stacks * 16, stacks * 32 * h2, stacks * h2, stacks * (32+2*h2), stacks];
         let initial =
             [init.ft, init.ft_bias, init.l1, init.l1_bias, init.l2, init.l2_bias, init.output, init.output_bias];
         for (index, (&size, values)) in sizes.iter().zip(initial.iter()).enumerate() {
@@ -215,6 +218,7 @@ impl Runner {
             rows,
             width,
             stacks,
+            h2,
             factorizer,
             packed_ft: None,
             stm: I32Buffer::new(ctx, batch * active)?,
@@ -236,7 +240,7 @@ impl Runner {
             float_ft_cache_unavailable: Cell::new(false),
             quant_ft: F32Buffer::new(ctx, (factorizer.map_or(rows, |f| f.base) * width + 3) / 4)?,
             dense_out: F32Buffer::new(ctx, batch)?,
-            dense_cache: F32Buffer::new(ctx, batch * 145)?,
+            dense_cache: F32Buffer::new(ctx, batch * (49+3*h2))?,
             quant_l1: F32Buffer::new(ctx, (stacks * 16 * width + 3) / 4)?,
             ft_upstream: F32Buffer::new(ctx, batch * width)?,
             loss: ScalarLossWorkspace::new(ctx, ScalarLossWorkspaceLayout::new(batch))?,
@@ -257,7 +261,9 @@ impl Runner {
             output: dense.output, output_bias: dense.output_bias };
         let mut runner = Self::new(ctx, shape.batch, shape.active, 1, shape.width, stacks, init)?;
         runner.rows = rows;
-        runner.transpose_ft = false;
+        // Packed FT produces sample-major output, which can use the same tiled
+        // dense path after a separate transpose.
+        runner.transpose_ft = shape.batch == 65_536 && matches!(shape.width, 1024 | 1536 | 2048 | 2304);
         // PackedFtRunner owns the sparse input buffers; do not retain the
         // duplicate buffers allocated by the ordinary constructor.
         runner.stm = I32Buffer::new(ctx, 0)?;
@@ -396,7 +402,7 @@ impl Runner {
         let output = self.forward_impl(ctx, batch, true, true)?;
         let result = F32Buffer::new(ctx, 10)?;
         check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), self.ft_cache.as_ptr(),
-            self.dense_cache.as_ptr(), result.as_ptr(), positions, self.width) })?;
+            self.dense_cache.as_ptr(), result.as_ptr(), positions, self.width, self.h2) })?;
         let words = result.download(ctx)?;
         let count = |i: usize| u64::from(words[i * 2].to_bits()) | (u64::from(words[i * 2 + 1].to_bits()) << 32);
         let counts = SaturationCounts { positions, ft_upper: count(0), l1_upper: count(1),
@@ -521,7 +527,7 @@ impl Runner {
         if qat { *float_cache = None; self.float_ft_cache_unavailable.set(false); }
         let use_float_cache = eligible_float_cache && float_cache.is_some();
         let transpose = self.transpose_ft;
-        let fused_transpose = qat && transpose && self.width % 128 == 0
+        let fused_transpose = self.packed_ft.is_none() && qat && transpose && self.width % 128 == 0
             && (std::env::var_os("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE").is_some()
                 || [
                     "BULLETOU_SFNN2_FT_FUSED_TRANSPOSE_REFERENCE",
@@ -1373,6 +1379,71 @@ mod tests {
     }
 
     #[test]
+    fn saturation_counts_64_unit_layout_and_partial_batch() {
+        let ctx=Context::new(0).unwrap(); let width=4; let positions=2; let h2=64;
+        let ft=F32Buffer::from_host(&ctx,&vec![f32::from_bits(0); 3*width/2]).unwrap();
+        let mut host=vec![0.0;3*(49+3*h2)];
+        host[48+h2+63]=1.0; host[(49+3*h2)+48+2*h2+63]=1.0;
+        host[2*(49+3*h2)+48+h2+63]=1.0; // batch padding must not be counted
+        let dense=F32Buffer::from_host(&ctx,&host).unwrap(); let result=F32Buffer::new(&ctx,10).unwrap();
+        check(unsafe {bulletou_sfnn2_saturation_counts(ctx.as_ptr(),ft.as_ptr(),dense.as_ptr(),result.as_ptr(),positions,width,h2)}).unwrap();
+        let words=result.download(&ctx).unwrap();
+        let count=|i:usize| u64::from(words[2*i].to_bits()) | (u64::from(words[2*i+1].to_bits())<<32);
+        assert_eq!((count(3),count(4)),(1,1));
+    }
+    #[test]
+    #[ignore = "CUDA packed Threat transpose comparison"]
+    fn packed_k4_h2_64_transpose_matches_original_updates() {
+        let ctx=Context::new(0).unwrap();
+        let shape=sfnn2_threat::PackedFtShape {batch:2,active:2,width:4,threat_width:2,piece_rows:1,ek_rows:0,shared_piece_rows:1,threat_factorizer:true,fake_quant:false};
+        let ft=vec![0.01;shape.weight_elements().unwrap()]; let bias=vec![0.2;4];
+        let l1=vec![0.01;16*16*4]; let b1=vec![0.1;16*16]; let l2=vec![0.02;16*32*64];
+        let b2=vec![0.1;16*64]; let out=vec![0.01;16*160]; let b3=vec![0.0;16];
+        let create=|| Runner::new_with_packed_threat(&ctx,shape,16,&ft,&bias,InitialWeights {ft:&[],ft_bias:&[],l1:&l1,l1_bias:&b1,l2:&l2,l2_bias:&b2,output:&out,output_bias:&b3}).unwrap()
+            .with_shared_l1(&ctx,&[0.0;64],&[0.0;16]).unwrap().with_pair_l1(&ctx,&[0.0;512],&[0.0;128]).unwrap();
+        let batch=|| Batch {stm:&[0,1,0,-1],nstm:&[0,-1,0,1],buckets:&[0,15],targets:&[0.8,0.7],entry_weights:&[1.0;2]};
+        for qat in [false,true] {
+            let base=create(); let mut transposed=create(); transposed.transpose_ft=true;
+            let params=RangerUpdateParams {radam:RAdamUpdateParams {step:1,learning_rate:0.001,..Default::default()},lookahead_period:u64::MAX,..Default::default()};
+            base.step_with_qat_lrs_optimizer(&ctx,batch(),params,ScalarLossKind::BceWithLogits,1.0,qat,LayerLrMultipliers::default(),true).unwrap();
+            transposed.step_with_qat_lrs_optimizer(&ctx,batch(),params,ScalarLossKind::BceWithLogits,1.0,qat,LayerLrMultipliers::default(),true).unwrap();
+            let (a,fa)=base.snapshot_packed(&ctx).unwrap(); let (b,fb)=transposed.snapshot_packed(&ctx).unwrap();
+            for (x,y) in a.weights.iter().zip(&b.weights) { for (&x,&y) in x.iter().zip(y) {assert!((x-y).abs()<1e-6,"qat={qat}: {x} != {y}");} }
+            for (&x,&y) in fa.weights.iter().zip(&fb.weights) {assert!((x-y).abs()<1e-6,"qat={qat}");}
+        }
+    }
+
+    #[test]
+    fn k4_h2_64_pair_training_snapshot_resume() {
+        let ctx=Context::new(0).unwrap();
+        let (ft,bias,l1,b1,l2,b2,out,b3)=(vec![0.1;8],vec![0.2;4],vec![0.01;16*16*4],vec![0.1;16*16],
+            vec![0.02;16*32*64],vec![0.1;16*64],vec![0.01;16*160],vec![0.0;16]);
+        let create=|| Runner::new(&ctx,2,1,2,4,16,InitialWeights { ft:&ft,ft_bias:&bias,l1:&l1,l1_bias:&b1,
+            l2:&l2,l2_bias:&b2,output:&out,output_bias:&b3 }).unwrap()
+            .with_shared_l1(&ctx,&[0.0;64],&[0.0;16]).unwrap()
+            .with_pair_l1(&ctx,&[0.0;512],&[0.0;128]).unwrap();
+        let batch=|| Batch {stm:&[0,1],nstm:&[1,0],buckets:&[0,15],targets:&[0.8,0.7],entry_weights:&[1.0;2]};
+        for half in [false,true] {
+            let first=create(); first.set_ft_half_moments(&ctx,half).unwrap(); first.set_ft_half_gradients(half);
+            let step=|r:&Runner,n| { let p=RangerUpdateParams { radam:RAdamUpdateParams {step:n,learning_rate:0.001,..Default::default()},lookahead_period:u64::MAX,..Default::default() };
+                r.step_with_qat_lrs_optimizer(&ctx,batch(),p,ScalarLossKind::BceWithLogits,1.0,true,LayerLrMultipliers::default(),true).unwrap(); };
+            step(&first,1);
+            let snap=first.snapshot(&ctx).unwrap();
+            assert!(snap.weights[4].iter().zip(&l2).any(|(a,b)| (a-b).abs()>1e-7));
+            let ckpt=crate::sfnn2_checkpoint::Checkpoint {shape:crate::sfnn2_checkpoint::Shape {batch:2,active:1,rows:2,width:4,stacks:16},epoch:1,superbatch:1,optimizer_step:1,teacher_cursor:vec![],snapshot:snap};
+            let mut bytes=Vec::new(); ckpt.write_to(&mut bytes).unwrap();
+            let loaded=crate::sfnn2_checkpoint::Checkpoint::read_from(&bytes[..]).unwrap();
+            let resumed=create(); resumed.restore(&ctx,&loaded.snapshot).unwrap(); resumed.set_ft_half_moments(&ctx,half).unwrap(); resumed.set_ft_half_gradients(half);
+            step(&first,2); step(&resumed,2);
+            for (a,b) in first.snapshot(&ctx).unwrap().weights.iter().zip(resumed.snapshot(&ctx).unwrap().weights) {
+                for (&a,b) in a.iter().zip(b) { assert!((a-b).abs()<1e-6); }
+            }
+            let (_,s)=resumed.forward_quantized_saturation(&ctx,batch(),2).unwrap();
+            assert!(s.l2_upper<=128 && s.l2_square_upper<=128);
+        }
+    }
+
+    #[test]
     fn pair_l1_updates_and_resumes_with_fp32_and_fp16_ft_moments() {
         let ctx = Context::new(0).unwrap();
         let ft = [0.1; 8]; let ft_bias = [0.2; 4];
@@ -1514,7 +1585,7 @@ mod tests {
         let dense = F32Buffer::from_host(&ctx, &dense_host).unwrap();
         let result = F32Buffer::new(&ctx, 10).unwrap();
         check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), ft.as_ptr(), dense.as_ptr(),
-            result.as_ptr(), positions, width) }).unwrap();
+            result.as_ptr(), positions, width, 32) }).unwrap();
         let actual = result.download(&ctx).unwrap();
         let values: Vec<u64> = (0..5).map(|i| u64::from(actual[2*i].to_bits()) | (u64::from(actual[2*i+1].to_bits()) << 32)).collect();
         let mut expected = [0u64; 5];
@@ -1545,11 +1616,11 @@ mod tests {
         }
         let host_time = started.elapsed();
         check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), ft.as_ptr(), dense.as_ptr(),
-            result.as_ptr(), positions, width) }).unwrap();
+            result.as_ptr(), positions, width, 32) }).unwrap();
         result.download(&ctx).unwrap(); // Warm up the kernel.
         let started = std::time::Instant::now();
         check(unsafe { bulletou_sfnn2_saturation_counts(ctx.as_ptr(), ft.as_ptr(), dense.as_ptr(),
-            result.as_ptr(), positions, width) }).unwrap();
+            result.as_ptr(), positions, width, 32) }).unwrap();
         let words = result.download(&ctx).unwrap();
         let gpu_time = started.elapsed();
         let count = |i: usize| u64::from(words[i*2].to_bits()) | (u64::from(words[i*2+1].to_bits()) << 32);
