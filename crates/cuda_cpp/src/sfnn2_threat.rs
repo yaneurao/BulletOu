@@ -822,14 +822,18 @@ mod tests {
             piece_rows: 73305, ek_rows: 1296, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: true };
         let input_active = std::env::var("BULLETOU_PACKED_PROFILE_INPUT_ACTIVE").ok()
             .map(|v| v.parse().unwrap()).unwrap_or(256);
-        assert!((80..=s.active).contains(&input_active));
+        let pieces = std::env::var("BULLETOU_PACKED_PROFILE_PIECES").ok().map(|v| v.parse().unwrap()).unwrap_or(40);
+        let threats = std::env::var("BULLETOU_PACKED_PROFILE_THREATS").ok().map(|v| v.parse().unwrap()).unwrap_or(40);
+        assert!(pieces + threats > 0 && pieces + threats <= input_active && input_active <= s.active);
         let mut indices = vec![-1; batch * input_active];
         for (sample, row) in indices.chunks_exact_mut(input_active).enumerate() {
-            for (i, entry) in row[..40].iter_mut().enumerate() { *entry = ((sample*37 + i*97) % s.piece_rows) as i32; }
-            for (i, entry) in row[40..80].iter_mut().enumerate() { *entry = (s.piece_rows + (sample*43 + i*113) % 216720) as i32; }
+            for (i, entry) in row[..pieces].iter_mut().enumerate() { *entry = ((sample*37 + i*97) % s.piece_rows) as i32; }
+            for (i, entry) in row[pieces..pieces+threats].iter_mut().enumerate() { *entry = (s.piece_rows + (sample*43 + i*113) % 216720) as i32; }
         }
         let weights = vec![0.001; s.weight_elements().unwrap()];
-        let mut runner = PackedFtRunner::new(&ctx, s, &weights, &vec![0.1; s.width]).unwrap();
+        let mixed_bias = std::env::var("BULLETOU_PACKED_PROFILE_MIXED_BIAS").is_ok();
+        let bias: Vec<f32> = (0..s.width).map(|i| if mixed_bias && i % (s.width / 2) % 2 == 0 { -1.0 } else { 0.1 }).collect();
+        let mut runner = PackedFtRunner::new(&ctx, s, &weights, &bias).unwrap();
         runner.set_half_moments(&ctx, half).unwrap(); runner.set_half_gradients(half);
         let upstream = F32Buffer::from_host(&ctx, &vec![0.000001; batch*s.width]).unwrap();
         ctx.synchronize().unwrap();
@@ -847,6 +851,23 @@ mod tests {
         let start = std::time::Instant::now();
         runner.forward(&ctx, &indices, &indices).unwrap(); ctx.synchronize().unwrap();
         let forward = start.elapsed();
+        let measure = |f: &mut dyn FnMut()| {
+            let start = std::time::Instant::now(); f(); ctx.synchronize().unwrap(); start.elapsed()
+        };
+        let clear = measure(&mut || { runner.gradients.fill(&ctx, 0.0).unwrap(); runner.bias_gradient.fill(&ctx, 0.0).unwrap(); });
+        let activation = measure(&mut || activation_backward(&ctx, &runner.first, &runner.second, &upstream,
+            &runner.first_gradient, &runner.second_gradient, batch, width).unwrap());
+        let mut first_sample = vec![0.0; width];
+        runner.first_gradient.download_prefix(&ctx, &mut first_sample).unwrap();
+        eprintln!("packed FT first sample zero gradients={}/{}", first_sample.iter().filter(|&&v| v == 0.0).count(), width);
+        let shape = PackedFtShape { active, ..s };
+        let first = measure(&mut || ft_backward_mode(&ctx, &runner.first_indices, &runner.first_gradient,
+            &runner.gradients, &runner.bias_gradient, shape, half, true, true).unwrap());
+        let second = measure(&mut || ft_backward_mode(&ctx, &runner.second_indices, &runner.second_gradient,
+            &runner.gradients, &runner.bias_gradient, shape, half, true, true).unwrap());
+        let shared = measure(&mut || check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(),
+            runner.gradients.as_ptr(), width, threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap());
+        eprintln!("packed FT backward detail: clear={clear:?} activation={activation:?} first={first:?} second={second:?} shared={shared:?}");
         let start = std::time::Instant::now();
         runner.backward(&ctx, &upstream).unwrap(); ctx.synchronize().unwrap();
         let backward = start.elapsed();
