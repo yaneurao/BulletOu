@@ -29,6 +29,7 @@ enum ReferenceArch {
     Cyf1536,
     Cyf2048,
     Cyf2304,
+    Cyf1536H64K4,
 }
 impl ReferenceArch {
     fn parse(s: &str) -> Result<Self, String> {
@@ -40,21 +41,23 @@ impl ReferenceArch {
             Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
         } else {
             for arch in [Self::Halfka,Self::HalfkaK5,Self::HalfkaK5Ft1536,Self::HalfkaK5Ft2048,Self::HalfkaK5Ft2304,Self::HalfkaK8,Self::HalfkaK8Ft1536,Self::HalfkaK8Ft2048,Self::HalfkaK8Ft2304,Self::HalfkaK8Hand4,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
-                Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304] {
+                Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304,Self::Cyf1536H64K4] {
                 if canonical.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
             }
             Err(format!("unsupported SFNN2 reference arch: {s}"))
         }
     }
     fn width(self) -> usize {
-        match self { Self::Halfka | Self::HalfkaK5 | Self::HalfkaK8 | Self::HalfkaK8Hand4 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::HalfkaK8Ft1536 | Self::Cyf1536 => 1536,
+        match self { Self::Halfka | Self::HalfkaK5 | Self::HalfkaK8 | Self::HalfkaK8Hand4 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::HalfkaK8Ft1536 | Self::Cyf1536 | Self::Cyf1536H64K4 => 1536,
             Self::Halfka2048 | Self::HalfkaK5Ft2048 | Self::HalfkaK8Ft2048 | Self::Cyf2048 => 2048, Self::Halfka2304 | Self::HalfkaK5Ft2304 | Self::HalfkaK8Ft2304 | Self::Cyf2304 => 2304 }
     }
     fn is_k5(self) -> bool { matches!(self, Self::HalfkaK5 | Self::HalfkaK5Ft1536 | Self::HalfkaK5Ft2048 | Self::HalfkaK5Ft2304) }
     fn is_k8(self) -> bool { matches!(self, Self::HalfkaK8 | Self::HalfkaK8Ft1536 | Self::HalfkaK8Ft2048 | Self::HalfkaK8Ft2304) }
-    fn is_cyf(self) -> bool { matches!(self, Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304) }
+    fn is_cyf(self) -> bool { matches!(self, Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304 | Self::Cyf1536H64K4) }
+    fn h2(self) -> usize { if self == Self::Cyf1536H64K4 { 64 } else { 32 } }
     fn name(self) -> String {
-        if self == Self::HalfkaK8Hand4 { "SFNNV20_HALFKAHM2_1024_16_32_K8K8_PROGRESS8_HAND4".into() }
+        if self == Self::Cyf1536H64K4 { "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1536_16_64_K4K4".into() }
+        else if self == Self::HalfkaK8Hand4 { "SFNNV20_HALFKAHM2_1024_16_32_K8K8_PROGRESS8_HAND4".into() }
         else if self.is_cyf() { format!("SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
         else { format!("SFNNV20_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k8() { "K8K8" } else if self.is_k5() { "K5K5" } else { "K3K3" }) }
     }
@@ -65,10 +68,10 @@ impl ReferenceArch {
         self.feature().base_input_size()
     }
     fn stacks(self) -> usize {
-        if self == Self::HalfkaK8Hand4 { 2048 } else if self.is_cyf() { 8 } else if self.is_k8() { 512 } else if self.is_k5() { 200 } else { 72 }
+        if self == Self::Cyf1536H64K4 { 16 } else if self == Self::HalfkaK8Hand4 { 2048 } else if self.is_cyf() { 8 } else if self.is_k8() { 512 } else if self.is_k5() { 200 } else { 72 }
     }
     fn layerstack(self) -> Result<LayerStackMode, String> {
-        parse_sfnn_layerstack_spec(if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
+        parse_sfnn_layerstack_spec(if self == Self::Cyf1536H64K4 { "k4k4" } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
     }
 }
 
@@ -194,6 +197,7 @@ fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
 }
 
 fn progress_fingerprint(path: &Path) -> Result<(u64, u64), String> {
+    if path.as_os_str().is_empty() { return Ok((0, 0)); }
     let bytes = std::fs::read(path).map_err(|e| format!("progress.bin {}: {e}", path.display()))?;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in &bytes {
@@ -297,10 +301,10 @@ fn make_sfnn2_packed_runner(
         if state.ft.shape != expected { return Err("packed Threat checkpoint FT layout differs".into()); }
         &state.dense.snapshot.weights
     } else {
-        let mut model = sfnn2_init::InitialModel::new_with_partial_threat(sfnn2_init::Shape {
+        let mut model = sfnn2_init::InitialModel::new_with_partial_threat_h2(sfnn2_init::Shape {
             physical_rows: arch.rows(), virtual_rows: 1629, width: arch.width(),
             stacks: arch.stacks(), shared_l1: true,
-        }, layout, seed).map_err(str::to_owned)?;
+        }, layout, seed, arch.h2()).map_err(str::to_owned)?;
         if pair {
             model.groups.push(vec![0.0; 8 * 16 * arch.width()]);
             model.groups.push(vec![0.0; 8 * 16]);
@@ -530,7 +534,9 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
     if args.resume.is_none() { args.resume = Some(false); }
     let identity = ReferenceArgs {
         arch: args.train_arch().ok_or("SFNN2 architecture missing")?.cli_name(),
-        teacher: args.teacher.clone(), progress_bin: args.sfnn_progress_bin.clone().ok_or("SFNN2 requires sfnn_progress_bin")?,
+        teacher: args.teacher.clone(), progress_bin: if args.train_arch() == Some(TrainArch::Sfnn2(Sfnn2Arch::CyfFt1536H64K4)) {
+            PathBuf::new()
+        } else { args.sfnn_progress_bin.clone().ok_or("SFNN2 requires sfnn_progress_bin")? },
         steps: 1, batch_size: effective_batch_size(&args), lr: args.lr, device: args.cuda_cpp_device, seed: 1,
         score_drop_abs: args.score_drop_abs, checkpoint_out: None, nn_bin_out: None, resume_from: None,
         test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
@@ -555,6 +561,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         Some((width, args.sfnn_threat_factorizer))
     } else { None };
+    if arch == ReferenceArch::Cyf1536H64K4 && (packed_layout.is_none() || !sfnn2_pair_setting(args)?) {
+        return Err("SFNNv20 1536-16-64 k4k4 requires packed Threat and pair L1 factorizer".into());
+    }
     if let Some((width, factorizer)) = packed_layout {
         let export = if width == arch.width() { "full-width nn.bin" } else { "partial-width nn.bin requires engine support" };
         eprintln!("  SFNN2 Threat: width={width}/{} factorizer={} ({export})", arch.width(), factorizer);
@@ -564,7 +573,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         || args.initial_state.is_some() || args.initial_dataloader_pos.is_some() || args.transfer_radam_momentum
         || !matches!(args.optimizer, OptimizerKind::RAdam | OptimizerKind::AdamW) || args.lambda != 1.0 || args.batches_per_update != 1
         || !args.ft_factorizer || args.ft_factorizer_alpha != 1.0
-        || args.teacher != identity_args.teacher || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
+        || args.teacher != identity_args.teacher || args.sfnn_progress_bin.as_deref().unwrap_or(Path::new("")) != identity_args.progress_bin
         || effective_batch_size(args) != identity_args.batch_size || args.lr.to_bits() != identity_args.lr.to_bits()
         || identity_args.batch_size == 0 || identity_args.batch_size > 65_536 || args.score_drop_abs != identity_args.score_drop_abs
         || args.train_arch().is_none_or(|a| !a.cli_name().eq_ignore_ascii_case(&identity_args.arch))
@@ -666,7 +675,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             segments.push((start, chunk.cumulative_steps, segment_args, identity));
         }
     }
-    let progress = read_sfnn_progress_params_from_progress_bin(&identity_args.progress_bin)?;
+    let progress = if identity_args.progress_bin.as_os_str().is_empty() { None } else {
+        Some(read_sfnn_progress_params_from_progress_bin(&identity_args.progress_bin)?) };
     let loss_config = scheduled_loss(args)?;
     let layerstack = arch.layerstack()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
@@ -691,7 +701,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         lambda: 1.0, scale: 400.0,
         win_rate_model: !matches!(loss_config, ReferenceLoss::Legacy),
         wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target, ReferenceLoss::Stockfish2026 => stockfish_teacher_target() },
-        hard_progress_params: Some(progress), score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
+        hard_progress_params: progress, score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: identity_args.seed, profile_prepare: false,
     };
     let ctx = Context::new(identity_args.device).map_err(|e| e.to_string())?;
@@ -1385,7 +1395,7 @@ fn write_numbered_checkpoint_impl(
     }
     if !identity_args.arch.eq_ignore_ascii_case(&expected_arch)
         || args.teacher != identity_args.teacher
-        || args.sfnn_progress_bin.as_ref() != Some(&identity_args.progress_bin)
+        || args.sfnn_progress_bin.as_deref().unwrap_or(Path::new("")) != identity_args.progress_bin
         || effective_batch_size(args) != state.shape.batch
         || state.shape.active != reference_arch.feature().max_active()
         || state.shape.rows != if packed.is_some() { 1 } else { reference_arch.rows() + 1629 }
@@ -1436,9 +1446,12 @@ fn write_numbered_checkpoint_impl(
             .map_err(|e| format!("failed to save SFNN2 superbatch length: {e}"))?;
         std::fs::write(tmp.join("learn.log"), format!("{LEARN_LOG_HEADER}\n{}", sfnn2_learn_log_row(args, log, quantized_metrics)))
             .map_err(|e| format!("failed to save SFNN2 learn log: {e}"))?;
-        std::fs::copy(&identity_args.progress_bin, tmp.join("progress.bin"))
-            .map_err(|e| format!("failed to save SFNN2 progress.bin: {e}"))?;
-        if progress_fingerprint(&tmp.join("progress.bin"))? != (saved.identity.progress_size, saved.identity.progress_hash)
+        if !identity_args.progress_bin.as_os_str().is_empty() {
+            std::fs::copy(&identity_args.progress_bin, tmp.join("progress.bin"))
+                .map_err(|e| format!("failed to save SFNN2 progress.bin: {e}"))?;
+        }
+        let saved_progress = if identity_args.progress_bin.as_os_str().is_empty() { (0,0) } else { progress_fingerprint(&tmp.join("progress.bin"))? };
+        if saved_progress != (saved.identity.progress_size, saved.identity.progress_hash)
             || input_identity(identity_args)? != saved.identity
         {
             return Err("SFNN2 teacher or progress.bin changed while saving".into());
@@ -1497,7 +1510,7 @@ fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout
         .ok_or_else(|| format!("invalid SFNN2 checkpoint directory {}", dir.display()))?;
     let arch = ReferenceArch::parse(&args.arch)?;
     let expected_size = 12 + arch.name().len() + 4 + 2*arch.width() + arch.rows()*arch.width()
-        + arch.stacks()*(4 + 16*4 + 16*arch.width() + 32*4 + 32*32 + 4 + 96);
+        + arch.stacks()*(4 + 16*4 + 16*arch.width() + arch.h2()*4 + 32*arch.h2() + 4 + 32+2*arch.h2());
     let legacy_size = expected_size - ("SFNNV20".len() - "SFNN2".len());
     let compact_size = packed_layout.and_then(|(width, _)| {
         if width == 0 || width >= arch.width() || width % 2 != 0 { return None; }
@@ -1513,7 +1526,7 @@ fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout
         Err(error) => return Err(format!("SFNN2 nn.bin: {error}")),
     }
     let identity = input_identity(args)?;
-    let sidecar_progress = progress_fingerprint(&dir.join("progress.bin"))?;
+    let sidecar_progress = if args.progress_bin.as_os_str().is_empty() { (0,0) } else { progress_fingerprint(&dir.join("progress.bin"))? };
     if sidecar_progress != (identity.progress_size, identity.progress_hash)
         || saved_epoch_superbatches(dir, epoch).is_none_or(|count| superbatch == 0 || superbatch > count)
     {
@@ -1851,7 +1864,7 @@ fn validate_reference(
         println!("  [qstats] mode=gpu-sfnn2 positions={} ft_upper={:.4}% l1_upper={:.4}% l1_square_upper={:.4}% l2_upper={:.4}% l2_square_upper={:.4}%",
             saturation.positions, 100.0 * saturation.ft_upper as f64 / (n * (2 * runner.width()) as f64),
             100.0 * saturation.l1_upper as f64 / (n * 16.0), 100.0 * saturation.l1_square_upper as f64 / (n * 16.0),
-            100.0 * saturation.l2_upper as f64 / (n * 32.0), 100.0 * saturation.l2_square_upper as f64 / (n * 32.0));
+            100.0 * saturation.l2_upper as f64 / (n * runner.h2() as f64), 100.0 * saturation.l2_square_upper as f64 / (n * runner.h2() as f64));
     }
     let scores: Vec<i16> = positions.iter().map(|p| p.score()).collect();
     let outcomes: Vec<i8> = positions.iter().map(|p| p.game_result()).collect();
@@ -1866,7 +1879,8 @@ fn fold_sfnn2_pair_l1(arch: ReferenceArch, residual: &[f32], shared: &[f32], axi
         let mut out = vec![0.0; residual.len()];
         for b in 0..stacks {
             let p = b % 8; let king = (b / 8) % 64; let hand = b / 512;
-            let terms = if stacks == 72 { vec![king/3, 3+king%3, 6+p*9+king, 78+p] }
+            let terms = if stacks == 16 { vec![b/4, 4+b%4] }
+                else if stacks == 72 { vec![king/3, 3+king%3, 6+p*9+king, 78+p] }
                 else if stacks == 200 { vec![king/5, 5+king%5, 10+p*25+king, 210+p] }
                 else if stacks == 512 { vec![king/8, 8+king%8, 16+p*64+king, 528+p] }
                 else if stacks == 2048 { vec![king/8, 8+king%8, 16+hand/2, 18+hand%2, 20+hand*64+king, 276+p*64+king, 788+p*4+hand, 820+p] } else { vec![p] };
@@ -1963,6 +1977,56 @@ fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_che
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "full FT1536 Threat512 CUDA integration; writes temporary checkpoints"]
+    fn cyf_1536_16_64_k4_saved_training_resumes_without_progress() {
+        let teacher=std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root=std::env::temp_dir().join(format!("bulletou-k4-1536-h64-{}-{nonce}",std::process::id()));
+        let arch=ReferenceArch::Cyf1536H64K4.name();
+        let mut args=Args::try_parse_from(["bulletou","--teacher",&teacher,"--arch",&arch,
+            "--batch-size","4","--positions-per-superbatch","4","--superbatches","1","--max-epochs","1",
+            "--save-rate","1","--output",root.to_str().unwrap(),"--resume","false","--teacher-shuffle-buffer-sbs","0",
+            "--buffer-mb","1","--threads","2","--loader-threads","2","--batch-queue-size","1","--optimizer","adamw",
+            "--lr","0.001","--lr-min","0.0001","--loss","stockfish-2026","--score-drop-abs","0",
+            "--sfnn-threat-width","512","--sfnn-threat-factorizer","--sfnn-l1-factorizer","pair","--sfnn-qat","true",
+            "--test-teacher",&teacher,"--test-positions","5","--test-sample","sequential",
+            "--validation-rate","1","--quantized-validation-rate","1"]).unwrap();
+        args.all_optim=std::env::var("BULLETOU_PACKED_TEST_ALL_OPTIM").map_or(true,|v| v!="false");
+        let identity=ReferenceArgs {arch:arch.clone(),teacher:teacher.clone(),progress_bin:PathBuf::new(),steps:2,batch_size:4,
+            lr:0.001,device:0,seed:1,score_drop_abs:0,checkpoint_out:None,nn_bin_out:None,resume_from:None,
+            test_teacher:Some(teacher),test_positions:5,validation_every:0,checkpoint_every:0,checkpoint_dir:None,trace_updates:false};
+        let first=run_scheduled_batches(&args,&identity).unwrap(); assert_eq!(first.len(),1);
+        let checkpoint=root.join("0001-0001sb");
+        assert!(checkpoint.join("nn.bin").is_file()); assert!(!checkpoint.join("progress.bin").exists());
+        let (_,packed)=load_numbered_checkpoint_impl(&checkpoint,&identity,Some((512,true))).unwrap();
+        let packed=packed.unwrap(); assert_eq!(packed.dense.snapshot.weights[5].len(),16*64);
+        // Compare integer evaluation of the exported file against the live
+        // quantized GPU path, including both king buckets and Threat rows.
+        let net=sfnn2_file::Network::read_layout_with_h2(std::io::BufReader::new(std::fs::File::open(checkpoint.join("nn.bin")).unwrap()),
+            &arch,ReferenceArch::Cyf1536H64K4.rows(),16,1536,64).unwrap();
+        let positions=read_teacher_positions_prefix(&identity.teacher,4).unwrap();
+        let features=build_sfnn_validation_fast_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None).unwrap();
+        let ctx=Context::new(0).unwrap();
+        let runner=make_sfnn2_packed_runner(&ctx,ReferenceArch::Cyf1536H64K4,4,features.layout.max_active,1,512,true,true,Some(&packed)).unwrap();
+        let gpu=runner.forward(&ctx,sfnn2_runner::Batch {stm:&features.stm,nstm:&features.nstm,buckets:&features.buckets,
+            targets:&features.targets,entry_weights:&features.weights},true).unwrap();
+        for i in 0..4 {
+            let start=i*features.layout.max_active; let end=start+features.layout.max_active;
+            let active=|v:&[i32]| v[start..end].iter().copied().filter(|x| *x>=0).map(|x| x as usize).collect::<Vec<_>>();
+            let us=bulletou_lib::sfnn2_reference::integer_ft(1536,&net.ft_weights,&net.ft_bias,&active(&features.stm)).unwrap();
+            let them=bulletou_lib::sfnn2_reference::integer_ft(1536,&net.ft_weights,&net.ft_bias,&active(&features.nstm)).unwrap();
+            let b=&net.buckets[features.buckets[i] as usize];
+            let raw=bulletou_lib::sfnn2_reference::integer_forward(&[us,them].concat(),16,64,&b.w1,&b.b1,&b.w2,&b.b2,&b.w3,b.b3).unwrap();
+            assert!((gpu[i]-raw as f32/16384.0).abs()<1e-6,"position {i}");
+        }
+        drop(runner); drop(net); drop(packed);
+        args.resume=Some(true); args.max_epochs=Some(2);
+        let second=run_scheduled_batches(&args,&identity).unwrap(); assert_eq!(second.len(),1);
+        assert!(root.join("0002-0001sb").join("nn.bin").is_file());
+        assert!(root.starts_with(std::env::temp_dir())); std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     #[ignore = "CUDA test allocates a full FT1024 CYF model"]

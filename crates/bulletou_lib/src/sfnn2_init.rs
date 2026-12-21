@@ -38,6 +38,12 @@ impl InitialModel {
     /// Shared FT and L1 factorizer rows start at zero, as in the full-width path.
     pub fn new_with_partial_threat(shape: Shape, layout: crate::sfnn2_threat::PackedLayout,
         seed: u64) -> Result<Self, &'static str> {
+        Self::new_with_partial_threat_h2(shape, layout, seed, 32)
+    }
+
+    pub fn new_with_partial_threat_h2(shape: Shape, layout: crate::sfnn2_threat::PackedLayout,
+        seed: u64, h2: usize) -> Result<Self, &'static str> {
+        if !matches!(h2, 32 | 64) { return Err("invalid SFNN2 L2 width"); }
         if layout != crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
             layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer)? {
             return Err("invalid partial Threat initialization layout");
@@ -62,12 +68,13 @@ impl InitialModel {
         let ft_bias = rng.vec(shape.width, 1.0 / (physical_rows as f32).sqrt());
         let l1_limit = 1.0 / (shape.width as f32).sqrt();
         let l2_limit = 1.0 / 32.0_f32.sqrt();
-        let out_limit = 1.0 / 96.0_f32.sqrt();
+        let output_width = 32 + 2*h2;
+        let out_limit = 1.0 / (output_width as f32).sqrt();
         let l1 = rng.vec(16 * shape.width, l1_limit).repeat(shape.stacks);
         let b1 = rng.vec(16, l1_limit).repeat(shape.stacks);
-        let l2 = rng.vec(32 * 32, l2_limit).repeat(shape.stacks);
-        let b2 = rng.vec(32, l2_limit).repeat(shape.stacks);
-        let output = rng.vec(96, out_limit).repeat(shape.stacks);
+        let l2 = rng.vec(32 * h2, l2_limit).repeat(shape.stacks);
+        let b2 = rng.vec(h2, l2_limit).repeat(shape.stacks);
+        let output = rng.vec(output_width, out_limit).repeat(shape.stacks);
         let mut groups = vec![ft, ft_bias, l1, b1, l2, b2, output, vec![0.0; shape.stacks]];
         if shape.shared_l1 {
             groups.push(vec![0.0; 16 * shape.width]);
@@ -141,6 +148,10 @@ mod tests {
         }
         assert_eq!(&model.groups[2][..64], &model.groups[2][64..]);
         assert_eq!(model.groups, InitialModel::new_with_partial_threat(shape, layout, 17).unwrap().groups);
+        let model64 = InitialModel::new_with_partial_threat_h2(shape, layout, 17, 64).unwrap();
+        assert_eq!((model64.groups[4].len(), model64.groups[5].len(), model64.groups[6].len()), (2*32*64, 2*64, 2*160));
+        assert_eq!(&model64.groups[4][..2048], &model64.groups[4][2048..]);
+        assert!(model64.groups[6].iter().all(|v| v.abs() <= 1.0/160.0_f32.sqrt()));
         let mut bad = layout; bad.elements -= 1;
         assert!(InitialModel::new_with_partial_threat(shape, bad, 17).is_err());
         assert!(InitialModel::new_with_partial_threat(Shape { width: 8, ..shape }, layout, 17).is_err());

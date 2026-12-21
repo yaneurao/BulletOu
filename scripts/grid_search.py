@@ -324,7 +324,7 @@ def check_settings(settings: dict) -> None:
         arch = str(settings.get("arch", "")).upper()
         if not arch.startswith(("SFNNV20_", "SFNN2_")) or "_CYF_THREATFULL_NEE_CYF_EK_" not in arch:
             raise ValueError("Threat width/factorizer requires an SFNNv20 CYF ThreatFull NEE CYF_EK architecture")
-        match = re.search(r"_(\d+)_16_32_PROGRESS8$", arch)
+        match = re.search(r"_(\d+)_16_(?:32_PROGRESS8|64_K4K4)$", arch)
         if match and threat_width is not None and threat_width > int(match.group(1)):
             raise ValueError("sfnn_threat_width cannot exceed the FT width")
     if settings.get("backend", "cuda-cpp") != "cuda-cpp":

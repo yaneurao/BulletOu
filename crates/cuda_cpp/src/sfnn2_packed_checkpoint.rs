@@ -126,15 +126,20 @@ fn validate_dense_frame(file: &mut File, len: u64) -> io::Result<()> {
     if len < 88 { return Err(invalid("dense checkpoint frame too short")); }
     file.seek(SeekFrom::Start(HEADER))?;
     let mut magic = [0; 8]; file.read_exact(&mut magic)?;
-    let pair = match &magic { b"BOSF2S02" => false, b"BOSF2S05" => true,
+    let pair = match &magic { b"BOSF2S02" => false, b"BOSF2S05" | b"BOSF2S07" => true,
         _ => return Err(invalid("unsupported dense checkpoint frame")) };
     let mut dim = || usize::try_from(number(file)?).map_err(|_| invalid("dense dimension overflow"));
     let shape = Shape { batch: dim()?, active: dim()?, rows: dim()?, width: dim()?, stacks: dim()? };
     if shape.rows != 1 { return Err(invalid("dense checkpoint FT placeholder must have one row")); }
     let mut sizes = shape.lengths()?.to_vec();
+    if &magic == b"BOSF2S07" {
+        sizes[4] = shape.stacks * 32 * 64;
+        sizes[5] = shape.stacks * 64;
+        sizes[6] = shape.stacks * 160;
+    }
     sizes.extend([16 * shape.width, 16]);
     if pair {
-        let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 => 8,
+        let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8,
             _ => return Err(invalid("invalid dense pair layout")) };
         sizes.extend([axes * 16 * shape.width, axes * 16]);
     }
@@ -218,5 +223,20 @@ mod tests {
         state.save_new(&path).unwrap();
         assert_eq!(PackedCheckpoint::load(&path).unwrap(), state);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn k4_h64_packed_frame_preflight_and_resume() {
+        let mut state=fixture(); state.dense.shape.stacks=16;
+        let mut sizes=state.dense.shape.lengths().unwrap().to_vec();
+        sizes[4]=16*32*64; sizes[5]=16*64; sizes[6]=16*160;
+        sizes.extend([16*2,16,8*16*2,8*16]);
+        state.dense.snapshot.weights=sizes.iter().enumerate().map(|(i,&n)| vec![if i<2 {0.0}else{0.125};n]).collect();
+        state.dense.snapshot.optimizer=sizes.iter().map(|&n| RangerParamStateReadback {
+            momentum:vec![0.0;n],velocity:vec![0.0;n],slow_params:vec![0.0;n] }).collect();
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!("bulletou-packed-k4-h64-{}-{nonce}.bin",std::process::id()));
+        state.save_new(&path).unwrap(); assert_eq!(peek_ft_shape(&path).unwrap(),state.ft.shape);
+        assert_eq!(PackedCheckpoint::load(&path).unwrap(),state); fs::remove_file(path).unwrap();
     }
 }

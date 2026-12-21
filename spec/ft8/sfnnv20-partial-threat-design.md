@@ -1,5 +1,11 @@
 # SFNNv20 Threat部分幅とThreat factorizer
 
+## 1536-16-64 k4k4
+
+`SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_64_k4k4` は進行度ファイルを使わず、玉の正規化段を1〜3、4〜7、8、9の4区分に分け、手番側 × 相手側の16 bucketを使用する。`sfnn_threat_width` は例えば512を指定し、`sfnn_threat_factorizer` を選択できる。このarchの現行実装は packed Threat と `sfnn_l1_factorizer: "pair"` を必要とする。後段L2には64 unit、出力の入力には32 + 128 = 160値を使う。checkpointのdenseフレームは64 unitを示す `BOSF2S07` を用い、既存32 unitの形式と区別する。
+
+部分幅 `nn.bin` の読み込みにはやねうら王側のThreatWidth対応が必要。出力したファイルのBulletOu CPU整数評価とGPU整数評価は実教師4局面で一致することを確認した。やねうら王との評価値一致は対応後に別途検証する。
+
 ## 対象と設定
 
 `SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8` と同じCYF ThreatFull NEE CYF_EK系のSFNNv20を対象とする。設定例:
