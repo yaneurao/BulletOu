@@ -232,6 +232,57 @@ pub(crate) fn forward_backward_shared_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_16_64_last_unit_has_correct_forward_and_gradient() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let x = f(&[0.25, 0.5]); let buckets = I32Buffer::from_host(&ctx, &[0]).unwrap();
+        let w1 = f(&vec![0.0;32]); let b1 = f(&vec![0.5;16]);
+        let w2 = f(&vec![0.0;2048]); let b2 = f(&vec![0.5;64]);
+        let mut output_w = vec![0.0;160]; output_w[32+63] = 0.25; output_w[32+64+63] = 0.5;
+        let w3 = f(&output_w); let b3 = f(&[0.0]); let out = F32Buffer::new(&ctx,1).unwrap();
+        let g = f(&[1.0]); let gx = F32Buffer::new(&ctx,2).unwrap();
+        let gw1 = F32Buffer::new(&ctx,32).unwrap(); let gb1 = F32Buffer::new(&ctx,16).unwrap();
+        let gw2 = F32Buffer::new(&ctx,2048).unwrap(); let gb2 = F32Buffer::new(&ctx,64).unwrap();
+        let gw3 = F32Buffer::new(&ctx,160).unwrap(); let gb3 = F32Buffer::new(&ctx,1).unwrap();
+        forward_backward(&ctx,&x,&buckets,Weights { w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3 },&out,
+            Some(Gradients { upstream:&g,input:&gx,w1:&gw1,b1:&gb1,w2:&gw2,b2:&gb2,w3:&gw3,b3:&gb3 }),1,2,1).unwrap();
+        assert!((out.download(&ctx).unwrap()[0]-0.3125).abs()<1e-6);
+        assert!((gb2.download(&ctx).unwrap()[63]-0.75).abs()<1e-6);
+        assert!((gw3.download(&ctx).unwrap()[159]-0.5).abs()<1e-6);
+    }
+    #[test]
+    fn dense_16_64_agrees_with_16_32_when_extra_units_are_zero() {
+        let ctx=Context::new(0).unwrap();
+        let f=|v:&[f32]| F32Buffer::from_host(&ctx,v).unwrap();
+        let x=f(&[0.25,0.5]); let bucket=I32Buffer::from_host(&ctx,&[0]).unwrap();
+        let w1=f(&vec![0.02;32]); let b1=f(&vec![0.1;16]);
+        let w2_32=f(&vec![0.02;1024]); let b2_32=f(&vec![0.1;32]);
+        let mut w2=vec![0.0;2048]; w2[..1024].fill(0.02);
+        let mut b2=vec![0.0;64]; b2[..32].fill(0.1);
+        let w2_64=f(&w2); let b2_64=f(&b2);
+        let w3_32=f(&vec![0.03;96]); let mut w3=vec![0.0;160];
+        w3[..64].fill(0.03); w3[96..128].fill(0.03);
+        let w3_64=f(&w3); let b3=f(&[0.0]);
+        for mode in 0..=2 {
+            let mut outputs=Vec::new();
+            for h2 in [32,64] {
+                let out=F32Buffer::new(&ctx,1).unwrap(); let cache=F32Buffer::new(&ctx,49+3*h2).unwrap();
+                let g=f(&[1.0]); let gx=F32Buffer::new(&ctx,2).unwrap();
+                let gw1=F32Buffer::new(&ctx,32).unwrap(); let gb1=F32Buffer::new(&ctx,16).unwrap();
+                let gw2=F32Buffer::new(&ctx,32*h2).unwrap(); let gb2=F32Buffer::new(&ctx,h2).unwrap();
+                let gw3=F32Buffer::new(&ctx,32+2*h2).unwrap(); let gb3=F32Buffer::new(&ctx,1).unwrap();
+                let (w2,b2,w3)=if h2==32 { (&w2_32,&b2_32,&w3_32) } else { (&w2_64,&b2_64,&w3_64) };
+                let weights=|| Weights{w1:&w1,b1:&b1,w2,b2,w3,b3:&b3};
+                forward_backward_shared_mode(&ctx,&x,&bucket,weights(),&out,None,1,2,1,mode,None,Some(&cache),None,false).unwrap();
+                forward_backward_shared_mode(&ctx,&x,&bucket,weights(),&out,Some(Gradients{upstream:&g,input:&gx,w1:&gw1,b1:&gb1,w2:&gw2,b2:&gb2,w3:&gw3,b3:&gb3}),1,2,1,mode,None,Some(&cache),None,false).unwrap();
+                outputs.push((out.download(&ctx).unwrap()[0],gb1.download(&ctx).unwrap(),gb2.download(&ctx).unwrap()));
+            }
+            assert!((outputs[0].0-outputs[1].0).abs()<1e-6, "mode {mode}");
+            for (a,b) in outputs[0].1.iter().zip(&outputs[1].1) { assert!((a-b).abs()<1e-6, "mode {mode}"); }
+            for (a,b) in outputs[0].2.iter().zip(&outputs[1].2[..32]) { assert!((a-b).abs()<1e-6, "mode {mode}"); }
+        }
+    }
     // Isolate the environment-controlled kernels in separate processes, so the
     // comparison is safe even when the test harness runs tests concurrently.
     #[test]
