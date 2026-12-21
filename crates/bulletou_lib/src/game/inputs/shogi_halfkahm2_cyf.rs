@@ -109,10 +109,17 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
     }
     if threat {
         let occ = Occupied::from_board(board);
+        let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
         for raw in 0..81 {
             let from = Square(raw);
             let attacker = board.piece_on(from);
             let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
+            let class = ac as usize;
+            let attacker_prefix = THREAT_WIDTHS[..class].iter().sum::<usize>() * 18;
+            let from_norm = [normalize_sq(from, views[0], mirrors[0]), normalize_sq(from, views[1], mirrors[1])];
+            let attack_patterns = [attack_pattern_id(ac, if views[0] == Color::Black { attacker.color } else { attacker.color.opponent() }),
+                attack_pattern_id(ac, if views[1] == Color::Black { attacker.color } else { attacker.color.opponent() })];
+            let from_offsets = [FROM_OFFSET_TABLE.get(attack_patterns[0], from_norm[0]), FROM_OFFSET_TABLE.get(attack_patterns[1], from_norm[1])];
             for_each_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
                 let target = board.piece_on(to);
                 let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
@@ -120,17 +127,12 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
                     let a_side = usize::from(attacker.color != view);
                     let d_side = usize::from(target.color != view);
                     if nee && a_side == 1 && d_side == 1 { continue; }
-                    let mirror = is_hm_mirror(board.king_square(view), view);
-                    let from_n = normalize_sq(from, view, mirror);
-                    let to_n = normalize_sq(to, view, mirror);
-                    let color_n = if view == Color::Black { attacker.color } else { attacker.color.opponent() };
-                    let pattern = attack_pattern_id(ac, color_n);
-                    let class = ac as usize;
-                    let base = a_side * (THREAT_INPUTS / 2) + THREAT_WIDTHS[..class].iter().sum::<usize>() * 18
+                    let to_n = normalize_sq(to, view, mirrors[v]);
+                    let base = a_side * (THREAT_INPUTS / 2) + attacker_prefix
                         + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
-                    let order = ATTACK_ORDER_TABLE.get(pattern, from_n, to_n);
+                    let order = ATTACK_ORDER_TABLE.get(attack_patterns[v], from_norm[v], to_n);
                     debug_assert_ne!(order, u8::MAX);
-                    let index = base + FROM_OFFSET_TABLE.get(pattern, from_n) + order as usize;
+                    let index = base + from_offsets[v] + order as usize;
                     debug_assert!(index < THREAT_INPUTS);
                     emit(v, HALFKA_HM2_DIMENSIONS + index);
                 }

@@ -51,7 +51,7 @@ fn actual_teacher_cursor_resumes_same_next_batch() {
         score_drop_abs: None,
         teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: 1,
-        profile_prepare: false,
+        profile_prepare: false, compact_sparse: false,
     };
     let mut sequential = Vec::new();
     for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, 2, |b| {
@@ -144,7 +144,7 @@ fn train_actual_teacher(qat: bool, factorized: bool, stockfish_init: bool) {
         score_drop_abs: None,
         teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: 1,
-        profile_prepare: false,
+        profile_prepare: false, compact_sparse: false,
     };
     let mut data = Vec::new();
     for_each_cuda_cpp_sfnn_teacher_batch(CudaCppSfnnFeatureKind::Halfka2hm, &config, 2, |b| {

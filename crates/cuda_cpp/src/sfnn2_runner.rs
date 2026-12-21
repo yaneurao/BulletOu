@@ -275,8 +275,7 @@ impl Runner {
     }
 
     fn validate_batch(&self, b: &Batch<'_>) -> Result<Option<usize>> {
-        if b.stm.len() != self.batch * self.active
-            || b.nstm.len() != self.batch * self.active
+        if (self.packed_ft.is_none() && (b.stm.len() != self.batch * self.active || b.nstm.len() != self.batch * self.active))
             || b.buckets.len() != self.batch
             || b.targets.len() != self.batch
             || b.entry_weights.len() != self.batch
@@ -1396,17 +1395,20 @@ mod tests {
     #[ignore = "CUDA packed Threat transpose comparison"]
     fn packed_k4_h2_64_transpose_matches_original_updates() {
         let ctx=Context::new(0).unwrap();
-        let shape=sfnn2_threat::PackedFtShape {batch:2,active:2,width:4,threat_width:2,piece_rows:1,ek_rows:0,shared_piece_rows:1,threat_factorizer:true,fake_quant:false};
+        let shape=sfnn2_threat::PackedFtShape {batch:2,active:4,width:4,threat_width:2,piece_rows:1,ek_rows:0,shared_piece_rows:1,threat_factorizer:true,fake_quant:false};
         let ft=vec![0.01;shape.weight_elements().unwrap()]; let bias=vec![0.2;4];
         let l1=vec![0.01;16*16*4]; let b1=vec![0.1;16*16]; let l2=vec![0.02;16*32*64];
         let b2=vec![0.1;16*64]; let out=vec![0.01;16*160]; let b3=vec![0.0;16];
         let create=|| Runner::new_with_packed_threat(&ctx,shape,16,&ft,&bias,InitialWeights {ft:&[],ft_bias:&[],l1:&l1,l1_bias:&b1,l2:&l2,l2_bias:&b2,output:&out,output_bias:&b3}).unwrap()
             .with_shared_l1(&ctx,&[0.0;64],&[0.0;16]).unwrap().with_pair_l1(&ctx,&[0.0;512],&[0.0;128]).unwrap();
         let batch=|| Batch {stm:&[0,1,0,-1],nstm:&[0,-1,0,1],buckets:&[0,15],targets:&[0.8,0.7],entry_weights:&[1.0;2]};
-        for qat in [false,true] {
+        let full_batch=|| Batch {stm:&[0,1,-1,-1,0,-1,-1,-1],nstm:&[0,-1,-1,-1,0,1,-1,-1],buckets:&[0,15],targets:&[0.8,0.7],entry_weights:&[1.0;2]};
+        for (qat,half) in [(false,false),(true,false),(false,true),(true,true)] {
             let base=create(); let mut transposed=create(); transposed.transpose_ft=true;
+            base.set_ft_half_moments(&ctx,half).unwrap(); base.set_ft_half_gradients(half);
+            transposed.set_ft_half_moments(&ctx,half).unwrap(); transposed.set_ft_half_gradients(half);
             let params=RangerUpdateParams {radam:RAdamUpdateParams {step:1,learning_rate:0.001,..Default::default()},lookahead_period:u64::MAX,..Default::default()};
-            base.step_with_qat_lrs_optimizer(&ctx,batch(),params,ScalarLossKind::BceWithLogits,1.0,qat,LayerLrMultipliers::default(),true).unwrap();
+            base.step_with_qat_lrs_optimizer(&ctx,full_batch(),params,ScalarLossKind::BceWithLogits,1.0,qat,LayerLrMultipliers::default(),true).unwrap();
             transposed.step_with_qat_lrs_optimizer(&ctx,batch(),params,ScalarLossKind::BceWithLogits,1.0,qat,LayerLrMultipliers::default(),true).unwrap();
             let (a,fa)=base.snapshot_packed(&ctx).unwrap(); let (b,fb)=transposed.snapshot_packed(&ctx).unwrap();
             for (x,y) in a.weights.iter().zip(&b.weights) { for (&x,&y) in x.iter().zip(y) {assert!((x-y).abs()<1e-6,"qat={qat}: {x} != {y}");} }

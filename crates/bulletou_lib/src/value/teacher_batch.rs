@@ -171,6 +171,8 @@ pub struct SfnnTeacherBatchConfig<'a> {
     pub teacher_shuffle_seed: u64,
     /// Print CPU batch materialisation timing for profiling runs.
     pub profile_prepare: bool,
+    /// Compact CYF sparse rows, with a full-width fallback on overflow.
+    pub compact_sparse: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2916,6 +2918,10 @@ fn prepare_sfnn_fast_batch_from_board_features(
     max_active: usize,
 ) -> FastBatchHost {
     let batch_size = data.len();
+    let full_max_active = max_active;
+    let compact = config.compact_sparse && input_label.starts_with("halfkahm2_cyf") && max_active > 256;
+    // A batch exceeding this provisional bound is rebuilt at the full bound.
+    let max_active = if compact { 256 } else { max_active };
     let sparse_len = max_active * batch_size;
     let progress_bucket_count = config.layerstack_bucket.progress_bucket_count();
     let progress_enabled = progress_bucket_count > 1;
@@ -2946,6 +2952,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
     let layerstack_bucket = config.layerstack_bucket;
     let wrm_score_table = config.win_rate_model.then(|| win_rate_model_score_table(config.wrm_target));
     let zero_records = AtomicUsize::new(0);
+    let overflow = AtomicUsize::new(0);
 
     let fill_chunk = |chunk_index: usize,
                       data_chunk: &[PackedSfenValue],
@@ -2974,6 +2981,10 @@ fn prepare_sfnn_fast_batch_from_board_features(
                 &mut stm_chunk[sparse_offset..sparse_offset + max_active],
                 &mut nstm_chunk[sparse_offset..sparse_offset + max_active],
             );
+            if compact && (stm_count > max_active || nstm_count > max_active) {
+                overflow.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             assert!(
                 stm_count <= max_active && nstm_count <= max_active,
                 "SFNN/{input_label} active feature count exceeded max_active {max_active}"
@@ -3157,6 +3168,12 @@ fn prepare_sfnn_fast_batch_from_board_features(
         }
     }
 
+    if overflow.load(Ordering::Relaxed) != 0 {
+        let mut fallback = config.clone();
+        fallback.compact_sparse = false;
+        return prepare_sfnn_fast_batch_from_board_features(input_label, data, &fallback, pool,
+            fill_features, input_size, full_max_active);
+    }
     let skipped = zero_records.load(Ordering::Relaxed);
     if skipped != 0 {
         eprintln!("  WARN: ignored {skipped} all-zero teacher records in this batch (zero loss weight; source positions retained)");
@@ -3308,6 +3325,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compact_cyf_batch_matches_full_and_retries_overflow() {
+        use crate::game::inputs::{CYF_INPUTS, CYF_MAX_ACTIVE, fill_halfkahm2_cyf_indices};
+        fn crowded(_: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32]) -> (usize, usize) {
+            for (i, v) in stm.iter_mut().take(300).enumerate() { *v = i as i32; }
+            for (i, v) in nstm.iter_mut().take(300).enumerate() { *v = (299-i) as i32; }
+            (300, 300)
+        }
+        let mut pos = PackedSfenValue::default();
+        pos.as_bytes_mut()[0] = 8;
+        pos.as_bytes_mut()[1] = 76;
+        for i in 0..54 { let bit = 94 + i * 3 + 1; pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
+        let data = [pos, PackedSfenValue::default()];
+        let mut cfg = sfnn_config();
+        let full = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
+            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
+        cfg.compact_sparse = true;
+        let compact = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
+            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
+        assert_eq!(compact.layout.max_active, 256);
+        for i in 0..data.len() {
+            for (a, b) in [(&compact.stm, &full.stm), (&compact.nstm, &full.nstm)] {
+                let row = &b[i*CYF_MAX_ACTIVE..(i+1)*CYF_MAX_ACTIVE];
+                assert_eq!(&a[i*256..(i+1)*256], &row[..256]);
+                assert!(row[256..].iter().all(|&v| v == -1));
+            }
+        }
+        assert_eq!(compact.targets, full.targets);
+        assert_eq!(compact.weights, full.weights);
+        assert_eq!(compact.buckets, full.buckets);
+        let retry = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
+            crowded, CYF_INPUTS, CYF_MAX_ACTIVE);
+        assert_eq!(retry.layout.max_active, CYF_MAX_ACTIVE);
+        assert_eq!(retry.stm[299], 299);
+        assert_eq!(retry.nstm[299], 0);
+        assert_eq!(retry.weights[1], 0.0);
+    }
+
     fn tmp_teacher_path(name: &str, ext: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("bulletou_teacher_batch_test_{name}"));
         let _ = fs::remove_dir_all(&dir);
@@ -3375,7 +3430,7 @@ mod tests {
             score_drop_abs: Some(32_000),
             teacher_shuffle_buffer_batches: 0,
             teacher_shuffle_seed: 0,
-            profile_prepare: false,
+            profile_prepare: false, compact_sparse: false,
         }
     }
 

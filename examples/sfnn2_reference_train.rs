@@ -702,8 +702,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         win_rate_model: !matches!(loss_config, ReferenceLoss::Legacy),
         wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target, ReferenceLoss::Stockfish2026 => stockfish_teacher_target() },
         hard_progress_params: progress, score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
-        teacher_shuffle_seed: identity_args.seed, profile_prepare: false,
+        teacher_shuffle_seed: identity_args.seed, profile_prepare: false, compact_sparse: packed_layout.is_some(),
     };
+    let model_active = arch.feature().max_active();
     let ctx = Context::new(identity_args.device).map_err(|e| e.to_string())?;
     if let Some(state) = restored.as_ref() {
         let _lock = lock_summary_for_update(&output).map_err(|e| format!("summary lock: {e}"))?;
@@ -734,10 +735,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if runner.is_none() {
             runner = Some(if let Some((width, factorizer)) = packed_layout {
                 restored.take();
-                make_sfnn2_packed_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
+                make_sfnn2_packed_runner(&ctx, arch, b.layout.batch_size, model_active,
                     identity_args.seed, width, factorizer, sfnn2_pair_setting(args)?, packed_restored.take().as_ref())?
             } else {
-                make_sfnn2_runner(&ctx, arch, b.layout.batch_size, b.layout.max_active,
+                make_sfnn2_runner(&ctx, arch, b.layout.batch_size, model_active,
                     identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?
             });
         }
@@ -780,9 +781,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if periodic_ft_clip_due(args.sfnn2_ft_clip_interval, global_step) {
             let before = if args.verbose { Some(r.ft_range_stats(&ctx).map_err(|e| e.to_string())?) } else { None };
             let sample = if args.verbose { validation_positions.as_deref().map(|p| &p[..p.len().min(identity_args.batch_size)]) } else { None };
-            let before_metrics = sample.map(|p| validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
+            let before_metrics = sample.map(|p| validate_reference(r, &ctx, identity_args.batch_size, model_active,
                 layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config, false)).transpose()?;
-            let before_fake = sample.map(|p| validate_fake_sample(r, &ctx, identity_args.batch_size, b.layout.max_active,
+            let before_fake = sample.map(|p| validate_fake_sample(r, &ctx, identity_args.batch_size, model_active,
                 layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config)).transpose()?;
             let clip_started=std::time::Instant::now();
             r.clip_ft(&ctx).map_err(|e| format!("SFNN2 periodic FT clip: {e}"))?;
@@ -794,9 +795,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     position.epoch, position.superbatch, position.batch_in_superbatch, global_step, args.sfnn2_ft_clip_interval,
                     before.quantized_exceeded, after.quantized_exceeded, before.raw_exceeded, after.raw_exceeded, before.max_abs, after.max_abs);
                 if let (Some(p), Some(old)) = (sample, before_metrics) {
-                    let new=validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                    let new=validate_reference(r, &ctx, identity_args.batch_size, model_active,
                         layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config, false)?;
-                    let new_fake=validate_fake_sample(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                    let new_fake=validate_fake_sample(r, &ctx, identity_args.batch_size, model_active,
                         layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config)?;
                     let old_fake=before_fake.ok_or("missing pre-clip fake quantization metrics")?;
                     let acc=|v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |v| format!("{v:.7}"));
@@ -856,7 +857,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     write_numbered_checkpoint_impl(epoch_args, segment_args, &state.dense, Some(&state), log, None,
                         |path| export_packed_nn_bin(path, &state, arch))?
                 } else {
-                    let state = make_checkpoint(segment_args, arch, identity, r, &ctx, b.layout.max_active, cursor,
+                    let state = make_checkpoint(segment_args, arch, identity, r, &ctx, model_active, cursor,
                         chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
                     write_numbered_checkpoint(epoch_args, segment_args, &state, log, None, |path| {
                         let mut weights = state.snapshot.weights.clone();
@@ -870,7 +871,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             } else { None };
             if chunk.run_validation || chunk.run_quantized_validation {
                 let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
-                let metrics = validate_reference(r, &ctx, identity_args.batch_size, b.layout.max_active,
+                let metrics = validate_reference(r, &ctx, identity_args.batch_size, model_active,
                     layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config, args.verbose)
                     .map_err(|e| format!("SFNN2 validation failed: {e}"))?;
                 print_sfnn2_scheduled_validation(chunk.epoch, chunk.superbatch, metrics,
@@ -1049,7 +1050,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: args.seed,
-        profile_prepare: false,
+        profile_prepare: false, compact_sparse: false,
     };
     let ctx = Context::new(args.device).map_err(|e| e.to_string())?;
     let mut runner: Option<sfnn2_runner::Runner> = None;
@@ -2377,7 +2378,7 @@ mod tests {
             lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
             hard_progress_params: Some(read_sfnn_progress_params_from_progress_bin(&progress).unwrap()),
             score_drop_abs: Some(32000), teacher_shuffle_buffer_batches: 0,
-            teacher_shuffle_seed: 1, profile_prepare: false,
+            teacher_shuffle_seed: 1, profile_prepare: false, compact_sparse: false,
         };
         let mut seen = 0;
         for_each_cuda_cpp_sfnn_teacher_batch(ReferenceArch::Halfka.feature(), &config, 1, |sample| {

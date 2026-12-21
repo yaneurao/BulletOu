@@ -155,13 +155,16 @@ impl PackedFtSnapshot {
 impl PackedFtRunner {
     pub fn shape(&self) -> PackedFtShape { self.shape }
     pub(crate) fn validate_indices(&self, first: &[i32], second: &[i32]) -> Result<usize> {
-        let n = self.shape.batch * self.shape.active;
         let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
-        if first.len() != n || second.len() != n {
+        if first.len() != second.len() || first.is_empty() || first.len() % self.shape.batch != 0 {
             return Err(CudaCppError::message("invalid packed Threat FT input length"));
         }
+        let input_active = first.len() / self.shape.batch;
+        if input_active == 0 || input_active > self.shape.active {
+            return Err(CudaCppError::message("invalid packed Threat FT input stride"));
+        }
         let mut max_active = 0;
-        for sample in first.chunks_exact(self.shape.active).chain(second.chunks_exact(self.shape.active)) {
+        for sample in first.chunks_exact(input_active).chain(second.chunks_exact(input_active)) {
             let count = sample.iter().rposition(|&index| index != -1).map_or(0, |i| i + 1);
             if sample[..count].iter().any(|&index| index < 0 || index as usize >= rows) {
                 return Err(CudaCppError::message("packed Threat FT indices require trailing -1 padding"));
@@ -348,13 +351,14 @@ impl PackedFtRunner {
 
     fn upload_indices(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize) -> Result<()> {
         if active == 0 || active > self.shape.active { return Err(CudaCppError::message("invalid packed Threat active width")); }
-        if active == self.shape.active {
+        let input_active = first.len() / self.shape.batch;
+        if active == input_active {
             self.first_indices.upload(ctx, first)?;
             self.second_indices.upload(ctx, second)?;
         } else {
             let compact = |input: &[i32]| {
                 let mut result = Vec::with_capacity(self.shape.batch * active);
-                for sample in input.chunks_exact(self.shape.active) { result.extend_from_slice(&sample[..active]); }
+                for sample in input.chunks_exact(input_active) { result.extend_from_slice(&sample[..active]); }
                 result
             };
             let first_compact = compact(first);
@@ -727,16 +731,20 @@ mod tests {
     fn packed_ft_phase_timing() {
         let ctx = Context::new(0).unwrap();
         let batch = std::env::var("BULLETOU_PACKED_PROFILE_BATCH").ok().map(|v| v.parse().unwrap()).unwrap_or(65536);
-        let s = PackedFtShape { batch, active: 1602, width: 1024, threat_width: 256,
+        let width = std::env::var("BULLETOU_PACKED_PROFILE_FT").ok().map(|v| v.parse().unwrap()).unwrap_or(1024);
+        let threat_width = std::env::var("BULLETOU_PACKED_PROFILE_THREAT").ok().map(|v| v.parse().unwrap()).unwrap_or(256);
+        let half = std::env::var("BULLETOU_PACKED_PROFILE_HALF").map_or(true, |v| v != "false");
+        let s = PackedFtShape { batch, active: 1602, width, threat_width,
             piece_rows: 73305, ek_rows: 1296, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: true };
-        let mut indices = vec![-1; batch * s.active];
-        for (sample, row) in indices.chunks_exact_mut(s.active).enumerate() {
+        let input_active = 256;
+        let mut indices = vec![-1; batch * input_active];
+        for (sample, row) in indices.chunks_exact_mut(input_active).enumerate() {
             for (i, entry) in row[..40].iter_mut().enumerate() { *entry = ((sample*37 + i*97) % s.piece_rows) as i32; }
             for (i, entry) in row[40..80].iter_mut().enumerate() { *entry = (s.piece_rows + (sample*43 + i*113) % 216720) as i32; }
         }
         let weights = vec![0.001; s.weight_elements().unwrap()];
         let mut runner = PackedFtRunner::new(&ctx, s, &weights, &vec![0.1; s.width]).unwrap();
-        runner.set_half_moments(&ctx, true).unwrap(); runner.set_half_gradients(true);
+        runner.set_half_moments(&ctx, half).unwrap(); runner.set_half_gradients(half);
         let upstream = F32Buffer::from_host(&ctx, &vec![0.000001; batch*s.width]).unwrap();
         ctx.synchronize().unwrap();
         let start = std::time::Instant::now();

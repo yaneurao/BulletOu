@@ -12401,7 +12401,7 @@ impl WorkerSfnnSession {
             score_drop_abs: (trial_args.score_drop_abs > 0).then_some(trial_args.score_drop_abs),
             teacher_shuffle_buffer_batches,
             teacher_shuffle_seed: trial_args.teacher_shuffle_seed,
-            profile_prepare: false,
+            profile_prepare: false, compact_sparse: false,
         };
         let teacher_memory_cache = self.teacher_memory_cache_for_trial(
             &trial_args,
@@ -18227,7 +18227,7 @@ fn run_bucket_stats(args: &BucketStatsArgs) -> Result<(), String> {
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches: args.teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: false,
+        profile_prepare: false, compact_sparse: false,
     };
 
     eprintln!("  bucket-stats: arch={} layerstack={}", args.arch.cli_name(), layerstack.cli_name());
@@ -18461,7 +18461,7 @@ fn run_bucket_count(args: &BucketCountArgs) -> Result<(), String> {
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches: args.teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: false,
+        profile_prepare: false, compact_sparse: false,
     };
 
     eprintln!("  bucket-count: arch={} layerstack={}", args.arch.cli_name(), layerstack.cli_name());
@@ -18641,7 +18641,7 @@ fn run_cuda_cpp_sfnn_teacher_prepare_benchmark(args: &Args) -> Result<(), String
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: args.cuda_cpp_profile_teacher_prepare,
+        profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false,
     };
 
     let started = std::time::Instant::now();
@@ -19695,7 +19695,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
         score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher_shuffle_buffer_batches,
         teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: args.cuda_cpp_profile_teacher_prepare,
+        profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false,
     };
 
     if !schedule.production {
@@ -19769,7 +19769,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                     score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
                     teacher_shuffle_buffer_batches,
                     teacher_shuffle_seed: args.teacher_shuffle_seed,
-                    profile_prepare: args.cuda_cpp_profile_teacher_prepare,
+                    profile_prepare: args.cuda_cpp_profile_teacher_prepare, compact_sparse: false,
                 };
                 eprintln!(
                     "  cuda-cpp SFNN plateau: epoch={}, superbatch={}, lr {}",
@@ -38141,7 +38141,7 @@ mod tests {
             buffer_mb: 1, loader_threads: 1, threads: 1, queue_depth: 1,
             lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
             hard_progress_params: None, score_drop_abs: None, teacher_shuffle_buffer_batches: 0,
-            teacher_shuffle_seed: 0, profile_prepare: false,
+            teacher_shuffle_seed: 0, profile_prepare: false, compact_sparse: false,
         };
         let before = runner.read_weights(&ctx).unwrap();
         let optimizer = runner.read_optimizer_states(&ctx).unwrap();
