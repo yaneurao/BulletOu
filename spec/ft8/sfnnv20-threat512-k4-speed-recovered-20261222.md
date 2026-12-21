@@ -56,3 +56,16 @@ Nsight Computeの合成入力プロファイルでは、Threatキャッシュ生
 同じ合成入力、FT1536、Threat512、`all_optim=false`の後方計算カーネルは約12.73 ms、DRAM throughputは88.90%だった。駒特徴はinverse gatherを使う一方、Threat特徴はatomic加算している。Threatもinverse gatherする案は今後の調査候補だが、Threat幅の列配置、FP16 gradient時の丸め・範囲超過数、factorizer勾配、両視点と保存・再開の整合性の確認が必要。実装・速度比較は未実施。
 
 追加の合成測定で、駒40・Threat 0のbatch全体のbackwardは17.49 ms、駒0・Threat40では30.71 msだった。各1回、両視点・activation backward・shared gradient集約を含み、入力の構成が違うため単純な差分をThreat処理時間とはみなせない。教師局面による実学習の4 sb測定ではない。
+
+## Threat勾配のinverse gather試作
+
+Threat行も駒行と同じinverse indexを用いて集約する試作を実施。FT1536、Threat512、batch 65536、駒40・Threat40の合成入力ではbackwardが37.14 msから26.47 msになった。実データを用いた4 sb目の学習時間は次のとおりで、どちらの`all_optim`でも遅くなった。
+
+| all_optim | 従来 | Threat gather試作 |
+|---|---:|---:|
+| false | 46.1秒 | 48.1秒 |
+| true | 43.5秒 | 45.3秒 |
+
+出現したThreat行のみ集めて処理する改良も試した。合成入力のbackwardは29.03 ms、実データの`all_optim=false`の4 sb目は63.4秒で、改善しなかった。`true`は測定していない。遅くなった支配的な原因は未特定であり、どちらの試作も採用しなかった。
+
+試作の勾配テストでは、FT1024/1536/2048/2304、batch 1024のFP32/FP16について、重複特徴、NaN、FP16範囲超過数、factorizer勾配をscatter経路と照合した。FT1536、batch 65536でも照合し、加算順序の差を考慮した許容値で通過した。FP32の最大絶対差は約0.000017、FP16は約0.00000035だった。この合成検証は学習結果や棋力の同等性を保証するものではない。
