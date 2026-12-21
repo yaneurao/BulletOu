@@ -64,11 +64,13 @@ pub struct SharedL1<'a> {
 /// `w.ft` is not used by this function.
 pub fn quantize_auxiliary(w: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>,
     stacks: usize, width: usize) -> io::Result<(Vec<i16>, Vec<Bucket>)> {
+    let h2 = if stacks == 0 { 0 } else { w.l2_bias.len() / stacks };
     if width == 0 || width > 4096 || width % 2 != 0 || stacks == 0 || stacks > 4096 ||
+        !matches!(h2, 32 | 64) ||
         shared_l1.is_some_and(|s| s.weights.len() != 16*width || s.bias.len() != 16) ||
         w.ft_bias.len() != width || w.l1.len() != stacks*16*width || w.l1_bias.len() != stacks*16 ||
-        w.l2.len() != stacks*1024 || w.l2_bias.len() != stacks*32 ||
-        w.output.len() != stacks*96 || w.output_bias.len() != stacks {
+        w.l2.len() != stacks*32*h2 || w.l2_bias.len() != stacks*h2 ||
+        w.output.len() != stacks*(32+2*h2) || w.output_bias.len() != stacks {
         return Err(invalid("invalid SFNN2 auxiliary weight shape"));
     }
     let q8 = |v: &[f32], scale| -> io::Result<Vec<i8>> {
@@ -86,9 +88,10 @@ pub fn quantize_auxiliary(w: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>
             (l1.iter().zip(shared.weights).map(|(&a,&b)| quantize(a+b,128.0,127).map(|v| v as i8)).collect::<io::Result<Vec<_>>>()?,
              b1.iter().zip(shared.bias).map(|(&a,&b)| quantize(a+b,16384.0,i32::MAX)).collect::<io::Result<Vec<_>>>()?)
         } else { (q8(l1,128.0)?, q32(b1,16384.0)?) };
-        buckets.push(Bucket { b1, w1, b2: q32(&w.l2_bias[k*32..(k+1)*32],8192.0)?,
-            w2: q8(&w.l2[k*1024..(k+1)*1024],64.0)?,
-            b3: quantize(w.output_bias[k],16384.0,i32::MAX)?, w3: q8(&w.output[k*96..(k+1)*96],128.0)? });
+        let output_width = 32 + 2*h2;
+        buckets.push(Bucket { b1, w1, b2: q32(&w.l2_bias[k*h2..(k+1)*h2],8192.0)?,
+            w2: q8(&w.l2[k*32*h2..(k+1)*32*h2],64.0)?,
+            b3: quantize(w.output_bias[k],16384.0,i32::MAX)?, w3: q8(&w.output[k*output_width..(k+1)*output_width],128.0)? });
     }
     Ok((bias,buckets))
 }
@@ -171,9 +174,11 @@ fn write_packed_network_impl(mut w: impl Write, arch: &str, layout: crate::sfnn2
         ft_bias.len() != layout.width || ft_bias.contains(&i16::MIN) {
         return Err(invalid("invalid packed SFNN2 network layout"));
     }
+    let h2 = buckets[0].b2.len();
+    if !matches!(h2, 32 | 64) { return Err(invalid("invalid packed SFNN2 L2 width")); }
     for b in buckets {
-        if b.b1.len() != 16 || b.w1.len() != 16*layout.width || b.b2.len() != 32 ||
-            b.w2.len() != 1024 || b.w3.len() != 96 || b.b1.contains(&i32::MIN) ||
+        if b.b1.len() != 16 || b.w1.len() != 16*layout.width || b.b2.len() != h2 ||
+            b.w2.len() != 32*h2 || b.w3.len() != 32+2*h2 || b.b1.contains(&i32::MIN) ||
             b.b2.contains(&i32::MIN) || b.b3 == i32::MIN || b.w1.contains(&i8::MIN) ||
             b.w2.contains(&i8::MIN) || b.w3.contains(&i8::MIN) {
             return Err(invalid("invalid packed SFNN2 dense bucket"));
@@ -348,12 +353,14 @@ impl Network {
         if self.ft_bias.contains(&i16::MIN) || self.ft_weights.contains(&i8::MIN) {
             return Err(invalid("SFNN2 FT value outside symmetric quantization range"));
         }
+        let h2 = self.buckets[0].b2.len();
+        if !matches!(h2, 32 | 64) { return Err(invalid("invalid SFNN2 L2 width")); }
         for b in &self.buckets {
             if b.b1.len() != 16
                 || b.w1.len() != 16 * width
-                || b.b2.len() != 32
-                || b.w2.len() != 32 * 32
-                || b.w3.len() != 96
+                || b.b2.len() != h2
+                || b.w2.len() != 32 * h2
+                || b.w3.len() != 32 + 2*h2
             {
                 return Err(invalid("invalid SFNN2 dense bucket shape"));
             }
@@ -404,6 +411,11 @@ impl Network {
     }
 
     pub fn read_layout(mut r: impl Read, expected_arch: &str, rows: usize, stacks: usize, width: usize) -> io::Result<Self> {
+        Self::read_layout_with_h2(&mut r, expected_arch, rows, stacks, width, 32)
+    }
+
+    pub fn read_layout_with_h2(mut r: impl Read, expected_arch: &str, rows: usize, stacks: usize, width: usize, h2: usize) -> io::Result<Self> {
+        if !matches!(h2, 32 | 64) { return Err(invalid("invalid SFNN2 L2 width")); }
         if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || stacks == 0 || stacks > 4096 {
             return Err(invalid("invalid SFNN2 layout"));
         }
@@ -457,10 +469,10 @@ impl Network {
             }
             let b1 = get_i32s(&mut r, 16)?;
             let w1 = get_i8s(&mut r, 16 * width)?;
-            let b2 = get_i32s(&mut r, 32)?;
-            let w2 = get_i8s(&mut r, 32 * 32)?;
+            let b2 = get_i32s(&mut r, h2)?;
+            let w2 = get_i8s(&mut r, 32 * h2)?;
             let b3 = get_u32(&mut r)? as i32;
-            let w3 = get_i8s(&mut r, 96)?;
+            let w3 = get_i8s(&mut r, 32 + 2*h2)?;
             buckets.push(Bucket { b1, w1, b2, w2, b3, w3 });
         }
         let mut trailing = [0u8; 1];
@@ -493,6 +505,36 @@ impl CyfNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auxiliary_quantization_supports_16_64_and_bucket_boundaries() {
+        let bias = vec![0.0; 4]; let l1 = vec![0.0; 2*16*4]; let l1b = vec![0.0; 2*16];
+        let mut l2 = vec![0.0; 2*32*64]; l2[32*64] = 3.0/64.0;
+        let mut l2b = vec![0.0; 2*64]; l2b[64] = 2.0/8192.0;
+        let mut out = vec![0.0; 2*160]; out[160] = 5.0/128.0;
+        let outb = vec![0.0; 2];
+        let w = FloatWeights { ft: &[], ft_bias: &bias, l1: &l1, l1_bias: &l1b,
+            l2: &l2, l2_bias: &l2b, output: &out, output_bias: &outb };
+        let (_, buckets) = quantize_auxiliary(&w, None, 2, 4).unwrap();
+        assert_eq!((buckets[0].w2.len(), buckets[0].b2.len(), buckets[0].w3.len()), (2048,64,160));
+        assert_eq!((buckets[0].w2[0], buckets[1].w2[0], buckets[1].b2[0], buckets[1].w3[0]), (0,3,2,5));
+    }
+    #[test]
+    fn compact_threat_16_64_file_roundtrip() {
+        use crate::sfnn2_threat::PackedLayout;
+        let layout = PackedLayout::new(4, 2, FT_ROWS, 1296, 1629, true).unwrap();
+        let mut weights = vec![0.0; layout.elements];
+        weights[layout.threat_offset + 1] = -4.0/256.0;
+        let mut bucket = Bucket { b1: vec![0;16], w1: vec![0;64], b2: vec![0;64],
+            w2: vec![0;2048], b3: 7, w3: vec![0;160] };
+        bucket.b2[63] = 321; bucket.w2[2047] = -5; bucket.w3[159] = 9;
+        let arch = "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_4_16_64_K4K4";
+        let mut bytes = Vec::new();
+        write_packed_network_impl(&mut bytes, arch, layout, &weights, &[0;4], &[bucket], false, true).unwrap();
+        let net = Network::read_layout_with_h2(&bytes[..], arch, CYF_FT_ROWS, 1, 4, 64).unwrap();
+        assert_eq!((net.buckets[0].b2[63], net.buckets[0].w2[2047], net.buckets[0].w3[159]), (321,-5,9));
+        assert_eq!(&net.ft_weights[FT_ROWS*4..FT_ROWS*4+4], &[0,0,-4,0]);
+        assert!(Network::read_layout(&bytes[..], arch, CYF_FT_ROWS, 1, 4).is_err());
+    }
     #[test]
     fn compact_threat_network_roundtrips_and_preserves_full_width_format() {
         use crate::sfnn2_threat::{PackedLayout, THREAT_ROWS};
