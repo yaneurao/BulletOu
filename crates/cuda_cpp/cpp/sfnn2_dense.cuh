@@ -78,7 +78,7 @@ __global__ void sfnn2_dense_reference_kernel(
     const float* upstream, float* output, float* gx, float* gw1, float* gb1,
     float* gw2, float* gb2, float* gw3, float* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
-    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1, bool tiled_gx, bool reuse_input) {
+    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1, bool tiled_gx, bool reuse_input, bool tiled_l2) {
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     constexpr size_t cache_stride = 49 + 3*H2;
@@ -214,9 +214,12 @@ __global__ void sfnn2_dense_reference_kernel(
         const float v = h2[i];
         d2[i] = g * (((qat == 2 ? sfnn2_fake_act(v*v)<=127.0f/128.0f : v*v<127.0f/128.0f) ? 2.0f*v*sfnn2_weight(w3[b*(32+2*H2)+32+i],128.0f,qat) : 0.0f)
                     + ((qat == 2 ? sfnn2_fake_act(v)>=0.0f && sfnn2_fake_act(v)<=127.0f/128.0f : v>0.0f && v<127.0f/128.0f) ? sfnn2_weight(w3[b*(32+2*H2)+32+H2+i],128.0f,qat) : 0.0f));
+        // h2 has already been copied into thread-local storage; the cached
+        // preactivations are no longer needed after backward starts.
+        if (tiled_l2) cache[sample*cache_stride+48+i] = d2[i];
         sfnn2_bucket_atomic_add(gb2+b*H2+i, d2[i], bucket_peers);
         for (size_t j = 0; j < 32; ++j) {
-            sfnn2_bucket_atomic_add(gw2+(b*H2+i)*32+j, d2[i]*a1[j], bucket_peers);
+            if (!tiled_l2) sfnn2_bucket_atomic_add(gw2+(b*H2+i)*32+j, d2[i]*a1[j], bucket_peers);
             da1[j] += d2[i]*sfnn2_weight(w2[(b*H2+i)*32+j],64.0f,qat);
         }
     }
@@ -243,6 +246,44 @@ __global__ void sfnn2_dense_reference_kernel(
         }
         gx[sample*inputs+j] = v;
     }
+}
+
+// Bucket-local reduction of d2 * a1. The preceding backward kernel reuses
+// the h2 cache slots for d2; the a1 slots and validity marker remain intact.
+template<int PARTS>
+__global__ void sfnn2_l2_grad_tiled(const float* cache, const int* offsets, const int* positions,
+    float* gw, size_t h2, size_t cache_stride) {
+    __shared__ float xs[32][33], ds[32][17];
+    __shared__ int samples[32];
+    const unsigned tid = threadIdx.x, unit = tid / 32, col = tid % 32;
+    const size_t bucket = blockIdx.y, output = static_cast<size_t>(blockIdx.x) * 16 + unit;
+    int start = offsets[bucket], end = offsets[bucket+1];
+    const int chunk = ((end - start + PARTS*32 - 1) / (PARTS*32)) * 32;
+    start += static_cast<int>(blockIdx.z) * chunk;
+    if (start >= end) return;
+    end = min(end, start + chunk);
+    float sum = 0.0f;
+    for (int p = start; p < end; p += 32) {
+        if (tid < 32) samples[tid] = p + static_cast<int>(tid) < end ? positions[p+tid] : -1;
+        __syncthreads();
+        #pragma unroll
+        for (unsigned k = tid; k < 1024; k += 512) {
+            const unsigned column = k / 32, slot = k % 32;
+            const int sample = samples[slot];
+            xs[slot][column] = sample >= 0 && isfinite(cache[static_cast<size_t>(sample)*cache_stride+cache_stride-1])
+                ? cache[static_cast<size_t>(sample)*cache_stride+16+column] : 0.0f;
+        }
+        const unsigned slot = tid / 16, u = tid % 16;
+        const int sample = samples[slot];
+        const size_t idx = static_cast<size_t>(blockIdx.x)*16 + u;
+        ds[slot][u] = sample >= 0 && idx < h2 && isfinite(cache[static_cast<size_t>(sample)*cache_stride+cache_stride-1])
+            ? cache[static_cast<size_t>(sample)*cache_stride+48+idx] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (unsigned s = 0; s < 32; ++s) sum += ds[s][unit] * xs[s][col];
+        __syncthreads();
+    }
+    if (output < h2) atomicAdd(gw + (bucket*h2+output)*32+col, sum);
 }
 
 // Compute dL/dFT for 16 positions and 32 input channels per block. L1
@@ -369,6 +410,8 @@ extern "C" int bulletou_sfnn2_dense_reference(
         (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
     const bool tiled_gx = tiled_l1 && (qat == 0 || quant_w1) && (batch+15)/16+stacks <= 65535 &&
         std::getenv("BULLETOU_SFNN2_GX_REFERENCE") == nullptr;
+    const bool tiled_l2 = tiled_l1 && h2 == 64 && inputs == 1536 && stacks == 16 && batch == 65536 &&
+        std::getenv("BULLETOU_SFNN2_L2_REFERENCE") == nullptr;
 #define LAUNCH_SFNN2_DENSE(H) sfnn2_dense_reference_kernel<H><<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr, \
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr, \
         gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr, \
@@ -376,12 +419,18 @@ extern "C" int bulletou_sfnn2_dense_reference(
         upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr,transposed,tiled_l1,tiled_gx, \
         std::getenv("BULLETOU_SFNN2_L1_REUSE_INPUT") != nullptr || \
         (qat == 2 && transposed && (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && \
-         std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr))
+         std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr),tiled_l2)
     if (h2 == 64) { LAUNCH_SFNN2_DENSE(64); } else { LAUNCH_SFNN2_DENSE(32); }
 #undef LAUNCH_SFNN2_DENSE
     if (check_kernel_launch("SFNN2 dense reference")) return -1;
     if (tiled_l1) {
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
+        if (tiled_l2) {
+            const dim3 l2_grid((h2+15)/16, stacks, 32);
+            sfnn2_l2_grad_tiled<32><<<l2_grid,512,0,ctx->stream>>>(cache->ptr,ctx->sfnn_inverse_offsets,
+                ctx->sfnn_inverse_positions,gw2->ptr,h2,cache_stride);
+            if (check_kernel_launch("SFNN2 tiled L2 gradients")) return -1;
+        }
         const bool split_l1 = std::getenv("BULLETOU_SFNN2_L1_SPLIT") != nullptr ||
             ((inputs == 2048 || inputs == 2304) && std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
         const bool four_l1 = std::getenv("BULLETOU_SFNN2_L1_SPLIT_FOUR") != nullptr ||

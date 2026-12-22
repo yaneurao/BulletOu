@@ -369,7 +369,9 @@ mod tests {
             let x = f(&host_x);
             // Exercise an unsplit bucket at the threshold, a split bucket just
             // above it, a heavily populated bucket, invalid and empty buckets.
-            let buckets: Vec<i32> = (0..batch).map(|i| if full_batch { if i % 101 == 0 { -1 } else { (i % 16) as i32 } }
+            let buckets: Vec<i32> = (0..batch).map(|i| if full_batch {
+                if i % 101 == 0 { -1 } else if i < batch * 3 / 4 { 0 } else { 1 + (i % 15) as i32 }
+            }
                 else if i < 64 { 1 } else if i < 129 { 2 }
                 else if i % 101 == 0 { -1 } else { 0 }).collect();
             let buckets = I32Buffer::from_host(&ctx, &buckets).unwrap();
