@@ -393,7 +393,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
              std::getenv("BULLETOU_SFNN2_L1_SPLIT") == nullptr &&
              std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
         const bool thirtytwo_l1 = std::getenv("BULLETOU_SFNN2_L1_SPLIT_THIRTYTWO") != nullptr ||
-            (qat == 2 && batch == 65536 && inputs == 1536 && stacks == 16 &&
+            ((qat == 0 || qat == 2) && batch == 65536 && inputs == 1536 && stacks == 16 &&
              std::getenv("BULLETOU_SFNN2_L1_SPLIT_EIGHT") == nullptr &&
              std::getenv("BULLETOU_SFNN2_L1_SPLIT_FOUR") == nullptr &&
              std::getenv("BULLETOU_SFNN2_L1_SPLIT") == nullptr &&
