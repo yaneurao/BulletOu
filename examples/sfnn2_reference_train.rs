@@ -1804,19 +1804,32 @@ fn build_packed_validation_batch(
     let mut stm = vec![-1; sparse_len];
     let mut nstm = vec![-1; sparse_len];
     let mut buckets = vec![0; positions.len()];
-    for (i, pos) in positions.iter().enumerate() {
-        let board = pos.decode();
-        let row = i * max_active;
-        let (a,b) = options.fill(&board, &mut stm[row..row+max_active], &mut nstm[row..row+max_active]);
-        if a > max_active || b > max_active {
-            return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress);
+    let (largest, overflow, invalid) = positions.par_iter()
+        .zip(stm.par_chunks_mut(max_active))
+        .zip(nstm.par_chunks_mut(max_active))
+        .zip(buckets.par_iter_mut())
+        .map(|(((pos, first), second), bucket)| {
+            let board = pos.decode();
+            let (a, b) = options.fill(&board, first, second);
+            if a > max_active || b > max_active { return (0, true, false); }
+            let invalid = first[..a].iter().chain(&second[..b])
+                .any(|&v| v < 0 || v as usize >= feature.base_input_size());
+            *bucket = layerstack.bucket_kind().bucket_from_board_with_progress_params(&board, progress) as i32;
+            (a.max(b), false, invalid)
+        })
+        .reduce(|| (0, false, false), |a, b| (a.0.max(b.0), a.1 || b.1, a.2 || b.2));
+    if overflow { return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress); }
+    if invalid { return Err("packed validation feature index exceeded input size".into()); }
+    let compact_active = largest.max(1);
+    if compact_active < max_active {
+        for i in 1..positions.len() {
+            stm.copy_within(i * max_active..i * max_active + compact_active, i * compact_active);
+            nstm.copy_within(i * max_active..i * max_active + compact_active, i * compact_active);
         }
-        if stm[row..row+a].iter().chain(&nstm[row..row+b]).any(|&v| v < 0 || v as usize >= feature.base_input_size()) {
-            return Err("packed validation feature index exceeded input size".into());
-        }
-        buckets[i] = layerstack.bucket_kind().bucket_from_board_with_progress_params(&board, progress) as i32;
+        stm.truncate(positions.len() * compact_active);
+        nstm.truncate(positions.len() * compact_active);
     }
-    let batch = FastBatchHost { layout: FastBatchLayout { batch_size: positions.len(), max_active, output_size: 1, hand_count_dim: 0 },
+    let batch = FastBatchHost { layout: FastBatchLayout { batch_size: positions.len(), max_active: compact_active, output_size: 1, hand_count_dim: 0 },
         stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None };
     batch.validate()?;
     Ok(batch)
@@ -2053,13 +2066,14 @@ mod tests {
         let layer = ReferenceArch::Cyf1536H64K4.layerstack().unwrap();
         let full = build_sfnn_validation_fast_batch(feature, layer, &positions, None).unwrap();
         let short = build_packed_validation_batch(feature, layer, &positions, None, 256).unwrap();
-        assert_eq!(short.layout.max_active, 256);
+        let stride = short.layout.max_active;
+        assert!(stride <= 256);
         assert_eq!(short.buckets, full.buckets);
         for i in 0..positions.len() {
             for (a,b) in [(&short.stm, &full.stm), (&short.nstm, &full.nstm)] {
                 let row = &b[i*full.layout.max_active..(i+1)*full.layout.max_active];
-                assert_eq!(&a[i*256..(i+1)*256], &row[..256]);
-                assert!(row[256..].iter().all(|&v| v == -1));
+                assert_eq!(&a[i*stride..(i+1)*stride], &row[..stride]);
+                assert!(row[stride..].iter().all(|&v| v == -1));
             }
         }
         let retry = build_packed_validation_batch(feature, layer, &positions, None, 1).unwrap();
@@ -2082,13 +2096,14 @@ mod tests {
         let started = std::time::Instant::now();
         let short = build_packed_validation_batch(feature, layer, &positions, None, 256).unwrap();
         let short_elapsed = started.elapsed();
-        assert_eq!(short.layout.max_active, 256);
+        let stride = short.layout.max_active;
+        assert!(stride <= 256);
         assert_eq!(short.buckets, full.buckets);
         for i in 0..positions.len() {
             for (a,b) in [(&short.stm, &full.stm), (&short.nstm, &full.nstm)] {
                 let row = &b[i*full.layout.max_active..(i+1)*full.layout.max_active];
-                assert_eq!(&a[i*256..(i+1)*256], &row[..256], "position {i}");
-                assert!(row[256..].iter().all(|&v| v == -1), "position {i}");
+                assert_eq!(&a[i*stride..(i+1)*stride], &row[..stride], "position {i}");
+                assert!(row[stride..].iter().all(|&v| v == -1), "position {i}");
             }
         }
         eprintln!("validation batch: full={full_elapsed:?}, compact={short_elapsed:?}, positions={}", positions.len());
