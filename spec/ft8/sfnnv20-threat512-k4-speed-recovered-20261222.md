@@ -123,3 +123,20 @@ QAT無効のwarmupでも32分割を試した。実教師1 sbでのL1カーネル
 | true | 51.4秒 | 49.7秒 | 803,940 |
 
 32分割・`all_optim=true`の4 sb目はFP16 optimizer momentの範囲超過が102,138件あった。QAT無効時も前記の対象条件に限って32分割を既定とし、batch 65536の参照勾配およびQAT false→trueの保存・再開を確認した。
+
+## L2重み勾配のbucket単位集約
+
+実教師1 sbのNsight Systemsトレースで、L2重み勾配を局面ごとのatomic加算からbucket単位の集約に変更した。dense referenceカーネルはforward・backward合わせて平均約7.18 msから約4.72 msになり、追加のL2集約カーネルは約0.11 msだった。これはトレース中のカーネル時間である。
+
+各設定の実教師4 sb目の学習時間は次のとおり。各1回の測定で、前節のL1最適化後を基準とする。
+
+| QAT | all_optim | 変更前 train | 変更後 train | 変更後 pos/s |
+|---|---|---:|---:|---:|
+| true | false | 44.5秒 | 43.3秒 | 924,061 |
+| true | true | 41.9秒 | 40.7秒 | 981,502 |
+| false（warmup） | false | 52.3秒 | 51.2秒 | 780,945 |
+| false（warmup） | true | 49.7秒 | 48.6秒 | 822,000 |
+
+L2幅64、FT1536、16 bucket、batch 65536のSFNNv20経路に限定して採用。対象外と`BULLETOU_SFNN2_L2_REFERENCE`指定時は従来経路を使う。部分和の加算順序は変わる。既存キャッシュのL2中間値は、backwardで読み終えた後にL2勾配の一時領域として再利用する。
+
+参照勾配との比較は、QATあり・なし、batch 65536、特定bucketに75%が集まる分布、無効bucket、非有限入力を含む条件で実施した。実データの小規模checkpointテストでは、`all_optim`のfalse→true・true→falseと、QAT false→trueを両`all_optim`設定で確認した。`all_optim=true`の4 sb目にはFP16 optimizer momentの範囲超過が、QAT有効時99,515件、warmup時101,325件あり、別の問題として残る。
