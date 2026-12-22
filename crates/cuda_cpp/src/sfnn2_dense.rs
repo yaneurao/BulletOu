@@ -358,17 +358,19 @@ mod tests {
     #[test]
     fn tiled_l1_gradients_match_reference_with_irregular_buckets() {
         let ctx = Context::new(0).unwrap();
+        let full_batch = std::env::var_os("BULLETOU_SFNN2_L1_TEST_FULL_BATCH").is_some();
         for qat in [0, 2] {
-        for inputs in [1024, 1536, 2048, 2304] {
-        for h2 in if inputs == 1536 { vec![32,64] } else { vec![32] } {
-            let (batch, stacks) = (1025, 4);
+        for inputs in if full_batch { vec![1536] } else { vec![1024, 1536, 2048, 2304] } {
+        for h2 in if full_batch { vec![64] } else if inputs == 1536 { vec![32,64] } else { vec![32] } {
+            let (batch, stacks) = if full_batch { (65536,16) } else { (1025,4) };
             let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
             let mut host_x: Vec<f32> = (0..batch * inputs).map(|i| (i % 17) as f32 / 128.0).collect();
             host_x[batch * 3 + 15] = f32::NAN;
             let x = f(&host_x);
             // Exercise an unsplit bucket at the threshold, a split bucket just
             // above it, a heavily populated bucket, invalid and empty buckets.
-            let buckets: Vec<i32> = (0..batch).map(|i| if i < 64 { 1 } else if i < 129 { 2 }
+            let buckets: Vec<i32> = (0..batch).map(|i| if full_batch { if i % 101 == 0 { -1 } else { (i % 16) as i32 } }
+                else if i < 64 { 1 } else if i < 129 { 2 }
                 else if i % 101 == 0 { -1 } else { 0 }).collect();
             let buckets = I32Buffer::from_host(&ctx, &buckets).unwrap();
             let mut w1_host: Vec<f32> = (0..stacks*16*inputs).map(|i| ((i % 11) as f32 - 5.0) / 256.0).collect();

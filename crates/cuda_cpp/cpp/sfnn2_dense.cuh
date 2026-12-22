@@ -392,8 +392,17 @@ extern "C" int bulletou_sfnn2_dense_reference(
              std::getenv("BULLETOU_SFNN2_L1_SPLIT_FOUR") == nullptr &&
              std::getenv("BULLETOU_SFNN2_L1_SPLIT") == nullptr &&
              std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
-        const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),eight_l1 ? 8 : four_l1 ? 4 : split_l1 ? 2 : 1);
-        if (eight_l1)
+        const bool thirtytwo_l1 = std::getenv("BULLETOU_SFNN2_L1_SPLIT_THIRTYTWO") != nullptr ||
+            (qat == 2 && batch == 65536 && inputs == 1536 && stacks == 16 &&
+             std::getenv("BULLETOU_SFNN2_L1_SPLIT_EIGHT") == nullptr &&
+             std::getenv("BULLETOU_SFNN2_L1_SPLIT_FOUR") == nullptr &&
+             std::getenv("BULLETOU_SFNN2_L1_SPLIT") == nullptr &&
+             std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE") == nullptr);
+        const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),thirtytwo_l1 ? 32 : eight_l1 ? 8 : four_l1 ? 4 : split_l1 ? 2 : 1);
+        if (thirtytwo_l1)
+            sfnn2_l1_grad_tiled<32><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
+        else if (eight_l1)
             sfnn2_l1_grad_tiled<8><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
                 ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
         else if (four_l1)
