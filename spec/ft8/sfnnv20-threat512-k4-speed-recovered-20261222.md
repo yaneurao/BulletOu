@@ -140,3 +140,16 @@ QAT無効のwarmupでも32分割を試した。実教師1 sbでのL1カーネル
 L2幅64、FT1536、16 bucket、batch 65536のSFNNv20経路に限定して採用。対象外と`BULLETOU_SFNN2_L2_REFERENCE`指定時は従来経路を使う。部分和の加算順序は変わる。既存キャッシュのL2中間値は、backwardで読み終えた後にL2勾配の一時領域として再利用する。
 
 参照勾配との比較は、QATあり・なし、batch 65536、特定bucketに75%が集まる分布、無効bucket、非有限入力を含む条件で実施した。実データの小規模checkpointテストでは、`all_optim`のfalse→true・true→falseと、QAT false→trueを両`all_optim`設定で確認した。`all_optim=true`の4 sb目にはFP16 optimizer momentの範囲超過が、QAT有効時99,515件、warmup時101,325件あり、別の問題として残る。
+
+## warmupのL1入力再利用
+
+QAT有効時に既に使っていたL1入力再利用を、FT1536・16 bucket・batch 65536のQAT無効時にも適用した。実教師1 sbのNsight Systemsトレースではdenseカーネルの平均が約4.18 msから約2.39 msになった。これはforwardとbackwardをまとめたカーネル単位の平均であり、学習速度の比較には次の4 sb目を使う。
+
+| all_optim | 変更前 train | 変更後 train | 変更後 pos/s |
+|---|---:|---:|---:|
+| false | 51.2秒 | 49.1秒 | 814,158 |
+| true | 48.6秒 | 46.6秒 | 857,536 |
+
+各値は1回の4 sb目。`all_optim=true`では4 sb目にFP16 optimizer momentの範囲超過が102,537件あった。warmupを4 sbにした実験であり、1296 sb warmup全体の学習結果ではない。
+
+QATあり・なし、FT1024/1536/2048/2304、L2幅32/64、shared重みと量子化済み重みの有無を含む小規模テストで、入力再利用の有無によるforwardと勾配がbit単位で一致した。QAT false→trueの保存・再開は両`all_optim`設定で連続学習と比較した。FT1536以外のwarmup速度は未測定で、今回の既定変更対象には含めない。
