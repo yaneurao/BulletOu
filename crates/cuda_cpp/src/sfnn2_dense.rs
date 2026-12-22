@@ -307,6 +307,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         let mut bits = Vec::new();
         for inputs in [1024, 1536, 2048, 2304] {
+          for h2 in [32, 64] {
             let (batch, stacks) = (3, 2);
             let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
             let mut x_host: Vec<f32> = (0..batch*inputs).map(|i| (i % 101) as f32 / 128.0).collect();
@@ -316,32 +317,33 @@ mod tests {
             let mut w1_host: Vec<f32> = (0..stacks*16*inputs).map(|i| ((i % 23) as f32-11.0)/256.0).collect();
             w1_host[2] = 1.5;
             let w1=f(&w1_host); let b1=f(&vec![0.1;stacks*16]);
-            let mut w2_host=vec![0.03;stacks*32*32]; w2_host[0]=2.5; w2_host[1]=-2.5;
-            let mut w3_host=vec![0.02;stacks*96]; w3_host[0]=1.5; w3_host[1]=-1.5;
-            let w2=f(&w2_host); let b2=f(&vec![0.04;stacks*32]);
+            let mut w2_host=vec![0.03;stacks*32*h2]; w2_host[0]=2.5; w2_host[1]=-2.5;
+            let mut w3_host=vec![0.02;stacks*(32+2*h2)]; w3_host[0]=1.5; w3_host[1]=-1.5;
+            let w2=f(&w2_host); let b2=f(&vec![0.04;stacks*h2]);
             let w3=f(&w3_host); let b3=f(&vec![0.0;stacks]);
             let shared_w=f(&vec![0.01;16*inputs]); let shared_b=f(&vec![0.02;16]);
             for use_shared in [false, true] {
                 let quant=F32Buffer::new(&ctx,(stacks*16*inputs+3)/4).unwrap();
                 prepare_l1_mode(&ctx,&w1,use_shared.then_some(&shared_w),&quant,inputs,stacks,true).unwrap();
-                for use_quant in [false, true] {
+              for mode in [0,2] {
+                for use_quant in if mode == 0 { vec![false] } else { vec![false, true] } {
                     let out=F32Buffer::new(&ctx,batch).unwrap();
-                    let cache=F32Buffer::new(&ctx,batch*145).unwrap(); cache.fill(&ctx,0.0).unwrap();
+                    let cache=F32Buffer::new(&ctx,batch*(49+3*h2)).unwrap(); cache.fill(&ctx,0.0).unwrap();
                     forward_backward_shared_mode(&ctx,&x,&buckets,
                         Weights {w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3},
-                        &out,None,batch,inputs,stacks,2,
+                        &out,None,batch,inputs,stacks,mode,
                         use_shared.then_some(SharedL1 { weights:&shared_w,bias:&shared_b,gradients:None }),
                         Some(&cache),use_quant.then_some(&quant),true).unwrap();
                     bits.extend(out.download(&ctx).unwrap().into_iter().map(f32::to_bits));
                     bits.extend(cache.download(&ctx).unwrap().into_iter().map(f32::to_bits));
                     let upstream=f(&[0.25,-0.5,0.75]);
-                    let grads=[batch*inputs,stacks*16*inputs,stacks*16,stacks*32*32,stacks*32,stacks*96,stacks]
+                    let grads=[batch*inputs,stacks*16*inputs,stacks*16,stacks*32*h2,stacks*h2,stacks*(32+2*h2),stacks]
                         .map(|n| F32Buffer::new(&ctx,n).unwrap());
                     let shared_gw=F32Buffer::new(&ctx,16*inputs).unwrap(); let shared_gb=F32Buffer::new(&ctx,16).unwrap();
                     forward_backward_shared_mode(&ctx,&x,&buckets,
                         Weights {w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3}, &out,
                         Some(Gradients {upstream:&upstream,input:&grads[0],w1:&grads[1],b1:&grads[2],
-                            w2:&grads[3],b2:&grads[4],w3:&grads[5],b3:&grads[6]}), batch,inputs,stacks,2,
+                            w2:&grads[3],b2:&grads[4],w3:&grads[5],b3:&grads[6]}), batch,inputs,stacks,mode,
                         use_shared.then_some(SharedL1 {weights:&shared_w,bias:&shared_b,
                             gradients:Some(SharedL1Gradients {weights:&shared_gw,bias:&shared_gb})}),
                         Some(&cache),use_quant.then_some(&quant),true).unwrap();
@@ -351,7 +353,9 @@ mod tests {
                         bits.extend(shared_gb.download(&ctx).unwrap().into_iter().map(f32::to_bits));
                     }
                 }
+              }
             }
+          }
         }
         println!("DENSE_BITS:{}", bits.iter().map(|v| format!("{v:08x}")).collect::<String>());
     }

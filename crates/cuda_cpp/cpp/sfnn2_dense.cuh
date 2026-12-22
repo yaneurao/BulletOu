@@ -418,7 +418,8 @@ extern "C" int bulletou_sfnn2_dense_reference(
         batch,inputs,stacks,qat,shared_w?shared_w->ptr:nullptr,shared_b?shared_b->ptr:nullptr, \
         upstream && gshared_w?gshared_w->ptr:nullptr,upstream && gshared_b?gshared_b->ptr:nullptr,cache?cache->ptr:nullptr,quant_w1?reinterpret_cast<const signed char*>(quant_w1->ptr):nullptr,transposed,tiled_l1,tiled_gx, \
         std::getenv("BULLETOU_SFNN2_L1_REUSE_INPUT") != nullptr || \
-        (qat == 2 && transposed && (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && \
+        ((qat == 2 || (qat == 0 && batch == 65536 && inputs == 1536 && stacks == 16)) && transposed && \
+         (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && \
          std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr),tiled_l2)
     if (h2 == 64) { LAUNCH_SFNN2_DENSE(64); } else { LAUNCH_SFNN2_DENSE(32); }
 #undef LAUNCH_SFNN2_DENSE
