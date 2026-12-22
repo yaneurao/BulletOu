@@ -731,6 +731,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 }));
         eprintln!("  [teacher] {}: {}", if saved_position.is_some() { "resume" } else { "start" }, segment_args.teacher);
         let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, segment_end - segment_start, |sample| {
+        let packed24 = sample.packed24;
         let b = sample.batch;
         if runner.is_none() {
             runner = Some(if let Some((width, factorizer)) = packed_layout {
@@ -772,9 +773,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             },
         };
         let train_started = std::time::Instant::now();
-        let loss = r.step_with_qat_lrs_optimizer(&ctx, sfnn2_runner::Batch {
+        // The producer packs these exact sparse arrays after constructing them.
+        let loss = unsafe { r.step_with_qat_lrs_optimizer_packed24(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
-        }, params, loss_kind, output_inv_scale, epoch_args.sfnn_qat, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW)
+        }, params, loss_kind, output_inv_scale, epoch_args.sfnn_qat, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW,
+            packed24.as_ref().map(|p| p.slices())) }
             .map_err(|e| e.to_string())?.mean;
         train_elapsed += train_started.elapsed();
         let global_step = prior_steps + step as u64;
@@ -2222,7 +2225,7 @@ mod tests {
             "bulletou", "--teacher", &teacher, "--arch", CYF_ARCH, "--sfnn-progress-bin", progress.to_str().unwrap(),
             "--batch-size", "32", "--positions-per-superbatch", "32", "--superbatches", "1", "--max-epochs", "1",
             "--save-rate", "1", "--output", root.to_str().unwrap(), "--resume", "false", "--teacher-shuffle-buffer-sbs", "0",
-            "--buffer-mb", "1", "--threads", "2", "--loader-threads", "2", "--batch-queue-size", "1", "--optimizer", "adamw",
+            "--buffer-mb", "1", "--threads", "2", "--loader-threads", "2", "--batch-queue-size", "2", "--optimizer", "adamw",
             "--lr", "0.001", "--lr-min", "0.0001", "--loss", "stockfish-2026", "--score-drop-abs", "0", "--sfnn-threat-width", "32",
             "--sfnn-threat-factorizer", "--sfnn-l1-factorizer", "pair", "--all-optim", "--sfnn-qat", "true",
             "--test-teacher", &teacher, "--test-positions", "17", "--test-sample", "sequential",

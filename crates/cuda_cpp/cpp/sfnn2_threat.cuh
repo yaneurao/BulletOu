@@ -64,6 +64,27 @@ __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
     if (mode == 1) return nearbyintf(value * 256.0f) / 256.0f;
     return value;
 }
+
+__global__ void sfnn2_unpack24(const unsigned char* packed, int* output, size_t count) {
+    const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i>=count) return;
+    const size_t j=i*3;
+    const unsigned v=static_cast<unsigned>(packed[j]) | (static_cast<unsigned>(packed[j+1])<<8) | (static_cast<unsigned>(packed[j+2])<<16);
+    output[i]=(v & 0x800000u) ? static_cast<int>(v | 0xff000000u) : static_cast<int>(v);
+}
+
+extern "C" int bulletou_sfnn2_packed_upload24(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppI32Buffer* staging, BulletOuCudaCppI32Buffer* output, const unsigned char* host, size_t count) {
+    if (!ctx || !host || !count || count > (SIZE_MAX-3)/3 || set_context_device(ctx) ||
+        validate_i32_buffer(ctx,staging,(count*3+3)/4,"packed24 staging") ||
+        validate_i32_buffer(ctx,output,count,"packed24 output")) return -1;
+    cudaError_t status=cudaMemcpyAsync(staging->ptr,host,count*3,cudaMemcpyHostToDevice,ctx->stream);
+    if (status != cudaSuccess) return fail("packed24 upload",status);
+    int blocks=0;
+    if (block_count_1d(count,256,&blocks,"packed24 unpack")) return -1;
+    sfnn2_unpack24<<<blocks,256,0,ctx->stream>>>(reinterpret_cast<const unsigned char*>(staging->ptr),output->ptr,count);
+    return check_kernel_launch("packed24 unpack");
+}
 template<bool HALF_PIECE_CACHE, bool HALF_THREAT_CACHE>
 __global__ void sfnn2_packed_ft_accumulate_kernel(const int* indices, const float* weights, const float* bias,
     float* output, size_t batch, size_t active, size_t width, size_t threat_width,

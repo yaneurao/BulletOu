@@ -178,9 +178,39 @@ pub struct SfnnTeacherBatchConfig<'a> {
 #[derive(Debug, Clone)]
 pub struct SfnnTeacherBatch {
     pub batch: FastBatchHost,
+    /// Optional signed 24-bit copies of the exact STM and NSTM sparse arrays.
+    /// Each array may include four trailing padding bytes for vector stores.
+    pub packed24: Option<PackedSparse24>,
     pub source: String,
     pub dataloader_pos: Option<TeacherDataloaderPos>,
     pub timing: TeacherBatchTiming,
+}
+
+/// Compressed sparse inputs, returned to the producer for buffer reuse on drop.
+#[derive(Debug)]
+pub struct PackedSparse24 {
+    first: Vec<u8>,
+    second: Vec<u8>,
+    recycle: Option<mpsc::SyncSender<(Vec<u8>, Vec<u8>)>>,
+}
+
+impl PackedSparse24 {
+    pub fn slices(&self) -> (&[u8], &[u8]) { (&self.first, &self.second) }
+}
+
+impl Clone for PackedSparse24 {
+    fn clone(&self) -> Self {
+        Self { first: self.first.clone(), second: self.second.clone(), recycle: None }
+    }
+}
+
+impl Drop for PackedSparse24 {
+    fn drop(&mut self) {
+        if let Some(tx) = self.recycle.take() {
+            let pair = (std::mem::take(&mut self.first), std::mem::take(&mut self.second));
+            let _ = tx.try_send(pair);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2674,6 +2704,8 @@ where
 
     if config.queue_depth > 1 && !config.profile_prepare {
         let (sender, receiver) = mpsc::sync_channel::<Result<SfnnTeacherBatch, TeacherBatchError>>(config.queue_depth);
+        #[cfg(target_arch = "x86_64")]
+        let (packed_recycle_tx, packed_recycle_rx) = mpsc::sync_channel(config.queue_depth.saturating_add(1));
         return std::thread::scope(|scope| {
             let producer = scope.spawn(move || -> Result<usize, TeacherBatchError> {
                 let mut produced_batches = 0usize;
@@ -2719,6 +2751,13 @@ where
                             FastBatchHost::from(prepared)
                         }
                     };
+                    #[cfg(target_arch = "x86_64")]
+                    let packed24 = if config.compact_sparse && input_label.starts_with("halfkahm2_cyf")
+                        && input_size <= (1 << 23) && batch.layout.max_active <= 256 {
+                        maybe_pack_sparse24(&batch, &packed_recycle_rx, &packed_recycle_tx)
+                    } else { None };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let packed24 = None;
                     let producer_prepare_sec = prepare_started.elapsed().as_secs_f64();
                     if let Err(err) = batch.validate() {
                         producer_error = Some(TeacherBatchError::invalid_input(err.to_string()));
@@ -2734,7 +2773,7 @@ where
                         consumer_queue_wait_sec: 0.0,
                     };
                     if sender
-                        .send(Ok(SfnnTeacherBatch { batch, source, dataloader_pos, timing }))
+                        .send(Ok(SfnnTeacherBatch { batch, packed24, source, dataloader_pos, timing }))
                         .is_err()
                     {
                         return true;
@@ -2859,7 +2898,7 @@ where
         let source = format!("{format:?} SFNN/{input_label} teacher batch {batch_index}: {}", config.teacher);
         let dataloader_pos = dataloader_pos(visited_batches);
         let timing = TeacherBatchTiming { producer_load_sec, producer_prepare_sec, consumer_queue_wait_sec: 0.0 };
-        if let Err(err) = visitor(SfnnTeacherBatch { batch, source, dataloader_pos, timing }) {
+        if let Err(err) = visitor(SfnnTeacherBatch { batch, packed24: None, source, dataloader_pos, timing }) {
             visit_error = Some(TeacherBatchError::invalid_input(format!(
                 "SFNN/{input_label} teacher batch callback failed at batch {batch_index}: {err}"
             )));
@@ -2906,6 +2945,46 @@ fn sfnn_feature_indices_valid(indices: &[i32], input_size: usize) -> bool {
     } else {
         indices.is_empty() || (indices.iter().fold(0u32, |max, &idx| max.max(idx as u32)) as usize) < input_size
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_sparse24_avx2(src: &[i32], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mask = _mm_setr_epi8(0,1,2,4,5,6,8,9,10,12,13,14,-1,-1,-1,-1);
+        let mut i=0;
+        while i+8 <= src.len() {
+            let v=_mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let a=_mm_shuffle_epi8(_mm256_castsi256_si128(v),mask);
+            let b=_mm_shuffle_epi8(_mm256_extracti128_si256(v,1),mask);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i*3).cast(),a);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i*3+12).cast(),b);
+            i+=8;
+        }
+        while i<src.len() {
+            let v=src[i] as u32;
+            dst[i*3]=v as u8; dst[i*3+1]=(v>>8) as u8; dst[i*3+2]=(v>>16) as u8;
+            i+=1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn maybe_pack_sparse24(batch: &FastBatchHost, recycled: &mpsc::Receiver<(Vec<u8>, Vec<u8>)>,
+    recycle: &mpsc::SyncSender<(Vec<u8>, Vec<u8>)>) -> Option<PackedSparse24> {
+    if !std::arch::is_x86_feature_detected!("avx2")
+        || std::env::var_os("BULLETOU_SFNN2_PACK24_REFERENCE").is_some() { return None; }
+    let a_len = batch.stm.len().checked_mul(3)?.checked_add(4)?;
+    let b_len = batch.nstm.len().checked_mul(3)?.checked_add(4)?;
+    let (mut a, mut b) = recycled.try_recv().unwrap_or_default();
+    a.resize(a_len, 0);
+    b.resize(b_len, 0);
+    // The CYF builder checks every non-padding feature against input_size;
+    // the caller requires input_size <= 2^23, so signed 24-bit is lossless.
+    // The extra four bytes allow the final unaligned vector store.
+    unsafe { pack_sparse24_avx2(&batch.stm,&mut a); pack_sparse24_avx2(&batch.nstm,&mut b); }
+    Some(PackedSparse24 { first: a, second: b, recycle: Some(recycle.clone()) })
 }
 
 fn prepare_sfnn_fast_batch_from_board_features(
@@ -3278,6 +3357,63 @@ mod tests {
         assert_eq!(batches[0].batch.weights, [1.0, 0.0]);
         assert_eq!(batches[0].dataloader_pos, Some(TeacherDataloaderPos { byte_offset: 80, plies: 0 }));
         assert_eq!(batches[1].batch.weights, [1.0, 1.0]);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn sparse24_pack_roundtrips_padding_and_boundaries() {
+        if !std::arch::is_x86_feature_detected!("avx2") { return; }
+        for n in 0..65 {
+            let input: Vec<i32> = (0..n).map(|i| match i % 5 {
+                0 => -1, 1 => 0, 2 => 73_305, 3 => 291_320, _ => (1 << 23) - 1,
+            }).collect();
+            let mut packed = vec![0; n * 3 + 4];
+            unsafe { pack_sparse24_avx2(&input, &mut packed); }
+            for (i, &expected) in input.iter().enumerate() {
+                let j = i * 3;
+                let v = u32::from(packed[j]) | (u32::from(packed[j + 1]) << 8) | (u32::from(packed[j + 2]) << 16);
+                assert_eq!(((v << 8) as i32) >> 8, expected, "length={n}, index={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse24_buffers_recycle_without_blocking() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let value = PackedSparse24 { first: vec![1, 2], second: vec![3], recycle: Some(tx.clone()) };
+        let copy = value.clone();
+        drop(value);
+        assert_eq!(rx.try_recv().unwrap(), (vec![1, 2], vec![3]));
+        drop(copy);
+        assert!(rx.try_recv().is_err());
+        tx.try_send((vec![], vec![])).unwrap();
+        drop(PackedSparse24 { first: vec![4], second: vec![5], recycle: Some(tx) });
+        assert_eq!(rx.try_recv().unwrap(), (vec![], vec![]));
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn sparse24_reused_buffers_preserve_varying_batch_sizes() {
+        if !std::arch::is_x86_feature_detected!("avx2")
+            || std::env::var_os("BULLETOU_SFNN2_PACK24_REFERENCE").is_some() { return; }
+        let (tx, rx) = mpsc::sync_channel(2);
+        for n in [32, 7, 65, 8, 1, 40] {
+            let first: Vec<i32> = (0..n).map(|i| if i % 3 == 0 { -1 } else { (i * 10_001) as i32 }).collect();
+            let second: Vec<i32> = first.iter().rev().copied().collect();
+            let batch = FastBatchHost { layout: crate::value::fast_batch::FastBatchLayout {
+                batch_size: 1, max_active: n, output_size: 1, hand_count_dim: 0 },
+                stm: first.clone(), nstm: second.clone(), buckets: vec![0], targets: vec![0.5],
+                weights: vec![1.0], hand_count: None, progress: None };
+            let packed = maybe_pack_sparse24(&batch, &rx, &tx).unwrap();
+            for (bytes, expected) in [packed.slices().0, packed.slices().1].into_iter().zip([first, second]) {
+                for (i, &value) in expected.iter().enumerate() {
+                    let j = i * 3;
+                    let v = u32::from(bytes[j]) | (u32::from(bytes[j + 1]) << 8) | (u32::from(bytes[j + 2]) << 16);
+                    assert_eq!(((v << 8) as i32) >> 8, value);
+                }
+            }
+            drop(packed);
+        }
     }
 
     #[test]

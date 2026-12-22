@@ -52,6 +52,9 @@ fn validate_sparse_row(row: &[i32], rows: usize) -> Option<usize> {
 }
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_packed_upload24(ctx: *mut ffi::BulletOuCudaCppContext,
+        staging: *mut ffi::BulletOuCudaCppI32Buffer, output: *mut ffi::BulletOuCudaCppI32Buffer,
+        host: *const u8, count: usize) -> i32;
     fn bulletou_sfnn2_threat_expand(ctx: *mut ffi::BulletOuCudaCppContext,
         physical: *mut ffi::BulletOuCudaCppF32Buffer, shared: *mut ffi::BulletOuCudaCppF32Buffer,
         output: *mut ffi::BulletOuCudaCppF32Buffer, first: usize, rows: usize,
@@ -146,6 +149,8 @@ pub struct PackedFtRunner {
     bias: F32Buffer,
     first_indices: I32Buffer,
     second_indices: I32Buffer,
+    first_24: Option<I32Buffer>,
+    second_24: Option<I32Buffer>,
     first_compact: Vec<i32>,
     second_compact: Vec<i32>,
     first: F32Buffer,
@@ -248,6 +253,7 @@ impl PackedFtRunner {
             weights: F32Buffer::from_host(ctx, weights)?, bias: F32Buffer::from_host(ctx, bias)?,
             first_indices: I32Buffer::new(ctx, shape.batch * shape.active)?,
             second_indices: I32Buffer::new(ctx, shape.batch * shape.active)?,
+            first_24: None, second_24: None,
             first_compact: Vec::new(), second_compact: Vec::new(),
             first: F32Buffer::new(ctx, batch_width)?, second: F32Buffer::new(ctx, batch_width)?,
             output: F32Buffer::new(ctx, batch_width)?, first_gradient: F32Buffer::new(ctx, batch_width)?,
@@ -431,11 +437,33 @@ impl PackedFtRunner {
     }
 
     pub(crate) fn forward_validated(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize) -> Result<&F32Buffer> {
+        unsafe { self.forward_validated_packed24(ctx, first, second, active, None) }
+    }
+
+    /// Packed bytes, if present, must encode the corresponding validated indices exactly.
+    pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>) -> Result<&F32Buffer> {
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
         }
         self.ready = false;
-        self.upload_indices(ctx, first, second, active)?;
+        if let Some((a, b)) = packed.filter(|_| active == first.len() / self.shape.batch) {
+            let count = first.len();
+            let bytes = count.checked_mul(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))?;
+            if a.len() < bytes || b.len() < bytes { return Err(CudaCppError::message("short packed24 input")); }
+            let words = bytes.checked_add(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))? / 4;
+            if self.first_24.as_ref().map_or(true, |v| v.len() < words) { self.first_24 = Some(I32Buffer::new(ctx, words)?); }
+            if self.second_24.as_ref().map_or(true, |v| v.len() < words) { self.second_24 = Some(I32Buffer::new(ctx, words)?); }
+            let upload = (|| -> Result<()> {
+                check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), self.first_24.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), a.as_ptr(), count) })?;
+                check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), self.second_24.as_ref().unwrap().as_ptr(), self.second_indices.as_ptr(), b.as_ptr(), count) })?;
+                Ok(())
+            })();
+            // Wait even on an error: the first copy may already be using a host slice.
+            let completion = ctx.synchronize();
+            upload?;
+            completion?;
+            self.last_active = active;
+        } else { self.upload_indices(ctx, first, second, active)?; }
         let shape = PackedFtShape { active, ..self.shape };
         let mut cache_flags = 0;
         if shape.fake_quant {
@@ -1004,6 +1032,26 @@ mod tests {
         assert_eq!(wide.forward_integer(&ctx, &a3, &b3).unwrap().download(&ctx).unwrap(),
             three.forward_integer(&ctx, &compact_a3, &compact_b3).unwrap().download(&ctx).unwrap());
         assert_eq!(wide.last_active, 3);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn sparse24_gpu_decode_preserves_indices() {
+        let ctx = Context::new(0).unwrap();
+        for count in 1..65 {
+            let values: Vec<i32> = (0..count).map(|i| match i % 5 {
+                0 => -1, 1 => 0, 2 => 73_305, 3 => 291_320, _ => (1 << 23) - 1,
+            }).collect();
+            let mut bytes = Vec::with_capacity(count * 3);
+            for &v in &values { let b = v.to_le_bytes(); bytes.extend_from_slice(&b[..3]); }
+            let staging = I32Buffer::new(&ctx, (bytes.len() + 3) / 4).unwrap();
+            let output = I32Buffer::new(&ctx, count).unwrap();
+            check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), staging.as_ptr(), output.as_ptr(), bytes.as_ptr(), count) }).unwrap();
+            ctx.synchronize().unwrap();
+            let actual = output.download(&ctx).unwrap();
+            ctx.synchronize().unwrap();
+            assert_eq!(actual, values);
+        }
     }
 
     #[test]
