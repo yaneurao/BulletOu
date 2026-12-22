@@ -3556,12 +3556,24 @@ fn print_cuda_cpp_superbatch_progress(
     positions: usize,
     stats: CudaCppProgressStats,
 ) {
+    print_cuda_cpp_superbatch_progress_with_lr(progress, batch_size, positions, stats, None);
+}
+
+#[cfg(feature = "cuda-cpp-backend")]
+fn print_cuda_cpp_superbatch_progress_with_lr(
+    progress: Option<CudaCppScheduleProgress>,
+    batch_size: usize,
+    positions: usize,
+    stats: CudaCppProgressStats,
+    base_lr: Option<f32>,
+) {
+    let lr = base_lr.map_or_else(String::new, |value| format!("  base_lr={value:.12}"));
     match progress {
         Some(progress) => {
             let sb_total_positions = progress.batches_per_superbatch.saturating_mul(batch_size);
             let batch_word = if progress.batches_per_superbatch == 1 { "batch" } else { "batches" };
             eprintln!(
-                "  {}  {}  {}  {}  {}  {}  {}  {}  {}",
+                "  {}  {}  {}  {}  {}  {}  {}  {}  {}{}",
                 paint_log_tag("[train]", ConsoleColor::BoldCyan),
                 paint(format!("epoch {}", progress.epoch), ConsoleColor::BoldCyan),
                 paint(
@@ -3582,17 +3594,19 @@ fn print_cuda_cpp_superbatch_progress(
                 paint(format!("total={} pos", format_count(positions)), ConsoleColor::Cyan),
                 colored_seconds("wall", stats.interval_wall_elapsed_sec),
                 colored_seconds("train", stats.interval_train_elapsed_sec),
-                colored_pos_s(stats.interval_positions_per_sec)
+                colored_pos_s(stats.interval_positions_per_sec),
+                lr
             );
         }
         None => eprintln!(
-            "  {}  {}  {}  {}  {}  {}",
+            "  {}  {}  {}  {}  {}  {}{}",
             paint_log_tag("[train]", ConsoleColor::BoldCyan),
             paint(format!("delta={} pos", format_count(stats.interval_positions)), ConsoleColor::Yellow),
             paint(format!("total={} pos", format_count(positions)), ConsoleColor::Cyan),
             colored_seconds("wall", stats.interval_wall_elapsed_sec),
             colored_seconds("train", stats.interval_train_elapsed_sec),
-            colored_pos_s(stats.interval_positions_per_sec)
+            colored_pos_s(stats.interval_positions_per_sec),
+            lr
         ),
     }
 }

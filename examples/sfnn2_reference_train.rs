@@ -808,9 +808,6 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                         p.len(),acc(old_fake.accuracy),acc(new_fake.accuracy),old_fake.loss,new_fake.loss,
                         acc(old.quantized_accuracy),acc(new.quantized_accuracy),old.quantized_loss,new.quantized_loss);
                 }
-            } else {
-                eprintln!("  [ft-clip] epoch {} sb {} batch {} update {} interval={}", position.epoch,
-                    position.superbatch, position.batch_in_superbatch, global_step, args.sfnn2_ft_clip_interval);
             }
         }
         if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
@@ -829,10 +826,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             if nan != 0 { eprintln!("  WARN: {nan} scaled FT optimizer moments were NaN and remain NaN"); }
             let run_positions = step.saturating_mul(identity_args.batch_size);
             let stats = progress_meter.sample(run_positions, wall_started.elapsed().as_secs_f64(), train_elapsed.as_secs_f64());
-            eprintln!("  [lr] epoch {} sb {} batch {}/{} base_lr={:.12}", position.epoch,
-                position.superbatch, position.batch_in_superbatch, position.batches_per_superbatch, lr);
-            print_cuda_cpp_superbatch_progress("SFNN2", Some(position), identity_args.batch_size,
-                schedule.display_positions(run_positions), stats);
+            print_cuda_cpp_superbatch_progress_with_lr(Some(position), identity_args.batch_size,
+                schedule.display_positions(run_positions), stats, Some(lr));
         }
         if let Some(chunk) = schedule.chunks.get(next_chunk).filter(|c| c.cumulative_steps == step) {
             next_chunk += 1;
