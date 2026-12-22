@@ -153,3 +153,18 @@ QAT有効時に既に使っていたL1入力再利用を、FT1536・16 bucket・
 各値は1回の4 sb目。`all_optim=true`では4 sb目にFP16 optimizer momentの範囲超過が102,537件あった。warmupを4 sbにした実験であり、1296 sb warmup全体の学習結果ではない。
 
 QATあり・なし、FT1024/1536/2048/2304、L2幅32/64、shared重みと量子化済み重みの有無を含む小規模テストで、入力再利用の有無によるforwardと勾配がbit単位で一致した。QAT false→trueの保存・再開は両`all_optim`設定で連続学習と比較した。FT1536以外のwarmup速度は未測定で、今回の既定変更対象には含めない。
+
+## L3重み勾配のbucket単位集約
+
+L3重み勾配も局面ごとのatomic加算からbucket単位の集約に変更した。FT1536、L2幅64、16 bucket、batch 65536で、前節までの最適化後を基準に実教師で測定した4 sb目の学習時間は次のとおり。各値は1回の測定。
+
+| QAT | all_optim | 変更前 train | 変更後 train | 変更後 pos/s |
+|---|---|---:|---:|---:|
+| true | false | 43.3秒 | 42.3秒 | 944,129 |
+| true | true | 40.7秒 | 39.8秒 | 1,004,831 |
+| false（warmup） | false | 49.1秒 | 48.1秒 | 830,626 |
+| false（warmup） | true | 46.6秒 | 45.7秒 | 875,653 |
+
+Nsight Systemsの実教師1 sbトレースでは、denseカーネルのレジスタ使用数が1スレッドあたり158から126に減り、forward・backwardのカーネル時間が合計約4.64 msから約2.96 msとなった。追加のL3集約カーネルは約0.085 ms。これはカーネル時間であり、上記の4 sb全体時間とは別の測定。
+
+QATあり・なし、batch 65536、16 bucket、FT1536、L2幅64、偏ったbucket分布・無効bucket・非有限入力を含む参照勾配テストを実施した。`BULLETOU_SFNN2_L3_REFERENCE`による従来経路のテストも通過した。実データの小規模checkpointテストでは`all_optim` false→true・true→falseと、QAT false→trueを両`all_optim`設定で確認した。集約順序が変わるためbit単位の一致は保証しない。`all_optim=true`の4 sb目にはFP16 optimizer momentの範囲超過が、QAT有効時95,501件、warmup時101,348件あり、別の問題として残る。
