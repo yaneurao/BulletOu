@@ -941,16 +941,22 @@ mod tests {
         let width = std::env::var("BULLETOU_PACKED_GATHER_TEST_WIDTH").ok().map(|v| v.parse().unwrap()).unwrap_or(1536);
         assert!((1024..=65536).contains(&batch));
         assert!([1024, 1536, 2048, 2304].contains(&width));
-        let s = PackedFtShape { batch, active: 4, width, threat_width: 2,
-            piece_rows: 73305, ek_rows: 0, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: false };
+        let threat_width = if std::env::var_os("BULLETOU_SPLIT_TEST_THREAT512").is_some() { 512 } else { 2 };
+        let s = PackedFtShape { batch, active: 5, width, threat_width,
+            piece_rows: 73305, ek_rows: 4, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: false };
         let mut indices = Vec::with_capacity(s.batch * s.active);
         let mut upstream = Vec::with_capacity(s.batch * s.width);
         for sample in 0..s.batch {
             if batch == 1024 {
-                indices.extend_from_slice(if sample % 2 == 0 { &[0, 1, 0, 73305] } else { &[2, 1, -1, -1] });
+                let ek = 290025 + (sample % 4) as i32;
+                let threat = 73305 + (sample % 101) as i32;
+                let row = if sample % 2 == 0 { [0, 1, 0, threat, ek] } else { [2, 1, ek, -1, -1] };
+                indices.extend_from_slice(&row);
             } else {
                 let a = ((sample * 37) % 8192) as i32; let b = ((sample * 181 + 3) % 8192) as i32;
-                let row = if sample % 2 == 0 { [a, b, a, 73305] } else { [a, b, -1, -1] };
+                let ek = 290025 + (sample % 4) as i32;
+                let threat = 73305 + (sample % 101) as i32;
+                let row = if sample % 2 == 0 { [a, b, a, threat, ek] } else { [a, b, ek, -1, -1] };
                 indices.extend_from_slice(&row);
             }
             for col in 0..s.width {
