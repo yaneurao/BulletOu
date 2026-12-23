@@ -2996,11 +2996,25 @@ fn prepare_sfnn_fast_batch_from_board_features(
     input_size: usize,
     max_active: usize,
 ) -> FastBatchHost {
+    prepare_sfnn_fast_batch_with_compact_bound(input_label, data, config, pool, fill_features,
+        input_size, max_active, 128)
+}
+
+fn prepare_sfnn_fast_batch_with_compact_bound(
+    input_label: &'static str,
+    data: &[PackedSfenValue],
+    config: &SfnnTeacherBatchConfig<'_>,
+    pool: Option<&rayon::ThreadPool>,
+    fill_features: fn(&ShogiBoard, &mut [i32], &mut [i32]) -> (usize, usize),
+    input_size: usize,
+    max_active: usize,
+    compact_bound: usize,
+) -> FastBatchHost {
     let batch_size = data.len();
     let full_max_active = max_active;
     let compact = config.compact_sparse && input_label.starts_with("halfkahm2_cyf") && max_active > 256;
-    // A batch exceeding this provisional bound is rebuilt at the full bound.
-    let max_active = if compact { 256 } else { max_active };
+    // A batch exceeding the provisional bound is rebuilt with a larger bound.
+    let max_active = if compact { compact_bound } else { max_active };
     let sparse_len = max_active * batch_size;
     let progress_bucket_count = config.layerstack_bucket.progress_bucket_count();
     let progress_enabled = progress_bucket_count > 1;
@@ -3252,10 +3266,16 @@ fn prepare_sfnn_fast_batch_from_board_features(
     }
 
     if overflow.load(Ordering::Relaxed) != 0 {
+        // Keep the previous 256-wide compact layout when it is sufficient;
+        // exceptionally crowded batches retain the full-width fallback.
+        if compact_bound < 256 {
+            return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, config, pool,
+                fill_features, input_size, full_max_active, 256);
+        }
         let mut fallback = config.clone();
         fallback.compact_sparse = false;
-        return prepare_sfnn_fast_batch_from_board_features(input_label, data, &fallback, pool,
-            fill_features, input_size, full_max_active);
+        return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, &fallback, pool,
+            fill_features, input_size, full_max_active, 256);
     }
     if compact {
         let stride = largest_row.load(Ordering::Relaxed).max(1);
@@ -3487,6 +3507,11 @@ mod tests {
             for (i, v) in nstm.iter_mut().take(300).enumerate() { *v = (299-i) as i32; }
             (300, 300)
         }
+        fn medium(_: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32]) -> (usize, usize) {
+            for (i, v) in stm.iter_mut().take(200).enumerate() { *v = i as i32; }
+            for (i, v) in nstm.iter_mut().take(200).enumerate() { *v = (199-i) as i32; }
+            (200, 200)
+        }
         let mut pos = PackedSfenValue::default();
         pos.as_bytes_mut()[0] = 8;
         pos.as_bytes_mut()[1] = 76;
@@ -3515,6 +3540,19 @@ mod tests {
         assert_eq!(empty.layout.max_active, 1);
         assert_eq!(empty.stm, [-1]); assert_eq!(empty.nstm, [-1]);
         assert_eq!(empty.weights, [0.0]);
+        let medium_retry = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
+            medium, CYF_INPUTS, CYF_MAX_ACTIVE);
+        assert_eq!(medium_retry.layout.max_active, 200);
+        assert_eq!(medium_retry.stm[199], 199);
+        assert_eq!(medium_retry.nstm[199], 0);
+        assert_eq!(medium_retry.weights[1], 0.0);
+        let medium_reference = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, &cfg, None,
+            medium, CYF_INPUTS, CYF_MAX_ACTIVE, 256);
+        assert_eq!(medium_retry.stm, medium_reference.stm);
+        assert_eq!(medium_retry.nstm, medium_reference.nstm);
+        assert_eq!(medium_retry.buckets, medium_reference.buckets);
+        assert_eq!(medium_retry.targets, medium_reference.targets);
+        assert_eq!(medium_retry.weights, medium_reference.weights);
         let retry = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
             crowded, CYF_INPUTS, CYF_MAX_ACTIVE);
         assert_eq!(retry.layout.max_active, CYF_MAX_ACTIVE);
