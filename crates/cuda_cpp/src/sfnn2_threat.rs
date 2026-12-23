@@ -758,8 +758,8 @@ mod tests {
     #[ignore = "CUDA prototype: exact half piece cache equivalence"]
     fn packed_half_piece_cache_matches_direct_qat() {
         let ctx = Context::new(0).unwrap();
-        for shared in [false,true] {
-            let s = PackedFtShape { batch: 3, active: 4, width: 8, threat_width: 4,
+        for (shared, width, threat_width) in [(false,16,4),(true,16,4),(false,16,8),(true,16,8),(false,32,16),(true,32,16)] {
+            let s = PackedFtShape { batch: if width == 32 { 1031 } else { 3 }, active: 4, width, threat_width,
                 piece_rows: 2, ek_rows: 1, shared_piece_rows: usize::from(shared), threat_factorizer: shared, fake_quant: true };
             let mut host: Vec<f32> = (0..s.weight_elements().unwrap()).map(|i| ((i % 271) as f32-135.0)/173.0).collect();
             host[0] = 9.00390625; host[1] = 1e8; host[2] = f32::NAN; host[3] = f32::INFINITY;
@@ -768,8 +768,11 @@ mod tests {
             host[threat] = 9.00390625; host[threat+1] = 1e8;
             host[threat+2] = f32::NAN; host[threat+3] = f32::NEG_INFINITY;
             let weights = F32Buffer::from_host(&ctx,&host).unwrap();
-            let bias = F32Buffer::from_host(&ctx,&[0.1,-0.2,0.3,-0.4,-0.0,-0.6,0.7,-0.8]).unwrap();
-            let indices = I32Buffer::from_host(&ctx,&[0,1,7,216722, 0,-1,-1,-1, 7,0,216722,-1]).unwrap();
+            let biases: Vec<f32> = (0..width).map(|i| [0.1,-0.2,0.3,-0.4,-0.0,-0.6,0.7,-0.8][i%8]).collect();
+            let bias = F32Buffer::from_host(&ctx,&biases).unwrap();
+            let patterns = [[0,1,7,216722], [0,-1,-1,-1], [7,0,216722,-1]];
+            let inputs: Vec<i32> = (0..s.batch).flat_map(|i| patterns[i % patterns.len()]).collect();
+            let indices = I32Buffer::from_host(&ctx,&inputs).unwrap();
             let cache = F32Buffer::new(&ctx,(s.piece_rows*s.width+1)/2).unwrap();
             let threat_cache = F32Buffer::new(&ctx,(216720*s.threat_width+1)/2).unwrap();
             let reference = F32Buffer::new(&ctx,s.batch*s.width).unwrap();
@@ -790,6 +793,21 @@ mod tests {
                 s.piece_rows,s.ek_rows,s.shared_piece_rows,i32::from(shared)) }).unwrap();
             for (a,b) in actual.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()) {
                 assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"threat shared={shared} {a} != {b}");
+            }
+            unsafe { std::env::set_var("BULLETOU_PACKED_FORWARD8", "1"); }
+            check(unsafe { bulletou_test_packed_ft_both_cached(ctx.as_ptr(),indices.as_ptr(),weights.as_ptr(),bias.as_ptr(),
+                cache.as_ptr(),threat_cache.as_ptr(),actual.as_ptr(),s.batch,s.active,s.width,s.threat_width,
+                s.piece_rows,s.ek_rows,s.shared_piece_rows,i32::from(shared)) }).unwrap();
+            unsafe { std::env::remove_var("BULLETOU_PACKED_FORWARD8"); }
+            for (a,b) in actual.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()) {
+                assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"eight-column shared={shared} {a} != {b}");
+            }
+            ft_accumulate_mode(&ctx,&indices,&weights,&bias,&reference,s,0,true).unwrap();
+            unsafe { std::env::set_var("BULLETOU_PACKED_FORWARD8", "1"); }
+            ft_accumulate_mode(&ctx,&indices,&weights,&bias,&actual,s,0,true).unwrap();
+            unsafe { std::env::remove_var("BULLETOU_PACKED_FORWARD8"); }
+            for (a,b) in actual.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()) {
+                assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"eight-column non-QAT shared={shared} {a} != {b}");
             }
         }
     }
