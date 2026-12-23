@@ -82,10 +82,14 @@ unsafe extern "C" {
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize,
         ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, fake_quant: i32, trailing_padding: i32,
-        use_piece_cache: i32, use_threat_cache: i32) -> i32;
+        use_piece_cache: i32, use_threat_cache: i32, use_f32_piece_cache: i32) -> i32;
     fn bulletou_sfnn2_packed_prepare_piece_cache(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, piece_rows: usize, width: usize,
         threat_width: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, enabled: *mut i32) -> i32;
+    fn bulletou_sfnn2_packed_prepare_f32_piece_cache(ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, piece_rows: usize, width: usize,
+        threat_width: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32, enabled: *mut i32) -> i32;
+    fn bulletou_sfnn2_packed_release_f32_piece_cache(ctx: *mut ffi::BulletOuCudaCppContext) -> i32;
     fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -299,6 +303,9 @@ impl PackedFtRunner {
         if self.ready || self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT moment conversion requires a completed update"));
         }
+        if enabled != self.half_moments.is_some() {
+            check(unsafe { bulletou_sfnn2_packed_release_f32_piece_cache(ctx.as_ptr()) })?;
+        }
         let s = self.shape;
         let len = s.weight_elements()?;
         let p = s.piece_rows * s.width;
@@ -466,6 +473,14 @@ impl PackedFtRunner {
         } else { self.upload_indices(ctx, first, second, active)?; }
         let shape = PackedFtShape { active, ..self.shape };
         let mut cache_flags = 0;
+        if !shape.fake_quant && shape.batch == 65536 && shape.piece_rows == 73305 &&
+            shape.width == 1536 && shape.threat_width == 512 && shape.shared_piece_rows != 0 {
+            let mut enabled = 0;
+            check(unsafe { bulletou_sfnn2_packed_prepare_f32_piece_cache(ctx.as_ptr(), self.weights.as_ptr(), shape.batch,
+                shape.piece_rows, shape.width, shape.threat_width, shape.ek_rows, shape.shared_piece_rows,
+                i32::from(shape.threat_factorizer), &mut enabled) })?;
+            if enabled != 0 { cache_flags |= 4; }
+        }
         if shape.fake_quant {
             check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(), self.weights.as_ptr(), shape.batch,
                 shape.piece_rows, shape.width, shape.threat_width, shape.ek_rows, shape.shared_piece_rows,
@@ -629,7 +644,7 @@ fn ft_accumulate_mode_cached(ctx: &Context, indices: &I32Buffer, weights: &F32Bu
     check(unsafe { bulletou_sfnn2_packed_ft_accumulate(ctx.as_ptr(), indices.as_ptr(), weights.as_ptr(),
         bias.as_ptr(), output.as_ptr(), s.batch, s.active, s.width, s.threat_width, s.piece_rows,
         s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer), mode, i32::from(trailing_padding),
-        i32::from(cache_flags & 1 != 0), i32::from(cache_flags & 2 != 0)) })
+        i32::from(cache_flags & 1 != 0), i32::from(cache_flags & 2 != 0), i32::from(cache_flags & 4 != 0)) })
 }
 
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
@@ -752,6 +767,12 @@ mod tests {
             threat_cache: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
             batch: usize, active: usize, width: usize, threat_width: usize, piece_rows: usize, ek_rows: usize,
             shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+        fn bulletou_test_packed_ft_f32_cached(ctx: *mut ffi::BulletOuCudaCppContext,
+            indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
+            bias: *mut ffi::BulletOuCudaCppF32Buffer, cache: *mut ffi::BulletOuCudaCppF32Buffer,
+            output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, active: usize, width: usize,
+            threat_width: usize, piece_rows: usize, ek_rows: usize, shared_piece_rows: usize,
+            has_threat_shared: i32) -> i32;
     }
 
     #[test]
@@ -808,6 +829,15 @@ mod tests {
             unsafe { std::env::remove_var("BULLETOU_PACKED_FORWARD8"); }
             for (a,b) in actual.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()) {
                 assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"eight-column non-QAT shared={shared} {a} != {b}");
+            }
+            if width % 16 == 0 && threat_width % 16 == 0 {
+                let f32_cache = F32Buffer::new(&ctx,s.piece_rows*s.width).unwrap();
+                check(unsafe { bulletou_test_packed_ft_f32_cached(ctx.as_ptr(),indices.as_ptr(),weights.as_ptr(),bias.as_ptr(),
+                    f32_cache.as_ptr(),actual.as_ptr(),s.batch,s.active,s.width,s.threat_width,s.piece_rows,s.ek_rows,
+                    s.shared_piece_rows,i32::from(shared)) }).unwrap();
+                for (a,b) in actual.download(&ctx).unwrap().iter().zip(reference.download(&ctx).unwrap()) {
+                    assert!((a.is_nan() && b.is_nan()) || a.to_bits()==b.to_bits(),"FP32 cache shared={shared} {a} != {b}");
+                }
             }
         }
     }

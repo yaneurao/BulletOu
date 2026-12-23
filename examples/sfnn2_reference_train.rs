@@ -2123,6 +2123,7 @@ mod tests {
             "--test-teacher",&teacher,"--test-positions","5","--test-sample","sequential",
             "--validation-rate","1","--quantized-validation-rate","1"]).unwrap();
         args.all_optim=std::env::var("BULLETOU_PACKED_TEST_ALL_OPTIM").map_or(true,|v| v!="false");
+        if std::env::var_os("BULLETOU_PACKED_TEST_NO_QAT").is_some() { args.sfnn_qat = false; }
         args.epoch_settings_json = match std::env::var("BULLETOU_PACKED_TEST_SWITCH").as_deref() {
             Ok("true-false") => Some(r#"{"all_optim":{"epoch1":true,"epoch2":false}}"#.into()),
             Ok("false-true") => Some(r#"{"all_optim":{"epoch1":false,"epoch2":true}}"#.into()),
@@ -2159,6 +2160,11 @@ mod tests {
         }
         assert_eq!(runner.forward_fake_quant(&ctx,batch(&features)).unwrap(),runner.forward_fake_quant(&ctx,batch(&short)).unwrap());
         if batch_size == 65536 {
+            set_native_test_env("BULLETOU_PACKED_F32_PIECE_CACHE_REFERENCE",true);
+            let direct_float = runner.forward(&ctx,batch(&short),false).unwrap();
+            set_native_test_env("BULLETOU_PACKED_F32_PIECE_CACHE_REFERENCE",false);
+            let cached_float = runner.forward(&ctx,batch(&short),false).unwrap();
+            assert_eq!(direct_float, cached_float);
             set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",true);
             let direct = runner.forward_fake_quant(&ctx,batch(&short)).unwrap();
             set_native_test_env("BULLETOU_PACKED_PIECE_CACHE_REFERENCE",false);
