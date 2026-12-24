@@ -60,18 +60,25 @@ impl SparseInputType for ShogiHalfKaHm2Cyf {
 
 /// Independent CYF feature switches; NEE requires ThreatFull.
 #[derive(Clone, Copy, Debug)]
-pub struct ShogiHalfKaHm2CyfOptions { pub threat: bool, pub nee: bool, pub ek: bool }
+pub struct ShogiHalfKaHm2CyfOptions { pub threat: bool, pub nee: bool, pub ek: bool, symdedup: bool }
 impl ShogiHalfKaHm2CyfOptions {
     pub fn new(threat: bool, nee: bool, ek: bool) -> Self {
         assert!(!nee || threat, "CYF NEE requires ThreatFull");
-        Self { threat, nee, ek }
+        Self { threat, nee, ek, symdedup: false }
+    }
+    pub fn full_ek(symdedup: bool) -> Self {
+        Self { threat: true, nee: false, ek: true, symdedup }
     }
     pub fn input_size(self) -> usize {
         HALFKA_HM2_DIMENSIONS + if self.threat { THREAT_INPUTS } else { 0 } + if self.ek { 1296 } else { 0 }
     }
     pub fn active_bound(self) -> usize { 40 + if self.threat { 40 * 39 } else { 0 } + if self.ek { 2 } else { 0 } }
     pub fn fill(self, board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32]) -> (usize, usize) {
-        fill_halfkahm2_cyf_options(board, stm, nstm, self.threat, self.nee, self.ek)
+        if self.symdedup {
+            fill_cyf::<true>(board, stm, nstm, true, false, true)
+        } else {
+            fill_halfkahm2_cyf_options(board, stm, nstm, self.threat, self.nee, self.ek)
+        }
     }
 }
 impl SparseInputType for ShogiHalfKaHm2CyfOptions {
@@ -87,7 +94,7 @@ impl SparseInputType for ShogiHalfKaHm2CyfOptions {
         assert!(a <= CYF_MAX_ACTIVE && b <= CYF_MAX_ACTIVE);
         for i in 0..a.max(b) { f((i < a).then(|| stm[i] as usize), (i < b).then(|| nstm[i] as usize)); }
     }
-    fn shorthand(&self) -> String { format!("halfkahm2-cyf-{}{}{}", if self.threat {"threat"} else {""}, if self.nee {"-nee"} else {""}, if self.ek {"-ek"} else {""}) }
+    fn shorthand(&self) -> String { format!("halfkahm2-cyf-{}{}{}", if self.threat {"threat"} else {""}, if self.nee {"-nee"} else if self.symdedup {"-symdedup"} else {""}, if self.ek {"-ek"} else {""}) }
     fn description(&self) -> String { self.shorthand() }
 }
 
@@ -115,6 +122,11 @@ pub fn fill_halfkahm2_cyf_indices(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
 }
 
 pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32], threat: bool, nee: bool, ek: bool) -> (usize, usize) {
+    fill_cyf::<false>(board, stm, nstm, threat, nee, ek)
+}
+
+fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32],
+    threat: bool, nee: bool, ek: bool) -> (usize, usize) {
     assert!(!nee || threat, "CYF NEE requires ThreatFull");
     let views = [board.side_to_move, board.side_to_move.opponent()];
     if views.iter().any(|&view| !board.king_square(view).is_valid()) { return (0, 0); }
@@ -155,11 +167,19 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
             for_each_occupied_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
                 let target = board.piece_on(to);
                 let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
+                // The forward attack already guarantees an unobstructed ray.
+                // A reverse lookup on the empty board therefore suffices.
+                let mutual = SYMDEDUP && class <= dc as usize
+                    && orders.get(attack_pattern_id(dc, target.color), to, from) != u8::MAX;
+                if mutual && class < dc as usize { return; }
                 for (v, &view) in views.iter().enumerate() {
                     let a_side = usize::from(attacker.color != view);
                     let d_side = usize::from(target.color != view);
                     if nee && a_side == 1 && d_side == 1 { continue; }
                     let to_n = norm[v][to.index()];
+                    // Same class: compare only AFTER rotation and king file mirroring.
+                    // The retained direction may differ between perspectives.
+                    if mutual && from_norm[v].index() < to_n.index() { continue; }
                     let base = a_side * (THREAT_INPUTS / 2) + attacker_prefix
                         + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
                     let order = orders.get(attack_patterns[v], from_norm[v], to_n);
@@ -190,6 +210,76 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
 mod tests {
     use super::*;
     use crate::shogi::types::Piece;
+    fn threat_rows(board: &ShogiBoard, symdedup: bool) -> [Vec<usize>; 2] {
+        let mut stm = [0; CYF_MAX_ACTIVE];
+        let mut nstm = [0; CYF_MAX_ACTIVE];
+        let (a, b) = ShogiHalfKaHm2CyfOptions::full_ek(symdedup).fill(board, &mut stm, &mut nstm);
+        [&stm[..a], &nstm[..b]].map(|indices| {
+            let mut rows = indices.iter().map(|&i| i as usize)
+                .filter(|i| (HALFKA_HM2_DIMENSIONS..EK_START).contains(i)).collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        })
+    }
+
+    #[test]
+    fn symdedup_same_class_orients_each_view_before_comparison() {
+        let make = |mirror: bool| {
+            let sq = |n| if mirror { Square(n).mirror_file() } else { Square(n) };
+            let mut b = ShogiBoard::default();
+            b.black_king_sq = sq(8);
+            b.white_king_sq = sq(72);
+            for (n, c, pt) in [(8, Color::Black, PieceType::King), (72, Color::White, PieceType::King),
+                (16, Color::Black, PieceType::Gold), (25, Color::Black, PieceType::Gold)] {
+                b.board[sq(n).index()] = Piece::new(c, pt);
+            }
+            b
+        };
+        let mut board = make(false);
+        let full = threat_rows(&board, false);
+        let kept = threat_rows(&board, true);
+        for v in 0..2 {
+            assert_eq!(full[v].len(), 2);
+            // Offsets increase with oriented source square.
+            assert_eq!(kept[v], [full[v][1]]);
+        }
+        assert_eq!(kept, threat_rows(&make(true), true));
+        board.side_to_move = Color::White;
+        assert_eq!(threat_rows(&board, true), [kept[1].clone(), kept[0].clone()]);
+    }
+
+    #[test]
+    fn symdedup_respects_direction_color_and_slider_obstruction() {
+        let mut b = ShogiBoard::default();
+        b.black_king_sq = Square(8);
+        b.white_king_sq = Square(72);
+        b.board[8] = Piece::new(Color::Black, PieceType::King);
+        b.board[72] = Piece::new(Color::White, PieceType::King);
+        b.board[23] = Piece::new(Color::Black, PieceType::Pawn);
+        b.board[22] = Piece::new(Color::Black, PieceType::Silver);
+        let one_way = threat_rows(&b, false);
+        assert_eq!(one_way.each_ref().map(Vec::len), [1, 1]);
+        assert_eq!(threat_rows(&b, true), one_way);
+        b.board[22] = Piece::new(Color::White, PieceType::Silver);
+        let full = threat_rows(&b, false);
+        let kept = threat_rows(&b, true);
+        for v in 0..2 {
+            assert_eq!(full[v].len(), 2);
+            assert_eq!(kept[v].len(), 1);
+            assert!(full[v].contains(&kept[v][0]));
+            // The silver, not the pawn, is the retained attacker in both views.
+            assert_eq!((kept[v][0] - HALFKA_HM2_DIMENSIONS) / 108360, 1-v);
+        }
+        b.board[22] = Piece::NONE;
+        b.board[23] = Piece::new(Color::Black, PieceType::Rook);
+        b.board[19] = Piece::new(Color::White, PieceType::Dragon);
+        assert_eq!(threat_rows(&b, false).each_ref().map(Vec::len), [2, 2]);
+        assert_eq!(threat_rows(&b, true).each_ref().map(Vec::len), [1, 1]);
+        b.board[21] = Piece::new(Color::Black, PieceType::Pawn);
+        assert_eq!(threat_rows(&b, true), threat_rows(&b, false));
+        assert_eq!(threat_rows(&b, true).each_ref().map(Vec::len), [2, 2]);
+    }
+
     #[test]
     fn specification_golden_rows_and_nee() {
         let mut board = ShogiBoard::default();

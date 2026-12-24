@@ -2748,7 +2748,7 @@ where
                             if input_label == "halfkahm1" { fill_halfka_hm1_feature_indices_from_board }
                             else { fill_halfka_hm2_feature_indices_from_board }, input_size, max_active,
                         ),
-                        "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
+                        "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_symdedup_ek" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
                             input_label, batch, config, rayon_pool.as_ref(),
                             cyf_variant_filler(input_label), input_size, max_active,
                         ),
@@ -2884,7 +2884,7 @@ where
                 if input_label == "halfkahm1" { fill_halfka_hm1_feature_indices_from_board }
                 else { fill_halfka_hm2_feature_indices_from_board }, input_size, max_active,
             ),
-            "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
+            "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_symdedup_ek" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
                 input_label, batch, config, rayon_pool.as_ref(),
                 cyf_variant_filler(input_label), input_size, max_active,
             ),
@@ -2953,6 +2953,8 @@ fn cyf_variant_filler(label: &str) -> fn(&ShogiBoard, &mut [i32], &mut [i32]) ->
         "halfkahm2_cyf_base" => fill_cyf_variant::<false,false,false>,
         "halfkahm2_cyf_ek" => fill_cyf_variant::<false,false,true>,
         "halfkahm2_cyf_threat" => fill_cyf_variant::<true,false,false>,
+        "halfkahm2_cyf_threat_symdedup_ek" => |board, stm, nstm|
+            crate::game::inputs::ShogiHalfKaHm2CyfOptions::full_ek(true).fill(board, stm, nstm),
         "halfkahm2_cyf_threat_ek" => fill_cyf_variant::<true,false,true>,
         "halfkahm2_cyf_threat_nee" => fill_cyf_variant::<true,true,false>,
         "halfkahm2_cyf" => fill_cyf_variant::<true,true,true>,
