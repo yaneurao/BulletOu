@@ -263,14 +263,14 @@ impl ShogiBoard {
         }
 
         // 3. 盤上の駒 (Huffman符号)
-        for sq_idx in 0..81u8 {
-            // 玉位置はスキップ
-            if sq_idx == black_king_idx || sq_idx == white_king_idx {
-                continue;
-            }
-
-            let piece = decode_board_piece(&mut stream);
-            board.board[sq_idx as usize] = piece;
+        let lo = black_king_idx.min(white_king_idx).min(81) as usize;
+        let hi = black_king_idx.max(white_king_idx).min(81) as usize;
+        decode_board_run(&mut stream, &mut board.board[..lo]);
+        if lo + 1 < hi {
+            decode_board_run(&mut stream, &mut board.board[lo + 1..hi]);
+        }
+        if hi < 81 {
+            decode_board_run(&mut stream, &mut board.board[hi + 1..]);
         }
 
         // 4. 持ち駒・駒箱 (Huffman符号、256bitまで)
@@ -380,6 +380,39 @@ pub(crate) fn decode_board_piece(stream: &mut BitStream) -> Piece {
     match next_symbol(stream, &BOARD) {
         Some((piece, _)) => piece,
         None => decode_board_piece_bits(stream),
+    }
+}
+
+// Decode two consecutive non-king squares from a 12-bit window. If the
+// second symbol needs more bits, consume only the first. Never peek past
+// the record boundary or consume a hand symbol after the final square.
+#[inline]
+fn decode_board_run(stream: &mut BitStream, out: &mut [Piece]) {
+    static PAIRS: std::sync::LazyLock<[(Piece, Piece, u8, u8); 4096]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|prefix| {
+            let bytes = (prefix as u16).to_le_bytes();
+            let mut s = BitStream::new(&bytes);
+            let first = decode_board_piece_bits(&mut s);
+            let bits = s.cursor() as u8;
+            let second = decode_board_piece_bits(&mut s);
+            if s.cursor() <= 12 { (first, second, s.cursor() as u8, 2) }
+            else { (first, Piece::NONE, bits, 1) }
+        })
+    });
+    let table = &*PAIRS;
+    let mut pos = 0;
+    while pos + 1 < out.len() {
+        let i = stream.bit_cursor / 8;
+        let Some(bytes) = stream.data.get(i..i + 3) else { break };
+        let window = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
+        let (a, b, bits, count) = table[((window >> (stream.bit_cursor % 8)) & 4095) as usize];
+        out[pos] = a;
+        out[pos + 1] = b;
+        pos += count as usize;
+        stream.bit_cursor += bits as usize;
+    }
+    for piece in &mut out[pos..] {
+        *piece = decode_board_piece(stream);
     }
 }
 
@@ -507,6 +540,25 @@ impl crate::value::loader::LoadableDataType for PackedSfenValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_runs_match_single_symbol_decoder() {
+        for word in 0..=u16::MAX {
+            let data = (u32::from(word) * 65537).to_le_bytes();
+            let mut fast = BitStream::new(&data);
+            let mut slow = BitStream::new(&data);
+            fast.bit_cursor = usize::from(word % 8);
+            slow.bit_cursor = fast.cursor();
+            let mut out = [Piece::NONE; 12];
+            for run in out.chunks_mut(usize::from(word % 11) + 1) {
+                decode_board_run(&mut fast, run);
+                for &piece in run.iter() {
+                    assert_eq!(piece, decode_board_piece_bits(&mut slow));
+                }
+                assert_eq!(fast.cursor(), slow.cursor());
+            }
+        }
+    }
 
     #[test]
     fn symbol_tables_match_bit_decoder_at_every_alignment() {
