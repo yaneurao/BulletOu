@@ -351,7 +351,7 @@ __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed cha
 // partial sums to the gradient buffer, which the caller has already cleared.
 template<int Parts>
 __global__ void sfnn2_l1_grad_tiled(const float* x, const float* cache,
-    const int* offsets, const int* positions, float* gw, size_t batch, size_t inputs, size_t cache_stride) {
+    const int* offsets, const int* positions, float* gw, size_t batch, size_t inputs, size_t cache_stride, const float* rows) {
     __shared__ float xs[32][33];
     __shared__ float ds[32][17];
     __shared__ int samples[32];
@@ -376,11 +376,13 @@ __global__ void sfnn2_l1_grad_tiled(const float* x, const float* cache,
         __syncthreads();
         #pragma unroll
         for (unsigned k = tid; k < 1024; k += 512) {
-            const unsigned column = k / 32, slot = k % 32;
+            // With packed FT, load adjacent units of one position per warp.
+            const unsigned column = rows ? k % 32 : k / 32;
+            const unsigned slot = rows ? k / 32 : k % 32;
             const int sample = samples[slot];
             const size_t input = static_cast<size_t>(blockIdx.x)*32 + column;
             xs[slot][column] = sample >= 0 && input < inputs && isfinite(cache[static_cast<size_t>(sample)*cache_stride+cache_stride-1])
-                ? x[input*batch+static_cast<size_t>(sample)] : 0.0f;
+                ? (rows ? rows[static_cast<size_t>(sample)*inputs+input] : x[input*batch+static_cast<size_t>(sample)]) : 0.0f;
         }
         const unsigned slot = tid / 16, u = tid % 16;
         const int sample = samples[slot];
@@ -406,9 +408,11 @@ extern "C" int bulletou_sfnn2_dense_reference(
     BulletOuCudaCppF32Buffer* gb2, BulletOuCudaCppF32Buffer* gw3, BulletOuCudaCppF32Buffer* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
     BulletOuCudaCppF32Buffer* shared_w, BulletOuCudaCppF32Buffer* shared_b,
-    BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_w1, int transposed) {
+    BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_w1, int transposed,
+    BulletOuCudaCppF32Buffer* rows) {
     if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 4096 || !stacks || stacks > 4096)
         return fail_message("invalid SFNN2 reference shape");
+    if (rows && validate_buffer(ctx,rows,batch*inputs,"SFNN2 FT rows")) return -1;
     if (!b2 || (b2->len != stacks*32 && b2->len != stacks*64)) return fail_message("invalid SFNN2 L2 width");
     const size_t h2 = b2->len / stacks;
     const size_t cache_stride = 49 + 3*h2;
@@ -483,19 +487,19 @@ extern "C" int bulletou_sfnn2_dense_reference(
         const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),thirtytwo_l1 ? 32 : eight_l1 ? 8 : four_l1 ? 4 : split_l1 ? 2 : 1);
         if (thirtytwo_l1)
             sfnn2_l1_grad_tiled<32><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride,rows ? rows->ptr : nullptr);
         else if (eight_l1)
             sfnn2_l1_grad_tiled<8><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride,rows ? rows->ptr : nullptr);
         else if (four_l1)
             sfnn2_l1_grad_tiled<4><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride,rows ? rows->ptr : nullptr);
         else if (split_l1)
             sfnn2_l1_grad_tiled<2><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride,rows ? rows->ptr : nullptr);
         else
             sfnn2_l1_grad_tiled<1><<<grid,512,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride);
+                ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride,rows ? rows->ptr : nullptr);
         if (check_kernel_launch("SFNN2 tiled L1 gradients")) return -1;
         if (tiled_gx) {
             const size_t max_tiles = (batch+15)/16 + stacks;

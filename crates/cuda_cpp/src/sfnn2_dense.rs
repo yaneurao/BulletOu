@@ -46,6 +46,7 @@ unsafe extern "C" {
         cache: *mut ffi::BulletOuCudaCppF32Buffer,
         quant_w1: *mut ffi::BulletOuCudaCppF32Buffer,
         transposed: i32,
+        rows: *mut ffi::BulletOuCudaCppF32Buffer,
     ) -> i32;
 }
 
@@ -189,6 +190,17 @@ pub(crate) fn forward_backward_shared_mode(
     output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
     stacks: usize, qat_mode: i32, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
 ) -> Result<()> {
+    forward_backward_with_rows(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks,
+        qat_mode, shared, cache, quant_w1, transposed, None)
+}
+
+// Optional row-major copy of the same FT activations, retained by packed FT.
+pub(crate) fn forward_backward_with_rows(
+    ctx: &Context, input: &F32Buffer, buckets: &I32Buffer, weights: Weights<'_>,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
+    stacks: usize, qat_mode: i32, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
+    rows: Option<&F32Buffer>,
+) -> Result<()> {
     if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
         return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
     }
@@ -225,6 +237,7 @@ pub(crate) fn forward_backward_shared_mode(
             ptr(cache),
             ptr(quant_w1),
             i32::from(transposed),
+            ptr(rows),
         )
     })
 }

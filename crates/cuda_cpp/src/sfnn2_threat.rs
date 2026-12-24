@@ -179,6 +179,7 @@ pub struct PackedFtRunner {
     last_active: usize,
     ready: bool,
     gradient_ready: bool,
+    gradients_cleared: bool,
     optimizer_step: u64,
     optimizer_kind: Option<PackedFtOptimizerKind>,
 }
@@ -244,6 +245,8 @@ impl PackedFtRunner {
         Ok(max_active.max(1))
     }
     /// Set the training fake-quantization mode between completed operations.
+    pub(crate) fn activation_output(&self) -> &F32Buffer { &self.output }
+
     pub fn set_fake_quant(&mut self, enabled: bool) -> Result<()> {
         if self.ready || self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT mode change requires a completed operation"));
@@ -273,7 +276,7 @@ impl PackedFtRunner {
             weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
             half_moments: None, half_gradients: false, sampling: None, half_counts: [0; 2], last_active: shape.active,
-            ready: false, gradient_ready: false, optimizer_step: 0, optimizer_kind: None,
+            ready: false, gradient_ready: false, gradients_cleared: false, optimizer_step: 0, optimizer_kind: None,
         })
     }
 
@@ -550,7 +553,11 @@ impl PackedFtRunner {
         if !self.ready { return Err(CudaCppError::message("packed Threat FT backward requires a forward")); }
         self.ready = false;
         self.gradient_ready = false;
-        self.gradients.fill(ctx, 0.0)?;
+        // The optimizer zeros each updated range. A failed or abandoned
+        // backward must still clear the buffer on its next use.
+        if !std::mem::take(&mut self.gradients_cleared) {
+            self.gradients.fill(ctx, 0.0)?;
+        }
         self.bias_gradient.fill(ctx, 0.0)?;
         activation_backward(ctx, &self.first, &self.second, upstream, &self.first_gradient, &self.second_gradient,
             self.shape.batch, self.shape.width)?;
@@ -648,6 +655,7 @@ impl PackedFtRunner {
             momentum: &self.bias_optimizer.momentum, velocity: &self.bias_optimizer.velocity,
             slow_params: &self.bias_optimizer.slow_params,
         }, None, adamw)?;
+        self.gradients_cleared = true;
         self.optimizer_step = radam.step;
         self.optimizer_kind = Some(kind);
         Ok(())

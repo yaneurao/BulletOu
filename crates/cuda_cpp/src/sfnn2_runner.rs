@@ -598,12 +598,18 @@ impl Runner {
                     "BULLETOU_SFNN2_FT_FORWARD_FOUR_REFERENCE",
                     "BULLETOU_SFNN2_FT_FORWARD_FOUR",
                 ].iter().all(|name| std::env::var_os(name).is_none()));
+        let packed_transpose = transpose && self.packed_ft.is_some()
+            && std::env::var_os("BULLETOU_PACKED_LAYOUT_REFERENCE").is_none();
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(qat)?;
             let output = unsafe { packed.forward_validated_packed24(ctx, batch.stm, batch.nstm,
                 packed_active.expect("packed batch active width"), packed24)? };
-            self.ft_out.copy_from(ctx, output)?;
+            if packed_transpose {
+                sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
+            } else {
+                self.ft_out.copy_from(ctx, output)?;
+            }
         } else { sfnn2_ft::forward_backward_factorized_layout(
             ctx,
             &self.stm,
@@ -623,7 +629,7 @@ impl Runner {
             false,
             fused_transpose,
         )?; }
-        if transpose && !fused_transpose {
+        if transpose && !fused_transpose && !packed_transpose {
             // The forward output is no longer needed after transposition. Reuse
             // the upstream buffer for dense input and write its gradient into
             // ft_out. QAT FT backward reads cached activations, and may safely
@@ -671,7 +677,8 @@ impl Runner {
             check(unsafe { bulletou_sfnn2_loss_sum(ctx.as_ptr(), self.loss.per_sample.as_ptr(),
                 self.loss.weighted_sum.as_ptr(), self.loss.mean.as_ptr(), self.batch) })?;
         }
-        sfnn2_dense::forward_backward_shared_mode(
+        let packed_rows = self.packed_ft.as_ref().filter(|_| packed_transpose).map(|p| p.borrow());
+        sfnn2_dense::forward_backward_with_rows(
             ctx,
             dense_input,
             &self.buckets,
@@ -695,7 +702,9 @@ impl Runner {
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
             transpose,
+            packed_rows.as_ref().map(|p| p.activation_output()),
         )?;
+        drop(packed_rows);
         if let Some(packed) = &self.packed_ft {
             packed.borrow_mut().backward(ctx, ft_gradient)?;
         } else { sfnn2_ft::forward_backward_factorized_mode(
