@@ -1476,6 +1476,14 @@ class GridSearchTests(unittest.TestCase):
                 grid.plan_resume(self.output, old, requested)
             self.assertEqual(before, (self.output / grid.MANIFEST).read_bytes())
 
+    def test_i8_clamp_requires_packed_threat(self):
+        options = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4", "ft_i8_clamp": True}
+        with self.assertRaises(ValueError):
+            grid.check_settings(options)
+        grid.check_settings({**options, "sfnn_threat_width": 512})
+        with self.assertRaises(ValueError):
+            grid.check_settings({**options, "sfnn_threat_width": 512, "ft_i8_clamp": "false"})
+
     def test_skip_in_check_requires_boolean_and_streaming(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4", "skip_in_check": True}
         grid.check_settings(settings)

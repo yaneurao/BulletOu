@@ -90,6 +90,11 @@ unsafe extern "C" {
     fn bulletou_sfnn2_threat_clip_packed(ctx: *mut ffi::BulletOuCudaCppContext,
         packed: *mut ffi::BulletOuCudaCppF32Buffer, first: usize, rows: usize, width: usize,
         threat_width: usize, physical_offset: usize, shared_offset: usize, has_shared: i32) -> i32;
+    fn bulletou_sfnn2_i8_forward(ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *mut ffi::BulletOuCudaCppF32Buffer, bias: *mut ffi::BulletOuCudaCppF32Buffer,
+        cache: *mut ffi::BulletOuCudaCppF32Buffer, first: *mut ffi::BulletOuCudaCppI32Buffer,
+        second: *mut ffi::BulletOuCudaCppI32Buffer, a: *mut ffi::BulletOuCudaCppF32Buffer, b: *mut ffi::BulletOuCudaCppF32Buffer,
+        batch: usize, active: usize, width: usize, tw: usize, pieces: usize, ek: usize, shared: usize, factor: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_accumulate(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -188,6 +193,8 @@ pub struct PackedFtRunner {
     bias_optimizer: RangerParamState,
     half_moments: Option<FtHalfMoments>,
     half_gradients: bool,
+    i8_clamp: bool,
+    i8_cache: Option<F32Buffer>,
     sampling: Option<(f32, u64, F32Buffer, I32Buffer)>,
     half_counts: [u64; 2],
     last_active: usize,
@@ -267,6 +274,11 @@ impl PackedFtRunner {
     /// Set the training fake-quantization mode between completed operations.
     pub(crate) fn activation_output(&self) -> &F32Buffer { &self.output }
 
+    pub(crate) fn set_i8_clamp(&mut self, enabled: bool) {
+        self.i8_clamp = enabled;
+        if !enabled { self.i8_cache = None; }
+    }
+
     pub fn set_fake_quant(&mut self, enabled: bool) -> Result<()> {
         if self.ready || self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT mode change requires a completed operation"));
@@ -295,7 +307,7 @@ impl PackedFtRunner {
             bias_gradient: F32Buffer::new(ctx, shape.width)?,
             weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
-            half_moments: None, half_gradients: false, sampling: None, half_counts: [0; 2], last_active: shape.active,
+            half_moments: None, half_gradients: false, i8_clamp: false, i8_cache: None, sampling: None, half_counts: [0; 2], last_active: shape.active,
             ready: false, gradient_ready: false, gradients_cleared: false, optimizer_step: 0, optimizer_kind: None,
         })
     }
@@ -515,6 +527,23 @@ impl PackedFtRunner {
             self.last_active = active;
         } else { self.upload_indices(ctx, first, second, active)?; }
         let shape = PackedFtShape { active, ..self.shape };
+        if shape.fake_quant && self.i8_clamp {
+            if shape.width % 8 == 0 && shape.threat_width % 8 == 0 {
+                let n = (shape.piece_rows + shape.ek_rows) * shape.width + 216720 * shape.threat_width;
+                if self.i8_cache.is_none() { self.i8_cache = Some(F32Buffer::new(ctx, n / 4)?); }
+                check(unsafe { bulletou_sfnn2_i8_forward(ctx.as_ptr(), self.weights.as_ptr(), self.bias.as_ptr(),
+                    self.i8_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
+                    self.first.as_ptr(), self.second.as_ptr(), shape.batch, active, shape.width, shape.threat_width,
+                    shape.piece_rows, shape.ek_rows, shape.shared_piece_rows, i32::from(shape.threat_factorizer)) })?;
+            } else {
+                // The scalar engine path handles non-vector-aligned Threat widths.
+                ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, 2, true)?;
+                ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, 2, true)?;
+            }
+            activate(ctx, &self.first, &self.second, &self.output, shape.batch, shape.width, true)?;
+            self.ready = true;
+            return Ok(&self.output);
+        }
         let mut cache_flags = 0;
         if !shape.fake_quant && shape.batch == 65536 && shape.piece_rows == 73305 &&
             shape.width == 1536 && shape.threat_width == 512 && shape.shared_piece_rows != 0 {
@@ -1537,6 +1566,39 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA; run after the active training process has stopped"]
+    fn packed_training_i8_matches_engine_and_preserves_master() {
+        let ctx = Context::new(0).unwrap();
+        for (width, tw) in [(16, 8), (16, 6), (16, 16)] {
+            let s = PackedFtShape { batch: 2, active: 4, width, threat_width: tw, piece_rows: 3,
+                ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            let mut weights = vec![0.0; s.weight_elements().unwrap()];
+            let ek = 3 * width + 216720 * tw;
+            weights[..width].fill(0.75);
+            weights[width..2*width].fill(-0.125);
+            weights[2*width..3*width].fill(0.125);
+            weights[3*width..3*width+tw].fill(-0.90);
+            weights[ek..ek+width].fill(0.125);
+            weights[ek+width..ek+2*width].fill(0.05);
+            weights[ek+2*width..].fill(0.1);
+            let first = [0, 1, 3, -1, 0, 216723, 216722, -1];
+            let second = [2, 1, 4, -1, 2, -1, -1, -1];
+            let mut r = PackedFtRunner::new(&ctx, s, &weights, &vec![0.25; width]).unwrap();
+            let expected = r.forward_integer(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
+            let old = r.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
+            assert_ne!(old, expected);
+            r.discard_pending();
+            r.set_i8_clamp(true);
+            let got = r.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
+            assert_eq!(got, expected);
+            let upstream = F32Buffer::from_host(&ctx, &vec![1.0; width*2]).unwrap();
+            let (g, _) = r.backward(&ctx, &upstream).unwrap();
+            assert!(g.download(&ctx).unwrap().iter().any(|&x| x != 0.0));
+            assert_eq!(r.weights.download(&ctx).unwrap(), weights);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn packed_integer_ft_matches_weight_clip_and_accumulator_wrap() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 300, width: 4, threat_width: 2,

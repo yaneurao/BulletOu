@@ -65,6 +65,83 @@ __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
     return value;
 }
 
+// Build a per-update int8 copy after adding the shared rows. The optimizer
+// continues to own the original FP32 weights and gradients.
+__global__ void sfnn2_pack_i8(const float* weights, signed char* cache,
+    size_t pieces, size_t threats, size_t ek, size_t shared, size_t tw, bool factor) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t physical = pieces + threats + ek;
+    if (i >= physical) return;
+    float x = weights[i];
+    if (i < pieces && shared)
+        x += weights[physical + i % shared];
+    else if (i >= pieces && i < pieces + threats && factor)
+        x += weights[physical + shared + sfnn2_threat_pair((i - pieces) / tw) * tw + (i - pieces) % tw];
+    cache[i] = static_cast<signed char>(sfnn2_packed_weight(x, 2));
+}
+
+__global__ void sfnn2_sum_i8(const int* indices, const char4* cache, const float* bias, float4* output,
+    int batch, int active, int w, int tw, int pieces, int ek) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch * w) return;
+    const int col = i % w, base = (i / w) * active;
+    const int local = col % (w / 2);
+    const int compact = local + (col >= w / 2 ? tw / 2 : 0);
+    int4 sum = make_int4(0,0,0,0);
+    for (int j = 0; j < active; ++j) {
+        const int row = indices[base + j];
+        if (row < 0) break;
+        int offset;
+        if (row < pieces) offset = row * w + col;
+        else if (row < pieces + 216720) {
+            if (local >= tw / 2) continue;
+            offset = pieces * w + (row - pieces) * tw + compact;
+        } else if (row < pieces + 216720 + ek)
+            offset = pieces * w + 216720 * tw + (row - pieces - 216720) * w + col;
+        else { output[i] = make_float4(NAN,NAN,NAN,NAN); return; }
+        const char4 v = cache[offset];
+        sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
+    }
+    float4 result;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int b = __float2int_rn(fminf(32767.f, fmaxf(-32767.f, bias[4*col + k] * 256.f)));
+        const int v = k == 0 ? sum.x : k == 1 ? sum.y : k == 2 ? sum.z : sum.w;
+        const float value = static_cast<int16_t>(v + b) / 256.f;
+        if (k == 0) result.x = value;
+        if (k == 1) result.y = value;
+        if (k == 2) result.z = value;
+        if (k == 3) result.w = value;
+    }
+    output[i] = result;
+}
+
+extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
+    BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* cache,
+    BulletOuCudaCppI32Buffer* first, BulletOuCudaCppI32Buffer* second,
+    BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b,
+    size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor) {
+    if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
+        width % 8 || !tw || tw > width || tw % 8 || !pieces || pieces > 783280 || ek > 783280 - pieces ||
+        shared > 1000000 || (factor != 0 && factor != 1) || set_context_device(ctx)) return fail_message("invalid int8 FT shape");
+    const size_t n = (pieces + ek) * width + 216720 * tw;
+    if (validate_buffer(ctx, weights, n + shared * width + (factor ? 324 * tw : 0), "int8 FT weights") ||
+        validate_buffer(ctx, bias, width, "int8 FT bias") || validate_buffer(ctx, cache, n/4, "int8 FT cache") ||
+        validate_i32_buffer(ctx, first, batch*active, "int8 FT first") ||
+        validate_i32_buffer(ctx, second, batch*active, "int8 FT second") ||
+        validate_buffer(ctx, a, batch*width, "int8 FT output") || validate_buffer(ctx, b, batch*width, "int8 FT output")) return -1;
+    sfnn2_pack_i8<<<(n+255)/256,256,0,ctx->stream>>>(weights->ptr, reinterpret_cast<signed char*>(cache->ptr),
+        pieces*width, 216720*tw, ek*width, shared*width, tw, factor);
+    if (check_kernel_launch("int8 FT pack")) return -1;
+    for (int side = 0; side < 2; ++side) {
+        sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
+            reinterpret_cast<const char4*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
+            batch, active, width/4, tw/4, pieces, ek);
+        if (check_kernel_launch("int8 FT sum")) return -1;
+    }
+    return 0;
+}
+
 __global__ void sfnn2_unpack24(const unsigned char* packed, int* output, size_t count) {
     const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     if (i>=count) return;

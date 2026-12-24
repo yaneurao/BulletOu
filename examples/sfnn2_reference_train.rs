@@ -569,7 +569,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
-        "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "skip-in-check", "teacher-shuffle-buffer-sbs",
+        "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "skip-in-check", "ft-i8-clamp", "teacher-shuffle-buffer-sbs",
         "teacher-shuffle-buffer-batches", "teacher-shuffle-seed", "sfnn-ft-factorizer", "ft-factorizer",
         "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-init", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
         "all-optim", "sfnn-ft-fp16", "sfnn-ft-fp16-grad", "sfnn-ft-fp16-act", "sfnn-ft-fp16-moments", "sfnn2-ft-clip-interval",
@@ -654,6 +654,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         Some((width, args.sfnn_threat_factorizer))
     } else { None };
+    if args.ft_i8_clamp && packed_layout.is_none() {
+        return Err("ft_i8_clamp requires sfnn_threat_width or sfnn_threat_factorizer".into());
+    }
     if arch.is_k4() && (packed_layout.is_none() || !sfnn2_pair_setting(args)?) {
         return Err("SFNNv20 1536-16-64 k4k4 requires packed Threat and pair L1 factorizer".into());
     }
@@ -879,6 +882,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if cached_epoch_args.as_ref().is_none_or(|(epoch, _)| *epoch != position.epoch) {
             let at = args_at_epoch(args, position.epoch)?;
             let r = runner.as_ref().unwrap();
+            r.set_ft_i8_clamp(args.ft_i8_clamp).map_err(|e| e.to_string())?;
+            if args.ft_i8_clamp {
+                eprintln!("  SFNNv20 FT int8 forward: enabled={} scale=256", at.sfnn_qat);
+            }
             if cached_epoch_args.as_ref().is_none_or(|(_, previous)| previous.ft_grad_keep != at.ft_grad_keep) {
                 r.set_ft_gradient_sampling(&ctx, at.ft_grad_keep, at.teacher_shuffle_seed).map_err(|e| e.to_string())?;
                 eprintln!("  SFNN2 FT gradient sampling: keep={} seed={}", at.ft_grad_keep, at.teacher_shuffle_seed);

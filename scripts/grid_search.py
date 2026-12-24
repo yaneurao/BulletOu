@@ -296,6 +296,13 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
 
 
 def check_settings(settings: dict) -> None:
+    if type(settings.get("ft_i8_clamp", False)) is not bool:
+        raise ValueError("ft_i8_clamp must be true/false")
+    if settings.get("ft_i8_clamp") and not (
+        str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_"))
+        and (settings.get("sfnn_threat_width") or settings.get("sfnn_threat_factorizer"))
+    ):
+        raise ValueError("ft_i8_clamp requires SFNNv20 with packed Threat")
     if type(settings.get("skip_in_check", False)) is not bool:
         raise ValueError("skip_in_check must be true/false")
     if settings.get("skip_in_check"):

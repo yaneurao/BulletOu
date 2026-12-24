@@ -5625,6 +5625,10 @@ struct Args {
     #[arg(long)]
     skip_in_check: bool,
 
+    /// Quantize merged packed Threat FT rows to int8 and accumulate as integers during QAT.
+    #[arg(long)]
+    ft_i8_clamp: bool,
+
     /// Training target architecture. Use `KPPT` / `KPP_KKPT` for
     /// KPPT-family targets, or the YaneuraOu Makefile architecture name after
     /// removing `YANEURAOU_ENGINE_`, e.g. `NNUE_halfkp_256x2_32_32` or
@@ -13891,6 +13895,10 @@ fn main() {
         std::process::exit(2);
     });
     let mut args = Args::parse_from(raw_args.clone());
+    if args.ft_i8_clamp && !matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
+        eprintln!("error: ft_i8_clamp requires SFNNv20 with packed Threat");
+        std::process::exit(2);
+    }
     if args.skip_in_check {
         if !args.resolved_eval_type().is_some_and(EvalType::uses_layerstack)
             || args.teacher_memory_cache_sbs.unwrap_or(0) != 0

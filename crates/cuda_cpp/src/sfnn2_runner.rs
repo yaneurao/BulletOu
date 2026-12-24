@@ -276,6 +276,15 @@ impl Runner {
 
     pub fn has_packed_ft(&self) -> bool { self.packed_ft.is_some() }
 
+    pub fn set_ft_i8_clamp(&self, enabled: bool) -> Result<()> {
+        if let Some(packed) = &self.packed_ft {
+            packed.borrow_mut().set_i8_clamp(enabled);
+        } else if enabled {
+            return Err(CudaCppError::message("ft_i8_clamp requires packed Threat FT"));
+        }
+        Ok(())
+    }
+
     pub fn set_ft_gradient_sampling(&self, ctx: &Context, ratio: f32, seed: u64) -> Result<()> {
         if let Some(packed) = &self.packed_ft { packed.borrow_mut().set_gradient_sampling(ctx, ratio, seed) }
         else if ratio == 1.0 { Ok(()) }
