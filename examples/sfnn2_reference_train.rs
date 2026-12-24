@@ -716,6 +716,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut last_saved = previous;
     let mut cached_epoch_args: Option<(usize, Args)> = None;
     let mut next_chunk = 0usize;
+    let profile_queue = std::env::var_os("BULLETOU_PROFILE_QUEUE").is_some();
+    let mut queue_times = [0.0_f64; 3];
     let wall_started = std::time::Instant::now();
     let mut train_elapsed = std::time::Duration::ZERO;
     let mut progress_meter = CudaCppProgressMeter::default();
@@ -731,6 +733,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 }));
         eprintln!("  [teacher] {}: {}", if saved_position.is_some() { "resume" } else { "start" }, segment_args.teacher);
         let result = for_each_cuda_cpp_sfnn_teacher_batch(arch.feature(), &config, segment_end - segment_start, |sample| {
+        if profile_queue {
+            queue_times[0] += sample.timing.consumer_queue_wait_sec;
+            queue_times[1] += sample.timing.producer_load_sec;
+            queue_times[2] += sample.timing.producer_prepare_sec;
+        }
         let packed24 = sample.packed24;
         let b = sample.batch;
         if runner.is_none() {
@@ -785,6 +792,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             packed24.as_ref().map(|p| p.slices())) }
             .map_err(|e| e.to_string())?.mean;
         train_elapsed += train_started.elapsed();
+        if let Some(packed) = packed24 {
+            packed.recycle_host(b);
+        }
         let global_step = prior_steps + step as u64;
         if periodic_ft_clip_due(args.sfnn2_ft_clip_interval, global_step) {
             let before = if args.verbose { Some(r.ft_range_stats(&ctx).map_err(|e| e.to_string())?) } else { None };
@@ -833,6 +843,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             let stats = progress_meter.sample(run_positions, wall_started.elapsed().as_secs_f64(), train_elapsed.as_secs_f64());
             print_cuda_cpp_superbatch_progress_with_lr(Some(position), identity_args.batch_size,
                 schedule.display_positions(run_positions), stats, Some(lr));
+            if profile_queue {
+                eprintln!("  [queue] wait={:.3}s producer_load={:.3}s producer_prepare={:.3}s",
+                    queue_times[0], queue_times[1], queue_times[2]);
+                queue_times = [0.0; 3];
+            }
         }
         if let Some(chunk) = schedule.chunks.get(next_chunk).filter(|c| c.cumulative_steps == step) {
             next_chunk += 1;
