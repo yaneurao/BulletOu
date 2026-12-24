@@ -1103,8 +1103,10 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
 
 // The shared gradient is the sum of the physical-row gradients. Reducing it
 // once after both perspectives avoids an atomic update per active feature.
+// Inactive physical rows are known zeros. Skip their loads in both sections
+// without reordering any of the contributing FP32 terms.
 __global__ void sfnn2_packed_shared_gradient_kernel(float* gradients, size_t width, size_t threat_width,
-    size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, const int* active_rows) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t piece_n = shared_piece_rows * width;
     const size_t threat_n = has_threat_shared ? 324 * threat_width : 0;
@@ -1115,7 +1117,7 @@ __global__ void sfnn2_packed_shared_gradient_kernel(float* gradients, size_t wid
         const size_t shared_row = i / width, col = i % width;
         float sum = 0.0f;
         for (size_t row = shared_row; row < piece_rows; row += shared_piece_rows)
-            sum += gradients[row * width + col];
+            if (!active_rows || active_rows[row]) sum += gradients[row * width + col];
         gradients[shared_piece_offset + i] = sum;
     } else {
         const size_t j = i - piece_n, pair = j / threat_width, col = j % threat_width;
@@ -1125,14 +1127,17 @@ __global__ void sfnn2_packed_shared_gradient_kernel(float* gradients, size_t wid
         for (size_t c = 0; c < cls; ++c) row += static_cast<size_t>(counts[c]) * 18;
         row += target * counts[cls];
         float sum = 0.0f;
-        for (int k = 0; k < counts[cls]; ++k) sum += gradients[threat_offset + (row + k) * threat_width + col];
+        for (int k = 0; k < counts[cls]; ++k) {
+            if (!active_rows || active_rows[piece_rows + row + k])
+                sum += gradients[threat_offset + (row + k) * threat_width + col];
+        }
         gradients[shared_piece_offset + piece_n + j] = sum;
     }
 }
 
 extern "C" int bulletou_sfnn2_packed_shared_gradient(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* gradients, size_t width, size_t threat_width, size_t piece_rows,
-    size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
+    size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, BulletOuCudaCppI32Buffer* active_rows) {
     if (!ctx || !width || width > 4096 || width % 2 || !threat_width || threat_width > width || threat_width % 2 ||
         !piece_rows || piece_rows > 783280 || ek_rows > 783280-piece_rows || shared_piece_rows > 1000000 ||
         (has_threat_shared != 0 && has_threat_shared != 1) || set_context_device(ctx))
@@ -1141,10 +1146,11 @@ extern "C" int bulletou_sfnn2_packed_shared_gradient(BulletOuCudaCppContext* ctx
     const size_t total = piece_rows * width + 216720 * threat_width + ek_rows * width + count;
     if (validate_buffer(ctx,gradients,total,"packed shared gradients")) return -1;
     if (!count) return ok();
+    if (active_rows && validate_i32_buffer(ctx,active_rows,piece_rows+216720+ek_rows,"shared FT active rows")) return -1;
     int blocks = 0;
     if (block_count_1d(count,256,&blocks,"packed shared gradient")) return -1;
     sfnn2_packed_shared_gradient_kernel<<<blocks,256,0,ctx->stream>>>(gradients->ptr,width,threat_width,
-        piece_rows,ek_rows,shared_piece_rows,has_threat_shared);
+        piece_rows,ek_rows,shared_piece_rows,has_threat_shared,active_rows ? active_rows->ptr : nullptr);
     return check_kernel_launch("packed shared gradient");
 }
 

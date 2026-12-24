@@ -129,7 +129,8 @@ unsafe extern "C" {
         active_rows: *mut ffi::BulletOuCudaCppI32Buffer) -> i32;
     fn bulletou_sfnn2_packed_shared_gradient(ctx: *mut ffi::BulletOuCudaCppContext,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, width: usize, threat_width: usize,
-        piece_rows: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32) -> i32;
+        piece_rows: usize, ek_rows: usize, shared_piece_rows: usize, has_threat_shared: i32,
+        active_rows: *mut ffi::BulletOuCudaCppI32Buffer) -> i32;
     fn bulletou_sfnn2_packed_ft_activation(ctx: *mut ffi::BulletOuCudaCppContext,
         first: *mut ffi::BulletOuCudaCppF32Buffer, second: *mut ffi::BulletOuCudaCppF32Buffer,
         upstream: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -706,7 +707,8 @@ impl PackedFtRunner {
         }
         let s = self.shape;
         check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), self.gradients.as_ptr(), s.width,
-            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })?;
+            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer),
+            self.active_rows.as_ref().map_or(std::ptr::null_mut(), I32Buffer::as_ptr)) })?;
         self.gradient_ready = true;
         Ok((&self.gradients, &self.bias_gradient))
     }
@@ -1438,7 +1440,7 @@ mod tests {
             set_native_test_env("BULLETOU_PACKED_PIECE_SCATTER",true);
             ft_backward_mode(&ctx, &indices, if ek_rows == 0 { &dx } else { &upstream }, &gradients, &bias, s, half, true, true, true).unwrap();
             check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), gradients.as_ptr(), s.width,
-                s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap();
+                s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1, std::ptr::null_mut()) }).unwrap();
             let expected = gradients.download(&ctx).unwrap();
             let expected_bias = bias.download(&ctx).unwrap();
             let expected_counts = ctx.take_ft_half_grad_counts().unwrap();
@@ -1447,7 +1449,7 @@ mod tests {
             ft_backward_pre(&ctx, &indices, if ek_rows == 0 { &dy } else { &upstream }, &gradients, &bias,
                 s, half, true, true, true, None, (ek_rows == 0).then_some((&pre, &upstream, 0, false))).unwrap();
             check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), gradients.as_ptr(), s.width,
-                s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap();
+                s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1, std::ptr::null_mut()) }).unwrap();
             let actual = gradients.download(&ctx).unwrap();
             let actual_bias = bias.download(&ctx).unwrap();
             assert_eq!(ctx.take_ft_half_grad_counts().unwrap(), expected_counts, "half={half}");
@@ -1498,7 +1500,7 @@ mod tests {
         assert_eq!(first, 216720);
         let grad = F32Buffer::from_host(&ctx, &values).unwrap();
         check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), grad.as_ptr(), s.width,
-            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap();
+            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1, std::ptr::null_mut()) }).unwrap();
         let actual = grad.download(&ctx).unwrap();
         for row in 0..s.shared_piece_rows { for col in 0..s.width {
             let expected: f32 = (row..s.piece_rows).step_by(s.shared_piece_rows).map(|r| values[r*s.width+col]).sum();
@@ -1664,7 +1666,7 @@ mod tests {
         let second = measure(&mut || ft_backward_mode(&ctx, &runner.second_indices, &runner.second_gradient,
             &runner.gradients, &runner.bias_gradient, shape, half, true, true, true).unwrap());
         let shared = measure(&mut || check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(),
-            runner.gradients.as_ptr(), width, threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1) }).unwrap());
+            runner.gradients.as_ptr(), width, threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, 1, std::ptr::null_mut()) }).unwrap());
         eprintln!("packed FT backward detail: clear={clear:?} activation={activation:?} first={first:?} second={second:?} shared={shared:?}");
         let start = std::time::Instant::now();
         runner.backward(&ctx, &upstream).unwrap(); ctx.synchronize().unwrap();
@@ -2241,6 +2243,15 @@ mod tests {
                             r.forward(&ctx, &a, &b).unwrap();
                             let (grad, bias) = r.backward(&ctx, &dy).unwrap();
                             let result = (grad.download(&ctx).unwrap(), bias.download(&ctx).unwrap());
+                            if !separate {
+                                // Recompute from the same physical gradients without the activity mask.
+                                check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), grad.as_ptr(),
+                                    s.width, s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows,
+                                    1, std::ptr::null_mut()) }).unwrap();
+                                let full = grad.download(&ctx).unwrap();
+                                let start = (s.piece_rows + s.ek_rows) * width + 216720 * s.threat_width;
+                                assert!(result.0[start..].iter().zip(&full[start..]).all(|(x,y)| x.to_bits() == y.to_bits()));
+                            }
                             let factors = r.sampling.as_ref().map(|v| v.2.download(&ctx).unwrap());
                             (result, factors)
                         };
