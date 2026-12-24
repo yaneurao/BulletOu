@@ -18,8 +18,8 @@
 use super::SparseInputType;
 use crate::shogi::{
     BonaPiece, PackedSfenValue, ShogiBoard,
-    bona_piece::{E_KING, F_KING, FE_HAND_END},
-    types::{BOARD_PIECE_TYPES, Color, HAND_PIECE_TYPES, Piece, Square},
+    bona_piece::{E_KING, F_KING, FE_HAND_END, PIECE_BASE},
+    types::{BOARD_PIECE_TYPES, Color, HAND_PIECE_TYPES, Square},
 };
 
 // =============================================================================
@@ -170,6 +170,21 @@ fn map_halfka_hm2_features<F: FnMut(usize, usize)>(board: &ShogiBoard, f: F) {
     map_grouped_features(board, &group_board_squares(board), f);
 }
 
+// Index by perspective and king-file reflection, once per position.
+pub(super) static NORMALIZED: [[Square; 81]; 4] = {
+    let mut table = [[Square(0); 81]; 4];
+    let mut i = 0;
+    while i < 81 {
+        let sq = Square(i as u8);
+        table[0][i] = sq;
+        table[1][i] = sq.mirror_file();
+        table[2][i] = sq.inverse();
+        table[3][i] = sq.inverse().mirror_file();
+        i += 1;
+    }
+    table
+};
+
 fn map_grouped_features<F: FnMut(usize, usize)>(board: &ShogiBoard, squares_by_piece: &[u128; 30], mut f: F) {
     let stm = board.side_to_move;
     let nstm = stm.opponent();
@@ -183,57 +198,33 @@ fn map_grouped_features<F: FnMut(usize, usize)>(board: &ShogiBoard, squares_by_p
     let stm_ksq = if stm == Color::Black { stm_king_sq.index() } else { stm_king_sq.inverse().index() };
     let nstm_ksq = if nstm == Color::Black { nstm_king_sq.index() } else { nstm_king_sq.inverse().index() };
 
-    // Group squares in one board scan, then enumerate piece type, color and
-    // square in the same order as board.pieces() did. Keeping the order also
-    // preserves the FP32 accumulation order in the FT forward pass.
+    let stm_sq = &NORMALIZED[2 * stm as usize + usize::from(stm_ksq >= 45)];
+    let nstm_sq = &NORMALIZED[2 * nstm as usize + usize::from(nstm_ksq >= 45)];
+    let stm_base = stm_sq[stm_king_sq.index()].index() * PIECE_INPUTS;
+    let nstm_base = nstm_sq[nstm_king_sq.index()].index() * PIECE_INPUTS;
 
-    // 盤上駒 (王以外)
+    // The plane is constant within a piece/color group. Only the square
+    // changes. Keep enumeration order identical for FP32 accumulation.
     for &pt in &BOARD_PIECE_TYPES {
+        let plane = PIECE_BASE[pt as usize];
         for color in [Color::Black, Color::White] {
             let mut squares = squares_by_piece[(pt as usize) * 2 + color as usize];
+            let a = stm_base + plane[usize::from(color == stm)] as usize;
+            let b = nstm_base + plane[usize::from(color == nstm)] as usize;
             while squares != 0 {
-                let sq = Square::from_index(squares.trailing_zeros() as usize);
+                let sq = squares.trailing_zeros() as usize;
                 squares &= squares - 1;
-                let piece = Piece::new(color, pt);
-
-                let stm_bp = BonaPiece::from_piece_square(piece, sq, stm);
-                if stm_bp == BonaPiece::ZERO {
-                    continue;
-                }
-                let stm_idx = halfka_hm2_index(stm_ksq, stm_bp.value() as usize);
-
-                let nstm_bp = BonaPiece::from_piece_square(piece, sq, nstm);
-                let nstm_idx = halfka_hm2_index(nstm_ksq, nstm_bp.value() as usize);
-
-                f(stm_idx, nstm_idx);
+                f(a + stm_sq[sq].index(), b + nstm_sq[sq].index());
             }
         }
     }
 
-    // 王の特徴量 (両王とも index 計算で collapse される)。
-    {
-        let stm_friend_king_sq = if stm == Color::Black { stm_king_sq.index() } else { stm_king_sq.inverse().index() };
-        let stm_friend_bp = (F_KING as usize) + stm_friend_king_sq;
-        let stm_friend_idx = halfka_hm2_index(stm_ksq, stm_friend_bp);
+    // Both kings use the friendly king plane, own king first for each view.
+    let a = stm_base + F_KING as usize;
+    let b = nstm_base + F_KING as usize;
+    f(a + stm_sq[stm_king_sq.index()].index(), b + nstm_sq[nstm_king_sq.index()].index());
+    f(a + stm_sq[nstm_king_sq.index()].index(), b + nstm_sq[stm_king_sq.index()].index());
 
-        let stm_enemy_king_sq = if stm == Color::Black { nstm_king_sq.index() } else { nstm_king_sq.inverse().index() };
-        let stm_enemy_bp = (E_KING as usize) + stm_enemy_king_sq;
-        let stm_enemy_idx = halfka_hm2_index(stm_ksq, stm_enemy_bp);
-
-        let nstm_friend_king_sq =
-            if nstm == Color::Black { nstm_king_sq.index() } else { nstm_king_sq.inverse().index() };
-        let nstm_friend_bp = (F_KING as usize) + nstm_friend_king_sq;
-        let nstm_friend_idx = halfka_hm2_index(nstm_ksq, nstm_friend_bp);
-
-        let nstm_enemy_king_sq = if nstm == Color::Black { stm_king_sq.index() } else { stm_king_sq.inverse().index() };
-        let nstm_enemy_bp = (E_KING as usize) + nstm_enemy_king_sq;
-        let nstm_enemy_idx = halfka_hm2_index(nstm_ksq, nstm_enemy_bp);
-
-        f(stm_friend_idx, nstm_friend_idx);
-        f(stm_enemy_idx, nstm_enemy_idx);
-    }
-
-    // 手駒
     for owner in [Color::Black, Color::White] {
         for &pt in &HAND_PIECE_TYPES {
             let count = board.hand(owner).count(pt);
@@ -262,7 +253,7 @@ fn map_grouped_features<F: FnMut(usize, usize)>(board: &ShogiBoard, squares_by_p
 
 #[cfg(test)]
 mod tests {
-    use crate::shogi::{PieceType, Square};
+    use crate::shogi::{PieceType, Square, types::Piece};
 
     use super::*;
 
@@ -287,6 +278,41 @@ mod tests {
                         bits &= bits - 1;
                     }
                     assert_eq!(actual, board.pieces(color, pt).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_indices_match_bona_piece_for_both_views() {
+        let mut board = ShogiBoard::default();
+        for (i, piece) in board.board.iter_mut().enumerate() {
+            let color = if i % 2 == 0 { Color::Black } else { Color::White };
+            *piece = Piece::new(color, BOARD_PIECE_TYPES[i % BOARD_PIECE_TYPES.len()]);
+        }
+        for king in 0..81 {
+            board.black_king_sq = Square(king);
+            board.white_king_sq = Square(((king as usize * 19 + 7) % 81) as u8);
+            for stm in [Color::Black, Color::White] {
+                board.side_to_move = stm;
+                let mut actual = Vec::new();
+                map_halfka_hm2_features(&board, |a, b| actual.push([a, b]));
+                for (v, view) in [stm, stm.opponent()].into_iter().enumerate() {
+                    let orient = |sq: Square| if view == Color::Black { sq } else { sq.inverse() };
+                    let k = orient(board.king_square(view)).index();
+                    let mut expected = Vec::new();
+                    for pt in BOARD_PIECE_TYPES {
+                        for owner in [Color::Black, Color::White] {
+                            for sq in board.pieces(owner, pt) {
+                                let bp = BonaPiece::from_piece_square(Piece::new(owner, pt), sq, view);
+                                expected.push(halfka_hm2_index(k, bp.value() as usize));
+                            }
+                        }
+                    }
+                    expected.push(halfka_hm2_index(k, F_KING as usize + k));
+                    let enemy = orient(board.king_square(view.opponent())).index();
+                    expected.push(halfka_hm2_index(k, E_KING as usize + enemy));
+                    assert_eq!(actual.iter().map(|pair| pair[v]).collect::<Vec<_>>(), expected);
                 }
             }
         }

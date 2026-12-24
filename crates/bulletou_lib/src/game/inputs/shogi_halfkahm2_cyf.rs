@@ -2,7 +2,7 @@
 //! Shared input mapping for CYF FT8 and mixed FT networks.
 use super::SparseInputType;
 use super::shogi_halfka::is_hm_mirror;
-use super::shogi_halfka_hm2::{fill_halfka_hm2_grouped, group_board_squares, HALFKA_HM2_DIMENSIONS};
+use super::shogi_halfka_hm2::{fill_halfka_hm2_grouped, group_board_squares, HALFKA_HM2_DIMENSIONS, NORMALIZED};
 use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_attack, normalize_sq, Occupied, ThreatClass, NUM_ATTACK_PATTERNS, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
 use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
 
@@ -15,20 +15,6 @@ const THREAT_PREFIX: [usize; 9] = {
         i += 1;
     }
     offsets
-};
-
-static NORMALIZED: [[Square; 81]; 4] = {
-    let mut table = [[Square(0); 81]; 4];
-    let mut i = 0;
-    while i < 81 {
-        let sq = Square(i as u8);
-        table[0][i] = sq;
-        table[1][i] = sq.mirror_file();
-        table[2][i] = sq.inverse();
-        table[3][i] = sq.inverse().mirror_file();
-        i += 1;
-    }
-    table
 };
 
 pub const CYF_THREAT_INPUTS: usize = crate::sfnn2_threat::THREAT_ROWS;
