@@ -136,6 +136,24 @@ extern "C" __global__ void ft_sampling_draw(
 
 // Preserve the full bias gradient before quantization and sampling.  The weight
 // gradients use the same scaled-half rounding as the normal all_optim path.
+// One warp per position, with the same lane order as ft_sampling::norm.
+// The bias always uses both original gradients, even on dropped positions.
+__global__ void bulletou_sample_norm_bias(const float* a, const float* b, float* bias,
+    float* norms, unsigned batch, unsigned width) {
+    const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (sample >= batch) return;
+    float sum = 0.0f;
+    for (unsigned c = threadIdx.x % 32; c < width; c += 32) {
+        const unsigned i = sample * width + c;
+        const float x = a[i], y = b[i];
+        sum += x * x + y * y;
+        atomicAdd(bias + c, x);
+        atomicAdd(bias + c, y);
+    }
+    sum = ft_sampling::warp_sum(sum);
+    if (threadIdx.x % 32 == 0) norms[sample] = sqrtf(sum);
+}
+
 __global__ void bulletou_sample_prepare(float* a, float* b, float* bias, size_t batch,
     size_t width, int half_grad, unsigned long long* counts) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -177,10 +195,15 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"sampling prepare")) return -1;
-    bulletou_sample_prepare<<<blocks,256,0,ctx->stream>>>(a->ptr,b->ptr,bias->ptr,batch,width,half_grad,
-        half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr);
-    if (check_kernel_launch("sampling prepare")) return -1;
-    ft_sampling_norm<<<(batch+7)/8,256,0,ctx->stream>>>(a->ptr,0,b->ptr,0,factors->ptr,0,batch,width,0);
+    if (!half_grad && width <= 4096 && batch <= 65536 && !std::getenv("BULLETOU_SAMPLE_NORM_REFERENCE")) {
+        bulletou_sample_norm_bias<<<(batch+7)/8,256,0,ctx->stream>>>(a->ptr,b->ptr,bias->ptr,
+            factors->ptr,static_cast<unsigned>(batch),static_cast<unsigned>(width));
+    } else {
+        bulletou_sample_prepare<<<blocks,256,0,ctx->stream>>>(a->ptr,b->ptr,bias->ptr,batch,width,half_grad,
+            half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr);
+        if (check_kernel_launch("sampling prepare")) return -1;
+        ft_sampling_norm<<<(batch+7)/8,256,0,ctx->stream>>>(a->ptr,0,b->ptr,0,factors->ptr,0,batch,width,0);
+    }
     if (check_kernel_launch("sampling norm")) return -1;
     for (unsigned pass=0; pass<4; ++pass) {
         ft_sampling_search<<<127,256,0,ctx->stream>>>(factors->ptr,0,reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,pass);
