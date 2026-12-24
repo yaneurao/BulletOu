@@ -509,7 +509,21 @@ impl Occupied {
 }
 
 /// 実盤面上の攻撃先マスを列挙し、コールバックを呼ぶ
+#[inline]
 pub(super) fn for_each_attack<F: FnMut(Square)>(
+    pt: PieceType, color: Color, from: Square, occ: &Occupied, callback: F,
+) {
+    for_each_attack_impl::<false, _>(pt, color, from, occ, callback);
+}
+
+#[inline]
+pub(super) fn for_each_occupied_attack<F: FnMut(Square)>(
+    pt: PieceType, color: Color, from: Square, occ: &Occupied, callback: F,
+) {
+    for_each_attack_impl::<true, _>(pt, color, from, occ, callback);
+}
+
+fn for_each_attack_impl<const OCCUPIED_ONLY: bool, F: FnMut(Square)>(
     pt: PieceType,
     color: Color,
     from: Square,
@@ -524,23 +538,26 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
             let dr: i8 = if color == Color::Black { -1 } else { 1 };
             let r = rank + dr;
             if (0..9).contains(&r) {
-                callback(Square::new(file as u8, r as u8));
+                let sq = Square::new(file as u8, r as u8);
+                    if !OCCUPIED_ONLY || occ.is_occupied(sq.0) { callback(sq); }
             }
         }
         PieceType::Lance => {
             if color == Color::Black {
                 for r in (0..rank).rev() {
                     let sq = Square::new(file as u8, r as u8);
-                    callback(sq);
-                    if occ.is_occupied(sq.0) {
+                    let occupied = occ.is_occupied(sq.0);
+                    if !OCCUPIED_ONLY || occupied { callback(sq); }
+                    if occupied {
                         break;
                     }
                 }
             } else {
                 for r in (rank + 1)..9 {
                     let sq = Square::new(file as u8, r as u8);
-                    callback(sq);
-                    if occ.is_occupied(sq.0) {
+                    let occupied = occ.is_occupied(sq.0);
+                    if !OCCUPIED_ONLY || occupied { callback(sq); }
+                    if occupied {
                         break;
                     }
                 }
@@ -552,7 +569,8 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let f = file + df;
                 let r = rank + dr;
                 if (0..9).contains(&f) && (0..9).contains(&r) {
-                    callback(Square::new(f as u8, r as u8));
+                    let sq = Square::new(f as u8, r as u8);
+                    if !OCCUPIED_ONLY || occ.is_occupied(sq.0) { callback(sq); }
                 }
             }
         }
@@ -563,7 +581,8 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let f = file + df;
                 let r = rank + dr;
                 if (0..9).contains(&f) && (0..9).contains(&r) {
-                    callback(Square::new(f as u8, r as u8));
+                    let sq = Square::new(f as u8, r as u8);
+                    if !OCCUPIED_ONLY || occ.is_occupied(sq.0) { callback(sq); }
                 }
             }
         }
@@ -574,7 +593,8 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let f = file + df;
                 let r = rank + dr;
                 if (0..9).contains(&f) && (0..9).contains(&r) {
-                    callback(Square::new(f as u8, r as u8));
+                    let sq = Square::new(f as u8, r as u8);
+                    if !OCCUPIED_ONLY || occ.is_occupied(sq.0) { callback(sq); }
                 }
             }
         }
@@ -584,8 +604,9 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let mut r = rank + dr;
                 while (0..9).contains(&f) && (0..9).contains(&r) {
                     let sq = Square::new(f as u8, r as u8);
-                    callback(sq);
-                    if occ.is_occupied(sq.0) {
+                    let occupied = occ.is_occupied(sq.0);
+                    if !OCCUPIED_ONLY || occupied { callback(sq); }
+                    if occupied {
                         break;
                     }
                     f += df;
@@ -599,8 +620,9 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let mut r = rank + dr;
                 while (0..9).contains(&f) && (0..9).contains(&r) {
                     let sq = Square::new(f as u8, r as u8);
-                    callback(sq);
-                    if occ.is_occupied(sq.0) {
+                    let occupied = occ.is_occupied(sq.0);
+                    if !OCCUPIED_ONLY || occupied { callback(sq); }
+                    if occupied {
                         break;
                     }
                     f += df;
@@ -615,8 +637,9 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let mut r = rank + dr;
                 while (0..9).contains(&f) && (0..9).contains(&r) {
                     let sq = Square::new(f as u8, r as u8);
-                    callback(sq);
-                    if occ.is_occupied(sq.0) {
+                    let occupied = occ.is_occupied(sq.0);
+                    if !OCCUPIED_ONLY || occupied { callback(sq); }
+                    if occupied {
                         break;
                     }
                     f += df;
@@ -628,7 +651,8 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let f = file + df;
                 let r = rank + dr;
                 if (0..9).contains(&f) && (0..9).contains(&r) {
-                    callback(Square::new(f as u8, r as u8));
+                    let sq = Square::new(f as u8, r as u8);
+                    if !OCCUPIED_ONLY || occ.is_occupied(sq.0) { callback(sq); }
                 }
             }
         }
@@ -639,8 +663,9 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let mut r = rank + dr;
                 while (0..9).contains(&f) && (0..9).contains(&r) {
                     let sq = Square::new(f as u8, r as u8);
-                    callback(sq);
-                    if occ.is_occupied(sq.0) {
+                    let occupied = occ.is_occupied(sq.0);
+                    if !OCCUPIED_ONLY || occupied { callback(sq); }
+                    if occupied {
                         break;
                     }
                     f += df;
@@ -652,7 +677,8 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
                 let f = file + df;
                 let r = rank + dr;
                 if (0..9).contains(&f) && (0..9).contains(&r) {
-                    callback(Square::new(f as u8, r as u8));
+                    let sq = Square::new(f as u8, r as u8);
+                    if !OCCUPIED_ONLY || occ.is_occupied(sq.0) { callback(sq); }
                 }
             }
         }
@@ -989,6 +1015,38 @@ impl ShogiHalfKaHmThreat {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn occupied_attack_enumeration_matches_filtered_full_attacks() {
+        use super::*;
+        use crate::shogi::types::Piece;
+        let mut seed = 0x1234_5678_u32;
+        for mode in 0..20 {
+            let mut board = ShogiBoard::default();
+            for piece in &mut board.board {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let occupied = match mode { 0 => false, 1 => true, _ => seed & 7 < 3 };
+                if occupied { *piece = Piece::new(Color::Black, PieceType::Pawn); }
+            }
+            let occ = Occupied::from_board(&board);
+            for raw in 0..81 {
+                for color in [Color::Black, Color::White] {
+                    for pt in [PieceType::Pawn, PieceType::Lance, PieceType::Knight, PieceType::Silver,
+                        PieceType::Gold, PieceType::Bishop, PieceType::Rook, PieceType::ProPawn,
+                        PieceType::ProLance, PieceType::ProKnight, PieceType::ProSilver,
+                        PieceType::Horse, PieceType::Dragon, PieceType::King, PieceType::None] {
+                        let mut expected = Vec::new();
+                        for_each_attack(pt, color, Square(raw), &occ, |sq| {
+                            if occ.is_occupied(sq.0) { expected.push(sq); }
+                        });
+                        let mut actual = Vec::new();
+                        for_each_occupied_attack(pt, color, Square(raw), &occ, |sq| actual.push(sq));
+                        assert_eq!(actual, expected, "mode={mode} from={raw} color={color:?} piece={pt:?}");
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
     use crate::shogi::types::PieceType;
 

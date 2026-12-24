@@ -3,7 +3,7 @@
 use super::SparseInputType;
 use super::shogi_halfka::is_hm_mirror;
 use super::shogi_halfka_hm2::{fill_halfka_hm2_feature_indices_from_board, HALFKA_HM2_DIMENSIONS};
-use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_attack, normalize_sq, Occupied, ThreatClass, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
+use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_occupied_attack, normalize_sq, Occupied, ThreatClass, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
 use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
 
 const THREAT_WIDTHS: [usize; 9] = crate::sfnn2_threat::ATTACK_COUNTS;
@@ -120,7 +120,7 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
             let attack_patterns = [attack_pattern_id(ac, if views[0] == Color::Black { attacker.color } else { attacker.color.opponent() }),
                 attack_pattern_id(ac, if views[1] == Color::Black { attacker.color } else { attacker.color.opponent() })];
             let from_offsets = [FROM_OFFSET_TABLE.get(attack_patterns[0], from_norm[0]), FROM_OFFSET_TABLE.get(attack_patterns[1], from_norm[1])];
-            for_each_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
+            for_each_occupied_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
                 let target = board.piece_on(to);
                 let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
                 for (v, &view) in views.iter().enumerate() {
