@@ -75,11 +75,15 @@ __global__ void sfnn2_unpack24(const unsigned char* packed, int* output, size_t 
 
 extern "C" int bulletou_sfnn2_packed_upload24(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* staging, BulletOuCudaCppI32Buffer* output, const unsigned char* host, size_t count) {
-    if (!ctx || !host || !count || count > (SIZE_MAX-3)/3 || set_context_device(ctx) ||
+    // Host only stages bytes, output only decodes previously staged bytes.
+    if (!ctx || (!host && !output) || !count || count > (SIZE_MAX-3)/3 || set_context_device(ctx) ||
         validate_i32_buffer(ctx,staging,(count*3+3)/4,"packed24 staging") ||
-        validate_i32_buffer(ctx,output,count,"packed24 output")) return -1;
-    cudaError_t status=cudaMemcpyAsync(staging->ptr,host,count*3,cudaMemcpyHostToDevice,ctx->stream);
-    if (status != cudaSuccess) return fail("packed24 upload",status);
+        (output && validate_i32_buffer(ctx,output,count,"packed24 output"))) return -1;
+    if (host) {
+        cudaError_t status=cudaMemcpyAsync(staging->ptr,host,count*3,cudaMemcpyHostToDevice,ctx->stream);
+        if (status != cudaSuccess) return fail("packed24 upload",status);
+    }
+    if (!output) return 0;
     int blocks=0;
     if (block_count_1d(count,256,&blocks,"packed24 unpack")) return -1;
     sfnn2_unpack24<<<blocks,256,0,ctx->stream>>>(reinterpret_cast<const unsigned char*>(staging->ptr),output->ptr,count);

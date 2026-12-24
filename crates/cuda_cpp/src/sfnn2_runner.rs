@@ -483,7 +483,7 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
         packed24: Option<(&[u8], &[u8])>,
     ) -> Result<ScalarLossReadback> {
-        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24)? };
+        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24, false)? };
         self.loss.download(ctx)
     }
 
@@ -497,17 +497,45 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
         packed24: Option<(&[u8], &[u8])>,
     ) -> Result<f32> {
-        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24)? };
+        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24, false)? };
+        self.read_step_mean(ctx)
+    }
+
+    fn read_step_mean(&self, ctx: &Context) -> Result<f32> {
         let mut mean = [0.0];
         self.loss.mean.download_prefix(ctx, &mut mean)?;
         Ok(mean[0])
     }
 
-    // Both callers synchronize by reading loss before releasing the input.
+    /// Stage the next sparse input while the previous update runs. Drain the
+    /// previous loss before overwriting it, and flush on every SB boundary.
+    /// # Safety
+    /// Same sparse input contract as step_with_qat_lrs_optimizer_packed24.
+    /// Use the same compute context for the entire sequence.
+    pub unsafe fn step_overlap_packed24(
+        &self, ctx: &Context, transfer: &Context, batch: Batch<'_>, params: RangerUpdateParams,
+        kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
+        packed24: Option<(&[u8], &[u8])>, pending: bool, flush: bool,
+    ) -> Result<(Option<f32>, Option<f32>)> {
+        if let Some(bytes) = packed24 {
+            self.packed_ft.as_ref().ok_or_else(|| CudaCppError::message("expected packed FT"))?
+                .borrow_mut().stage_sparse24(transfer, batch.stm.len(), bytes)?;
+        }
+        let previous = pending.then(|| self.read_step_mean(ctx)).transpose()?;
+        if previous.is_some_and(|v| !v.is_finite()) {
+            return Err(CudaCppError::message("non-finite SFNN2 scheduled loss"));
+        }
+        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw,
+            packed24, packed24.is_some())? };
+        let current = flush.then(|| self.read_step_mean(ctx)).transpose()?;
+        Ok((previous, current))
+    }
+
+    // Input copies must finish before returning even when loss readback is deferred.
     unsafe fn enqueue_training_step(
         &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
-        packed24: Option<(&[u8], &[u8])>,
+        packed24: Option<(&[u8], &[u8])>, staged: bool,
     ) -> Result<()> {
         if self.packed_ft.is_some() && (params.sgd_momentum.is_some()
             || params.tatara_sgd || params.norm_loss_strength != 0.0 || params.lookahead_period != u64::MAX
@@ -604,7 +632,7 @@ impl Runner {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(qat)?;
             let output = unsafe { packed.forward_validated_packed24(ctx, batch.stm, batch.nstm,
-                packed_active.expect("packed batch active width"), packed24)? };
+                packed_active.expect("packed batch active width"), packed24, staged)? };
             if packed_transpose {
                 sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
             } else {
@@ -1238,18 +1266,26 @@ mod tests {
                 runner.set_ft_half_gradients(half);
                 runner.set_ft_half_moments(&ctx, half).unwrap();
             }
+            let transfer = Context::new(0).unwrap();
+            let mut pending = None;
             for step in 1..=3 {
                 let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.001, ..Default::default() },
                     lookahead_period: u64::MAX, ..Default::default() };
                 let a = packed.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
-                let c = unsafe { compressed.step_mean_packed24(&ctx, batch(), params,
+                let (prev, now) = unsafe { compressed.step_overlap_packed24(&ctx, &transfer, batch(), params,
                     ScalarLossKind::BceWithLogits, 1.0, qat, LayerLrMultipliers::default(), adamw,
-                    Some((&[0,0,0,1,0,0], &[0,0,0,255,255,255]))) }.unwrap();
+                    Some((&[0,0,0,1,0,0], &[0,0,0,255,255,255])), step > 1, step == 3) }.unwrap();
                 let b = full.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
                 assert!((a.mean-b.mean).abs() < 1e-7);
-                assert_eq!(a.mean, c);
+                assert_eq!(prev, pending);
+                if step == 3 {
+                    assert_eq!(now, Some(a.mean));
+                } else {
+                    assert!(now.is_none());
+                    pending = Some(a.mean);
+                }
             }
             let (dense, packed_ft) = packed.snapshot_packed(&ctx).unwrap();
             assert_eq!((dense.clone(), packed_ft.clone()), compressed.snapshot_packed(&ctx).unwrap());

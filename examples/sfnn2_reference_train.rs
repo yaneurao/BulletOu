@@ -723,6 +723,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut cached_epoch_args: Option<(usize, Args)> = None;
     let mut next_chunk = 0usize;
     let profile_queue = std::env::var_os("BULLETOU_PROFILE_QUEUE").is_some();
+    let transfer = if packed_layout.is_some() && identity_args.batch_size >= 1024
+        && std::env::var_os("BULLETOU_PACKED_SERIAL_UPLOAD").is_none() {
+        Some(Context::new(identity_args.device).map_err(|e| e.to_string())?)
+    } else { None };
+    let mut pending_loss = false;
     let mut queue_times = [0.0_f64; 3];
     let wall_started = std::time::Instant::now();
     let mut train_elapsed = std::time::Duration::ZERO;
@@ -756,7 +761,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?
             });
         }
-        let step = losses.len() + 1;
+        let step = losses.len() + usize::from(pending_loss) + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
         if cached_epoch_args.as_ref().is_none_or(|(epoch, _)| *epoch != position.epoch) {
             let at = args_at_epoch(args, position.epoch)?;
@@ -792,17 +797,30 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let train_started = std::time::Instant::now();
         // The producer validates each emitted feature, fills trailing padding
         // with -1, and packs these exact arrays after constructing them.
-        let loss = unsafe { r.step_mean_packed24(&ctx, sfnn2_runner::Batch {
+        let input = sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
-        }, params, loss_kind, output_inv_scale, epoch_args.sfnn_qat, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW,
-            packed24.as_ref().map(|p| p.slices())) }
-            .map_err(|e| e.to_string())?;
+        };
+        let global_step = prior_steps + step as u64;
+        let clip_due = periodic_ft_clip_due(args.sfnn2_ft_clip_interval, global_step);
+        let flush = clip_due || position.batch_in_superbatch == position.batches_per_superbatch
+            || step == *segment_end || packed24.is_none();
+        let bytes = packed24.as_ref().map(|p| p.slices());
+        let lrs = scheduled_layer_lrs(epoch_args);
+        let adamw = epoch_args.optimizer == OptimizerKind::AdamW;
+        let (previous, current) = if let Some(transfer) = &transfer {
+            unsafe { r.step_overlap_packed24(&ctx, transfer, input, params, loss_kind, output_inv_scale,
+                epoch_args.sfnn_qat, lrs, adamw, bytes, pending_loss, flush) }.map_err(|e| e.to_string())?
+        } else {
+            let loss = unsafe { r.step_mean_packed24(&ctx, input, params, loss_kind, output_inv_scale,
+                epoch_args.sfnn_qat, lrs, adamw, bytes) }.map_err(|e| e.to_string())?;
+            (None, Some(loss))
+        };
+        pending_loss = current.is_none();
         train_elapsed += train_started.elapsed();
         if let Some(packed) = packed24 {
             packed.recycle_host(b);
         }
-        let global_step = prior_steps + step as u64;
-        if periodic_ft_clip_due(args.sfnn2_ft_clip_interval, global_step) {
+        if clip_due {
             let before = if args.verbose { Some(r.ft_range_stats(&ctx).map_err(|e| e.to_string())?) } else { None };
             let sample = if args.verbose { validation_positions.as_deref().map(|p| &p[..p.len().min(identity_args.batch_size)]) } else { None };
             let before_metrics = sample.map(|p| validate_reference(r, &ctx, identity_args.batch_size, model_active,
@@ -831,8 +849,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 }
             }
         }
-        if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
-        losses.push(loss);
+        for loss in previous.into_iter().chain(current) {
+            if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
+            losses.push(loss);
+        }
         if position.batch_in_superbatch == position.batches_per_superbatch {
             if args.verbose {
                 let stat=r.ft_range_stats(&ctx).map_err(|e| e.to_string())?;

@@ -454,31 +454,44 @@ impl PackedFtRunner {
     }
 
     pub(crate) fn forward_validated(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize) -> Result<&F32Buffer> {
-        unsafe { self.forward_validated_packed24(ctx, first, second, active, None) }
+        unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false) }
+    }
+
+    pub(crate) fn stage_sparse24(&mut self, ctx: &Context, count: usize, (a,b): (&[u8], &[u8])) -> Result<()> {
+        let bytes = count.checked_mul(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))?;
+        if a.len() < bytes || b.len() < bytes { return Err(CudaCppError::message("short packed24 input")); }
+        let words = bytes.checked_add(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))? / 4;
+        if self.first_24.as_ref().map_or(true, |v| v.len() < words) { self.first_24 = Some(I32Buffer::new(ctx, words)?); }
+        if self.second_24.as_ref().map_or(true, |v| v.len() < words) { self.second_24 = Some(I32Buffer::new(ctx, words)?); }
+        let upload = (|| -> Result<()> {
+            check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), self.first_24.as_ref().unwrap().as_ptr(), std::ptr::null_mut(), a.as_ptr(), count) })?;
+            check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), self.second_24.as_ref().unwrap().as_ptr(), std::ptr::null_mut(), b.as_ptr(), count) })?;
+            Ok(())
+        })();
+        // Wait even on an error: the first copy may already be using a host slice.
+        let completion = ctx.synchronize();
+        upload?;
+        completion?;
+        Ok(())
     }
 
     /// Packed bytes, if present, must encode the corresponding validated indices exactly.
-    pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>) -> Result<&F32Buffer> {
+    pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>, staged: bool) -> Result<&F32Buffer> {
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
         }
         self.ready = false;
         if let Some((a, b)) = packed.filter(|_| active == first.len() / self.shape.batch) {
             let count = first.len();
-            let bytes = count.checked_mul(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))?;
-            if a.len() < bytes || b.len() < bytes { return Err(CudaCppError::message("short packed24 input")); }
-            let words = bytes.checked_add(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))? / 4;
-            if self.first_24.as_ref().map_or(true, |v| v.len() < words) { self.first_24 = Some(I32Buffer::new(ctx, words)?); }
-            if self.second_24.as_ref().map_or(true, |v| v.len() < words) { self.second_24 = Some(I32Buffer::new(ctx, words)?); }
-            let upload = (|| -> Result<()> {
-                check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), self.first_24.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), a.as_ptr(), count) })?;
-                check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), self.second_24.as_ref().unwrap().as_ptr(), self.second_indices.as_ptr(), b.as_ptr(), count) })?;
-                Ok(())
-            })();
-            // Wait even on an error: the first copy may already be using a host slice.
-            let completion = ctx.synchronize();
-            upload?;
-            completion?;
+            if !staged { self.stage_sparse24(ctx, count, (a, b))?; }
+            // The staging slots are not used by backward. Finish decoding
+            // both views before they can be recycled on the transfer stream.
+            for (slot, dst) in [(&self.first_24, &self.first_indices), (&self.second_24, &self.second_indices)] {
+                let src = slot.as_ref().ok_or_else(|| CudaCppError::message("missing packed24 staging"))?;
+                check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), src.as_ptr(), dst.as_ptr(),
+                    std::ptr::null(), count) })?;
+            }
+            ctx.synchronize()?;
             self.last_active = active;
         } else { self.upload_indices(ctx, first, second, active)?; }
         let shape = PackedFtShape { active, ..self.shape };
