@@ -118,6 +118,74 @@ __global__ void sfnn2_l1_dot_rows(const float* x, const int* buckets, const int*
     }
 }
 
+// Transpose each group of 32 L2 units once per batch, rounding exactly
+// as in the fake-quantized reference (no int8 clamp).
+__global__ void sfnn2_prepare_l2_columns(const float* w2, float* columns) {
+    __shared__ float tile[32][33];
+    const unsigned x = threadIdx.x % 32, y = threadIdx.x / 32;
+    const unsigned offset = blockIdx.x * 1024;
+    #pragma unroll
+    for (unsigned i=y; i<32; i+=8)
+        tile[i][x] = sfnn2_weight(w2[offset+i*32+x],64.f,2);
+    __syncthreads();
+    #pragma unroll
+    for (unsigned i=y; i<32; i+=8)
+        columns[offset+i*32+x] = tile[x][i];
+}
+
+// Each warp consumes one cached QAT L1 row. Keep the FP32 L2 accumulation
+// order. The head can use a parallel sum only when every partial sum is
+// exact at scale 16384. A nonfinite cache marker requests the serial path.
+template<int H2>
+__global__ void sfnn2_qat_forward_columns(const int* buckets, const float* w2, const float* b2,
+    const float* w3, const float* b3, float* output, float* cache, unsigned batch, unsigned stacks) {
+    constexpr unsigned mask = 0xffffffffu, stride = 49 + 3*H2;
+    const unsigned lane = threadIdx.x & 31;
+    const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (sample >= batch) return;
+    const unsigned b = buckets[sample];
+    float* c = cache + sample*stride;
+    if (!lane) c[stride-1] = NAN;
+    if (b >= stacks || !isfinite(c[0])) return;
+    const float h = c[lane%16];
+    const float a = sfnn2_fake_clip(lane < 16 ? h*h : h);
+    c[16+lane] = a;
+    const float* head = w3 + b*(32+2*H2);
+    // At most 160 products, each bounded by 512*127 in integer units.
+    const auto product = [&](unsigned j, float activation) {
+        const float q = nearbyintf(head[j]*128.f);
+        return fabsf(q) <= 512.f ? (q/128.f)*activation : NAN;
+    };
+    float sum = product(lane,a);
+    #pragma unroll
+    for (unsigned base=0; base<H2; base+=32) {
+        const unsigned i = base+lane;
+        float v = nearbyintf(b2[b*H2+i]*8192.f)/8192.f;
+        const float* weights = w2 + (b*H2+base)*32;
+        #pragma unroll
+        for (unsigned j=0; j<32; ++j)
+            v += weights[j*32+lane]*__shfl_sync(mask,a,j);
+        if (__any_sync(mask,!isfinite(v))) return;
+        const float square = sfnn2_fake_clip(v*v), linear = sfnn2_fake_clip(v);
+        c[48+i] = v;
+        c[48+H2+i] = square;
+        c[48+2*H2+i] = linear;
+        sum += product(32+i,square);
+        sum += product(32+H2+i,linear);
+    }
+    #pragma unroll
+    for (int d=16; d; d>>=1) sum += __shfl_down_sync(mask,sum,d);
+    if (!lane) {
+        const float bias = nearbyintf(b3[b]*16384.f);
+        if (!(fabsf(bias) <= 16777216.f - (32+2*H2)*512*127) || !isfinite(sum)) return;
+        float y = bias/16384.f + sum;
+        y += c[14] - c[15];
+        const double raw = nearbyint(static_cast<double>(y)*32768.0);
+        y = static_cast<float>(trunc(raw*9600.0/32768.0)/9600.0);
+        output[sample] = c[stride-1] = y;
+    }
+}
+
 // Tiled weight and input gradients only need the cached d1 and d2.
 // Each lane owns one of the 32 L1 activation columns, and broadcasts
 // its L2 derivative in unit order to preserve the serial FP32 dot product.
@@ -180,6 +248,7 @@ __global__ void sfnn2_dense_reference_kernel(
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     constexpr size_t cache_stride = 49 + 3*H2;
+    if (dot_rows && isfinite(cache[sample*cache_stride+cache_stride-1])) return;
     if (cache && !upstream) cache[sample*cache_stride+cache_stride-1] = NAN;
     const int bucket = buckets[sample];
     if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) {
@@ -572,6 +641,17 @@ extern "C" int bulletou_sfnn2_dense_reference(
         sfnn2_l1_dot_rows<<<(batch+7)/8,256,0,ctx->stream>>>(rows->ptr,buckets->ptr,
             reinterpret_cast<const int*>(quant_w1->ptr),b1->ptr,cache->ptr,batch,inputs,stacks,cache_stride);
         if (check_kernel_launch("SFNN2 QAT dot rows")) return -1;
+        if (ensure_f32_scratch(&ctx->sfnn2_l2_columns,&ctx->sfnn2_l2_columns_len,
+            stacks*h2*32,"SFNN2 QAT L2 columns")) return -1;
+        sfnn2_prepare_l2_columns<<<stacks*h2/32,256,0,ctx->stream>>>(w2->ptr,ctx->sfnn2_l2_columns);
+        if (check_kernel_launch("SFNN2 prepare QAT L2 columns")) return -1;
+        const auto launch = [&](auto units) {
+            sfnn2_qat_forward_columns<decltype(units)::value><<<(batch+3)/4,128,0,ctx->stream>>>(
+                buckets->ptr,ctx->sfnn2_l2_columns,b2->ptr,w3->ptr,b3->ptr,output->ptr,cache->ptr,batch,stacks);
+        };
+        if (h2 == 64) launch(std::integral_constant<int,64>{});
+        else launch(std::integral_constant<int,32>{});
+        if (check_kernel_launch("SFNN2 QAT forward columns")) return -1;
     }
 #define LAUNCH_SFNN2_DENSE(H) sfnn2_dense_reference_kernel<H><<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr, \
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr, \

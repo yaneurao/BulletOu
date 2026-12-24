@@ -130,6 +130,8 @@ struct BulletOuCudaCppContext {
     size_t sfnn2_packed_f32_piece_cache_len = 0;
     __half* sfnn2_packed_threat_cache = nullptr;
     size_t sfnn2_packed_threat_cache_len = 0;
+    float* sfnn2_l2_columns = nullptr;
+    size_t sfnn2_l2_columns_len = 0;
     float* sfnn2_ft_float_grads = nullptr;
     size_t sfnn2_ft_float_grads_len = 0;
     size_t sfnn_ft_half_grads_len = 0;
@@ -9623,6 +9625,7 @@ extern "C" int bulletou_cuda_cpp_context_destroy(BulletOuCudaCppContext* ctx) {
     if (ctx->sfnn2_packed_piece_cache != nullptr) cudaFree(ctx->sfnn2_packed_piece_cache);
     if (ctx->sfnn2_packed_f32_piece_cache != nullptr) cudaFree(ctx->sfnn2_packed_f32_piece_cache);
     if (ctx->sfnn2_packed_threat_cache != nullptr) cudaFree(ctx->sfnn2_packed_threat_cache);
+    if (ctx->sfnn2_l2_columns != nullptr) cudaFree(ctx->sfnn2_l2_columns);
     if (ctx->sfnn2_ft_float_grads != nullptr) cudaFree(ctx->sfnn2_ft_float_grads);
     if (ctx->sfnn_ft_half_grad_clipped != nullptr) cudaFree(ctx->sfnn_ft_half_grad_clipped);
     if (ctx->sfnn_ft_half_activations != nullptr) cudaFree(ctx->sfnn_ft_half_activations);
