@@ -433,9 +433,13 @@ mod tests {
             w1_host[0] = 2.1;
             let w1 = f(&w1_host);
             let b1 = f(&vec![0.1; stacks*16]);
-            let w2 = f(&vec![0.03; stacks*32*h2]);
-            let b2 = f(&vec![0.04; stacks*h2]);
-            let w3 = f(&vec![0.02; stacks*(32+2*h2)]);
+            // Distinguish every lane, both L2 groups and both activation branches.
+            // Uniform weights can conceal a wrong broadcast or a swapped column.
+            let varied = |n: usize, period: usize| f(&(0..n)
+                .map(|i| ((i * 17 % period) as f32 - (period/2) as f32) / 512.0).collect::<Vec<_>>());
+            let w2 = varied(stacks*32*h2, 43);
+            let b2 = varied(stacks*h2, 53);
+            let w3 = varied(stacks*(32+2*h2), 61);
             let b3 = f(&vec![0.0; stacks]);
             let upstream = f(&(0..batch).map(|i| ((i % 13) as f32 - 6.0) / 128.0).collect::<Vec<_>>());
             let output = F32Buffer::new(&ctx, batch).unwrap();

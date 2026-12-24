@@ -118,6 +118,57 @@ __global__ void sfnn2_l1_dot_rows(const float* x, const int* buckets, const int*
     }
 }
 
+// Tiled weight and input gradients only need the cached d1 and d2.
+// Each lane owns one of the 32 L1 activation columns, and broadcasts
+// its L2 derivative in unit order to preserve the serial FP32 dot product.
+template<int H2>
+__global__ void sfnn2_backward_columns(const int* buckets, const float* w2, const float* w3,
+    const float* upstream, float* output, float* gx, float* gb1, float* gb2, float* gb3,
+    float* cache, size_t batch, size_t inputs, size_t stacks, int qat) {
+    constexpr unsigned mask = 0xffffffffu;
+    const unsigned lane = threadIdx.x & 31;
+    const size_t sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (sample >= batch) return;
+    const size_t b = static_cast<size_t>(buckets[sample]);
+    constexpr size_t stride = 49 + 3*H2;
+    float* c = cache + sample*stride;
+    const float y = b < stacks ? c[stride-1] : NAN;
+    if (!lane) output[sample] = y;
+    if (!isfinite(y)) {
+        for (size_t j = lane; j < inputs; j += 32) gx[sample*inputs+j] = 0.f;
+        return;
+    }
+    const float g = upstream[sample];
+    if (!lane) atomicAdd(gb3+b,g);
+    const float* head = w3 + b*(32+2*H2);
+    float da = g*sfnn2_weight(head[lane],128.f,qat);
+    #pragma unroll
+    for (unsigned base=0; base<H2; base+=32) {
+        const unsigned i = base+lane;
+        const float v = c[48+i];
+        const float d = g * (((qat == 2 ? sfnn2_fake_act(v*v)<=127.f/128.f : v*v<127.f/128.f)
+            ? 2.f*v*sfnn2_weight(head[32+i],128.f,qat) : 0.f)
+            + ((qat == 2 ? sfnn2_fake_act(v)>=0.f && sfnn2_fake_act(v)<=127.f/128.f : v>0.f && v<127.f/128.f)
+            ? sfnn2_weight(head[32+H2+i],128.f,qat) : 0.f));
+        c[48+i] = d;
+        atomicAdd(gb2+b*H2+i,d);
+        #pragma unroll
+        for (unsigned j=0; j<32; ++j) {
+            const float weight = sfnn2_weight(w2[(b*H2+base+j)*32+lane],64.f,qat);
+            da += __shfl_sync(mask,d,j)*weight;
+        }
+    }
+    const float linear = __shfl_down_sync(mask,da,16);
+    if (lane < 16) {
+        const float v = c[lane];
+        const float d = ((qat == 2 ? sfnn2_fake_act(v*v)<=127.f/128.f : v*v<127.f/128.f) ? 2.f*v*da : 0.f)
+            + ((qat == 2 ? sfnn2_fake_act(v)>=0.f && sfnn2_fake_act(v)<=127.f/128.f : v>0.f && v<127.f/128.f) ? linear : 0.f)
+            + (lane==14 ? g : lane==15 ? -g : 0.f);
+        c[lane] = d;
+        atomicAdd(gb1+b*16+lane,d);
+    }
+}
+
 template<int H2>
 __global__ void sfnn2_dense_reference_kernel(
     const float* x, const int* buckets, const float* w1, const float* b1,
@@ -531,7 +582,15 @@ extern "C" int bulletou_sfnn2_dense_reference(
         ((qat == 2 || (qat == 0 && batch >= 65536)) && transposed && \
          inputs >= 128 && \
          std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr),tiled_l2,tiled_l3,dot_rows)
-    if (h2 == 64) { LAUNCH_SFNN2_DENSE(64); } else { LAUNCH_SFNN2_DENSE(32); }
+    if (tiled_gx && tiled_l3 && !gshared_b && !std::getenv("BULLETOU_SFNN2_BACKWARD_REFERENCE")) {
+        const auto launch = [&](auto units) {
+            sfnn2_backward_columns<decltype(units)::value><<<(batch+3)/4,128,0,ctx->stream>>>(
+                buckets->ptr,w2->ptr,w3->ptr,upstream->ptr,output->ptr,gx->ptr,gb1->ptr,gb2->ptr,gb3->ptr,
+                cache->ptr,batch,inputs,stacks,qat);
+        };
+        if (h2 == 64) launch(std::integral_constant<int,64>{});
+        else launch(std::integral_constant<int,32>{});
+    } else if (h2 == 64) { LAUNCH_SFNN2_DENSE(64); } else { LAUNCH_SFNN2_DENSE(32); }
 #undef LAUNCH_SFNN2_DENSE
     if (check_kernel_launch("SFNN2 dense reference")) return -1;
     if (tiled_l1) {
