@@ -322,6 +322,75 @@ fn make_sfnn2_packed_runner(
     Ok(runner)
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct OneCycle {
+    steps: u64,
+    peak: f32,
+    warmup: f32,
+    div: f32,
+    final_div: f32,
+}
+
+impl OneCycle {
+    pub(super) fn from_args(args: &Args) -> Result<Option<Self>, String> {
+        if args.lr_schedule != LrScheduleKind::OneCycle {
+            if args.lr_total_steps.is_some() || args.lr_warmup_pct.is_some()
+                || args.lr_div_factor.is_some() || args.lr_final_div_factor.is_some() {
+                return Err("one-cycle options require lr_schedule=one-cycle".into());
+            }
+            return Ok(None);
+        }
+        if args.warmup || args.warmup_sb != 0 || args.warmup_start_lr != 0.0
+            || args.lr_step_gamma.is_some() || args.lr_step_positions.is_some() {
+            return Err("one-cycle has its own warmup and decay; remove separate warmup/step options".into());
+        }
+        if let Some(json) = &args.epoch_settings_json {
+            let obj: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+            if ["lr", "lr_min", "warmup"].iter().any(|&key| obj.get(key).is_some()) {
+                return Err("one-cycle requires a single peak lr and no epoch lr_min or warmup".into());
+            }
+        }
+        let steps = match args.lr_total_steps {
+            Some(n) => n,
+            None => {
+                let batches = effective_batches_per_superbatch(args)? as u64;
+                (1..=args.max_epochs.ok_or("one-cycle requires max_epochs")?).try_fold(0u64, |n, e| {
+                    n.checked_add((configured_epoch_superbatches(args,e) as u64).checked_mul(batches)?)
+                }).ok_or("one-cycle horizon overflow")?
+            }
+        };
+        let cycle = Self { steps, peak: args.lr, warmup: args.lr_warmup_pct.unwrap_or(0.2),
+            div: args.lr_div_factor.unwrap_or(25.0), final_div: args.lr_final_div_factor.unwrap_or(10000.0) };
+        if steps < 2 || !cycle.peak.is_finite() || cycle.peak <= 0.0
+            || !(0.0..=1.0).contains(&cycle.warmup)
+            || [cycle.div, cycle.final_div].iter().any(|d| !d.is_finite() || *d < 1.0)
+            || cycle.peak / cycle.div / cycle.final_div <= 0.0 {
+            return Err("invalid one-cycle horizon, peak lr, warmup fraction or division factors".into());
+        }
+        Ok(Some(cycle))
+    }
+
+    // Zero-based global optimizer update. Epoch, teacher and checkpoint
+    // boundaries never restart the cosine phases.
+    pub(super) fn lr(self, update: u64) -> f32 {
+        let peak = self.peak as f64;
+        let initial = self.peak / self.div;
+        let start = f64::from(initial);
+        let end = f64::from(initial / self.final_div);
+        let last = (self.steps - 1) as f64;
+        let boundary = f64::from(self.warmup) * self.steps as f64 - 1.0;
+        let x = update.min(self.steps - 1) as f64;
+        let (a,b,t) = if boundary > 0.0 && x <= boundary {
+            (start, peak, x / boundary)
+        } else if boundary == 0.0 && x == 0.0 {
+            return self.peak;
+        } else {
+            (peak, end, (x - boundary) / (last - boundary))
+        };
+        (b + (a - b) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos())) as f32
+    }
+}
+
 fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdateParams, String> {
     if !args.optimizer_weight_decay.is_finite() || args.optimizer_weight_decay < 0.0 {
         return Err("SFNN2 RAdam weight decay must be finite and non-negative".into());
@@ -329,7 +398,7 @@ fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdate
     let defaults = RAdamUpdateParams::default();
     let params = RAdamUpdateParams {
         step, learning_rate: lr, decay: args.optimizer_weight_decay,
-        beta1: args.optimizer_beta1.unwrap_or(defaults.beta1),
+        beta1: args.optimizer_beta1.unwrap_or(if args.optimizer == OptimizerKind::Ranger { 0.99 } else { defaults.beta1 }),
         beta2: args.optimizer_beta2.unwrap_or(defaults.beta2),
         epsilon: args.optimizer_epsilon.unwrap_or(defaults.epsilon),
         ..defaults
@@ -434,6 +503,10 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
     if at.warmup && at.warmup_sb > 0 {
         return Err("SFNN2 cannot combine warmup epochs with independent warmup_sb".into());
     }
+    if at.sfnn_norm_loss_strength != 0.0 && (at.optimizer != OptimizerKind::Ranger
+        || !at.sfnn_norm_loss_strength.is_finite() || at.sfnn_norm_loss_strength < 0.0) {
+        return Err("SFNNv20 norm loss requires Ranger and a finite nonnegative strength".into());
+    }
     let incompatible = !at.ft_factorizer || at.ft_factorizer_alpha != 1.0
         || at.batches_per_update != 1 || at.optimizer_weight_clip.is_some()
         || [at.ft_bucket_lr_mult, at.threat_lr_mult, at.sfnn_l2_bias_lr_mult, at.sfnn_l3_lr_mult]
@@ -441,7 +514,7 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
         || !(at.sfnn_l2_lr_mult * at.sfnn_l2_bias_lr_mult).is_finite()
         || at.sfnn_freeze_l1 || at.sfnn_l1_initial_lr_suppress_sb != 0
         || at.sfnn_l1_revive || at.sfnn_l2_revive || at.sfnn_ft_revive || at.sfnn_gptq
-        || at.sfnn_norm_loss_strength != 0.0 || at.sfnn_saturation_penalty != 0.0
+        || at.sfnn_saturation_penalty != 0.0
         || at.sfnn_ft_saturation_penalty != 0.0 || at.sfnn_update_scope != SfnnUpdateScopeArg::All
         || at.sfnn_bn_ft || at.sfnn_bn_l1 || at.sfnn_bn_l2 || at.sfnn_bn_qat
         || at.sfnn_l1_center || at.sfnn_l2_l3_center;
@@ -478,6 +551,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "settings-file", "arch", "backend", "teacher", "test-teacher", "test-positions", "test-sample", "test-seed",
         "output", "output-folder", "tag", "resume", "superbatches", "max-epochs", "positions-per-superbatch",
         "batch-size", "batches-per-update", "save-rate", "save-epoch-end", "validation-rate", "quantized-validation-rate",
+        "lr-total-steps", "lr-warmup-pct", "lr-div-factor", "lr-final-div-factor", "sfnn-norm-loss-strength",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
         "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep",
@@ -520,11 +594,12 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
         }
     }
-    if args.backend != BackendKind::CudaCpp || !matches!(args.optimizer, OptimizerKind::RAdam | OptimizerKind::AdamW)
+    if args.backend != BackendKind::CudaCpp || !matches!(args.optimizer, OptimizerKind::Ranger | OptimizerKind::RAdam | OptimizerKind::AdamW)
         || (!args.loss_bce_with_logits && args.loss.as_deref() != Some("stockfish-2026")) || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
         || args.superbatches.is_none() || args.max_epochs.is_none() {
-        return Err("SFNN2 requires cuda-cpp, RAdam or AdamW, BCE or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
+        return Err("SFNN2 requires cuda-cpp, Ranger, RAdam or AdamW, BCE or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
     }
+    OneCycle::from_args(args)?;
     Ok(())
 }
 
@@ -552,6 +627,11 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
 /// checkpoint integration. It is intentionally not dispatched from the CLI.
 #[allow(dead_code)]
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
+    let cycle = OneCycle::from_args(args)?;
+    if let Some(c) = cycle {
+        eprintln!("  One cycle: {} updates, initial={} peak={} final={}, warmup={:.3}%",
+            c.steps, c.lr(0), c.peak, c.lr(c.steps - 1), c.warmup * 100.);
+    }
     let arch = ReferenceArch::parse(&identity_args.arch)?;
     let packed_layout = if args.sfnn_threat_width.is_some() || args.sfnn_threat_factorizer {
         if !arch.is_cyf() { return Err("sfnn_threat_width and sfnn_threat_factorizer require CYF ThreatFull".into()); }
@@ -571,7 +651,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     validate_sfnn2_factorizer_settings(args)?;
     if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
         || args.initial_state.is_some() || args.initial_dataloader_pos.is_some() || args.transfer_radam_momentum
-        || !matches!(args.optimizer, OptimizerKind::RAdam | OptimizerKind::AdamW) || args.lambda != 1.0 || args.batches_per_update != 1
+        || !matches!(args.optimizer, OptimizerKind::Ranger | OptimizerKind::RAdam | OptimizerKind::AdamW) || args.lambda != 1.0 || args.batches_per_update != 1
         || !args.ft_factorizer || args.ft_factorizer_alpha != 1.0
         || args.teacher != identity_args.teacher || args.sfnn_progress_bin.as_deref().unwrap_or(Path::new("")) != identity_args.progress_bin
         || effective_batch_size(args) != identity_args.batch_size || args.lr.to_bits() != identity_args.lr.to_bits()
@@ -597,6 +677,15 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         Ok::<_, String>(args_at_epoch(args, epoch)?.teacher)
     }).transpose()?;
     let (mut restored, mut packed_restored) = if let Some(path) = previous.as_ref() {
+        let cycle_path = path.join("one-cycle.json");
+        let saved_cycle = match std::fs::read(&cycle_path) {
+            Ok(bytes) => Some(serde_json::from_slice::<OneCycle>(&bytes).map_err(|e| e.to_string())?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        if saved_cycle != cycle {
+            return Err(format!("one-cycle settings differ on resume: saved={saved_cycle:?}, requested={cycle:?}"));
+        }
         let optimizer_path = path.join("sfnn2-optimizer.txt");
         let saved_optimizer = match std::fs::read_to_string(&optimizer_path) {
             Ok(value) => value.trim().to_owned(),
@@ -792,7 +881,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let lr = schedule.lr_for_step(epoch_args, step - 1, identity_args.batch_size);
         let params = RangerUpdateParams {
             radam: scheduled_radam_params(epoch_args, prior_steps + step as u64, lr)?,
-            lookahead_period: u64::MAX, ..Default::default()
+            lookahead_period: if epoch_args.optimizer == OptimizerKind::Ranger { 6 } else { u64::MAX },
+            norm_loss_strength: epoch_args.sfnn_norm_loss_strength,
+            ..Default::default()
         };
         let r = runner.as_ref().unwrap();
         let (loss_kind, output_inv_scale) = match loss_config {
@@ -1511,6 +1602,10 @@ fn write_numbered_checkpoint_impl(
             .map_err(|e| format!("failed to save SFNN2 teacher cursor: {e}"))?;
         std::fs::write(tmp.join("teacher.txt"), format!("{}\n", args.teacher))
             .map_err(|e| format!("failed to save SFNN2 teacher name: {e}"))?;
+        if let Some(cycle) = OneCycle::from_args(args)? {
+            std::fs::write(tmp.join("one-cycle.json"), serde_json::to_vec(&cycle).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("failed to save one-cycle settings: {e}"))?;
+        }
         std::fs::write(tmp.join("sfnn2-optimizer.txt"), format!("{}\n", args.optimizer.cli_name()))
             .map_err(|e| format!("failed to save SFNN2 optimizer identity: {e}"))?;
         std::fs::write(tmp.join("sfnn2-loss.txt"), format!("{}\n", args.loss.as_deref().unwrap_or("bce")))
@@ -2418,6 +2513,89 @@ mod tests {
         assert!(!periodic_ft_clip_due(16384,prior_steps+385));
         assert!(periodic_ft_clip_due(16384,32768));
     }
+    #[test]
+    #[ignore = "provide a local SFNNv20 settings file via BULLETOU_CYCLE_SETTINGS"]
+    fn one_cycle_settings_preflight_without_device() {
+        let path = std::env::var_os("BULLETOU_CYCLE_SETTINGS").unwrap();
+        let raw = expand_settings_file_args(vec!["bulletou".into(), "--settings-file".into(), path]).unwrap();
+        let args = Args::try_parse_from(raw.clone()).unwrap();
+        validate_cli_options(&args, &raw).unwrap();
+        let cycle = OneCycle::from_args(&args).unwrap().unwrap();
+        for epoch in 1..=args.max_epochs.unwrap() {
+            check_scheduled_epoch_settings(&args, epoch).unwrap();
+        }
+        let schedule = cuda_cpp_run_schedule(&args).unwrap();
+        let batches = effective_batches_per_superbatch(&args).unwrap() as u64;
+        if let Some(path) = std::env::var_os("BULLETOU_EXPECTED_LR_F32LE") {
+            let expected = std::fs::read(path).unwrap();
+            let size = effective_batch_size(&args);
+            let prior = schedule.prior_positions / size;
+            assert_eq!(expected.len(), (prior + schedule.total_steps) * 4);
+            let check = |step: usize, actual: f32| {
+                let offset = (step + prior) * 4;
+                assert_eq!(actual.to_le_bytes(), expected[offset..offset+4],
+                    "learning rate mismatch at update {}", prior + step + 1);
+            };
+            for step in 0..schedule.total_steps {
+                check(step, schedule.lr_for_step(&args, step, size));
+            }
+            for chunk in &schedule.chunks {
+                check(chunk.cumulative_steps - chunk.steps, chunk.lr_start);
+                check(chunk.cumulative_steps - 1, chunk.lr_end);
+            }
+            eprintln!("matched {} updates and {} chunk boundaries (f32 bits)",
+                schedule.total_steps, schedule.chunks.len() * 2);
+        }
+        eprintln!("updates per sb={batches}, cycle={cycle:?}");
+        for sb in 1..=cycle.steps / batches {
+            if sb <= 2 || sb % 10 == 0 {
+                eprintln!("sb {sb} lr={:.12}", cycle.lr(sb * batches - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn one_cycle_uses_global_updates_and_preserves_shape_on_resume() {
+        let raw: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "test.bin", "--backend", "cuda-cpp",
+            "--arch", sfnn2_file::ARCH, "--superbatches", "2", "--max-epochs", "2",
+            "--optimizer", "ranger", "--sfnn-norm-loss-strength", "0.0002", "--loss", "stockfish-2026",
+            "--batch-size", "1024", "--positions-per-superbatch", "2048", "--lr", "0.001",
+            "--lr-schedule", "one-cycle", "--lr-warmup-pct", "0.25", "--lr-div-factor", "10",
+            "--lr-final-div-factor", "100"].into_iter().map(Into::into).collect();
+        let mut args = Args::try_parse_from(raw.clone()).unwrap();
+        validate_cli_options(&args, &raw).unwrap();
+        check_scheduled_epoch_settings(&args, 1).unwrap();
+        assert_eq!(scheduled_radam_params(&args, 3, args.lr).unwrap().beta1, 0.99);
+        let c = OneCycle::from_args(&args).unwrap().unwrap();
+        assert_eq!(c.steps, 8);
+        let schedule = cuda_cpp_run_schedule(&args).unwrap();
+        assert_eq!(schedule.chunks.first().unwrap().lr_start, c.lr(0));
+        assert_eq!(schedule.chunks.last().unwrap().lr_end, c.lr(7));
+        assert_eq!(schedule.lr_for_step(&args, 4, 1024), c.lr(4));
+        let mut resumed = schedule.clone();
+        resumed.prior_positions = 4 * 1024;
+        assert_eq!(resumed.lr_for_step(&args, 0, 1024), c.lr(4));
+        assert_eq!(c.lr(0), args.lr / 10.);
+        assert_eq!(c.lr(1), args.lr);
+        assert!(c.lr(4) < c.lr(3));
+        assert!((c.lr(4) - 0.0005005).abs() < 1e-9);
+        assert_eq!(c.lr(7), args.lr / 10. / 100.);
+        assert_eq!(c.lr(8), c.lr(7));
+        let restored: OneCycle = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(restored.lr(6), c.lr(6));
+        args.epoch_settings_json = Some(r#"{"superbatches":{"epoch1":2,"epoch2":4}}"#.into());
+        assert_eq!(OneCycle::from_args(&args).unwrap().unwrap().steps, 12);
+        args.lr_total_steps = Some(16);
+        assert_eq!(OneCycle::from_args(&args).unwrap().unwrap().steps, 16);
+        args.warmup = true;
+        assert!(OneCycle::from_args(&args).is_err());
+        args.warmup = false;
+        args.lr_warmup_pct = Some(1.1);
+        assert!(OneCycle::from_args(&args).is_err());
+        args.optimizer = OptimizerKind::AdamW;
+        assert!(check_scheduled_epoch_settings(&args, 1).is_err());
+    }
+
     #[test]
     fn normal_sfnn2_cli_requires_supported_options_and_bce() {
         let raw: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "missing.bin", "--backend", "cuda-cpp",

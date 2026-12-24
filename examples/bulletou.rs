@@ -3712,6 +3712,8 @@ fn print_epoch_banner_for_progress(
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 #[clap(rename_all = "lowercase")]
 enum LrScheduleKind {
+    #[value(name = "one-cycle", alias = "one_cycle")]
+    OneCycle,
     Step,
     Geometric,
     Cos,
@@ -3721,6 +3723,7 @@ enum LrScheduleKind {
 impl LrScheduleKind {
     fn cli_name(self) -> &'static str {
         match self {
+            LrScheduleKind::OneCycle => "one-cycle",
             LrScheduleKind::Step => "step",
             LrScheduleKind::Geometric => "geometric",
             LrScheduleKind::Cos => "cos",
@@ -5277,6 +5280,19 @@ struct Args {
     /// an explicit period for HCPE3 / pack. `plateau` is validation-driven.
     #[arg(long, value_enum, default_value = "step")]
     lr_schedule: LrScheduleKind,
+
+    /// SFNNv20 one-cycle horizon in optimizer updates. Defaults to the entire run.
+    #[arg(long)]
+    lr_total_steps: Option<u64>,
+    /// Fraction of one cycle spent increasing the learning rate.
+    #[arg(long)]
+    lr_warmup_pct: Option<f32>,
+    /// Peak LR divided by initial LR.
+    #[arg(long)]
+    lr_div_factor: Option<f32>,
+    /// Initial LR divided by final LR.
+    #[arg(long)]
+    lr_final_div_factor: Option<f32>,
 
     /// Floor LR. For `step` / `plateau`, this is the lower bound.
     /// For `geometric` / `cos`, this is reached at the end of each epoch
@@ -13846,6 +13862,11 @@ fn main() {
         }
         return;
     }
+    if args.lr_schedule == LrScheduleKind::OneCycle || args.lr_total_steps.is_some()
+        || args.lr_warmup_pct.is_some() || args.lr_div_factor.is_some() || args.lr_final_div_factor.is_some() {
+        eprintln!("error: one-cycle requires SFNNv20");
+        std::process::exit(2);
+    }
     // SFNN2 has its own network and checkpoint format; never dispatch it to
     // the legacy SFNN trainer.
     if let Err(error) = args.ensure_sfnn2_training_connected() {
@@ -13973,11 +13994,12 @@ fn main() {
                         LrScheduleKind::Step => "step",
                         LrScheduleKind::Geometric => "geometric",
                         LrScheduleKind::Plateau => "plateau",
-                        LrScheduleKind::Cos => unreachable!(),
+                        LrScheduleKind::Cos | LrScheduleKind::OneCycle => unreachable!(),
                     }
                 );
                 std::process::exit(2);
             }
+            LrScheduleKind::OneCycle => unreachable!("handled by SFNNv20"),
             LrScheduleKind::Cos => {
                 eprintln!(
                     "  note: --lr-min 0.0 with --lr-schedule cos means lr \
@@ -27996,6 +28018,7 @@ struct CudaCppScheduleChunk {
 #[cfg(feature = "cuda-cpp-backend")]
 #[derive(Clone, Debug)]
 struct CudaCppRunSchedule {
+    cycle: Option<sfnn2_reference_train::OneCycle>,
     production: bool,
     total_steps: usize,
     batches_per_superbatch: usize,
@@ -28022,6 +28045,9 @@ impl CudaCppRunSchedule {
             .map(|chunk| chunk.superbatch).unwrap_or(if epoch == 0 { 0 } else { self.superbatches_per_epoch })
     }
     fn lr_for_step(&self, args: &Args, step_index: usize, batch_size: usize) -> f32 {
+        if let Some(cycle) = self.cycle {
+            return cycle.lr((self.prior_positions / batch_size) as u64 + step_index as u64);
+        }
         if self.production && (args.epoch_settings_json.is_some() || args.warmup_sb > 0 || args.warmup) {
             if let Some(progress) = self.progress_for_step(step_index.saturating_add(1)) {
                 let epoch_step = (progress.superbatch - 1) * progress.batches_per_superbatch
@@ -28533,6 +28559,7 @@ fn append_cuda_cpp_progress_log(
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
+    let cycle = sfnn2_reference_train::OneCycle::from_args(args)?;
     let starting_args = starting_epoch_settings(args)?;
     let args = &starting_args;
     if args.warmup_sb > 0 {
@@ -28551,6 +28578,7 @@ fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
     if let Some(train_steps) = args.cuda_cpp_train_steps {
         let lr = args.lr;
         return Ok(CudaCppRunSchedule {
+            cycle,
             production: false,
             total_steps: train_steps,
             batches_per_superbatch: train_steps,
@@ -28694,26 +28722,15 @@ fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
             // The update uses the LR at the first batch of its accumulated group.
             let chunk_end_step = chunk_start_step.checked_add(steps).ok_or("epoch step overflow")?
                 .saturating_sub(args.batches_per_update.max(1));
-            let lr_start = cuda_cpp_epoch_lr(
-                args,
-                epoch,
-                chunk_start_step,
-                batch_size,
-                lr_period,
-                lr_step_gamma,
-                lr_step_positions,
-                batches_per_superbatch,
-            );
-            let lr_end = cuda_cpp_epoch_lr(
-                args,
-                epoch,
-                chunk_end_step,
-                batch_size,
-                lr_period,
-                lr_step_gamma,
-                lr_step_positions,
-                batches_per_superbatch,
-            );
+            let (lr_start, lr_end) = if let Some(cycle) = cycle {
+                let prior = (prior_positions / batch_size) as u64;
+                (cycle.lr(prior + (cumulative_steps - steps) as u64),
+                 cycle.lr(prior + (cumulative_steps - 1) as u64))
+            } else {
+                let lr = |step| cuda_cpp_epoch_lr(args, epoch, step, batch_size, lr_period,
+                    lr_step_gamma, lr_step_positions, batches_per_superbatch);
+                (lr(chunk_start_step), lr(chunk_end_step))
+            };
             chunks.push(CudaCppScheduleChunk {
                 epoch,
                 superbatch: last_superbatch,
@@ -28734,6 +28751,7 @@ fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
     let batches_per_superbatch = chunks.first().map(|c| c.batches_per_superbatch).unwrap_or(batches_per_superbatch);
     let batches_per_update = chunks.first().map(|c| c.batches_per_update).unwrap_or(batches_per_update);
     Ok(CudaCppRunSchedule {
+        cycle,
         production: true,
         total_steps,
         batches_per_superbatch,
@@ -28836,6 +28854,7 @@ fn cuda_cpp_lr_at_step(
             StepLR::lr_at_positions(args.lr, args.lr_min, lr_step_gamma, lr_step_positions, lr_period, positions)
         }
         LrScheduleKind::Geometric => GeometricLR::lr_at_positions(args.lr, args.lr_min, lr_period, positions),
+        LrScheduleKind::OneCycle => unreachable!("handled by SFNNv20"),
         LrScheduleKind::Cos => CosineLR::lr_at_positions(args.lr, args.lr_min, lr_period, positions),
         LrScheduleKind::Plateau => args.lr,
     }
@@ -30133,6 +30152,7 @@ impl LogContext {
             LrScheduleKind::Geometric => {
                 GeometricLR::lr_at_positions(self.lr_start, self.lr_min, self.lr_period, positions as u64)
             }
+            LrScheduleKind::OneCycle => unreachable!("handled by SFNNv20"),
             LrScheduleKind::Cos => {
                 CosineLR::lr_at_positions(self.lr_start, self.lr_min, self.lr_period, positions as u64)
             }
