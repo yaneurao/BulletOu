@@ -10824,6 +10824,17 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
 // parameter groups with different learning rates while retaining their state.
 // Column normalization, RAdam and optional Lookahead share one traversal.
 // The compact Threat columns map onto the two halves of the full FT.
+// Compare the representation, including signed zeros and NaN payloads.
+// Only redundant stores are omitted. Even a zero gradient updates momentum.
+__device__ __forceinline__ bool sfnn2_changed(float4 a, float4 b) {
+    return ((__float_as_uint(a.x) ^ __float_as_uint(b.x)) |
+            (__float_as_uint(a.y) ^ __float_as_uint(b.y)) |
+            (__float_as_uint(a.z) ^ __float_as_uint(b.z)) |
+            (__float_as_uint(a.w) ^ __float_as_uint(b.w))) != 0;
+}
+
+struct alignas(8) Sfnn2Half4 { __half2 lo, hi; };
+
 template<bool Half>
 __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
     const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
@@ -10836,17 +10847,19 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
     const float4 f = factors[col], g = grad[i];
     float4 w = weights[i], moment, velocity;
     if constexpr (Half) {
-        const __half2* hm = static_cast<const __half2*>(m) + 2*i;
-        const __half2* hv = static_cast<const __half2*>(v) + 2*i;
-        const float2 a = __half22float2(hm[0]), b = __half22float2(hm[1]);
-        const float2 c = __half22float2(hv[0]), d = __half22float2(hv[1]);
+        const auto hm = static_cast<const Sfnn2Half4*>(m)[i];
+        const auto hv = static_cast<const Sfnn2Half4*>(v)[i];
+        const float2 a = __half22float2(hm.lo), b = __half22float2(hm.hi);
+        const float2 c = __half22float2(hv.lo), d = __half22float2(hv.hi);
         moment = make_float4(a.x/FT_MOMENTUM_SCALE,a.y/FT_MOMENTUM_SCALE,b.x/FT_MOMENTUM_SCALE,b.y/FT_MOMENTUM_SCALE);
         velocity = make_float4(c.x/FT_VELOCITY_SCALE,c.y/FT_VELOCITY_SCALE,d.x/FT_VELOCITY_SCALE,d.y/FT_VELOCITY_SCALE);
     } else {
         moment = static_cast<float4*>(m)[i];
         velocity = static_cast<float4*>(v)[i];
     }
-    grad[i] = make_float4(0.f,0.f,0.f,0.f);
+    const float4 old_m = moment, old_v = velocity;
+    const float4 zero = make_float4(0.f,0.f,0.f,0.f);
+    if (sfnn2_changed(g, zero)) grad[i] = zero;
     const auto update = [&](float& weight, float factor, float gradient, float& mt, float& vt) {
         weight = __fmul_rn(weight, factor);
         radam_update_one(gradient_factor*gradient,lr,step,denom,decay,beta1,beta2,eps,lower,upper,&weight,&mt,&vt);
@@ -10857,15 +10870,16 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
     update(w.w,f.w,g.w,moment.w,velocity.w);
     if constexpr (Half) {
         const auto store = [&](void* dst, float4 val, float scale) {
-            __half2* ptr = static_cast<__half2*>(dst)+2*i;
-            ptr[0] = __floats2half2_rn(ft_half_moment_scaled(val.x,scale,counts),ft_half_moment_scaled(val.y,scale,counts));
-            ptr[1] = __floats2half2_rn(ft_half_moment_scaled(val.z,scale,counts),ft_half_moment_scaled(val.w,scale,counts));
+            Sfnn2Half4 out;
+            out.lo = __floats2half2_rn(ft_half_moment_scaled(val.x,scale,counts),ft_half_moment_scaled(val.y,scale,counts));
+            out.hi = __floats2half2_rn(ft_half_moment_scaled(val.z,scale,counts),ft_half_moment_scaled(val.w,scale,counts));
+            static_cast<Sfnn2Half4*>(dst)[i] = out;
         };
         store(m,moment,FT_MOMENTUM_SCALE);
         store(v,velocity,FT_VELOCITY_SCALE);
     } else {
-        static_cast<float4*>(m)[i] = moment;
-        static_cast<float4*>(v)[i] = velocity;
+        if (sfnn2_changed(old_m, moment)) static_cast<float4*>(m)[i] = moment;
+        if (sfnn2_changed(old_v, velocity)) static_cast<float4*>(v)[i] = velocity;
     }
     if (lookahead) {
         const float4 prev = slow[i];

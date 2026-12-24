@@ -963,14 +963,21 @@ mod tests {
             for step in 1..=7 {
                 let params = RangerUpdateParams { radam: RAdamUpdateParams { step,
                     learning_rate: 0.0005, beta1: 0.99, ..Default::default() }, ..Default::default() };
+                // Include untouched rows and rows whose previous momentum
+                // still matters after the gradient becomes zero.
+                let mut gradients = host.clone();
+                gradients[..128].fill(0.);
+                if step > 2 { gradients[128..256].fill(0.); }
+                gradients[256..260].fill(-0.0);
                 for ft in [&mut a, &mut b] {
-                    ft.gradients.upload(&ctx, &host).unwrap();
+                    ft.gradients.upload(&ctx, &gradients).unwrap();
                     ft.bias_gradient.upload(&ctx, &[0.; 16]).unwrap();
                     ft.gradient_ready = true;
                 }
                 a.regularize(&ctx, 0.001).unwrap();
                 a.step_with_params(&ctx, params, groups, false).unwrap();
                 b.step_with_norm(&ctx, params, groups, false, 0.001).unwrap();
+                assert!(b.gradients.download(&ctx).unwrap().iter().all(|x| x.to_bits() == 0));
                 for (left, right) in [(&a.weights, &b.weights),
                     (&a.weight_optimizer.slow_params, &b.weight_optimizer.slow_params)] {
                     let x = left.download(&ctx).unwrap();
@@ -980,6 +987,8 @@ mod tests {
                     }
                 }
             }
+            assert!(a.snapshot(&ctx).unwrap() == b.snapshot(&ctx).unwrap(),
+                "packed Ranger state differs after seven updates (half={half})");
         }
     }
 
