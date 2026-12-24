@@ -7,6 +7,30 @@ use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_occupied_attack,
 use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
 
 const THREAT_WIDTHS: [usize; 9] = crate::sfnn2_threat::ATTACK_COUNTS;
+const THREAT_PREFIX: [usize; 9] = {
+    let mut offsets = [0; 9];
+    let mut i = 1;
+    while i < 9 {
+        offsets[i] = offsets[i - 1] + THREAT_WIDTHS[i - 1] * 18;
+        i += 1;
+    }
+    offsets
+};
+
+static NORMALIZED: [[Square; 81]; 4] = {
+    let mut table = [[Square(0); 81]; 4];
+    let mut i = 0;
+    while i < 81 {
+        let sq = Square(i as u8);
+        table[0][i] = sq;
+        table[1][i] = sq.mirror_file();
+        table[2][i] = sq.inverse();
+        table[3][i] = sq.inverse().mirror_file();
+        i += 1;
+    }
+    table
+};
+
 pub const CYF_THREAT_INPUTS: usize = crate::sfnn2_threat::THREAT_ROWS;
 const THREAT_INPUTS: usize = CYF_THREAT_INPUTS;
 const EK_START: usize = HALFKA_HM2_DIMENSIONS + THREAT_INPUTS;
@@ -115,16 +139,19 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
     if threat {
         let occ = Occupied::from_bits(occupied);
         let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
+        let norm = [0, 1].map(|v| &NORMALIZED[2 * usize::from(views[v] != Color::Black) + usize::from(mirrors[v])]);
+        let offsets = &*FROM_OFFSET_TABLE;
+        let orders = &*ATTACK_ORDER_TABLE;
         for raw in occ.squares() {
             let from = Square(raw);
             let attacker = board.piece_on(from);
             let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
             let class = ac as usize;
-            let attacker_prefix = THREAT_WIDTHS[..class].iter().sum::<usize>() * 18;
-            let from_norm = [normalize_sq(from, views[0], mirrors[0]), normalize_sq(from, views[1], mirrors[1])];
+            let attacker_prefix = THREAT_PREFIX[class];
+            let from_norm = [norm[0][from.index()], norm[1][from.index()]];
             let attack_patterns = [attack_pattern_id(ac, if views[0] == Color::Black { attacker.color } else { attacker.color.opponent() }),
                 attack_pattern_id(ac, if views[1] == Color::Black { attacker.color } else { attacker.color.opponent() })];
-            let from_offsets = [FROM_OFFSET_TABLE.get(attack_patterns[0], from_norm[0]), FROM_OFFSET_TABLE.get(attack_patterns[1], from_norm[1])];
+            let from_offsets = [offsets.get(attack_patterns[0], from_norm[0]), offsets.get(attack_patterns[1], from_norm[1])];
             for_each_occupied_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
                 let target = board.piece_on(to);
                 let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
@@ -132,10 +159,10 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
                     let a_side = usize::from(attacker.color != view);
                     let d_side = usize::from(target.color != view);
                     if nee && a_side == 1 && d_side == 1 { continue; }
-                    let to_n = normalize_sq(to, view, mirrors[v]);
+                    let to_n = norm[v][to.index()];
                     let base = a_side * (THREAT_INPUTS / 2) + attacker_prefix
                         + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
-                    let order = ATTACK_ORDER_TABLE.get(attack_patterns[v], from_norm[v], to_n);
+                    let order = orders.get(attack_patterns[v], from_norm[v], to_n);
                     debug_assert_ne!(order, u8::MAX);
                     let index = base + from_offsets[v] + order as usize;
                     debug_assert!(index < THREAT_INPUTS);
