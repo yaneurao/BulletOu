@@ -538,13 +538,22 @@ impl Runner {
         packed24: Option<(&[u8], &[u8])>, staged: bool,
     ) -> Result<()> {
         if self.packed_ft.is_some() && (params.sgd_momentum.is_some()
-            || params.tatara_sgd || params.norm_loss_strength != 0.0 || params.lookahead_period != u64::MAX
+            || params.tatara_sgd
             || (lrs.weight_decays.is_none() && params.radam.decay != 0.0)) {
             return Err(CudaCppError::message("unsupported packed Threat optimizer or FP16 gradients"));
         }
         // Packed bytes are produced after teacher-side index validation. The
         // unsafe contract above allows us to avoid scanning the same arrays a
         // second time; the ordinary safe entry point still validates them.
+        params.validate()?;
+        let norm_rate = 2.0 * params.norm_loss_strength * params.radam.learning_rate;
+        if !norm_rate.is_finite() || (params.norm_loss_strength != 0.0 &&
+            (adamw || params.sgd_momentum.is_some() || params.tatara_sgd || params.lookahead_period == u64::MAX)) {
+            return Err(CudaCppError::message("SFNNv20 norm loss requires Ranger and a finite rate"));
+        }
+        // SFNNv20 applies per-output correction once before RAdam. Disable
+        // the legacy per-tensor correction in the generic optimizer.
+        let params = RangerUpdateParams { norm_loss_strength: 0.0, ..params };
         let packed_active = self.validate_batch_mode(&batch, packed24.is_some())?;
         self.prepare_pair_l1(ctx)?;
         params.validate()?;
@@ -564,8 +573,9 @@ impl Runner {
                 physical_decay: decay.map_or(0.0, |d| d.ft),
                 shared_decay: decay.map_or(0.0, |d| d.virtual_ft),
             };
-            packed.borrow().validate_next_step(radam, groups, adamw)?;
-            Some((radam, groups))
+            let ft_params = RangerUpdateParams { radam, ..params };
+            packed.borrow().validate_next_step(ft_params, groups, adamw)?;
+            Some((ft_params, groups))
         } else { None };
         let mut group_params = vec![params; self.weights.len()];
         if let Some(d) = lrs.weight_decays {
@@ -767,6 +777,23 @@ impl Runner {
             sfnn2_dense::pair_l1(ctx, &self.gradients[2], &self.gradients[8], &self.gradients[10], None, 16*self.width, self.stacks, 1)?;
             sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], None, 16, self.stacks, 1)?;
         }
+        if norm_rate != 0.0 {
+            if let Some(packed) = &self.packed_ft {
+                packed.borrow().regularize(ctx, norm_rate)?;
+            } else {
+                sfnn2_threat::regularize_ft(ctx, &self.weights[0], self.rows, self.width, norm_rate)?;
+                sfnn2_threat::regularize_dense(ctx, &self.weights[1], self.width, norm_rate)?;
+            }
+            for (i, w) in self.weights.iter().enumerate().skip(2) {
+                let length = match i {
+                    2 | 8 | 10 => self.width,
+                    4 => 32,
+                    6 => 32 + 2 * self.h2,
+                    _ => w.len(), // each bias tensor is one group
+                };
+                sfnn2_threat::regularize_dense(ctx, w, length, norm_rate)?;
+            }
+        }
         for i in 0..self.weights.len() {
             if self.packed_ft.is_some() && i < 2 { continue; }
             let s = self.optimizer[i].borrow();
@@ -814,8 +841,8 @@ impl Runner {
                 adamw,
             )?;
         }
-        if let (Some(packed), Some((radam, groups))) = (&self.packed_ft, packed_update) {
-            packed.borrow_mut().step(ctx, radam, groups, adamw)?;
+        if let (Some(packed), Some((ft_params, groups))) = (&self.packed_ft, packed_update) {
+            packed.borrow_mut().step_with_params(ctx, ft_params, groups, adamw)?;
         }
         if self.pair_effective_l1.is_some() {
             sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], None, 16*self.width, self.stacks, 2)?;
@@ -1161,6 +1188,16 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA; experimental packed Threat runner"]
     fn packed_threat_pair_adamw_checkpoint_resume() {
+        packed_pair_resume(true);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn packed_threat_pair_ranger_norm_checkpoint_resume() {
+        packed_pair_resume(false);
+    }
+
+    fn packed_pair_resume(adamw: bool) {
         let ctx = Context::new(0).unwrap();
         let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
             piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
@@ -1186,17 +1223,19 @@ mod tests {
                 weight_decays: Some(WeightDecayGroups { ft: 0.02, virtual_ft: 0.01, dense: 0.005, factorized: 0.01 }),
                 ..Default::default() };
             let mut losses = Vec::new();
-            for step in 1..=32 {
+            let last = if adamw { 32 } else { 35 };
+            for step in 1..=last {
                 let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.005, ..Default::default() },
-                    lookahead_period: u64::MAX, ..Default::default() };
+                    lookahead_period: if adamw { u64::MAX } else { 6 },
+                    norm_loss_strength: if adamw { 0.0 } else { 0.001 }, ..Default::default() };
                 losses.push(runner.step_with_qat_lrs_optimizer(&ctx, batch(), params,
-                    ScalarLossKind::BceWithLogits, 1.0, true, lrs, true).unwrap().mean);
+                    ScalarLossKind::BceWithLogits, 1.0, true, lrs, adamw).unwrap().mean);
             }
             assert!(losses[31] < losses[0]);
             let (dense, _) = runner.snapshot_packed(&ctx).unwrap();
             assert!(dense.weights[10].iter().any(|&v| v != 0.0));
             assert!(runner.packed_checkpoint(&ctx, 1, 1, 31, vec![7, 8, 9]).is_err());
-            let checkpoint = runner.packed_checkpoint(&ctx, 1, 1, 32, vec![7, 8, 9]).unwrap();
+            let checkpoint = runner.packed_checkpoint(&ctx, 1, 1, last, vec![7, 8, 9]).unwrap();
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let path = std::env::temp_dir().join(format!("bulletou-packed-pair-{}-{nonce}.bin", std::process::id()));
             checkpoint.save_new(&path).unwrap();
@@ -1206,13 +1245,20 @@ mod tests {
             restored.restore_packed_checkpoint(&ctx, &checkpoint).unwrap();
             restored.set_ft_half_gradients(half);
             restored.set_ft_half_moments(&ctx, half).unwrap();
-            let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 33, learning_rate: 0.005, ..Default::default() },
-                lookahead_period: u64::MAX, ..Default::default() };
+            let params = RangerUpdateParams { radam: RAdamUpdateParams { step: last + 1, learning_rate: 0.005, ..Default::default() },
+                lookahead_period: if adamw { u64::MAX } else { 6 },
+                    norm_loss_strength: if adamw { 0.0 } else { 0.001 }, ..Default::default() };
             runner.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
-                1.0, true, lrs, true).unwrap();
+                1.0, true, lrs, adamw).unwrap();
             unsafe { restored.step_with_qat_lrs_optimizer_packed24(&ctx, batch(), params,
-                ScalarLossKind::BceWithLogits, 1.0, true, lrs, true,
+                ScalarLossKind::BceWithLogits, 1.0, true, lrs, adamw,
                 Some((&[0,0,0,1,0,0], &[0,0,0,255,255,255]))) }.unwrap();
+            if !adamw {
+                let (_, ft) = runner.snapshot_packed(&ctx).unwrap();
+                assert_eq!(ft.optimizer_kind, Some(sfnn2_threat::PackedFtOptimizerKind::Ranger));
+                assert_eq!(ft.weights, ft.weight_optimizer.slow_params);
+                assert_eq!(ft.bias, ft.bias_optimizer.slow_params);
+            }
             assert_eq!(runner.snapshot_packed(&ctx).unwrap(), restored.snapshot_packed(&ctx).unwrap());
         }
     }

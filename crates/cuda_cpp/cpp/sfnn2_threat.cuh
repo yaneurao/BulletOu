@@ -1166,3 +1166,122 @@ extern "C" int bulletou_sfnn2_packed_ft_range_stats(BulletOuCudaCppContext* ctx,
         width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared);
     return check_kernel_launch("packed FT range stats");
 }
+
+// One L2 norm per output, or one for a complete bias tensor. FT rows
+// are input-major; a compact Threat row covers the prefix of each half.
+namespace sfnn2_norm {
+constexpr unsigned Parts = 256;
+
+__device__ float scale(float sum, float rate) {
+    return 1.f - rate * (1.f - 1.f / (sqrtf(sum) + 1.e-8f));
+}
+
+__global__ void dense(float* weights, unsigned length, float rate) {
+    __shared__ float sums[128];
+    float* row = weights + static_cast<size_t>(blockIdx.x) * length;
+    const unsigned lane = threadIdx.x;
+    float sum = 0.f;
+    for (unsigned i = lane; i < length; i += 128) sum += row[i] * row[i];
+    sums[lane] = sum;
+    __syncthreads();
+    for (unsigned stride = 64; stride; stride >>= 1) {
+        if (lane < stride) sums[lane] += sums[lane + stride];
+        __syncthreads();
+    }
+    const float multiplier = scale(sums[0], rate);
+    for (unsigned i = lane; i < length; i += 128) row[i] *= multiplier;
+}
+
+struct Layout {
+    unsigned width, compact;
+    size_t piece, threat, extra, shared;
+
+    __device__ float partial(const float* w, unsigned col, unsigned part) const {
+        float sum = 0.f;
+        for (size_t i = part; i < piece; i += Parts) {
+            float v = w[i * width + col]; sum += v * v;
+        }
+        w += piece * width;
+        const unsigned within = col % (width / 2);
+        const unsigned c = within + (col >= width / 2 ? compact / 2 : 0);
+        if (within < compact / 2) {
+            for (size_t i = part; i < threat; i += Parts) {
+                float v = w[i * compact + c]; sum += v * v;
+            }
+        }
+        w += threat * compact;
+        for (size_t i = part; i < extra; i += Parts) {
+            float v = w[i * width + col]; sum += v * v;
+        }
+        w += extra * width;
+        if (within < compact / 2) {
+            for (size_t i = part; i < shared; i += Parts) {
+                float v = w[i * compact + c]; sum += v * v;
+            }
+        }
+        return sum;
+    }
+};
+
+__global__ void reduce(const float* w, Layout l, float* scratch) {
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < l.width)
+        scratch[blockIdx.y * l.width + col] = l.partial(w, col, blockIdx.y);
+}
+
+__global__ void finish(float* scratch, unsigned width, float rate) {
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    float sum = 0.f;
+    for (unsigned i = 0; i < Parts; ++i) sum += scratch[i * width + col];
+    scratch[col] = scale(sum, rate);
+}
+
+__global__ void apply(float* w, size_t n, unsigned stride, unsigned width, const float* factors) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned col = i % stride;
+    if (col >= stride / 2) col += (width - stride) / 2;
+    w[i] *= factors[col];
+}
+} // namespace sfnn2_norm
+
+extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
+    size_t length, size_t width, size_t compact, size_t piece, size_t threat, size_t extra,
+    size_t shared, float rate) {
+    if (!ctx || !w || set_context_device(ctx) || !std::isfinite(rate) || rate < 0.f)
+        return fail_message("invalid SFNNv20 norm loss");
+    if (length) {
+        if (length > 16777216 || w->len % length || !w->len || w->len / length > 2147483647 ||
+            validate_buffer(ctx,w,w->len,"dense norm weights")) return fail_message("invalid dense norm shape");
+        sfnn2_norm::dense<<<static_cast<unsigned>(w->len / length),128,0,ctx->stream>>>(
+            w->ptr,static_cast<unsigned>(length),rate);
+        return check_kernel_launch("dense norm loss");
+    }
+    if (!width || width > 4096 || width % 2 || compact > width || compact % 2 ||
+        (!compact && (threat || shared)) || piece > 1000000 || extra > 2000000 ||
+        threat > 216720 || shared > 324 ||
+        validate_buffer(ctx,w,(piece+extra)*width+(threat+shared)*compact,"FT norm weights"))
+        return fail_message("invalid FT norm shape");
+    if (!ctx->sfnn2_norm_partials) {
+        auto err = cudaMalloc(reinterpret_cast<void**>(&ctx->sfnn2_norm_partials),
+            4096 * sfnn2_norm::Parts * sizeof(float));
+        if (err != cudaSuccess) return fail("allocate SFNNv20 norm scratch", err);
+    }
+    auto* sums = ctx->sfnn2_norm_partials;
+    sfnn2_norm::Layout l{static_cast<unsigned>(width),static_cast<unsigned>(compact),piece,threat,extra,shared};
+    const unsigned blocks = (width + 63) / 64;
+    sfnn2_norm::reduce<<<dim3(blocks,sfnn2_norm::Parts),64,0,ctx->stream>>>(w->ptr,l,sums);
+    if (check_kernel_launch("FT norm reduction")) return -1;
+    sfnn2_norm::finish<<<blocks,64,0,ctx->stream>>>(sums,l.width,rate);
+    if (check_kernel_launch("FT norm scale")) return -1;
+    size_t off = 0;
+    auto apply = [&](size_t rows, unsigned stride) -> int {
+        if (!rows) return 0;
+        const size_t n = rows * stride;
+        sfnn2_norm::apply<<<(n+255)/256,256,0,ctx->stream>>>(w->ptr+off,n,stride,l.width,sums);
+        off += n;
+        return check_kernel_launch("FT norm loss");
+    };
+    return apply(piece,l.width) || apply(threat,l.compact) || apply(extra,l.width) || apply(shared,l.compact) ? -1 : 0;
+}

@@ -48,7 +48,7 @@ pub(crate) fn write_to(mut w: impl Write, state: &PackedFtSnapshot) -> io::Resul
     for value in [s.batch as u64,s.active as u64,s.width as u64,s.threat_width as u64,
         s.piece_rows as u64,s.ek_rows as u64,s.shared_piece_rows as u64,
         u64::from(s.threat_factorizer),u64::from(s.fake_quant),state.optimizer_step,
-        match state.optimizer_kind { None => 0, Some(PackedFtOptimizerKind::RAdam) => 1, Some(PackedFtOptimizerKind::AdamW) => 2 }] {
+        match state.optimizer_kind { None => 0, Some(PackedFtOptimizerKind::RAdam) => 1, Some(PackedFtOptimizerKind::AdamW) => 2, Some(PackedFtOptimizerKind::Ranger) => 3 }] {
         put_u64(&mut w,&mut hash,value)?;
     }
     for values in [&state.weights,&state.weight_optimizer.momentum,&state.weight_optimizer.velocity,
@@ -107,7 +107,7 @@ pub(crate) fn read_from(mut r: impl Read, actual_size: u64) -> io::Result<Packed
         threat_width:usize_at(3)?, piece_rows:usize_at(4)?, ek_rows:usize_at(5)?, shared_piece_rows:usize_at(6)?,
         threat_factorizer:boolean(7)?, fake_quant:boolean(8)? };
     let optimizer_kind = match fields[10] { 0 => None, 1 => Some(PackedFtOptimizerKind::RAdam),
-        2 => Some(PackedFtOptimizerKind::AdamW), _ => return Err(invalid("invalid snapshot optimizer")) };
+        2 => Some(PackedFtOptimizerKind::AdamW), 3 => Some(PackedFtOptimizerKind::Ranger), _ => return Err(invalid("invalid snapshot optimizer")) };
     if fields[9] == u64::MAX || (fields[9] == 0) != optimizer_kind.is_none() { return Err(invalid("invalid snapshot optimizer step")); }
     let elements = shape.weight_elements().map_err(|_| invalid("invalid packed FT snapshot shape"))?;
     if actual_size != file_size(elements,shape.width)? { return Err(invalid("packed FT snapshot length mismatch")); }
@@ -146,6 +146,11 @@ mod tests {
             optimizer_kind:Some(PackedFtOptimizerKind::AdamW) };
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-packed-ft-{}-{nonce}.bin",std::process::id()));
+        let mut ranger = state.clone();
+        ranger.optimizer_kind = Some(PackedFtOptimizerKind::Ranger);
+        save_new(&path, &ranger).unwrap();
+        assert_eq!(load(&path).unwrap(), ranger);
+        fs::remove_file(&path).unwrap();
         save_new(&path,&state).unwrap();
         assert_eq!(load(&path).unwrap(),state);
         assert_eq!(fs::metadata(&path).unwrap().len(),file_size(n,2).unwrap());

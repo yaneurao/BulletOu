@@ -1,6 +1,16 @@
 //! Reference CUDA operations for compact Threat weights. Not connected to Runner yet.
 use super::*;
 
+pub(super) fn regularize_dense(ctx: &Context, weights: &F32Buffer, length: usize, rate: f32) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), weights.as_ptr(), length,
+        0, 0, 0, 0, 0, 0, rate) })
+}
+
+pub(super) fn regularize_ft(ctx: &Context, weights: &F32Buffer, rows: usize, width: usize, rate: f32) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), weights.as_ptr(), 0,
+        width, 0, rows, 0, 0, 0, rate) })
+}
+
 fn validate_sparse_row_scalar(row: &[i32], rows: usize) -> Option<usize> {
     let count = row.iter().rposition(|&index| index != -1).map_or(0, |i| i + 1);
     if row[..count].iter().any(|&index| index < 0 || index as usize >= rows) { None } else { Some(count) }
@@ -52,6 +62,9 @@ fn validate_sparse_row(row: &[i32], rows: usize) -> Option<usize> {
 }
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_norm_loss(ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *mut ffi::BulletOuCudaCppF32Buffer, length: usize, width: usize, compact: usize,
+        piece: usize, threat: usize, extra: usize, shared: usize, rate: f32) -> i32;
     fn bulletou_sfnn2_packed_upload24(ctx: *mut ffi::BulletOuCudaCppContext,
         staging: *mut ffi::BulletOuCudaCppI32Buffer, output: *mut ffi::BulletOuCudaCppI32Buffer,
         host: *const u8, count: usize) -> i32;
@@ -186,7 +199,13 @@ pub struct PackedFtRunner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackedFtOptimizerKind { RAdam, AdamW }
+pub enum PackedFtOptimizerKind { RAdam, AdamW, Ranger }
+
+fn optimizer_kind(params: RangerUpdateParams, adamw: bool) -> PackedFtOptimizerKind {
+    if adamw { PackedFtOptimizerKind::AdamW }
+    else if params.lookahead_period != u64::MAX { PackedFtOptimizerKind::Ranger }
+    else { PackedFtOptimizerKind::RAdam }
+}
 
 /// Per-group learning rates and decoupled decay for the reference optimizer.
 #[derive(Clone, Copy, Debug)]
@@ -599,12 +618,21 @@ impl PackedFtRunner {
         Ok((&self.gradients, &self.bias_gradient))
     }
 
-    pub(crate) fn validate_next_step(&self, radam: RAdamUpdateParams,
+    pub(super) fn regularize(&self, ctx: &Context, rate: f32) -> Result<()> {
+        let s = self.shape;
+        check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), self.weights.as_ptr(), 0,
+            s.width, s.threat_width, s.piece_rows, 216720, s.ek_rows + s.shared_piece_rows,
+            if s.threat_factorizer { 324 } else { 0 }, rate) })?;
+        regularize_dense(ctx, &self.bias, s.width, rate)
+    }
+
+    pub(crate) fn validate_next_step(&self, params: RangerUpdateParams,
         groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
+        let radam = params.radam;
         if radam.step == u64::MAX || self.optimizer_step.checked_add(1) != Some(radam.step) {
             return Err(CudaCppError::message("packed Threat FT optimizer step is not consecutive"));
         }
-        let kind = if adamw { PackedFtOptimizerKind::AdamW } else { PackedFtOptimizerKind::RAdam };
+        let kind = optimizer_kind(params, adamw);
         if self.optimizer_kind.is_some_and(|existing| existing != kind) {
             return Err(CudaCppError::message("packed Threat FT optimizer kind cannot change"));
         }
@@ -612,7 +640,6 @@ impl PackedFtRunner {
                 .into_iter().any(|v| !v.is_finite() || v < 0.0) {
             return Err(CudaCppError::message("unsupported packed Threat FT optimizer settings"));
         }
-        let params = RangerUpdateParams { radam, lookahead_period: u64::MAX, ..Default::default() };
         params.validate()?;
         let s = self.shape;
         let p = s.piece_rows * s.width;
@@ -642,10 +669,15 @@ impl PackedFtRunner {
     /// Apply RAdam or AdamW to all packed groups.
     pub fn step(&mut self, ctx: &Context, radam: RAdamUpdateParams,
         groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
+        self.step_with_params(ctx, RangerUpdateParams { radam, lookahead_period: u64::MAX,
+            ..Default::default() }, groups, adamw)
+    }
+
+    pub(crate) fn step_with_params(&mut self, ctx: &Context, params: RangerUpdateParams,
+        groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
         if !self.gradient_ready { return Err(CudaCppError::message("packed Threat FT update requires gradients")); }
-        self.validate_next_step(radam, groups, adamw)?;
-        let kind = if adamw { PackedFtOptimizerKind::AdamW } else { PackedFtOptimizerKind::RAdam };
-        let params = RangerUpdateParams { radam, lookahead_period: u64::MAX, ..Default::default() };
+        self.validate_next_step(params, groups, adamw)?;
+        let kind = optimizer_kind(params, adamw);
         let s = self.shape;
         let p = s.piece_rows * s.width;
         let t = p + 216720 * s.threat_width;
@@ -676,7 +708,7 @@ impl PackedFtRunner {
             slow_params: &self.bias_optimizer.slow_params,
         }, None, adamw)?;
         self.gradients_cleared = true;
-        self.optimizer_step = radam.step;
+        self.optimizer_step = params.radam.step;
         self.optimizer_kind = Some(kind);
         Ok(())
     }
@@ -827,6 +859,31 @@ mod tests {
             output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, active: usize, width: usize,
             threat_width: usize, piece_rows: usize, ek_rows: usize, shared_piece_rows: usize,
             has_threat_shared: i32) -> i32;
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn norm_loss_uses_output_groups_including_compact_and_shared_rows() {
+        let ctx = Context::new(0).unwrap();
+        let shape = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let mut w = vec![0.; shape.weight_elements().unwrap()];
+        w[..6].copy_from_slice(&[3., 2., 0., 0., 4., 3.]);
+        let ek = 4 + 216720 * 2;
+        w[ek + 3] = 0.5;
+        w[ek + 4 + 2] = 4.;
+        w[ek + 8] = 12.;
+        let p = PackedFtRunner::new(&ctx, shape, &w, &[3., 4., 0., 0.]).unwrap();
+        p.regularize(&ctx, 0.1).unwrap();
+        let got = p.weights.download(&ctx).unwrap();
+        for (i, norm) in [(0,13.), (1,2.), (4,13.), (5,5.), (ek+3,0.5), (ek+6,5.), (ek+8,13.)] {
+            assert!((got[i] - w[i] * (0.9 + 0.1 / norm)).abs() < 2e-6);
+        }
+        assert!((p.bias.download(&ctx).unwrap()[0] - 2.76).abs() < 1e-6);
+        let d = F32Buffer::from_host(&ctx, &[3.,4.,0.,0.5]).unwrap();
+        regularize_dense(&ctx, &d, 2, 0.1).unwrap();
+        let rows = d.download(&ctx).unwrap();
+        assert!((rows[0] - 2.76).abs() < 1e-6 && (rows[3] - 0.55).abs() < 1e-6);
     }
 
     #[test]

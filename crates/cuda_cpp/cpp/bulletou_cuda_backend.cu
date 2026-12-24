@@ -100,6 +100,7 @@ struct BulletOuCudaCppContext {
     BnConfig bn[3];
     FtSaturationConfig ft_guard;
     float* norm_loss_scratch = nullptr;
+    float* sfnn2_norm_partials = nullptr;
     float* bn_qat_partials = nullptr; // double partial sums, allocated in float-sized units
     size_t bn_qat_partials_len = 0;
     int device = 0;
@@ -9649,6 +9650,7 @@ extern "C" int bulletou_cuda_cpp_context_destroy(BulletOuCudaCppContext* ctx) {
     if (ctx->dense_qat_bucket_tiles != nullptr) cudaFree(ctx->dense_qat_bucket_tiles);
     if (ctx->sfnn_ft_half != nullptr) cudaFree(ctx->sfnn_ft_half);
     if (ctx->norm_loss_scratch != nullptr) cudaFree(ctx->norm_loss_scratch);
+    if (ctx->sfnn2_norm_partials) cudaFree(ctx->sfnn2_norm_partials);
     if (ctx->bn_qat_partials != nullptr) cudaFree(ctx->bn_qat_partials);
     if (ctx->blas != nullptr) {
         cublasStatus_t blas_status = cublasDestroy(ctx->blas);
