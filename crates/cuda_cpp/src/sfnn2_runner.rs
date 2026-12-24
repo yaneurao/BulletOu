@@ -277,6 +277,10 @@ impl Runner {
     pub fn has_packed_ft(&self) -> bool { self.packed_ft.is_some() }
 
     fn validate_batch(&self, b: &Batch<'_>) -> Result<Option<usize>> {
+        self.validate_batch_mode(b, false)
+    }
+
+    fn validate_batch_mode(&self, b: &Batch<'_>, trusted_packed: bool) -> Result<Option<usize>> {
         if (self.packed_ft.is_none() && (b.stm.len() != self.batch * self.active || b.nstm.len() != self.batch * self.active))
             || b.buckets.len() != self.batch
             || b.targets.len() != self.batch
@@ -286,7 +290,16 @@ impl Runner {
         }
         let physical_rows = self.factorizer.map_or(self.rows, |f| f.base);
         let packed_active = if let Some(packed) = &self.packed_ft {
-            Some(packed.borrow().validate_indices(b.stm, b.nstm)?)
+            if trusted_packed {
+                if b.stm.len() != b.nstm.len() || b.stm.is_empty() || b.stm.len() % self.batch != 0 {
+                    return Err(CudaCppError::message("invalid packed Threat FT input length"));
+                }
+                let active = b.stm.len() / self.batch;
+                if active == 0 || active > packed.borrow().shape().active {
+                    return Err(CudaCppError::message("invalid packed Threat FT input stride"));
+                }
+                Some(active)
+            } else { Some(packed.borrow().validate_indices(b.stm, b.nstm)?) }
         } else if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= physical_rows as i32) {
             return Err(CudaCppError::message("invalid SFNN2 training feature index"));
         } else { None };
@@ -455,7 +468,9 @@ impl Runner {
     }
 
     /// # Safety
-    /// Packed indices must exactly represent the corresponding validated batch.
+    /// When packed indices are provided, both sparse arrays must already be
+    /// validated: each row must contain only in-range feature indices followed
+    /// by -1 padding, and the packed bytes must encode those arrays exactly.
     pub unsafe fn step_with_qat_lrs_optimizer_packed24(
         &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
@@ -466,7 +481,10 @@ impl Runner {
             || (lrs.weight_decays.is_none() && params.radam.decay != 0.0)) {
             return Err(CudaCppError::message("unsupported packed Threat optimizer or FP16 gradients"));
         }
-        let packed_active = self.validate_batch(&batch)?;
+        // Packed bytes are produced after teacher-side index validation. The
+        // unsafe contract above allows us to avoid scanning the same arrays a
+        // second time; the ordinary safe entry point still validates them.
+        let packed_active = self.validate_batch_mode(&batch, packed24.is_some())?;
         self.prepare_pair_l1(ctx)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
@@ -1144,6 +1162,36 @@ mod tests {
                 .with_shared_l1(&ctx, &[0.0; 64], &[0.0; 16]).unwrap();
             let full = Runner::new(&ctx, 1, 2, 216721, 4, 1, init()).unwrap()
                 .with_shared_l1(&ctx, &[0.0; 64], &[0.0; 16]).unwrap();
+            let padded = Batch { stm: &[0, -1], nstm: &[0, -1], buckets: &[0],
+                targets: &[0.8], entry_weights: &[1.0] };
+            assert_eq!(compressed.validate_batch(&padded).unwrap(), Some(1));
+            assert_eq!(compressed.validate_batch_mode(&padded, true).unwrap(), Some(2));
+            let invalid = Batch { stm: &[0, -2], nstm: &[0, -1], buckets: &[0],
+                targets: &[0.8], entry_weights: &[1.0] };
+            assert!(compressed.validate_batch(&invalid).is_err());
+            let invalid_bucket = Batch { stm: &[0, -1], nstm: &[0, -1], buckets: &[1],
+                targets: &[0.8], entry_weights: &[1.0] };
+            assert!(compressed.validate_batch_mode(&invalid_bucket, true).is_err());
+            let invalid_shape = Batch { stm: &[0], nstm: &[0, -1], buckets: &[0],
+                targets: &[0.8], entry_weights: &[1.0] };
+            assert!(compressed.validate_batch_mode(&invalid_shape, true).is_err());
+            if !qat && !half && !adamw {
+                let reference = Runner::new_with_packed_threat(&ctx, shape, 1, &ft, &bias, init()).unwrap()
+                    .with_shared_l1(&ctx, &[0.0; 64], &[0.0; 16]).unwrap();
+                let trusted = Runner::new_with_packed_threat(&ctx, shape, 1, &ft, &bias, init()).unwrap()
+                    .with_shared_l1(&ctx, &[0.0; 64], &[0.0; 16]).unwrap();
+                let p = RangerUpdateParams { radam: RAdamUpdateParams { step: 1, learning_rate: 0.001, ..Default::default() },
+                    lookahead_period: u64::MAX, ..Default::default() };
+                let padded_batch = || Batch { stm: &[0, -1], nstm: &[0, -1], buckets: &[0],
+                    targets: &[0.8], entry_weights: &[1.0] };
+                let expected = reference.step_with_qat_lrs_optimizer(&ctx, padded_batch(), p,
+                    ScalarLossKind::BceWithLogits, 1.0, false, LayerLrMultipliers::default(), false).unwrap();
+                let actual = unsafe { trusted.step_with_qat_lrs_optimizer_packed24(&ctx, padded_batch(), p,
+                    ScalarLossKind::BceWithLogits, 1.0, false, LayerLrMultipliers::default(), false,
+                    Some((&[0,0,0,255,255,255], &[0,0,0,255,255,255]))) }.unwrap();
+                assert_eq!(actual.mean, expected.mean);
+                assert_eq!(trusted.snapshot_packed(&ctx).unwrap(), reference.snapshot_packed(&ctx).unwrap());
+            }
             for runner in [&packed, &compressed, &full] {
                 runner.set_ft_half_gradients(half);
                 runner.set_ft_half_moments(&ctx, half).unwrap();

@@ -773,7 +773,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             },
         };
         let train_started = std::time::Instant::now();
-        // The producer packs these exact sparse arrays after constructing them.
+        // The producer validates each emitted feature, fills trailing padding
+        // with -1, and packs these exact arrays after constructing them.
         let loss = unsafe { r.step_with_qat_lrs_optimizer_packed24(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
         }, params, loss_kind, output_inv_scale, epoch_args.sfnn_qat, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW,
