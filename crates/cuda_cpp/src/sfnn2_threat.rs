@@ -491,7 +491,19 @@ impl PackedFtRunner {
         unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false) }
     }
 
+    // Derive the same transfer length for asynchronous staging and unpacking.
+    // Existing full-width callers may include tail bytes for SIMD stores.
+    fn sparse24_count(&self, host_count: usize, a: &[u8], b: &[u8]) -> Result<usize> {
+        let full = host_count.checked_mul(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))?;
+        if a.len() >= full && b.len() >= full { return Ok(host_count); }
+        if a.is_empty() || a.len() != b.len() || a.len() % (self.shape.batch * 3) != 0 {
+            return Err(CudaCppError::message("invalid compact packed24 row lengths"));
+        }
+        Ok(a.len()/3)
+    }
+
     pub(crate) fn stage_sparse24(&mut self, ctx: &Context, count: usize, (a,b): (&[u8], &[u8])) -> Result<()> {
+        let count = self.sparse24_count(count, a, b)?;
         let bytes = count.checked_mul(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))?;
         if a.len() < bytes || b.len() < bytes { return Err(CudaCppError::message("short packed24 input")); }
         let words = bytes.checked_add(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))? / 4;
@@ -509,15 +521,18 @@ impl PackedFtRunner {
         Ok(())
     }
 
-    /// Packed bytes, if present, must encode the corresponding validated indices exactly.
+    /// Packed bytes must encode each validated row, optionally omitting a
+    /// uniform number of trailing -1 entries in both views.
     pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>, staged: bool) -> Result<&F32Buffer> {
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
         }
         self.ready = false;
+        let mut active = active;
         if let Some((a, b)) = packed.filter(|_| active == first.len() / self.shape.batch) {
-            let count = first.len();
-            if !staged { self.stage_sparse24(ctx, count, (a, b))?; }
+            let count = self.sparse24_count(first.len(), a, b)?;
+            active = count / self.shape.batch;
+            if !staged { self.stage_sparse24(ctx, first.len(), (a, b))?; }
             // The staging slots are not used by backward. Finish decoding
             // both views before they can be recycled on the transfer stream.
             for (slot, dst) in [(&self.first_24, &self.first_indices), (&self.second_24, &self.second_indices)] {

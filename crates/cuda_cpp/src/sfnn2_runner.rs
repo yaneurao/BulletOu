@@ -486,7 +486,8 @@ impl Runner {
     /// # Safety
     /// When packed indices are provided, both sparse arrays must already be
     /// validated: each row must contain only in-range feature indices followed
-    /// by -1 padding, and the packed bytes must encode those arrays exactly.
+    /// by -1 padding. The packed rows must match exactly except that both
+    /// views may omit the same number of trailing -1 entries from every row.
     pub unsafe fn step_with_qat_lrs_optimizer_packed24(
         &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
@@ -1320,7 +1321,16 @@ mod tests {
                     ScalarLossKind::BceWithLogits, 1.0, false, LayerLrMultipliers::default(), false,
                     Some((&[0,0,0,255,255,255], &[0,0,0,255,255,255]))) }.unwrap();
                 assert_eq!(actual.mean, expected.mean);
-                assert_eq!(trusted.snapshot_packed(&ctx).unwrap(), reference.snapshot_packed(&ctx).unwrap());
+                let state = reference.snapshot_packed(&ctx).unwrap();
+                assert_eq!(trusted.snapshot_packed(&ctx).unwrap(), state);
+                let trimmed = Runner::new_with_packed_threat(&ctx, shape, 1, &ft, &bias, init()).unwrap()
+                    .with_shared_l1(&ctx, &[0.0; 64], &[0.0; 16]).unwrap();
+                let transfer = Context::new(0).unwrap();
+                let (_, loss) = unsafe { trimmed.step_overlap_packed24(&ctx, &transfer, padded_batch(), p,
+                    ScalarLossKind::BceWithLogits, 1.0, false, LayerLrMultipliers::default(), false,
+                    Some((&[0,0,0], &[0,0,0])), false, true) }.unwrap();
+                assert_eq!(loss, Some(expected.mean));
+                assert_eq!(trimmed.snapshot_packed(&ctx).unwrap(), state);
             }
             for runner in [&packed, &compressed, &full] {
                 runner.set_ft_half_gradients(half);

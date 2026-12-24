@@ -179,8 +179,8 @@ pub struct SfnnTeacherBatchConfig<'a> {
 #[derive(Debug, Clone)]
 pub struct SfnnTeacherBatch {
     pub batch: FastBatchHost,
-    /// Optional signed 24-bit copies of the exact STM and NSTM sparse arrays.
-    /// Each array may include four trailing padding bytes for vector stores.
+    /// Signed 24-bit rows for both views. Only trailing -1 padding may be
+    /// omitted, using the same transfer stride for every row in both views.
     pub packed24: Option<PackedSparse24>,
     pub source: String,
     pub dataloader_pos: Option<TeacherDataloaderPos>,
@@ -205,7 +205,10 @@ impl PackedSparse24 {
         }
     }
 
-    pub fn slices(&self) -> (&[u8], &[u8]) { (&self.first, &self.second) }
+    /// Exclude the four bytes reserved for vector stores from the wire format.
+    pub fn slices(&self) -> (&[u8], &[u8]) {
+        (&self.first[..self.first.len()-4], &self.second[..self.second.len()-4])
+    }
 }
 
 impl Clone for PackedSparse24 {
@@ -2866,6 +2869,8 @@ where
                     let producer_load_sec = producer_ready.elapsed().as_secs_f64();
                     let batch_index = config.batch_index + produced_batches;
                     let prepare_started = std::time::Instant::now();
+                    #[cfg(target_arch = "x86_64")]
+                    let mut transfer_stride = 0;
                     let batch = match input_label {
                         #[cfg(target_arch = "x86_64")]
                         label if config.compact_sparse && label.starts_with("halfkahm2_cyf") => {
@@ -2873,6 +2878,9 @@ where
                             prepare_sfnn_fast_batch_with_compact_bound(
                                 label, batch, boards.as_deref(), config, rayon_pool.as_ref(), cyf_variant_filler(label),
                                 input_size, max_active, 128, sparse_rx.try_recv().unwrap_or_default(),
+                                (input_size <= (1 << 23) && sparse24_available()
+                                    && std::env::var_os("BULLETOU_SEPARATE_ROW_COMPACTION").is_none())
+                                    .then_some(&mut transfer_stride),
                             )
                         }
                         "halfka2" => prepare_sfnn_fast_batch_from_board_features(
@@ -2913,7 +2921,7 @@ where
                     #[cfg(target_arch = "x86_64")]
                     let packed24 = if config.compact_sparse && input_label.starts_with("halfkahm2_cyf")
                         && input_size <= (1 << 23) && batch.layout.max_active <= 256 {
-                        maybe_pack_sparse24(&batch, &packed_recycle_rx, &packed_recycle_tx, rayon_pool.as_ref())
+                        maybe_pack_sparse24(&batch, transfer_stride, &packed_recycle_rx, &packed_recycle_tx, rayon_pool.as_ref())
                             .map(|mut packed| {
                                 packed.sparse_recycle = Some(sparse_tx.clone());
                                 packed
@@ -3136,19 +3144,46 @@ unsafe fn pack_sparse24_avx2(src: &[i32], dst: &mut [u8]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn maybe_pack_sparse24(batch: &FastBatchHost, recycled: &mpsc::Receiver<(Vec<u8>, Vec<u8>)>,
+fn sparse24_available() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+        && std::env::var_os("BULLETOU_SFNN2_PACK24_REFERENCE").is_none()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: &mpsc::Receiver<(Vec<u8>, Vec<u8>)>,
     recycle: &mpsc::SyncSender<(Vec<u8>, Vec<u8>)>, pool: Option<&rayon::ThreadPool>) -> Option<PackedSparse24> {
-    if !std::arch::is_x86_feature_detected!("avx2")
-        || std::env::var_os("BULLETOU_SFNN2_PACK24_REFERENCE").is_some() { return None; }
-    let a_len = batch.stm.len().checked_mul(3)?.checked_add(4)?;
-    let b_len = batch.nstm.len().checked_mul(3)?.checked_add(4)?;
+    if !sparse24_available() { return None; }
+    let src_width = batch.layout.max_active;
+    let width = if transfer_stride == 0 { src_width } else { transfer_stride };
+    if width == 0 || width > src_width { return None; }
+    let a_len = batch.layout.batch_size.checked_mul(width)?.checked_mul(3)?.checked_add(4)?;
+    let b_len = a_len;
     let (mut a, mut b) = recycled.try_recv().unwrap_or_default();
     a.resize(a_len, 0);
     b.resize(b_len, 0);
     // The CYF builder checks every non-padding feature against input_size;
     // the caller requires input_size <= 2^23, so signed 24-bit is lossless.
     // The extra four bytes allow the final unaligned vector store.
-    if let Some(pool) = pool {
+    if width < src_width {
+        // Encode directly from the producer rows. The 32-bit buffers keep
+        // their original stride and are immediately reusable next batch.
+        let encode = |(src, dst): (&[i32], &mut [u8])| {
+            for (row, bytes) in src.chunks_exact(src_width).zip(dst.chunks_exact_mut(width*3)) {
+                unsafe { pack_sparse24_avx2(&row[..width], bytes); }
+            }
+        };
+        if let Some(pool) = pool {
+            const ROWS: usize = 256;
+            pool.install(|| {
+                batch.stm.par_chunks(src_width*ROWS).zip(a[..a_len-4].par_chunks_mut(width*3*ROWS))
+                    .chain(batch.nstm.par_chunks(src_width*ROWS).zip(b[..b_len-4].par_chunks_mut(width*3*ROWS)))
+                    .for_each(encode);
+            });
+        } else {
+            encode((&batch.stm, &mut a));
+            encode((&batch.nstm, &mut b));
+        }
+    } else if let Some(pool) = pool {
         const BLOCK: usize = 128 * 1024;
         pool.install(|| {
             batch.stm.par_chunks(BLOCK).zip(a[..a_len-4].par_chunks_mut(BLOCK*3))
@@ -3171,7 +3206,7 @@ fn prepare_sfnn_fast_batch_from_board_features(
     max_active: usize,
 ) -> FastBatchHost {
     prepare_sfnn_fast_batch_with_compact_bound(input_label, data, None, config, pool, fill_features,
-        input_size, max_active, 128, Default::default())
+        input_size, max_active, 128, Default::default(), None)
 }
 
 fn prepare_sfnn_fast_batch_with_compact_bound(
@@ -3185,6 +3220,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
     max_active: usize,
     compact_bound: usize,
     (mut stm, mut nstm): (Vec<i32>, Vec<i32>),
+    transfer_stride: Option<&mut usize>,
 ) -> FastBatchHost {
     let batch_size = data.len();
     if let Some(cache) = decoded { assert_eq!(cache.rows.len(), batch_size); }
@@ -3463,16 +3499,18 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
         // exceptionally crowded batches retain the full-width fallback.
         if compact_bound < 256 {
             return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, decoded, config, pool,
-                fill_features, input_size, full_max_active, 256, (batch.stm, batch.nstm));
+                fill_features, input_size, full_max_active, 256, (batch.stm, batch.nstm), transfer_stride);
         }
         let mut fallback = config.clone();
         fallback.compact_sparse = false;
         return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, decoded, &fallback, pool,
-            fill_features, input_size, full_max_active, 256, (batch.stm, batch.nstm));
+            fill_features, input_size, full_max_active, 256, (batch.stm, batch.nstm), transfer_stride);
     }
     if compact {
         let stride = largest_row.load(Ordering::Relaxed).max(1);
-        if stride < max_active {
+        if let Some(out) = transfer_stride {
+            *out = stride;
+        } else if stride < max_active {
             let compact_rows = |values: &mut [i32]| {
                 for row in 1..batch_size {
                     let src = row * max_active;
@@ -3612,6 +3650,38 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
+    fn sparse24_compaction_preserves_rows_and_reuse() {
+        if !sparse24_available() { return; }
+        let (tx,rx) = mpsc::sync_channel(2);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        for width in [89, 1, 128, 8, 16, 17, 127] {
+            let rows = 513;
+            let mut data = vec![-1; rows*128];
+            for (i, row) in data.chunks_exact_mut(128).enumerate() {
+                for j in 0..(width - i%width) { row[j] = (i*128+j) as i32; }
+            }
+            let mut other = data.clone();
+            other.rotate_left(128);
+            let host = FastBatchHost { layout: FastBatchLayout { batch_size: rows,
+                max_active: 128, output_size: 1, hand_count_dim: 0 },
+                stm: data, nstm: other, buckets: vec![0;rows], targets: vec![0.5;rows],
+                weights: vec![1.0;rows], hand_count: None, progress: None };
+            for workers in [None, Some(&pool)] {
+                let packed = maybe_pack_sparse24(&host, width, &rx, &tx, workers).unwrap();
+                for (src, bytes) in [(&host.stm,packed.slices().0), (&host.nstm,packed.slices().1)] {
+                    assert_eq!(bytes.len(), 3*width*rows);
+                    for (row, encoded) in src.chunks_exact(128).zip(bytes.chunks_exact(width*3)) {
+                        for (idx, v) in row.iter().zip(encoded.chunks_exact(3)) {
+                            assert_eq!(&idx.to_le_bytes()[..3],v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn sparse24_reused_buffers_preserve_varying_batch_sizes() {
         if !std::arch::is_x86_feature_detected!("avx2")
             || std::env::var_os("BULLETOU_SFNN2_PACK24_REFERENCE").is_some() { return; }
@@ -3624,7 +3694,7 @@ mod tests {
                 batch_size: 1, max_active: n, output_size: 1, hand_count_dim: 0 },
                 stm: first.clone(), nstm: second.clone(), buckets: vec![0], targets: vec![0.5],
                 weights: vec![1.0], hand_count: None, progress: None };
-            let packed = maybe_pack_sparse24(&batch, &rx, &tx, Some(&pool)).unwrap();
+            let packed = maybe_pack_sparse24(&batch, 0, &rx, &tx, Some(&pool)).unwrap();
             for (bytes, expected) in [packed.slices().0, packed.slices().1].into_iter().zip([first, second]) {
                 for (i, &value) in expected.iter().enumerate() {
                     let j = i * 3;
@@ -3727,7 +3797,7 @@ mod tests {
         let mut parallel = cfg.clone();
         parallel.threads = 2;
         let reused = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, None, &parallel, Some(&pool),
-            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE, 128, (vec![123; 256], vec![456; 256]));
+            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE, 128, (vec![123; 256], vec![456; 256]), None);
         assert_eq!(reused.stm, compact.stm);
         assert_eq!(reused.nstm, compact.nstm);
         let stride = compact.layout.max_active;
@@ -3754,7 +3824,7 @@ mod tests {
         assert_eq!(medium_retry.nstm[199], 0);
         assert_eq!(medium_retry.weights[1], 0.0);
         let medium_reference = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, None, &cfg, None,
-            medium, CYF_INPUTS, CYF_MAX_ACTIVE, 256, Default::default());
+            medium, CYF_INPUTS, CYF_MAX_ACTIVE, 256, Default::default(), None);
         assert_eq!(medium_retry.stm, medium_reference.stm);
         assert_eq!(medium_retry.nstm, medium_reference.nstm);
         assert_eq!(medium_retry.buckets, medium_reference.buckets);
