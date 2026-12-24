@@ -19,7 +19,7 @@ use super::SparseInputType;
 use crate::shogi::{
     BonaPiece, PackedSfenValue, ShogiBoard,
     bona_piece::{E_KING, F_KING, FE_HAND_END},
-    types::{BOARD_PIECE_TYPES, Color, HAND_PIECE_TYPES, Piece, PieceType, Square},
+    types::{BOARD_PIECE_TYPES, Color, HAND_PIECE_TYPES, Piece, Square},
 };
 
 // =============================================================================

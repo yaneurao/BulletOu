@@ -696,7 +696,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     // Leave CPU headroom for CUDA submission and copies while preparing a
     // packed Threat batch. Explicit worker counts always take precedence.
     if packed_layout.is_some() && args.threads.unwrap_or(0) == 0 && teacher_threads > 8 {
-        teacher_threads -= (teacher_threads - 8).min(4);
+        let reserve = if identity_args.batch_size >= 1024 && std::env::var_os("BULLETOU_PACKED_SERIAL_UPLOAD").is_none() {
+            1
+        } else { 4 };
+        teacher_threads -= (teacher_threads - 8).min(reserve);
     }
     let base_config = SfnnTeacherBatchConfig {
         teacher: &identity_args.teacher, batch_size: identity_args.batch_size,
