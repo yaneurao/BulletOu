@@ -10082,13 +10082,21 @@ extern "C" int bulletou_cuda_cpp_pinned_i32_buffer_create(
     BulletOuCudaCppPinnedI32Buffer* buffer = new BulletOuCudaCppPinnedI32Buffer();
     buffer->device = ctx->device;
     buffer->len = len;
-    if (checked_host_malloc(&buffer->ptr, len, "cudaMallocHost pinned i32 buffer") != 0) {
+    const int status = checked_host_malloc(&buffer->ptr, len, "cudaMallocHost pinned i32 buffer");
+    if (status != 0) {
+        // Optional staging can fall back to pageable memory. Do not report
+        // this allocation failure again at the next kernel launch.
+        if (status == static_cast<int>(cudaErrorMemoryAllocation)) cudaGetLastError();
         delete buffer;
         return -1;
     }
 
     *out = buffer;
     return ok();
+}
+
+extern "C" unsigned char* bulletou_cuda_cpp_pinned_bytes(BulletOuCudaCppPinnedI32Buffer* buffer) {
+    return reinterpret_cast<unsigned char*>(buffer->ptr);
 }
 
 extern "C" int bulletou_cuda_cpp_pinned_i32_buffer_destroy(BulletOuCudaCppPinnedI32Buffer* buffer) {

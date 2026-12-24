@@ -832,6 +832,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut cached_epoch_args: Option<(usize, Args)> = None;
     let mut next_chunk = 0usize;
     let profile_queue = std::env::var_os("BULLETOU_PROFILE_QUEUE").is_some();
+    let pin_sparse = queue_depth <= 8 && std::env::var_os("BULLETOU_PAGEABLE_SPARSE").is_none();
     let transfer = if packed_layout.is_some() && identity_args.batch_size >= 1024
         && std::env::var_os("BULLETOU_PACKED_SERIAL_UPLOAD").is_none() {
         Some(Context::new(identity_args.device).map_err(|e| e.to_string())?)
@@ -961,7 +962,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         pending_loss = current.is_none();
         if let Some(packed) = packed24 {
-            packed.recycle_host(b);
+            if pin_sparse { packed.recycle_cuda(b, &ctx); } else { packed.recycle_host(b); }
         }
         if clip_due {
             let before = if args.verbose { Some(r.ft_range_stats(&ctx).map_err(|e| e.to_string())?) } else { None };

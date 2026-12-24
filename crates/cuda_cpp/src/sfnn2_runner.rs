@@ -1338,14 +1338,20 @@ mod tests {
             }
             let transfer = Context::new(0).unwrap();
             let mut pending = None;
+            let mut pinned = crate::PinnedBytes::new(&ctx, 12).unwrap();
             for step in 1..=3 {
                 let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.001, ..Default::default() },
                     lookahead_period: u64::MAX, ..Default::default() };
                 let a = packed.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
+                let wire = [0, 0, 0, 1, 0, 0, 0, 0, 0, 255, 255, 255];
+                pinned.as_mut_slice().copy_from_slice(&wire);
+                let bytes = if step == 1 { &wire[..] } else { pinned.as_slice() };
                 let (prev, now) = unsafe { compressed.step_overlap_packed24(&ctx, &transfer, batch(), params,
                     ScalarLossKind::BceWithLogits, 1.0, qat, LayerLrMultipliers::default(), adamw,
-                    Some((&[0,0,0,1,0,0], &[0,0,0,255,255,255])), step > 1, step == 3) }.unwrap();
+                    Some(bytes.split_at(6)), step > 1, step == 3) }.unwrap();
+                // Recycle the host storage immediately, even with a pending loss.
+                pinned.as_mut_slice().fill(0xff);
                 let b = full.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
                 assert!((a.mean-b.mean).abs() < 1e-7);

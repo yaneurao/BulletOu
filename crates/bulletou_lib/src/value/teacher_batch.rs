@@ -187,12 +187,72 @@ pub struct SfnnTeacherBatch {
     pub timing: TeacherBatchTiming,
 }
 
+#[derive(Debug, Default)]
+struct TransferBytes {
+    plain: Vec<u8>,
+    #[cfg(feature = "cuda-cpp-backend")]
+    pinned: Option<(bulletou_cuda_cpp::PinnedBytes, usize)>,
+    #[cfg(feature = "cuda-cpp-backend")]
+    attempted: bool,
+}
+
+impl TransferBytes {
+    fn resize(&mut self, len: usize) {
+        #[cfg(feature = "cuda-cpp-backend")]
+        if let Some((buf, used)) = &mut self.pinned {
+            if len <= buf.as_slice().len() {
+                *used = len;
+                return;
+            }
+            self.pinned = None;
+        }
+        self.plain.resize(len, 0);
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    fn pin_for_reuse(&mut self, ctx: &bulletou_cuda_cpp::Context) {
+        if self.attempted { return; }
+        self.attempted = true;
+        let len = self.plain.len();
+        // Bound page-locked memory and allow for small changes in row width.
+        if !(1024*1024..=32*1024*1024).contains(&len) { return; }
+        let cap = len.next_multiple_of(4*1024*1024);
+        if let Ok(storage) = bulletou_cuda_cpp::PinnedBytes::new(ctx, cap) {
+            self.pinned = Some((storage, len));
+            self.plain = Vec::new();
+        }
+    }
+}
+
+impl std::ops::Deref for TransferBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        #[cfg(feature = "cuda-cpp-backend")]
+        if let Some((buf, len)) = &self.pinned { return &buf.as_slice()[..*len]; }
+        &self.plain
+    }
+}
+
+impl std::ops::DerefMut for TransferBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        #[cfg(feature = "cuda-cpp-backend")]
+        if let Some((buf, len)) = &mut self.pinned { return &mut buf.as_mut_slice()[..*len]; }
+        &mut self.plain
+    }
+}
+
+impl From<Vec<u8>> for TransferBytes {
+    fn from(plain: Vec<u8>) -> Self { Self { plain, ..Self::default() } }
+}
+
+type TransferPair = (TransferBytes, TransferBytes);
+
 /// Compressed sparse inputs, returned to the producer for buffer reuse on drop.
 #[derive(Debug)]
 pub struct PackedSparse24 {
-    first: Vec<u8>,
-    second: Vec<u8>,
-    recycle: Option<mpsc::SyncSender<(Vec<u8>, Vec<u8>)>>,
+    first: TransferBytes,
+    second: TransferBytes,
+    recycle: Option<mpsc::SyncSender<TransferPair>>,
     sparse_recycle: Option<mpsc::SyncSender<(Vec<i32>, Vec<i32>)>>,
 }
 
@@ -205,6 +265,17 @@ impl PackedSparse24 {
         }
     }
 
+    /// Called on the consumer after the upload has completed. On the next
+    /// use the producer writes directly into the page-locked allocation.
+    #[cfg(feature = "cuda-cpp-backend")]
+    pub fn recycle_cuda(mut self, batch: FastBatchHost, ctx: &bulletou_cuda_cpp::Context) {
+        if self.recycle.is_some() {
+            self.first.pin_for_reuse(ctx);
+            self.second.pin_for_reuse(ctx);
+        }
+        self.recycle_host(batch);
+    }
+
     /// Exclude the four bytes reserved for vector stores from the wire format.
     pub fn slices(&self) -> (&[u8], &[u8]) {
         (&self.first[..self.first.len()-4], &self.second[..self.second.len()-4])
@@ -213,7 +284,7 @@ impl PackedSparse24 {
 
 impl Clone for PackedSparse24 {
     fn clone(&self) -> Self {
-        Self { first: self.first.clone(), second: self.second.clone(), sparse_recycle: None, recycle: None }
+        Self { first: self.first.to_vec().into(), second: self.second.to_vec().into(), sparse_recycle: None, recycle: None }
     }
 }
 
@@ -3150,8 +3221,8 @@ fn sparse24_available() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: &mpsc::Receiver<(Vec<u8>, Vec<u8>)>,
-    recycle: &mpsc::SyncSender<(Vec<u8>, Vec<u8>)>, pool: Option<&rayon::ThreadPool>) -> Option<PackedSparse24> {
+fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: &mpsc::Receiver<TransferPair>,
+    recycle: &mpsc::SyncSender<TransferPair>, pool: Option<&rayon::ThreadPool>) -> Option<PackedSparse24> {
     if !sparse24_available() { return None; }
     let src_width = batch.layout.max_active;
     let width = if transfer_stride == 0 { src_width } else { transfer_stride };
@@ -3159,8 +3230,8 @@ fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: 
     let a_len = batch.layout.batch_size.checked_mul(width)?.checked_mul(3)?.checked_add(4)?;
     let b_len = a_len;
     let (mut a, mut b) = recycled.try_recv().unwrap_or_default();
-    a.resize(a_len, 0);
-    b.resize(b_len, 0);
+    a.resize(a_len);
+    b.resize(b_len);
     // The CYF builder checks every non-padding feature against input_size;
     // the caller requires input_size <= 2^23, so signed 24-bit is lossless.
     // The extra four bytes allow the final unaligned vector store.
@@ -3637,15 +3708,17 @@ mod tests {
     #[test]
     fn sparse24_buffers_recycle_without_blocking() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let value = PackedSparse24 { sparse_recycle: None, first: vec![1, 2], second: vec![3], recycle: Some(tx.clone()) };
+        let value = PackedSparse24 { sparse_recycle: None, first: vec![1, 2].into(), second: vec![3].into(), recycle: Some(tx.clone()) };
         let copy = value.clone();
         drop(value);
-        assert_eq!(rx.try_recv().unwrap(), (vec![1, 2], vec![3]));
+        let (a,b) = rx.try_recv().unwrap();
+        assert_eq!((&a[..],&b[..]), (&[1,2][..],&[3][..]));
         drop(copy);
         assert!(rx.try_recv().is_err());
-        tx.try_send((vec![], vec![])).unwrap();
-        drop(PackedSparse24 { sparse_recycle: None, first: vec![4], second: vec![5], recycle: Some(tx) });
-        assert_eq!(rx.try_recv().unwrap(), (vec![], vec![]));
+        tx.try_send(TransferPair::default()).unwrap();
+        drop(PackedSparse24 { sparse_recycle: None, first: vec![4].into(), second: vec![5].into(), recycle: Some(tx) });
+        let (a,b) = rx.try_recv().unwrap();
+        assert!(a.is_empty() && b.is_empty());
     }
 
     #[test]
@@ -3704,6 +3777,26 @@ mod tests {
             }
             drop(packed);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[ignore = "requires CUDA"]
+    fn sparse24_pinned_buffer_reuse_and_fallback() {
+        let ctx = bulletou_cuda_cpp::Context::new(0).unwrap();
+        let mut bytes = TransferBytes::from(vec![0; 1024*1024]);
+        bytes.pin_for_reuse(&ctx);
+        assert!(bytes.pinned.is_some());
+        let mut bytes = std::thread::spawn(move || {
+            bytes.resize(2*1024*1024);
+            bytes.fill(0x73);
+            bytes
+        }).join().unwrap();
+        assert!(bytes.pinned.is_some());
+        assert!(bytes.iter().all(|v| *v == 0x73));
+        bytes.resize(5*1024*1024);
+        assert!(bytes.pinned.is_none());
+        assert_eq!(bytes.len(), 5*1024*1024);
     }
 
     #[test]

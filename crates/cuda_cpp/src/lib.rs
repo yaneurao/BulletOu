@@ -351,6 +351,44 @@ impl Drop for F32PinnedBuffer {
     }
 }
 
+/// Owned, page-locked CPU storage. The inner allocation stays private so it
+/// cannot be used by an asynchronous staging operation while borrowed here.
+#[derive(Debug)]
+pub struct PinnedBytes {
+    owner: I32PinnedBuffer,
+    ptr: NonNull<u8>,
+}
+
+// SAFETY: the pointer is stable and accessible from any host thread. Mutable
+// access requires an exclusive borrow. Drop selects the allocating CUDA device.
+unsafe impl Send for PinnedBytes {}
+unsafe impl Sync for PinnedBytes {}
+
+impl PinnedBytes {
+    pub fn new(ctx: &Context, bytes: usize) -> Result<Self> {
+        if bytes == 0 || bytes > isize::MAX as usize - 3 {
+            return Err(CudaCppError::message("invalid pinned byte length"));
+        }
+        let owner = I32PinnedBuffer::new(ctx, bytes.div_ceil(4))?;
+        // SAFETY: this newly allocated buffer has not been submitted to any stream.
+        let ptr = NonNull::new(unsafe { ffi::bulletou_cuda_cpp_pinned_bytes(owner.raw.as_ptr()) })
+            .ok_or_else(|| CudaCppError::message("null pinned storage"))?;
+        // SAFETY: initialize all bytes before exposing safe slices.
+        unsafe { ptr.as_ptr().write_bytes(0, owner.len() * 4); }
+        Ok(Self { owner, ptr })
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: owner holds the initialized allocation for the borrow.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.owner.len() * 4) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the allocation is private and exclusively borrowed.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.owner.len() * 4) }
+    }
+}
+
 impl I32PinnedBuffer {
     pub fn new(ctx: &Context, len: usize) -> Result<Self> {
         let mut raw = std::ptr::null_mut();
@@ -10318,6 +10356,7 @@ mod ffi {
             len: usize,
             out: *mut *mut BulletOuCudaCppPinnedI32Buffer,
         ) -> i32;
+        pub fn bulletou_cuda_cpp_pinned_bytes(buffer: *mut BulletOuCudaCppPinnedI32Buffer) -> *mut u8;
         pub fn bulletou_cuda_cpp_pinned_i32_buffer_destroy(buffer: *mut BulletOuCudaCppPinnedI32Buffer) -> i32;
         pub fn bulletou_cuda_cpp_i32_upload(
             ctx: *mut BulletOuCudaCppContext,
