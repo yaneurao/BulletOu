@@ -788,16 +788,17 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
     }
 }
 
-// Each block handles adjacent pairs of columns within a single row.
-// Schedule columns of a row next to each other so the index and upstream
-// gradient reads can share cache lines across blocks, independent of width.
+// Each warp handles 32 adjacent pairs of columns in one feature row.
+// Four independent rows share a block, including partially filled edge tiles.
 template<bool Half, bool Sampled = false>
 __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input,
-    const int* positions, const int* offsets, float2* output, unsigned width, unsigned tw, float scale, const float* factors = nullptr) {
-    const unsigned tiles = (tw/2 + blockDim.x - 1)/blockDim.x;
-    const unsigned row = blockIdx.x / tiles;
-    const unsigned col = (blockIdx.x % tiles) * blockDim.x + threadIdx.x;
-    if (col >= tw / 2) return;
+    const int* positions, const int* offsets, float2* output, unsigned width, unsigned tw, unsigned rows,
+    float scale, const float* factors = nullptr) {
+    // Traverse a narrow slice of the batch across many feature rows. This
+    // reuses activation gradients in L2 without changing the reduction order.
+    const unsigned row = blockIdx.x * blockDim.y + threadIdx.y;
+    const unsigned col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (row >= rows || col >= tw / 2) return;
     const int begin = offsets[row], end = offsets[row+1];
     if (begin == end) return;
     const unsigned src = col < tw/4 ? col : col + (width-tw)/4;
@@ -841,12 +842,12 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
     float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek) {
     const auto launch = [&](auto mode, size_t start, size_t offset, size_t rows, size_t stride) {
         if (!rows) return;
-        constexpr unsigned threads = 128;
-        const unsigned blocks = rows*((stride/2+threads-1)/threads);
+        const dim3 threads(32, 4);
+        const dim3 blocks((rows + threads.y - 1) / threads.y, (stride/2 + threads.x - 1) / threads.x);
         sfnn2_gather_rows<decltype(mode)::value,Sampled><<<blocks,threads,0,ctx->stream>>>(
             reinterpret_cast<const float2*>(input),reinterpret_cast<const __half2*>(rounded),
             ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-            reinterpret_cast<float2*>(gradients+offset),width,stride,rounded ? 1.f/(16384.f*batch) : 1.f,factors);
+            reinterpret_cast<float2*>(gradients+offset),width,stride,rows,rounded ? 1.f/(16384.f*batch) : 1.f,factors);
     };
     auto run = [&](auto mode) {
         launch(mode,0,0,pieces,width);
