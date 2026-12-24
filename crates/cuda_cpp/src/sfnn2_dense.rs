@@ -406,12 +406,17 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         let full_batch = std::env::var_os("BULLETOU_SFNN2_L1_TEST_FULL_BATCH").is_some();
         for qat in [0, 2] {
-        for inputs in if full_batch { vec![1536] } else { vec![1024, 1536, 2048, 2304] } {
+        for inputs in if full_batch { vec![1536] } else { vec![132, 768, 1024, 1536, 2048, 2304] } {
         for h2 in if full_batch { vec![64] } else if inputs == 1536 { vec![32,64] } else { vec![32] } {
-            let (batch, stacks) = if full_batch { (65536,16) } else { (1025,4) };
+            let (batch, stacks) = if full_batch { (65536,16) } else {
+                // Exercise each reduction split, including sparse bucket sets.
+                (1025, match inputs { 132 => 72, 768 => 16, 1024 => 8, _ => 4 })
+            };
             let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
             let mut host_x: Vec<f32> = (0..batch * inputs).map(|i| (i % 17) as f32 / 128.0).collect();
-            host_x[batch * 3 + 15] = f32::NAN;
+            // Cover a partial column tile and the row-major packed FT path.
+            let rows = inputs == 132 || inputs == 768;
+            host_x[if rows { 15*inputs+3 } else { batch*3+15 }] = f32::NAN;
             let x = f(&host_x);
             // Exercise an unsplit bucket at the threshold, a split bucket just
             // above it, a heavily populated bucket, invalid and empty buckets.
@@ -438,11 +443,11 @@ mod tests {
                 stacks*h2, stacks*(32+2*h2), stacks].map(|n| F32Buffer::new(&ctx,n).unwrap());
             let fast = make_grads();
             let reference = make_grads();
-            let run = |grads: Option<&[F32Buffer; 7]>, cached| forward_backward_shared_mode(
+            let run = |grads: Option<&[F32Buffer; 7]>, cached| forward_backward_with_rows(
                 &ctx, &x, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
                 &output, grads.map(|g| Gradients { upstream: &upstream, input: &g[0], w1: &g[1], b1: &g[2],
                     w2: &g[3], b2: &g[4], w3: &g[5], b3: &g[6] }),
-                batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), true).unwrap();
+                batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), !rows, rows.then_some(&x)).unwrap();
             run(None, Some(&cache));
             run(Some(&fast), Some(&cache));
             run(Some(&reference), None);
