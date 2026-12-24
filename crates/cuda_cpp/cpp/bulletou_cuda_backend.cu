@@ -14602,4 +14602,5 @@ extern "C" int bulletou_sfnn_ft8_exact_validation(BulletOuCudaCppContext* ctx,
 
 #include "sfnn2_dense.cuh"
 #include "sfnn2_ft.cuh"
+#include "sfnn2_sampling.cuh"
 #include "sfnn2_threat.cuh"

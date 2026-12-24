@@ -602,13 +602,13 @@ __global__ void sfnn2_packed_extract_ek_rows_kernel(const int* indices, int* ek,
 
 __global__ void sfnn2_packed_bias_ek_backward_kernel(const int* indices, const int* ek, const int* counts,
     const float* upstream, float* gradients, float* bias, size_t batch, size_t active, size_t width,
-    size_t threat_width, size_t piece_rows, size_t ek_rows, int half_grad,
+    size_t threat_width, size_t piece_rows, size_t ek_rows, int half_grad, int compute_bias,
     unsigned long long* half_counts, __half* half_values) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= batch * width) return;
     size_t sample = i / width, col = i % width;
     float grad = upstream[i];
-    atomicAdd(bias + col, grad);
+    if (compute_bias) atomicAdd(bias + col, grad);
     if (half_grad) {
         float scale = 16384.0f * static_cast<float>(batch);
         __half rounded = sfnn_scaled_half_gradient(grad, scale, half_counts);
@@ -663,7 +663,7 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
     float* gradients, float* bias_gradient, size_t batch, size_t active, size_t width,
     size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared,
     int half_grad, unsigned long long* half_grad_counts, int trailing_padding, int defer_shared, int gather_piece,
-    __half* gathered_half_grad) {
+    __half* gathered_half_grad, int compute_bias) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= batch * width) return;
     const size_t sample = i / width, col = i % width;
@@ -672,7 +672,7 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
     const size_t shared_piece_offset = ek_offset + ek_rows * width;
     const size_t shared_threat_offset = shared_piece_offset + shared_piece_rows * width;
     const float bias_grad = upstream[i];
-    atomicAdd(bias_gradient + col, bias_grad);
+    if (compute_bias) atomicAdd(bias_gradient + col, bias_grad);
     const float scale = 16384.0f * static_cast<float>(batch);
     float grad = bias_grad;
     if (half_grad) {
@@ -705,7 +705,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int half_grad, int trailing_padding,
-    int defer_shared) {
+    int defer_shared, int compute_bias) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
@@ -794,14 +794,14 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         if (check_kernel_launch("packed backward extract")) return -1;
         sfnn2_packed_bias_ek_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,ek,counts,
             upstream->ptr,gradients->ptr,bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,
-            half_grad,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr);
+            half_grad,compute_bias,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr);
         if (check_kernel_launch("packed backward bias and EK")) return -1;
         sfnn2_packed_threat_backward_kernel<<<threats,256,0,ctx->stream>>>(indices->ptr,counts,upstream->ptr,gradients->ptr,
             batch,active,width,threat_width,piece_rows,half_grad,half_grad ? ctx->sfnn_ft_half_grads : nullptr);
     } else sfnn2_packed_ft_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,upstream->ptr,gradients->ptr,
         bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,
         half_grad,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,trailing_padding,defer_shared,gather_piece,
-        gather_piece && half_grad ? ctx->sfnn_ft_half_grads : nullptr);
+        gather_piece && half_grad ? ctx->sfnn_ft_half_grads : nullptr,compute_bias);
     if (check_kernel_launch("SFNN2 packed FT backward")) return -1;
     if (gather_piece) {
         if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, piece_rows)) return -1;

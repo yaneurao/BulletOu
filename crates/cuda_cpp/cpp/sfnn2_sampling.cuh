@@ -1,0 +1,195 @@
+/* Sampling kernels adapted from tatara.
+MIT License
+
+Copyright (c) 2026 SH11235
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+*/
+namespace ft_sampling {
+__device__ float warp_sum(float x) {
+    for (int d = 16; d; d /= 2) x += __shfl_down_sync(0xffffffff, x, d);
+    return x;
+}
+
+template<class T>
+__device__ void norm(const T* stm, const T* nstm, float* norms, unsigned batch, unsigned rows) {
+    const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (i >= batch) return;
+    float sum = 0;
+    for (unsigned c = threadIdx.x % 32; c < rows; c += 32) {
+        const auto j = static_cast<size_t>(i) * rows + c;
+        float a = stm[j], b = nstm[j];
+        sum += a * a + b * b;
+    }
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) norms[i] = sqrtf(sum);
+}
+
+__device__ unsigned long long mix(unsigned long long x) {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__device__ float probability(float norm, float scale) {
+    return fminf(1.f, fmaxf(.05f, norm * scale));
+}
+}
+
+extern "C" __global__ void ft_sampling_norm(
+    const void* stm, unsigned long long, const void* nstm, unsigned long long,
+    float* norms, unsigned long long, unsigned batch, unsigned rows, unsigned fp16) {
+    ft_sampling::norm(static_cast<const float*>(stm), static_cast<const float*>(nstm), norms, batch, rows);
+}
+
+// The search bisects the bit pattern of the scale, `LEVELS` halvings per launch: block `n - 1`
+// evaluates node `n` of the binary tree of candidate midpoints. Record `pass` of `state` holds the
+// interval the launch started from and the expected count at each node.
+namespace ft_sampling {
+constexpr unsigned LEVELS = 7;
+constexpr unsigned NODES = 1U << LEVELS;
+constexpr unsigned RECORD = NODES + 2;
+
+// Positive float bit patterns are ordered, including across widely separated exponents.
+__device__ void interval(const unsigned* state, unsigned pass, float target, unsigned& lo, unsigned& hi) {
+    lo = 0;
+    hi = 0x7f7fffff;
+    if (pass == 0) return;
+    const unsigned* record = state + (pass - 1) * RECORD;
+    lo = record[0];
+    hi = record[1];
+    for (unsigned node = 1; node < NODES;) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        const bool below = __uint_as_float(record[2 + node]) < target;
+        if (below) lo = mid; else hi = mid;
+        node = 2 * node + below;
+    }
+}
+}
+
+extern "C" __global__ void ft_sampling_search(
+    const float* norms, unsigned long long, unsigned* state, unsigned long long,
+    unsigned batch, float ratio, unsigned pass) {
+    __shared__ float sums[32];
+    const unsigned node = blockIdx.x + 1;
+    if (node >= ft_sampling::NODES) return;
+    unsigned lo, hi;
+    ft_sampling::interval(state, pass, ratio * batch, lo, hi);
+    unsigned* record = state + pass * ft_sampling::RECORD;
+    const unsigned t = threadIdx.x;
+    if (node == 1 && t == 0) {
+        record[0] = lo;
+        record[1] = hi;
+    }
+    for (int bit = 30 - __clz(node); bit >= 0; --bit) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        if (node >> bit & 1U) lo = mid; else hi = mid;
+    }
+    const float scale = __uint_as_float(lo + (hi - lo) / 2);
+    float sum = 0;
+    for (unsigned i = t; i < batch; i += blockDim.x)
+        sum += ft_sampling::probability(norms[i], scale);
+    sum = ft_sampling::warp_sum(sum);
+    if (t % 32 == 0) sums[t / 32] = sum;
+    __syncthreads();
+    if (t < 32) {
+        sum = ft_sampling::warp_sum(t < blockDim.x / 32 ? sums[t] : 0.f);
+        if (!t) record[2 + node] = __float_as_uint(sum);
+    }
+}
+
+extern "C" __global__ void ft_sampling_draw(
+    float* norms, unsigned long long, const int* counts, unsigned long long,
+    int* selected, unsigned long long, const unsigned* state, unsigned long long,
+    unsigned batch, float ratio, unsigned long long seed, unsigned long long step, unsigned passes) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) return;
+    unsigned lo, hi;
+    ft_sampling::interval(state, passes, ratio * batch, lo, hi);
+    const auto key = ft_sampling::mix(seed ^ ft_sampling::mix(step));
+    const float p = ft_sampling::probability(norms[i], __uint_as_float(hi));
+    const auto bits = ft_sampling::mix(key + i + 0x9e3779b97f4a7c15ULL);
+    // The draw has 24 bits, so the correction uses the probability it actually realizes.
+    const auto threshold = static_cast<unsigned>(ceilf(p * 0x1p24f));
+    const bool keep = static_cast<unsigned>(bits >> 40) < threshold;
+    if (selected) selected[i] = keep ? counts[i] : 0;
+    norms[i] = keep ? 0x1p24f / threshold : 0.f;
+}
+
+
+// Preserve the full bias gradient before quantization and sampling.  The weight
+// gradients use the same scaled-half rounding as the normal all_optim path.
+__global__ void bulletou_sample_prepare(float* a, float* b, float* bias, size_t batch,
+    size_t width, int half_grad, unsigned long long* counts) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= batch * width) return;
+    float x = a[i], y = b[i];
+    atomicAdd(bias + i % width, x);
+    atomicAdd(bias + i % width, y);
+    if (half_grad) {
+        float scale = 16384.0f * static_cast<float>(batch);
+        a[i] = __half2float(sfnn_scaled_half_gradient(x, scale, counts)) / scale;
+        b[i] = __half2float(sfnn_scaled_half_gradient(y, scale, counts)) / scale;
+    }
+}
+__global__ void bulletou_sample_apply(float* a, float* b, int* ia, int* ib,
+    const float* factors, size_t batch, size_t width, size_t active) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < batch * width) {
+        float factor = factors[i / width];
+        a[i] = factor == 0.0f ? 0.0f : a[i] * factor;
+        b[i] = factor == 0.0f ? 0.0f : b[i] * factor;
+    }
+    if (i < batch * active && factors[i / active] == 0.0f) { ia[i] = -1; ib[i] = -1; }
+}
+extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b, BulletOuCudaCppF32Buffer* bias,
+    BulletOuCudaCppF32Buffer* factors, BulletOuCudaCppI32Buffer* state,
+    BulletOuCudaCppI32Buffer* ia, BulletOuCudaCppI32Buffer* ib,
+    size_t batch, size_t width, size_t active, float ratio, unsigned long long seed,
+    unsigned long long step, int half_grad) {
+    if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
+        (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
+        return fail_message("invalid FT sampling parameters");
+    if (validate_buffer(ctx,a,batch*width,"sampling first gradient") ||
+        validate_buffer(ctx,b,batch*width,"sampling second gradient") ||
+        validate_buffer(ctx,bias,width,"sampling bias") || validate_buffer(ctx,factors,batch,"sampling factors") ||
+        validate_i32_buffer(ctx,state,4*130,"sampling search state") ||
+        validate_i32_buffer(ctx,ia,batch*active,"sampling first indices") ||
+        validate_i32_buffer(ctx,ib,batch*active,"sampling second indices")) return -1;
+    if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
+    int blocks = 0;
+    if (block_count_1d(batch*width,256,&blocks,"sampling prepare")) return -1;
+    bulletou_sample_prepare<<<blocks,256,0,ctx->stream>>>(a->ptr,b->ptr,bias->ptr,batch,width,half_grad,
+        half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr);
+    if (check_kernel_launch("sampling prepare")) return -1;
+    ft_sampling_norm<<<(batch+7)/8,256,0,ctx->stream>>>(a->ptr,0,b->ptr,0,factors->ptr,0,batch,width,0);
+    if (check_kernel_launch("sampling norm")) return -1;
+    for (unsigned pass=0; pass<4; ++pass) {
+        ft_sampling_search<<<127,256,0,ctx->stream>>>(factors->ptr,0,reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,pass);
+        if (check_kernel_launch("sampling search")) return -1;
+    }
+    ft_sampling_draw<<<(batch+255)/256,256,0,ctx->stream>>>(factors->ptr,0,nullptr,0,nullptr,0,
+        reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,seed,step,4);
+    if (check_kernel_launch("sampling draw")) return -1;
+    if (block_count_1d(batch*std::max(width,active),256,&blocks,"sampling apply")) return -1;
+    bulletou_sample_apply<<<blocks,256,0,ctx->stream>>>(a->ptr,b->ptr,ia->ptr,ib->ptr,factors->ptr,batch,width,active);
+    return check_kernel_launch("sampling apply");
+}

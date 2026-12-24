@@ -689,3 +689,10 @@ CYF ThreatFull NEE CYF_EKを使うSFNNv20では、学習設定に次を指定で
 Threat幅は正の偶数で、FT幅以下にします。Threat特徴はFT前半・後半のそれぞれ先頭 `sfnn_threat_width / 2` unitに加算され、残りのunitには加算されません。factorizerは利かせる側・駒種・利き先の側・駒種の組み合わせごとに共有重みを持ちます。`sfnn_threat_factorizer` だけを指定した場合、Threat幅はFT幅と同じです。両方省略した場合は従来の学習経路を使います。
 
 Threat幅とfactorizerの有無はcheckpointの形状に含まれます。異なる設定へ同じcheckpointから再開することはできません。部分幅の `nn.bin` はヘッダーに `,ThreatWidth=T` を追加し、Threatの重みを幅Tで保存します。対応したやねうら王側の読み込み実装が必要です。全幅の場合は従来形式です。
+
+
+### FT重み勾配のサンプリング
+
+SFNNv20のpacked Threat経路では、`"ft_grad_keep": 0.5` のように指定すると、tataraの`--ft-grad-keep`と同様にFT重み勾配の計算対象局面を確率的に間引きます。指定範囲は0.05〜1.0で、既定の1.0では間引きません。値は各局面の固定確率ではなく、勾配の大きさに応じた確率の平均目標です。採用された勾配は実際の採用確率の逆数で補正します。駒・Threat・EKとそのfactorizerのFT重みが対象で、FT biasと後段の勾配は全局面を使います。
+
+乱数は `teacher_shuffle_seed` とoptimizer更新回数から決めます。局面を間引くため、速度と学習結果への影響は実際の設定で確認してください。`all_optim` のtrueとfalseに対応します。Threat部分幅またはThreat factorizerを指定しない経路では、1.0以外は指定できません。

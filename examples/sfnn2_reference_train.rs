@@ -480,7 +480,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "batch-size", "batches-per-update", "save-rate", "save-epoch-end", "validation-rate", "quantized-validation-rate",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
-        "sfnn-threat-width", "sfnn-threat-factorizer",
+        "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep",
         "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
@@ -742,6 +742,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 make_sfnn2_runner(&ctx, arch, b.layout.batch_size, model_active,
                     identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?
             });
+            runner.as_ref().unwrap().set_ft_gradient_sampling(&ctx, args.ft_grad_keep, args.teacher_shuffle_seed)
+                .map_err(|e| e.to_string())?;
+            if args.ft_grad_keep < 1.0 { eprintln!("  SFNN2 FT gradient sampling: keep={} seed={}", args.ft_grad_keep, args.teacher_shuffle_seed); }
         }
         let step = losses.len() + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
@@ -2252,6 +2255,9 @@ mod tests {
         args.all_optim = enabled("BULLETOU_PACKED_TEST_ALL_OPTIM");
         args.sfnn_qat = enabled("BULLETOU_PACKED_TEST_QAT");
         args.sfnn_threat_factorizer = enabled("BULLETOU_PACKED_TEST_FACTORIZER");
+        if let Ok(keep) = std::env::var("BULLETOU_PACKED_TEST_FT_GRAD_KEEP") {
+            args.ft_grad_keep = keep.parse().unwrap();
+        }
         let factorizer = args.sfnn_threat_factorizer;
         let identity = ReferenceArgs { arch: CYF_ARCH.into(), teacher: teacher.clone(), progress_bin: progress,
             steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1, score_drop_abs: 0,

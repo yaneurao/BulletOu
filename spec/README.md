@@ -18,6 +18,7 @@
 - [SFNNv20 QAT????FT cache????2026-12-14?](ft8/sfnnv20-float-ft-cache-speed-20261214.md)
 - [SFNNv20 Threat512 k4k4 speed (2026-12-22)](ft8/sfnnv20-threat512-k4-speed-20261222.md)
 - [SFNNv20 Threat512 k4k4 高速化実験（2026-12-24）](ft8/sfnnv20-threat512-k4-tuning-20261224.md)
+- [SFNNv20 FT勾配サンプリングの比較（2026-12-24）](ft8/sfnnv20-ft-grad-keep-20261224.md)
 - [SFNN2 FT backward speed (2026-12-08)](ft8/sfnn2-ft-backward-speed-20261208.md)
 - [SFNN2 L1 backward speed (2026-12-08)](ft8/sfnn2-l1-backward-speed-20261208.md)
 - [SFNN2 FT bias speed (2026-12-08)](ft8/sfnn2-ft-bias-speed-20261208.md)

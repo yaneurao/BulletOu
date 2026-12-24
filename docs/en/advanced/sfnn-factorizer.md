@@ -674,3 +674,10 @@ For SFNNv20 with CYF ThreatFull NEE CYF_EK, the training settings can include:
 The Threat width must be positive, even, and no larger than the FT width. Threat features contribute to the first half of the selected width in each FT half; the remaining units receive no Threat contribution. The factorizer shares weights by attacker side, attacker piece class, target side, and target piece class. If only `sfnn_threat_factorizer` is specified, the Threat width equals the FT width. Omitting both options uses the existing training path.
 
 The width and factorizer are part of the checkpoint layout and cannot be changed when resuming that checkpoint. For partial width, `nn.bin` records `,ThreatWidth=T` in its architecture string and stores compact Threat rows. Loading it requires corresponding YaneuraOu support; full-width export retains the existing format.
+
+
+### Sampling FT weight gradients
+
+For the SFNNv20 packed Threat path, `"ft_grad_keep": 0.5` enables tatara-style stochastic sampling of positions for FT weight gradients. The range is 0.05-1.0; the default 1.0 disables sampling. The value is a target mean probability, with probabilities chosen according to per-position gradient norms. Kept gradients are corrected by the inverse of the actual sampling probability. Piece, Threat and EK weights and their FT factorizers are sampled; FT bias and later layers use all positions.
+
+The draw is determined by `teacher_shuffle_seed` and the optimizer step. Check both speed and training quality for your settings. Both values of `all_optim` are supported. Values below 1.0 require a Threat width or Threat factorizer.

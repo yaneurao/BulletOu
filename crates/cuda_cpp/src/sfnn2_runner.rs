@@ -276,6 +276,13 @@ impl Runner {
 
     pub fn has_packed_ft(&self) -> bool { self.packed_ft.is_some() }
 
+    pub fn set_ft_gradient_sampling(&self, ctx: &Context, ratio: f32, seed: u64) -> Result<()> {
+        if let Some(packed) = &self.packed_ft { packed.borrow_mut().set_gradient_sampling(ctx, ratio, seed) }
+        else if ratio == 1.0 { Ok(()) }
+        else { Err(CudaCppError::message("FT gradient sampling requires packed Threat FT")) }
+    }
+
+
     fn validate_batch(&self, b: &Batch<'_>) -> Result<Option<usize>> {
         self.validate_batch_mode(b, false)
     }

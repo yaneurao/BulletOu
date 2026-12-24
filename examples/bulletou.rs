@@ -5035,6 +5035,10 @@ struct Args {
     #[arg(long, default_value_t = 0.25)]
     ft_bucket_lr_mult: f32,
 
+    /// Expected fraction of positions retained for FT weight gradients (tatara-style).
+    #[arg(long, default_value_t = 1.0)]
+    ft_grad_keep: f32,
+
     /// LR multiplier for FT ThreatFull rows; other FT feature groups are unaffected.
     #[arg(long, default_value_t = 0.5)]
     threat_lr_mult: f32,
@@ -6512,6 +6516,13 @@ impl Args {
         }
         if self.sfnn_saturation_penalty != 0.0 && !eval_type.uses_layerstack() {
             return Err("--sfnn-saturation-penalty applies to SFNN / LayerStack eval types only".to_string());
+        }
+        if !self.ft_grad_keep.is_finite() || !(0.05..=1.0).contains(&self.ft_grad_keep) {
+            return Err("--ft-grad-keep must be in [0.05, 1.0]".into());
+        }
+        if self.ft_grad_keep < 1.0 && (!matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) ||
+            !(self.sfnn_threat_width.is_some() || self.sfnn_threat_factorizer)) {
+            return Err("--ft-grad-keep requires SFNNv20 packed Threat FT".into());
         }
         if (self.sfnn_threat_width.is_some() || self.sfnn_threat_factorizer)
             && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
@@ -29185,6 +29196,9 @@ fn resume_signature_values(args: &Args) -> String {
     ]
     .join("\n")
         + "\n"
+        + &if args.ft_grad_keep < 1.0 {
+            format!("ft_grad_keep={}\nft_grad_seed={}\n", args.ft_grad_keep, args.teacher_shuffle_seed)
+        } else { String::new() }
         + &if matches!(args.optimizer, OptimizerKind::Sgd | OptimizerKind::TataraSgd) {
             format!("optimizer_momentum={:.9}\n", args.optimizer_momentum)
         } else { String::new() }
