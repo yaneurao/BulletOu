@@ -3,12 +3,12 @@ use super::*;
 
 pub(super) fn regularize_dense(ctx: &Context, weights: &F32Buffer, length: usize, rate: f32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), weights.as_ptr(), length,
-        0, 0, 0, 0, 0, 0, rate) })
+        0, 0, 0, 0, 0, 0, rate, 0) })
 }
 
 pub(super) fn regularize_ft(ctx: &Context, weights: &F32Buffer, rows: usize, width: usize, rate: f32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), weights.as_ptr(), 0,
-        width, 0, rows, 0, 0, 0, rate) })
+        width, 0, rows, 0, 0, 0, rate, 0) })
 }
 
 fn validate_sparse_row_scalar(row: &[i32], rows: usize) -> Option<usize> {
@@ -64,7 +64,7 @@ fn validate_sparse_row(row: &[i32], rows: usize) -> Option<usize> {
 unsafe extern "C" {
     fn bulletou_sfnn2_norm_loss(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer, length: usize, width: usize, compact: usize,
-        piece: usize, threat: usize, extra: usize, shared: usize, rate: f32) -> i32;
+        piece: usize, threat: usize, extra: usize, shared: usize, rate: f32, defer: i32) -> i32;
     fn bulletou_sfnn2_packed_upload24(ctx: *mut ffi::BulletOuCudaCppContext,
         staging: *mut ffi::BulletOuCudaCppI32Buffer, output: *mut ffi::BulletOuCudaCppI32Buffer,
         host: *const u8, count: usize) -> i32;
@@ -647,11 +647,16 @@ impl PackedFtRunner {
         Ok((&self.gradients, &self.bias_gradient))
     }
 
+    #[cfg(test)]
     pub(super) fn regularize(&self, ctx: &Context, rate: f32) -> Result<()> {
+        self.prepare_norm(ctx, rate, false)
+    }
+
+    fn prepare_norm(&self, ctx: &Context, rate: f32, defer: bool) -> Result<()> {
         let s = self.shape;
         check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), self.weights.as_ptr(), 0,
             s.width, s.threat_width, s.piece_rows, 216720, s.ek_rows + s.shared_piece_rows,
-            if s.threat_factorizer { 324 } else { 0 }, rate) })?;
+            if s.threat_factorizer { 324 } else { 0 }, rate, i32::from(defer)) })?;
         regularize_dense(ctx, &self.bias, s.width, rate)
     }
 
@@ -704,6 +709,11 @@ impl PackedFtRunner {
 
     pub(crate) fn step_with_params(&mut self, ctx: &Context, params: RangerUpdateParams,
         groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
+        self.step_with_norm(ctx, params, groups, adamw, 0.0)
+    }
+
+    pub(super) fn step_with_norm(&mut self, ctx: &Context, params: RangerUpdateParams,
+        groups: PackedFtOptimizerGroups, adamw: bool, rate: f32) -> Result<()> {
         if !self.gradient_ready { return Err(CudaCppError::message("packed Threat FT update requires gradients")); }
         self.validate_next_step(params, groups, adamw)?;
         let kind = optimizer_kind(params, adamw);
@@ -717,17 +727,24 @@ impl PackedFtRunner {
             (p, t, groups.threat_lr_mult, groups.physical_decay),
             (t, e, 1.0, groups.physical_decay), (e, v, 1.0, groups.shared_decay),
             (v, end, 1.0, groups.shared_decay)];
+        let piece_end = p;
+        let fused = rate != 0.0 && s.width % 8 == 0 && s.threat_width % 8 == 0
+            && !adamw && params.sgd_momentum.is_none()
+            && ranges.iter().all(|&(_, _, mult, _)| params.radam.learning_rate * mult > 0.0)
+            && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none();
+        if rate != 0.0 { self.prepare_norm(ctx, rate, fused)?; }
         self.gradient_ready = false;
         for (start, end, multiplier, decay) in ranges {
             if start == end { continue; }
             let mut p = params;
             p.radam.learning_rate *= multiplier;
             p.radam.decay = grouped_decay_for_kernel(p, decay, adamw);
-            ranger_update_device_range(ctx, p, RangerDeviceStateMut {
+            let stride = if !fused { 0 } else if (start >= piece_end && start < t) || start >= v { s.threat_width } else { s.width };
+            ranger_update_device_range_norm(ctx, p, RangerDeviceStateMut {
                 gradients: &self.gradients, weights: &self.weights,
                 momentum: &self.weight_optimizer.momentum, velocity: &self.weight_optimizer.velocity,
                 slow_params: &self.weight_optimizer.slow_params,
-            }, self.half_moments.as_ref(), adamw, start, end - start)?;
+            }, self.half_moments.as_ref(), adamw, start, end - start, stride, s.width)?;
         }
         let mut bias_params = params;
         bias_params.radam.decay = 0.0;
@@ -888,6 +905,42 @@ mod tests {
             output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, active: usize, width: usize,
             threat_width: usize, piece_rows: usize, ek_rows: usize, shared_piece_rows: usize,
             has_threat_shared: i32) -> i32;
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn packed_ranger_fused_norm_matches_separate_steps() {
+        let ctx = Context::new(0).unwrap();
+        let shape = PackedFtShape { batch: 1, active: 2, width: 16, threat_width: 8,
+            piece_rows: 3, ek_rows: 1, shared_piece_rows: 2, threat_factorizer: true, fake_quant: false };
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+            physical_decay: 0.02, shared_decay: 0.01 };
+        let host: Vec<_> = (0..shape.weight_elements().unwrap()).map(|i| (i%37) as f32 * 0.001 - 0.015).collect();
+        for half in [false, true] {
+            let mut a = PackedFtRunner::new(&ctx, shape, &host, &[0.; 16]).unwrap();
+            let mut b = PackedFtRunner::new(&ctx, shape, &host, &[0.; 16]).unwrap();
+            for ft in [&mut a, &mut b] { ft.set_half_moments(&ctx, half).unwrap(); }
+            for step in 1..=7 {
+                let params = RangerUpdateParams { radam: RAdamUpdateParams { step,
+                    learning_rate: 0.0005, beta1: 0.99, ..Default::default() }, ..Default::default() };
+                for ft in [&mut a, &mut b] {
+                    ft.gradients.upload(&ctx, &host).unwrap();
+                    ft.bias_gradient.upload(&ctx, &[0.; 16]).unwrap();
+                    ft.gradient_ready = true;
+                }
+                a.regularize(&ctx, 0.001).unwrap();
+                a.step_with_params(&ctx, params, groups, false).unwrap();
+                b.step_with_norm(&ctx, params, groups, false, 0.001).unwrap();
+                for (left, right) in [(&a.weights, &b.weights),
+                    (&a.weight_optimizer.slow_params, &b.weight_optimizer.slow_params)] {
+                    let x = left.download(&ctx).unwrap();
+                    let y = right.download(&ctx).unwrap();
+                    if let Some(i) = x.iter().zip(&y).position(|(u,v)| u != v) {
+                        panic!("half={half} step={step} i={i}: {} != {}", x[i], y[i]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

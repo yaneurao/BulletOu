@@ -787,9 +787,8 @@ impl Runner {
             sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], None, 16, self.stacks, 1)?;
         }
         if norm_rate != 0.0 {
-            if let Some(packed) = &self.packed_ft {
-                packed.borrow().regularize(ctx, norm_rate)?;
-            } else {
+            // Packed FT computes its column norms immediately before the range updates.
+            if self.packed_ft.is_none() {
                 sfnn2_threat::regularize_ft(ctx, &self.weights[0], self.rows, self.width, norm_rate)?;
                 sfnn2_threat::regularize_dense(ctx, &self.weights[1], self.width, norm_rate)?;
             }
@@ -851,7 +850,7 @@ impl Runner {
             )?;
         }
         if let (Some(packed), Some((ft_params, groups))) = (&self.packed_ft, packed_update) {
-            packed.borrow_mut().step_with_params(ctx, ft_params, groups, adamw)?;
+            packed.borrow_mut().step_with_norm(ctx, ft_params, groups, adamw, norm_rate)?;
         }
         if self.pair_effective_l1.is_some() {
             sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], None, 16*self.width, self.stacks, 2)?;

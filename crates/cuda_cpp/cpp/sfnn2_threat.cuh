@@ -1325,7 +1325,7 @@ __global__ void apply(float* w, size_t n, unsigned stride, unsigned width, const
 
 extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
     size_t length, size_t width, size_t compact, size_t piece, size_t threat, size_t extra,
-    size_t shared, float rate) {
+    size_t shared, float rate, int defer) {
     if (!ctx || !w || set_context_device(ctx) || !std::isfinite(rate) || rate < 0.f)
         return fail_message("invalid SFNNv20 norm loss");
     if (length) {
@@ -1352,6 +1352,7 @@ extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCud
     if (check_kernel_launch("FT norm reduction")) return -1;
     sfnn2_norm::finish<<<blocks,64,0,ctx->stream>>>(sums,l.width,rate);
     if (check_kernel_launch("FT norm scale")) return -1;
+    if (defer) return ok();
     size_t off = 0;
     auto apply = [&](size_t rows, unsigned stride) -> int {
         if (!rows) return 0;

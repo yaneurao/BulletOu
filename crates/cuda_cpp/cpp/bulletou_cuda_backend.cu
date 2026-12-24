@@ -10817,6 +10817,62 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
 
 // Non-owning views let the existing optimizer kernels update disjoint FT
 // parameter groups with different learning rates while retaining their state.
+// Column normalization, RAdam and optional Lookahead share one traversal.
+// The compact Threat columns map onto the two halves of the full FT.
+template<bool Half>
+__global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
+    const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
+    float lr, float step, int denom, float decay, float beta1, float beta2, float eps,
+    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned col = i % stride;
+    if (col >= stride/2) col += (width-stride)/2;
+    const float4 f = factors[col], g = grad[i];
+    float4 w = weights[i], moment, velocity;
+    if constexpr (Half) {
+        const __half2* hm = static_cast<const __half2*>(m) + 2*i;
+        const __half2* hv = static_cast<const __half2*>(v) + 2*i;
+        const float2 a = __half22float2(hm[0]), b = __half22float2(hm[1]);
+        const float2 c = __half22float2(hv[0]), d = __half22float2(hv[1]);
+        moment = make_float4(a.x/FT_MOMENTUM_SCALE,a.y/FT_MOMENTUM_SCALE,b.x/FT_MOMENTUM_SCALE,b.y/FT_MOMENTUM_SCALE);
+        velocity = make_float4(c.x/FT_VELOCITY_SCALE,c.y/FT_VELOCITY_SCALE,d.x/FT_VELOCITY_SCALE,d.y/FT_VELOCITY_SCALE);
+    } else {
+        moment = static_cast<float4*>(m)[i];
+        velocity = static_cast<float4*>(v)[i];
+    }
+    grad[i] = make_float4(0.f,0.f,0.f,0.f);
+    const auto update = [&](float& weight, float factor, float gradient, float& mt, float& vt) {
+        weight = __fmul_rn(weight, factor);
+        radam_update_one(gradient_factor*gradient,lr,step,denom,decay,beta1,beta2,eps,lower,upper,&weight,&mt,&vt);
+    };
+    update(w.x,f.x,g.x,moment.x,velocity.x);
+    update(w.y,f.y,g.y,moment.y,velocity.y);
+    update(w.z,f.z,g.z,moment.z,velocity.z);
+    update(w.w,f.w,g.w,moment.w,velocity.w);
+    if constexpr (Half) {
+        const auto store = [&](void* dst, float4 val, float scale) {
+            __half2* ptr = static_cast<__half2*>(dst)+2*i;
+            ptr[0] = __floats2half2_rn(ft_half_moment_scaled(val.x,scale,counts),ft_half_moment_scaled(val.y,scale,counts));
+            ptr[1] = __floats2half2_rn(ft_half_moment_scaled(val.z,scale,counts),ft_half_moment_scaled(val.w,scale,counts));
+        };
+        store(m,moment,FT_MOMENTUM_SCALE);
+        store(v,velocity,FT_VELOCITY_SCALE);
+    } else {
+        static_cast<float4*>(m)[i] = moment;
+        static_cast<float4*>(v)[i] = velocity;
+    }
+    if (lookahead) {
+        const float4 prev = slow[i];
+        const auto mix = [&](float x, float y) {
+            return clip_updated_weight(alpha*x+(1.f-alpha)*y, post_clip?lower:-FLT_MAX, post_clip?upper:FLT_MAX);
+        };
+        w = make_float4(mix(w.x,prev.x),mix(w.y,prev.y),mix(w.z,prev.z),mix(w.w,prev.w));
+        slow[i] = w;
+    }
+    weights[i] = w;
+}
+
 extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     BulletOuCudaCppContext* ctx, size_t total, size_t offset, size_t count,
     float norm_loss_rate, int norm_loss_before, float gradient_factor, float learning_rate,
@@ -10825,7 +10881,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     int clip_after_lookahead, int sgd, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* momentum,
     BulletOuCudaCppF32Buffer* velocity, BulletOuCudaCppF32Buffer* slow,
-    BulletOuCudaCppHalfMoments* half) {
+    BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width) {
     if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
         return fail_message("invalid optimizer range or unsupported norm loss");
     if (validate_buffer(ctx, gradients, total, "range gradients") ||
@@ -10852,6 +10908,24 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     BulletOuCudaCppHalfMoments h{};
     if (half) {
         h = *half; h.len = count; h.momentum += offset; h.velocity += offset;
+    }
+    if (norm_stride) {
+        if (sgd || norm_stride > norm_width || norm_width > 4096 || norm_width % 8 || norm_stride % 8 ||
+            count % norm_stride || !ctx->sfnn2_norm_partials || count/4 > UINT_MAX - 256 ||
+            (half && h.momentum_scale != FT_MOMENTUM_SCALE))
+            return fail_message("invalid packed FT column norm update");
+        const auto launch = [&](auto hp) {
+            sfnn2_ranger_norm_update<decltype(hp)::value><<<(count/4+255)/256,256,0,ctx->stream>>>(
+                reinterpret_cast<float4*>(g.ptr), reinterpret_cast<float4*>(w.ptr),
+                half ? static_cast<void*>(h.momentum) : static_cast<void*>(m.ptr),
+                half ? static_cast<void*>(h.velocity) : static_cast<void*>(v.ptr),
+                reinterpret_cast<float4*>(s.ptr),reinterpret_cast<float4*>(ctx->sfnn2_norm_partials),
+                count/4,norm_stride/4,norm_width/4,gradient_factor,learning_rate,step_size,use_denom,decay,
+                beta1,beta2,epsilon,min_weight,max_weight,do_lookahead,lookahead_alpha,clip_after_lookahead,
+                half ? h.clipped : nullptr);
+        };
+        if (half) launch(std::true_type{}); else launch(std::false_type{});
+        return check_kernel_launch("packed FT column norm update");
     }
     if (sgd) return bulletou_cuda_cpp_sgd_momentum_update_device(ctx, count, gradient_factor,
         learning_rate, decay, beta1, min_weight, max_weight, &g, &w, &m, &v, half ? &h : nullptr);
