@@ -2,6 +2,12 @@
 
 Use underscore JSON keys for every `--grid` axis, e.g. `--grid sfnn_init_ft_glorot true` and `--grid max_epochs 1`. Hyphenated keys remain accepted input aliases. Runner arguments such as `--settings-file` are unchanged.
 
+### Excluding positions in check
+
+For SFNN and SFNNv20, set `"skip_in_check": true` to skip training positions where the side to move is in check. Subsequent positions fill the batch. The default is `false`. Validation positions are unchanged.
+
+Use `--grid skip_in_check false true` to compare both settings. Set `"teacher_shuffle_buffer_sbs": 0` for both runs and disable the teacher memory cache. Filtering reads more records for the same number of updates. Checkpoints track the source position including skipped records.
+
 ### Removing a grid axis on resume
 
 With `--resume`, you can remove e.g. `--grid lr 0.0004` and use the settings-file LR or epoch schedule instead, provided the remaining axes uniquely identify an existing trial. Its directory/checkpoint identity and completed-epoch settings/results are preserved. Original parameters retain the old LR as historical identity; `[SETTINGS CHANGED]` and per-epoch CSV settings show the effective changes.

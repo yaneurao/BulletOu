@@ -4304,6 +4304,9 @@ fn bulletou_settings_json_value_to_args(
     value: &serde_json::Value,
     out: &mut Vec<std::ffi::OsString>,
 ) -> Result<(), String> {
+    if matches!(key, "skip_in_check" | "skip-in-check") && !value.is_boolean() {
+        return Err("skip_in_check must be a boolean".into());
+    }
     if key == "settings_file" || key == "settings-file" {
         return Err("bulletou settings file cannot contain `settings_file`".to_string());
     }
@@ -4878,6 +4881,7 @@ fn effective_teacher_shuffle_buffer_batches(args: &Args, batches_per_superbatch:
     if let Some(batches) = args.teacher_shuffle_buffer_batches {
         return Ok(batches);
     }
+    if args.skip_in_check { return Ok(0); }
     let default_windows =
         if let Some(train_steps) = args.cuda_cpp_train_steps { train_steps } else { batches_per_superbatch };
     Ok(default_windows)
@@ -5616,6 +5620,10 @@ struct Args {
     /// stamps. Set to 0 to disable.
     #[arg(long, default_value = "0")]
     score_drop_abs: u16,
+
+    /// Exclude positions where the side to move is in check from SFNN training.
+    #[arg(long)]
+    skip_in_check: bool,
 
     /// Training target architecture. Use `KPPT` / `KPP_KKPT` for
     /// KPPT-family targets, or the YaneuraOu Makefile architecture name after
@@ -12460,6 +12468,7 @@ impl WorkerSfnnSession {
         let loader_threads = cuda_cpp_effective_loader_threads(&trial_args);
         let batch_queue_size = cuda_cpp_effective_batch_queue_size(&trial_args);
         let config = bulletou_lib::value::SfnnTeacherBatchConfig {
+            skip_in_check: trial_args.skip_in_check,
             teacher: &trial_args.teacher,
             batch_size: self.batch_size,
             batch_index: 0,
@@ -13882,6 +13891,16 @@ fn main() {
         std::process::exit(2);
     });
     let mut args = Args::parse_from(raw_args.clone());
+    if args.skip_in_check {
+        if !args.resolved_eval_type().is_some_and(EvalType::uses_layerstack)
+            || args.teacher_memory_cache_sbs.unwrap_or(0) != 0
+            || args.teacher_shuffle_buffer_sbs.unwrap_or(0) != 0
+            || args.teacher_shuffle_buffer_batches.unwrap_or(0) != 0 {
+            eprintln!("error: --skip-in-check requires SFNN/SFNNv20 with streaming teachers and no teacher shuffle");
+            std::process::exit(2);
+        }
+        eprintln!("  teacher filter: skipping positions in check (training only)");
+    }
     if matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
         #[cfg(feature = "cuda-cpp-backend")]
         {
@@ -18306,6 +18325,7 @@ fn run_bucket_stats(args: &BucketStatsArgs) -> Result<(), String> {
     };
     let loader_threads = if args.loader_threads == 0 { cuda_cpp_default_cpu_threads() } else { args.loader_threads };
     let config = SfnnTeacherBatchConfig {
+        skip_in_check: false,
         teacher: &args.teacher,
         batch_size: args.batch_size,
         batch_index: 0,
@@ -18540,6 +18560,7 @@ fn run_bucket_count(args: &BucketCountArgs) -> Result<(), String> {
         None => usize::MAX,
     };
     let config = SfnnTeacherBatchConfig {
+        skip_in_check: false,
         teacher: &args.teacher,
         batch_size: args.batch_size,
         batch_index: 0,
@@ -18720,6 +18741,7 @@ fn run_cuda_cpp_sfnn_teacher_prepare_benchmark(args: &Args) -> Result<(), String
     }
 
     let config = SfnnTeacherBatchConfig {
+        skip_in_check: args.skip_in_check,
         teacher: &args.teacher,
         batch_size,
         batch_index: 0,
@@ -18917,7 +18939,7 @@ fn run_sfnn_l1_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
         || runner.weights.l2fw.is_some() || runner.weights.l3fw.is_some() {
         return Err("--sfnn-l1-revive requires non-BN L1, no residual count gates, and no legacy L2/L3 factorizers".into());
     }
-    let mut cfg=config.clone();cfg.teacher_shuffle_buffer_batches=0;
+    let mut cfg=config.clone();cfg.skip_in_check=false;cfg.teacher_shuffle_buffer_batches=0;
     let shape=cuda_cpp_sfnn_quantized_proxy_shape(args,feature_kind,runner.shape);
     let proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
     runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
@@ -19006,7 +19028,7 @@ fn run_sfnn_l2_revival(args:&Args, feature_kind:CudaCppSfnnFeatureKind, ctx:&bul
         || runner.weights.l2fw.is_some() || runner.weights.l3fw.is_some() {
         return Err("--sfnn-l2-revive requires SFNN L1, no residual count gates, and no legacy L2/L3 factorizers".into());
     }
-    let mut cfg=config.clone();cfg.teacher_shuffle_buffer_batches=0;
+    let mut cfg=config.clone();cfg.skip_in_check=false;cfg.teacher_shuffle_buffer_batches=0;
     let shape=cuda_cpp_sfnn_quantized_proxy_shape(args,feature_kind,runner.shape);
     let proxy=SfnnForwardDeviceWeights::new_dense(ctx,shape).map_err(|e|e.to_string())?;
     runner.build_quantized_proxy(ctx,feature_kind.base_input_size(),feature_kind.virtual_rows(),&proxy).map_err(|e|e.to_string())?;
@@ -19772,6 +19794,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
     }
 
     let config = SfnnTeacherBatchConfig {
+        skip_in_check: args.skip_in_check,
         teacher: &args.teacher,
         batch_size,
         batch_index: 0,
@@ -19848,6 +19871,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 let mut chunk_seen_steps = 0usize;
                 let mut chunk_last_pos = None;
                 let chunk_config = SfnnTeacherBatchConfig {
+                    skip_in_check: args.skip_in_check,
                     teacher: &args.teacher,
                     batch_size,
                     batch_index: 0,
@@ -38237,6 +38261,7 @@ mod tests {
         let mut runner = SfnnTrainStepRunner::new(&ctx, weights.as_host(), 1024, 64).unwrap();
         let teacher_name = args.teacher.clone();
         let config = SfnnTeacherBatchConfig {
+            skip_in_check: false,
             teacher: &teacher_name, batch_size: 1024, batch_index: 0, dataloader_resume_pos: None,
             layerstack_bucket: args.effective_layerstack().unwrap().bucket_kind(),
             buffer_mb: 1, loader_threads: 1, threads: 1, queue_depth: 1,

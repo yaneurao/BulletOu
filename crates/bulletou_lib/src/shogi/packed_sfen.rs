@@ -308,6 +308,54 @@ impl ShogiBoard {
         }
     }
 
+    /// Whether the side to move is in check. Scan outwards from its king,
+    /// stopping at the first occupied square on each ray.
+    pub fn in_check(&self) -> bool {
+        use PieceType::*;
+        let king = self.king_square(self.side_to_move);
+        if !king.is_valid() { return false; }
+        let enemy = self.side_to_move.opponent();
+        let forward = if self.side_to_move == Color::Black { -1i8 } else { 1 };
+        let (file, rank) = (king.file() as i8, king.rank() as i8);
+        let at = |x: i8, y: i8| self.board[x as usize * 9 + y as usize];
+        for dx in [-1, 1] {
+            let (x, y) = (file + dx, rank + 2 * forward);
+            if (0..9).contains(&x) && (0..9).contains(&y) && at(x,y) == Piece::new(enemy, Knight) {
+                return true;
+            }
+        }
+        for (dx, dy) in [(-1,-1), (0,-1), (1,-1), (-1,0), (1,0), (-1,1), (0,1), (1,1)] {
+            let diagonal = dx != 0 && dy != 0;
+            let mut x = file + dx;
+            let mut y = rank + dy;
+            let mut adjacent = true;
+            while (0..9).contains(&x) && (0..9).contains(&y) {
+                let p = at(x, y);
+                if p.is_some() {
+                    if p.color == enemy && match p.piece_type {
+                        Rook => !diagonal,
+                        Bishop => diagonal,
+                        Dragon => !diagonal || adjacent,
+                        Horse => diagonal || adjacent,
+                        Lance => dx == 0 && dy == forward,
+                        King => adjacent,
+                        Pawn => adjacent && dx == 0 && dy == forward,
+                        Silver => adjacent && (diagonal || dy == forward),
+                        Gold | ProPawn | ProLance | ProKnight | ProSilver =>
+                            adjacent && (!diagonal || dy == forward),
+                        _ => false,
+                    } { return true; }
+                    break;
+                }
+                adjacent = false;
+                x += dx;
+                y += dy;
+            }
+        }
+        false
+    }
+
+
     /// 指定色の持ち駒を取得
     #[inline]
     pub fn hand(&self, color: Color) -> &Hand {
@@ -576,6 +624,34 @@ mod tests {
                 assert_eq!(decode_hand_piece(&mut fast), decode_hand_piece_bits(&mut slow));
                 assert_eq!(fast.cursor(), slow.cursor());
             }
+        }
+    }
+
+    #[test]
+    fn in_check_directions_promotions_and_blockers() {
+        use PieceType::*;
+        for side in [Color::Black, Color::White] {
+            let mut b = ShogiBoard { side_to_move: side, black_king_sq: Square::new(4,4),
+                white_king_sq: Square::new(4,4), ..Default::default() };
+            let rank = |r: u8| if side == Color::Black { r } else { 8 - r };
+            for (pt, x, y, expected) in [
+                (Pawn,4,3,true), (Pawn,4,5,false), (Lance,4,0,true), (Lance,4,8,false),
+                (Knight,3,2,true), (Knight,5,2,true), (Knight,3,6,false),
+                (Silver,3,5,true), (Silver,3,4,false), (Gold,5,5,false), (Gold,5,4,true),
+                (ProPawn,5,3,true), (ProLance,4,1,false), (ProKnight,5,2,false), (ProSilver,5,5,false),
+                (Bishop,8,8,true), (Rook,0,4,true), (Dragon,3,3,true), (Dragon,2,2,false),
+                (Horse,4,3,true), (Horse,4,2,false), (King,4,5,true)
+            ] {
+                let sq = Square::new(x, rank(y)).index();
+                b.board[sq] = Piece::new(side.opponent(), pt);
+                assert_eq!(b.in_check(), expected, "{side:?} {pt:?} {x} {y}");
+                b.board[sq] = Piece::new(side, pt);
+                assert!(!b.in_check());
+                b.board[sq] = Piece::NONE;
+            }
+            b.board[Square::new(8,8).index()] = Piece::new(side.opponent(), Horse);
+            b.board[Square::new(6,6).index()] = Piece::new(side, Pawn);
+            assert!(!b.in_check());
         }
     }
 

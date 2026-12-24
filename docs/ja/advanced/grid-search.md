@@ -2,6 +2,12 @@
 
 `--grid`の項目名はJSONと同じアンダースコア表記を使います。例：`--grid sfnn_init_ft_glorot true`、`--grid max_epochs 1`。全項目で共通です。以前のハイフン表記も入力aliasとして受け付けますが、ヘルプ・設定・比較条件ではアンダースコア表記を使います。`--settings-file`等、runner自体の引数名は変更していません。
 
+### 学習用教師から王手局面を除く
+
+SFNN・SFNNv20 で `"skip_in_check": true` を指定すると、手番側の玉に王手がかかっている局面を読み飛ばし、後続の局面でバッチを満たします。既定値は `false` です。検証用の局面には適用しません。
+
+比較には `--grid skip_in_check false true` を使えます。両条件で `"teacher_shuffle_buffer_sbs": 0` を指定し、教師のメモリキャッシュは無効にしてください。除外を有効にすると、同じ更新数でも教師の読み取り量は増えます。再開時には除外した局面も含む実際の読み取り位置を使用します。
+
 ### 再開時にgrid軸を外す
 
 `--resume` 時に、たとえば `--grid lr 0.0004` を外してsettings.jsonのlr（epoch別スケジュールも可）へ切り替えられます。残したgrid条件で既存trialが一意に決まる場合に限り、同じフォルダ・checkpointから継続します。完了済みepochの設定・集計値は保持します。trialの元の条件ID・parametersには旧lrが残りますが、実際に次回使う値は`[SETTINGS CHANGED]`およびepoch別のCSVに反映されます。

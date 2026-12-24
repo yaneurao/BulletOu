@@ -34,6 +34,7 @@ fn actual_teacher_cursor_resumes_same_next_batch() {
     let arch: NnueArch = "SFNN_FT8_halfkahm2_1024_16_32_k3k3_progress8".parse().unwrap();
     let params = read_sfnn_progress_params_from_progress_bin(Path::new(&progress)).unwrap();
     let config = SfnnTeacherBatchConfig {
+        skip_in_check: false,
         teacher: &teacher,
         batch_size: 16,
         batch_index: 0,
@@ -127,6 +128,7 @@ fn train_actual_teacher(qat: bool, factorized: bool, stockfish_init: bool) {
     assert_eq!(layerstack.num_stacks(), 72);
     let params = read_sfnn_progress_params_from_progress_bin(Path::new(&progress)).unwrap();
     let config = SfnnTeacherBatchConfig {
+        skip_in_check: false,
         teacher: &teacher,
         batch_size: 16,
         batch_index: 0,

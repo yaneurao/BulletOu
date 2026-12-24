@@ -569,7 +569,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
-        "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "teacher-shuffle-buffer-sbs",
+        "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "skip-in-check", "teacher-shuffle-buffer-sbs",
         "teacher-shuffle-buffer-batches", "teacher-shuffle-seed", "sfnn-ft-factorizer", "ft-factorizer",
         "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-init", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
         "all-optim", "sfnn-ft-fp16", "sfnn-ft-fp16-grad", "sfnn-ft-fp16-act", "sfnn-ft-fp16-moments", "sfnn2-ft-clip-interval",
@@ -804,6 +804,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         teacher_threads -= (teacher_threads - 8).min(reserve);
     }
     let base_config = SfnnTeacherBatchConfig {
+        skip_in_check: args.skip_in_check,
         teacher: &identity_args.teacher, batch_size: identity_args.batch_size,
         batch_index: 0,
         dataloader_resume_pos: None, layerstack_bucket: layerstack.bucket_kind(),
@@ -1212,6 +1213,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         None
     };
     let config = SfnnTeacherBatchConfig {
+        skip_in_check: false,
         teacher: &args.teacher,
         batch_size: args.batch_size,
         batch_index: usize::try_from(prior_steps).map_err(|_| "reference batch index overflow")?,
@@ -2867,6 +2869,7 @@ mod tests {
         std::fs::write(&path, data).unwrap();
         let teacher = path.to_str().unwrap();
         let config = SfnnTeacherBatchConfig {
+            skip_in_check: false,
             teacher, batch_size: 16, batch_index: 0, dataloader_resume_pos: None,
             layerstack_bucket: ReferenceArch::Halfka.layerstack().unwrap().bucket_kind(),
             buffer_mb: 16, loader_threads: 1, threads: 1, queue_depth: 1,

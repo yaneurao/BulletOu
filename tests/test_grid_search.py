@@ -1476,6 +1476,14 @@ class GridSearchTests(unittest.TestCase):
                 grid.plan_resume(self.output, old, requested)
             self.assertEqual(before, (self.output / grid.MANIFEST).read_bytes())
 
+    def test_skip_in_check_requires_boolean_and_streaming(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4", "skip_in_check": True}
+        grid.check_settings(settings)
+        grid.check_settings({**self.common, "skip_in_check": False})
+        for extra in ({"skip_in_check": 1}, {"teacher_shuffle_buffer_sbs": 1}, {"teacher_memory_cache_sbs": 1}):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**settings, **extra})
+
     def test_threat_options_validate_width_and_architecture(self):
         arch = "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1024_16_32_Progress8"
         base = {**self.common, "arch": arch, "sfnn_threat_width": 256, "sfnn_threat_factorizer": True}

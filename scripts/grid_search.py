@@ -296,6 +296,13 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
 
 
 def check_settings(settings: dict) -> None:
+    if type(settings.get("skip_in_check", False)) is not bool:
+        raise ValueError("skip_in_check must be true/false")
+    if settings.get("skip_in_check"):
+        if not str(settings.get("arch", "")).upper().startswith(("SFNN_", "SFNN2_", "SFNNV20_")):
+            raise ValueError("skip_in_check requires SFNN or SFNNv20")
+        if any(settings.get(k) for k in ("teacher_shuffle_buffer_sbs", "teacher_shuffle_buffer_batches", "teacher_memory_cache_sbs")):
+            raise ValueError("skip_in_check requires streaming teachers and no teacher shuffle")
     if isinstance(settings.get("teacher"), dict) and not str(settings.get("arch", "")).lower().startswith("sfnnv20_"):
         raise ValueError("teacher epoch schedule is currently supported only for SFNNv20")
     for key in settings:

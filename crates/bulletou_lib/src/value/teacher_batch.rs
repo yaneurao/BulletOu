@@ -149,6 +149,7 @@ pub struct KpptTeacherBatch {
 
 #[derive(Debug, Clone)]
 pub struct SfnnTeacherBatchConfig<'a> {
+    pub skip_in_check: bool,
     pub teacher: &'a str,
     pub batch_size: usize,
     pub batch_index: usize,
@@ -1306,6 +1307,9 @@ where
     F: FnMut(SfnnTeacherBatch) -> Result<(), E>,
     E: fmt::Display,
 {
+    if config.skip_in_check {
+        return Err(TeacherBatchError::invalid_input("skip_in_check requires streaming teachers, disable teacher_memory_cache_sbs"));
+    }
     validate_sfnn_config(config)?;
     let required_records = batch_count.checked_mul(config.batch_size).ok_or_else(|| {
         TeacherBatchError::invalid_input(format!(
@@ -1334,6 +1338,61 @@ where
     )
 }
 
+// Filter before feature preparation. The consumer may stop at any batch,
+// so publish the raw cursor at the last accepted record, never at read-ahead.
+#[derive(Clone)]
+struct CheckFilter<D> {
+    inner: D,
+    batch_size: usize,
+    records: u64,
+    consumed: Arc<AtomicUsize>,
+    pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter<D> {
+    fn data_file_paths(&self) -> &[String] { self.inner.data_file_paths() }
+
+    fn map_chunks<F: FnMut(&[PackedSfenValue]) -> bool>(&self, start: usize, mut emit: F) {
+        let Some(pool) = &self.pool else { return self.inner.map_chunks(start, emit); };
+        let mut kept = Vec::with_capacity(self.batch_size);
+        let mut flags = Vec::new();
+        let mut consumed = 0usize;
+        let mut skipped = 0u64;
+        self.inner.map_chunks(start, |chunk| {
+            for block in chunk.chunks(self.batch_size) {
+                pool.install(|| block.par_iter().map(|pos| !pos.decode().in_check()).collect_into_vec(&mut flags));
+                for (pos, &keep) in block.iter().zip(&flags) {
+                    consumed += 1;
+                    if !keep {
+                        skipped += 1;
+                        if skipped >= self.records { return true; }
+                        continue;
+                    }
+                    skipped = 0;
+                    kept.push(*pos);
+                    if kept.len() == self.batch_size {
+                        self.consumed.store(consumed, Ordering::Release);
+                        if emit(&kept) { return true; }
+                        kept.clear();
+                    }
+                }
+            }
+            false
+        });
+    }
+}
+
+fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, records: u64)
+    -> Result<CheckFilter<D>, TeacherBatchError>
+{
+    let pool = if cfg.skip_in_check {
+        Some(Arc::new(rayon::ThreadPoolBuilder::new().num_threads(cfg.threads.max(1))
+            .build().map_err(|e| TeacherBatchError::invalid_input(e.to_string()))?))
+    } else { None };
+    Ok(CheckFilter { inner, batch_size: cfg.batch_size, records,
+        consumed: Arc::new(AtomicUsize::new(0)), pool })
+}
+
 fn for_each_sfnn_teacher_fast_batch_with_epoch_mode<I, F, E>(
     input_getter: I,
     input_label: &'static str,
@@ -1356,6 +1415,8 @@ where
     let data_files_ref: Vec<&str> = data_files_owned.iter().map(String::as_str).collect();
     let format = infer_data_format(&data_files_ref).map_err(TeacherBatchError::invalid_input)?;
 
+    let skip = config.skip_in_check;
+    let accept = move |pos: &PackedSfenValue| !skip || !pos.decode().in_check();
     match format {
         DataFormat::Hcpe => {
             let mut loader = HcpeDataLoader::new_concat_multiple(
@@ -1395,6 +1456,8 @@ where
                     })?;
                 (config.batch_index, base_byte_offset % total_bytes)
             };
+            let loader = check_filter(loader, config, total_bytes / crate::value::loader::hcpe::HCPE_RECORD_SIZE as u64)?;
+            let consumed = loader.consumed.clone();
             visit_sfnn_batches(
                 input_getter,
                 input_label,
@@ -1405,13 +1468,17 @@ where
                 single_epoch,
                 loader_start_position,
                 move |visited_batches| {
-                    hcpe_dataloader_pos_after_batch(base_byte_offset, total_bytes, config.batch_size, visited_batches)
+                    if skip {
+                        hcpe_dataloader_pos_after_batch(base_byte_offset, total_bytes, consumed.load(Ordering::Acquire), 0)
+                    } else {
+                        hcpe_dataloader_pos_after_batch(base_byte_offset, total_bytes, config.batch_size, visited_batches)
+                    }
                 },
                 visitor,
             )
         }
         DataFormat::Hcpe3 => {
-            let mut loader = Hcpe3DataLoader::new_concat_multiple(&data_files_ref, config.buffer_mb, |_| true)
+            let mut loader = Hcpe3DataLoader::new_concat_multiple(&data_files_ref, config.buffer_mb, accept)
                 .with_buffer_records(config.batch_size)
                 .with_single_epoch(single_epoch);
             let offset_handle = loader.consumed_offset_handle();
@@ -1441,7 +1508,7 @@ where
             )
         }
         DataFormat::Pack => {
-            let mut loader = ShogiPackLoader::new_concat_multiple(&data_files_ref, config.buffer_mb, |_| true)
+            let mut loader = ShogiPackLoader::new_concat_multiple(&data_files_ref, config.buffer_mb, accept)
                 .with_buffer_records(config.batch_size)
                 .with_single_epoch(single_epoch);
             let offset_handle = loader.consumed_offset_handle();
@@ -1485,6 +1552,8 @@ where
                     (record_index, (record_index as u64) % total_records)
                 }
             };
+            let loader = check_filter(loader, config, total_records)?;
+            let consumed = loader.consumed.clone();
             visit_sfnn_batches(
                 input_getter,
                 input_label,
@@ -1499,8 +1568,8 @@ where
                         base_record_index,
                         total_records,
                         record_size,
-                        config.batch_size,
-                        visited_batches,
+                        if skip { consumed.load(Ordering::Acquire) } else { config.batch_size },
+                        if skip { 0 } else { visited_batches },
                     )
                 },
                 visitor,
@@ -1665,6 +1734,12 @@ fn validate_kppt_config(config: &KpptTeacherBatchConfig<'_>) -> Result<(), Teach
 }
 
 fn validate_sfnn_config(config: &SfnnTeacherBatchConfig<'_>) -> Result<(), TeacherBatchError> {
+    if config.skip_in_check && config.teacher_shuffle_buffer_batches != 0 {
+        return Err(TeacherBatchError::invalid_input("skip_in_check requires teacher_shuffle_buffer_sbs=0 for exact resume"));
+    }
+    if config.skip_in_check && config.batch_index != 0 && config.dataloader_resume_pos.is_none() {
+        return Err(TeacherBatchError::invalid_input("skip_in_check requires a raw teacher cursor to resume"));
+    }
     if config.batch_size == 0 {
         return Err(TeacherBatchError::invalid_input("--batch-size must be greater than zero"));
     }
@@ -3700,6 +3775,7 @@ mod tests {
 
     fn sfnn_config() -> SfnnTeacherBatchConfig<'static> {
         SfnnTeacherBatchConfig {
+            skip_in_check: false,
             teacher: "missing.hcpe",
             batch_size: 2,
             batch_index: 0,
@@ -3895,6 +3971,50 @@ mod tests {
             }
         }
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn skip_in_check_refills_and_resumes_at_raw_record() {
+        let mut check = PackedSfenValue::default();
+        // Black king 17, white king 76, white pawn 16. Rest in the piece box.
+        check.as_bytes_mut()[0] = 34;
+        check.as_bytes_mut()[1] = 76;
+        for bit in [31, 34].into_iter().chain((98..256).step_by(3)) {
+            check.as_bytes_mut()[bit / 8] |= 1 << (bit % 8);
+        }
+        let mut quiet = check;
+        quiet.as_bytes_mut()[0] |= 1;
+        assert!(check.decode().in_check());
+        assert!(!quiet.decode().in_check());
+        let path = tmp_teacher_path("skip_check", "bin");
+        let write = |rows: &[PackedSfenValue]| {
+            let bytes: Vec<_> = rows.iter().flat_map(|p| p.as_bytes().iter().copied()).collect();
+            fs::write(&path, bytes).unwrap();
+        };
+        write(&[check, quiet, quiet, check, quiet, check, quiet, quiet]);
+        let mut cfg = sfnn_config();
+        cfg.teacher = path.to_str().unwrap();
+        let read = |cfg: &SfnnTeacherBatchConfig, n| {
+            let mut offsets = Vec::new();
+            for_each_sfnn_halfka2_teacher_fast_batch(cfg, n, |b| {
+                offsets.push(b.dataloader_pos.unwrap().byte_offset);
+                Ok::<(), String>(())
+            }).map(|_| offsets)
+        };
+        assert_eq!(read(&cfg, 1).unwrap(), [80]);
+        cfg.skip_in_check = true;
+        for depth in [1, 2] {
+            cfg.queue_depth = depth;
+            cfg.dataloader_resume_pos = None;
+            assert_eq!(read(&cfg, 3).unwrap(), [120, 280, 80]);
+            cfg.dataloader_resume_pos = Some(TeacherDataloaderPos { byte_offset: 120, plies: 0 });
+            assert_eq!(read(&cfg, 2).unwrap(), [280, 80]);
+        }
+        let checked_path = tmp_teacher_path("only_check", "bin");
+        fs::write(&checked_path, check.as_bytes()).unwrap();
+        cfg.teacher = checked_path.to_str().unwrap();
+        cfg.dataloader_resume_pos = None;
+        assert!(read(&cfg, 1).is_err());
     }
 
     #[test]
