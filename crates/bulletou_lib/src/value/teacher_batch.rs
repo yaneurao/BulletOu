@@ -1327,6 +1327,7 @@ where
     visit_sfnn_batches(
         input_getter,
         input_label,
+        None,
         loader,
         DataFormat::Psv,
         config,
@@ -1338,6 +1339,41 @@ where
     )
 }
 
+// The fixed-record filter emits exactly one ordered batch synchronously.
+// Share its decoded boards with the compact feature builder only for that call.
+// No per-record locking and no boards live in the GPU prefetch queue.
+type DecodedBatch = Arc<std::sync::Mutex<CheckedBoards>>;
+
+#[derive(Default)]
+struct CheckedBoards {
+    storage: Vec<ShogiBoard>,
+    rows: Vec<usize>,
+    next: usize,
+}
+
+impl CheckedBoards {
+    // Reuse contiguous slots in a ring. Usually a batch spans two input
+    // blocks. If many positions are rejected, compact just the live rows.
+    fn reserve_block(&mut self, batch_size: usize, count: usize) -> usize {
+        if self.storage.is_empty() {
+            self.storage.resize_with(3 * batch_size, ShogiBoard::default);
+            self.rows.reserve(batch_size);
+        }
+        if self.next + count > self.storage.len() { self.next = 0; }
+        if self.rows.iter().any(|&i| i >= self.next && i < self.next + count) {
+            let live: Vec<_> = self.rows.iter().map(|&i| self.storage[i].clone()).collect();
+            self.next = live.len();
+            for (i, board) in live.into_iter().enumerate() {
+                self.storage[i] = board;
+                self.rows[i] = i;
+            }
+        }
+        let start = self.next;
+        self.next += count;
+        start
+    }
+}
+
 // Filter before feature preparation. The consumer may stop at any batch,
 // so publish the raw cursor at the last accepted record, never at read-ahead.
 #[derive(Clone)]
@@ -1346,6 +1382,7 @@ struct CheckFilter<D> {
     batch_size: usize,
     records: u64,
     consumed: Arc<AtomicUsize>,
+    decoded: Option<DecodedBatch>,
     pool: Option<Arc<rayon::ThreadPool>>,
 }
 
@@ -1356,12 +1393,24 @@ impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter
         let Some(pool) = &self.pool else { return self.inner.map_chunks(start, emit); };
         let mut kept = Vec::with_capacity(self.batch_size);
         let mut flags = Vec::new();
+        let mut boards = CheckedBoards::default();
         let mut consumed = 0usize;
         let mut skipped = 0u64;
         self.inner.map_chunks(start, |chunk| {
             for block in chunk.chunks(self.batch_size) {
-                pool.install(|| block.par_iter().map(|pos| !pos.decode().in_check()).collect_into_vec(&mut flags));
-                for (pos, &keep) in block.iter().zip(&flags) {
+                let start = if self.decoded.is_some() {
+                    let start = boards.reserve_block(self.batch_size, block.len());
+                    let dst = &mut boards.storage[start..start + block.len()];
+                    pool.install(|| block.par_iter().zip(dst.par_iter_mut()).map(|(pos, slot)| {
+                        *slot = pos.decode();
+                        !slot.in_check()
+                    }).collect_into_vec(&mut flags));
+                    start
+                } else {
+                    pool.install(|| block.par_iter().map(|pos| !pos.decode().in_check()).collect_into_vec(&mut flags));
+                    0
+                };
+                for (index, (pos, &keep)) in block.iter().zip(&flags).enumerate() {
                     consumed += 1;
                     if !keep {
                         skipped += 1;
@@ -1370,9 +1419,17 @@ impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter
                     }
                     skipped = 0;
                     kept.push(*pos);
+                    if self.decoded.is_some() { boards.rows.push(start + index); }
                     if kept.len() == self.batch_size {
                         self.consumed.store(consumed, Ordering::Release);
+                        if let Some(slot) = &self.decoded {
+                            std::mem::swap(&mut *slot.lock().unwrap(), &mut boards);
+                        }
                         if emit(&kept) { return true; }
+                        if let Some(slot) = &self.decoded {
+                            std::mem::swap(&mut *slot.lock().unwrap(), &mut boards);
+                            boards.rows.clear();
+                        }
                         kept.clear();
                     }
                 }
@@ -1382,14 +1439,17 @@ impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter
     }
 }
 
-fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, records: u64)
+fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, label: &str, records: u64)
     -> Result<CheckFilter<D>, TeacherBatchError>
 {
     let pool = if cfg.skip_in_check {
         Some(Arc::new(rayon::ThreadPoolBuilder::new().num_threads(cfg.threads.max(1))
             .build().map_err(|e| TeacherBatchError::invalid_input(e.to_string()))?))
     } else { None };
-    Ok(CheckFilter { inner, batch_size: cfg.batch_size, records,
+    let decoded = (cfg!(target_arch = "x86_64") && cfg.skip_in_check && cfg.compact_sparse
+        && label.starts_with("halfkahm2_cyf") && cfg.queue_depth > 1 && !cfg.profile_prepare
+        && std::env::var_os("BULLETOU_REDECODE_CHECKED").is_none()).then(DecodedBatch::default);
+    Ok(CheckFilter { inner, batch_size: cfg.batch_size, records, decoded,
         consumed: Arc::new(AtomicUsize::new(0)), pool })
 }
 
@@ -1456,11 +1516,12 @@ where
                     })?;
                 (config.batch_index, base_byte_offset % total_bytes)
             };
-            let loader = check_filter(loader, config, total_bytes / crate::value::loader::hcpe::HCPE_RECORD_SIZE as u64)?;
+            let loader = check_filter(loader, config, input_label, total_bytes / crate::value::loader::hcpe::HCPE_RECORD_SIZE as u64)?;
             let consumed = loader.consumed.clone();
             visit_sfnn_batches(
                 input_getter,
                 input_label,
+                loader.decoded.clone(),
                 loader,
                 format,
                 config,
@@ -1492,6 +1553,7 @@ where
             visit_sfnn_batches(
                 input_getter,
                 input_label,
+                None,
                 loader,
                 format,
                 config,
@@ -1522,6 +1584,7 @@ where
             visit_sfnn_batches(
                 input_getter,
                 input_label,
+                None,
                 loader,
                 format,
                 config,
@@ -1552,11 +1615,12 @@ where
                     (record_index, (record_index as u64) % total_records)
                 }
             };
-            let loader = check_filter(loader, config, total_records)?;
+            let loader = check_filter(loader, config, input_label, total_records)?;
             let consumed = loader.consumed.clone();
             visit_sfnn_batches(
                 input_getter,
                 input_label,
+                loader.decoded.clone(),
                 loader,
                 format,
                 config,
@@ -2739,6 +2803,7 @@ where
 fn visit_sfnn_batches<I, D, P, F, E>(
     input_getter: I,
     input_label: &'static str,
+    decoded: Option<DecodedBatch>,
     loader: D,
     format: DataFormat,
     config: &SfnnTeacherBatchConfig<'_>,
@@ -2804,8 +2869,9 @@ where
                     let batch = match input_label {
                         #[cfg(target_arch = "x86_64")]
                         label if config.compact_sparse && label.starts_with("halfkahm2_cyf") => {
+                            let boards = decoded.as_ref().map(|slot| slot.lock().unwrap());
                             prepare_sfnn_fast_batch_with_compact_bound(
-                                label, batch, config, rayon_pool.as_ref(), cyf_variant_filler(label),
+                                label, batch, boards.as_deref(), config, rayon_pool.as_ref(), cyf_variant_filler(label),
                                 input_size, max_active, 128, sparse_rx.try_recv().unwrap_or_default(),
                             )
                         }
@@ -3104,13 +3170,14 @@ fn prepare_sfnn_fast_batch_from_board_features(
     input_size: usize,
     max_active: usize,
 ) -> FastBatchHost {
-    prepare_sfnn_fast_batch_with_compact_bound(input_label, data, config, pool, fill_features,
+    prepare_sfnn_fast_batch_with_compact_bound(input_label, data, None, config, pool, fill_features,
         input_size, max_active, 128, Default::default())
 }
 
 fn prepare_sfnn_fast_batch_with_compact_bound(
     input_label: &'static str,
     data: &[PackedSfenValue],
+    decoded: Option<&CheckedBoards>,
     config: &SfnnTeacherBatchConfig<'_>,
     pool: Option<&rayon::ThreadPool>,
     fill_features: fn(&ShogiBoard, &mut [i32], &mut [i32]) -> (usize, usize),
@@ -3120,6 +3187,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
     (mut stm, mut nstm): (Vec<i32>, Vec<i32>),
 ) -> FastBatchHost {
     let batch_size = data.len();
+    if let Some(cache) = decoded { assert_eq!(cache.rows.len(), batch_size); }
     let full_max_active = max_active;
     let compact = config.compact_sparse && input_label.starts_with("halfkahm2_cyf") && max_active > 256;
     // A batch exceeding the provisional bound is rebuilt with a larger bound.
@@ -3183,10 +3251,16 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                 targets_chunk[i] = 0.5;
                 continue;
             }
-            let board = pos.decode();
+            let temporary;
+            let board = if let Some(cache) = decoded {
+                &cache.storage[cache.rows[chunk_index * chunk_size + i]]
+            } else {
+                temporary = pos.decode();
+                &temporary
+            };
             let sparse_offset = max_active * i;
             let (stm_count, nstm_count) = fill_features(
-                &board,
+                board,
                 &mut stm_chunk[sparse_offset..sparse_offset + max_active],
                 &mut nstm_chunk[sparse_offset..sparse_offset + max_active],
             );
@@ -3210,9 +3284,9 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
             if compact { local_largest_row = local_largest_row.max(stm_count).max(nstm_count); }
 
             if progress_enabled {
-                let base_bucket = layerstack_bucket.hand_king_bucket_from_board(&board);
+                let base_bucket = layerstack_bucket.hand_king_bucket_from_board(board);
                 if let Some(params) = hard_progress_params {
-                    let progress_value = shogi_sfnn_progress_0_to_255_from_board_with_params(&board, params);
+                    let progress_value = shogi_sfnn_progress_0_to_255_from_board_with_params(board, params);
                     let progress_bucket = shogi_sfnn_progress_bucket_from_value(progress_value, progress_bucket_count);
                     buckets_chunk[i] = (base_bucket * progress_bucket_count + progress_bucket) as i32;
                 } else {
@@ -3224,7 +3298,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                         let progress_slice =
                             &mut active_chunk[progress_offset..progress_offset + SHOGI_SFNN_PROGRESS_MAX_ACTIVE];
                         progress_slice.fill(-1);
-                        ShogiProgressKPAbs::collect_active_indices_from_board(&board, &mut progress_indices);
+                        ShogiProgressKPAbs::collect_active_indices_from_board(board, &mut progress_indices);
                         assert!(
                             progress_indices.len() <= SHOGI_SFNN_PROGRESS_MAX_ACTIVE,
                             "SFNN/{input_label} progress active feature count {} exceeded max_active {}",
@@ -3239,10 +3313,10 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                     // Keep the generic bucket field for consumers using the
                     // process-global classifier. The SFNN trainer uses the
                     // emitted indices and its own fixed classifier instead.
-                    buckets_chunk[i] = layerstack_bucket.bucket_from_board(&board) as i32;
+                    buckets_chunk[i] = layerstack_bucket.bucket_from_board(board) as i32;
                 }
             } else {
-                buckets_chunk[i] = layerstack_bucket.bucket_from_board(&board) as i32;
+                buckets_chunk[i] = layerstack_bucket.bucket_from_board(board) as i32;
             }
             let mut weight = 1.0;
             if let Some(cap) = config.score_drop_abs {
@@ -3388,12 +3462,12 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
         // Keep the previous 256-wide compact layout when it is sufficient;
         // exceptionally crowded batches retain the full-width fallback.
         if compact_bound < 256 {
-            return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, config, pool,
+            return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, decoded, config, pool,
                 fill_features, input_size, full_max_active, 256, (batch.stm, batch.nstm));
         }
         let mut fallback = config.clone();
         fallback.compact_sparse = false;
-        return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, &fallback, pool,
+        return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, decoded, &fallback, pool,
             fill_features, input_size, full_max_active, 256, (batch.stm, batch.nstm));
     }
     if compact {
@@ -3652,7 +3726,7 @@ mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let mut parallel = cfg.clone();
         parallel.threads = 2;
-        let reused = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, &parallel, Some(&pool),
+        let reused = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, None, &parallel, Some(&pool),
             fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE, 128, (vec![123; 256], vec![456; 256]));
         assert_eq!(reused.stm, compact.stm);
         assert_eq!(reused.nstm, compact.nstm);
@@ -3679,7 +3753,7 @@ mod tests {
         assert_eq!(medium_retry.stm[199], 199);
         assert_eq!(medium_retry.nstm[199], 0);
         assert_eq!(medium_retry.weights[1], 0.0);
-        let medium_reference = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, &cfg, None,
+        let medium_reference = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, None, &cfg, None,
             medium, CYF_INPUTS, CYF_MAX_ACTIVE, 256, Default::default());
         assert_eq!(medium_retry.stm, medium_reference.stm);
         assert_eq!(medium_retry.nstm, medium_reference.nstm);
@@ -4010,6 +4084,44 @@ mod tests {
             cfg.dataloader_resume_pos = Some(TeacherDataloaderPos { byte_offset: 120, plies: 0 });
             assert_eq!(read(&cfg, 2).unwrap(), [280, 80]);
         }
+        // Compare the compact producer against an unfiltered stream of exactly
+        // the accepted rows. Distinct kings and scores expose stale board order.
+        let mut other = quiet;
+        other.as_bytes_mut()[0] = 43;
+        other.as_bytes_mut()[32] = 99;
+        assert!(!other.decode().in_check());
+        let collect = |cfg: &SfnnTeacherBatchConfig, n| {
+            let mut rows = Vec::new();
+            let input = crate::game::inputs::ShogiHalfKaHm2CyfOptions::full_threat(true);
+            for_each_sfnn_teacher_fast_batch(input, "halfkahm2_cyf_threat_symdedup", cfg, n, |b| {
+                rows.push((b.batch.stm.clone(), b.batch.nstm.clone(), b.batch.buckets.clone(),
+                    b.batch.targets.clone(), b.dataloader_pos.unwrap().byte_offset));
+                Ok::<(), String>(())
+            }).unwrap();
+            rows
+        };
+        cfg.compact_sparse = true;
+        cfg.threads = 2;
+        cfg.queue_depth = 2;
+        cfg.dataloader_resume_pos = None;
+        write(&[check, quiet, other, check, other, check, quiet, other]);
+        let filtered = collect(&cfg, 3);
+        assert_eq!(filtered.iter().map(|x| x.4).collect::<Vec<_>>(), [120,280,80]);
+        cfg.dataloader_resume_pos = Some(TeacherDataloaderPos { byte_offset: 120, plies: 0 });
+        assert_eq!(collect(&cfg, 2), filtered[1..]);
+        cfg.dataloader_resume_pos = None;
+        cfg.skip_in_check = false;
+        write(&[quiet, other, other, quiet, other]);
+        let mut reference = collect(&cfg, 3);
+        for (a, b) in reference.iter_mut().zip(&filtered) { a.4 = b.4; }
+        assert_eq!(filtered, reference);
+        cfg.skip_in_check = true;
+        // The first accepted board must survive a full ring of rejected rows.
+        write(&[quiet, check, check, check, check, check, check, other]);
+        let mut sparse = collect(&cfg, 1);
+        assert_eq!(sparse[0].4, 0);
+        sparse[0].4 = reference[0].4;
+        assert_eq!(sparse[0], reference[0]);
         let checked_path = tmp_teacher_path("only_check", "bin");
         fs::write(&checked_path, check.as_bytes()).unwrap();
         cfg.teacher = checked_path.to_str().unwrap();
