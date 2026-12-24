@@ -116,8 +116,60 @@ __global__ void sfnn2_sum_i8(const int* indices, const char4* cache, const float
     output[i] = result;
 }
 
+// Accumulate four pairs of FT columns per thread. Bias each byte by 128
+// so two unsigned sums fit in one word without carries (257 * 255 = 65535).
+__device__ __forceinline__ void add_i8x4(unsigned v, unsigned& even, unsigned& odd) {
+    v ^= 0x80808080u;
+    even += v & 0x00ff00ffu;
+    odd += (v >> 8) & 0x00ff00ffu;
+}
+
+__global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
+    const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces) {
+    const int half = w / 2, th = tw / 2;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch * half) return;
+    const int sample = i / half, col = i % half;
+    unsigned xe = 0, xo = 0, ye = 0, yo = 0;
+    int shift = 0;
+    for (int a = 0; a < active; ++a) {
+        const int row = indices[sample * active + a];
+        if (row < 0) break;
+        int x, y;
+        if (row < pieces) { x = row * w + col; y = x + half; }
+        else if (row < pieces + 216720) {
+            if (col >= th) continue;
+            x = pieces * w + (row - pieces) * tw + col; y = x + th;
+        } else if (row < pieces + 216720 + ek) {
+            x = pieces * w + 216720 * tw + (row - pieces - 216720) * w + col; y = x + half;
+        } else {
+            const float4 nan = make_float4(NAN,NAN,NAN,NAN);
+            pre[sample*w+col] = pre[sample*w+col+half] = out[sample*w+side*half+col] = nan;
+            return;
+        }
+        add_i8x4(cache[x], xe, xo);
+        add_i8x4(cache[y], ye, yo);
+        shift += 128;
+    }
+    float xs[4], ys[4], result[4];
+    #pragma unroll
+    for (int k=0;k<4;++k) {
+        const int j = 4*col+k;
+        const int bx = __float2int_rn(fminf(32767.f,fmaxf(-32767.f,bias[j]*256.f)));
+        const int by = __float2int_rn(fminf(32767.f,fmaxf(-32767.f,bias[j+4*half]*256.f)));
+        const int x = static_cast<int16_t>((((k&1)?xo:xe) >> ((k/2)*16)) + bx - shift);
+        const int y = static_cast<int16_t>((((k&1)?yo:ye) >> ((k/2)*16)) + by - shift);
+        xs[k] = x/256.f;
+        ys[k] = y/256.f;
+        result[k] = ((min(255,max(0,x))*min(255,max(0,y))) >> 9) / 128.f;
+    }
+    pre[sample*w+col] = make_float4(xs[0],xs[1],xs[2],xs[3]);
+    pre[sample*w+col+half] = make_float4(ys[0],ys[1],ys[2],ys[3]);
+    out[sample*w+side*half+col] = make_float4(result[0],result[1],result[2],result[3]);
+}
+
 extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
-    BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* cache,
+    BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* cache,
     BulletOuCudaCppI32Buffer* first, BulletOuCudaCppI32Buffer* second,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b,
     size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor) {
@@ -130,11 +182,16 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
         validate_i32_buffer(ctx, first, batch*active, "int8 FT first") ||
         validate_i32_buffer(ctx, second, batch*active, "int8 FT second") ||
         validate_buffer(ctx, a, batch*width, "int8 FT output") || validate_buffer(ctx, b, batch*width, "int8 FT output")) return -1;
+    if (validate_buffer(ctx, output, batch*width, "int8 FT activation")) return -1;
     sfnn2_pack_i8<<<(n+255)/256,256,0,ctx->stream>>>(weights->ptr, reinterpret_cast<signed char*>(cache->ptr),
         pieces*width, 216720*tw, ek*width, shared*width, tw, factor);
     if (check_kernel_launch("int8 FT pack")) return -1;
     for (int side = 0; side < 2; ++side) {
-        sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
+        if (active <= 257)
+            sfnn2_sum_i8_pairs<<<(batch*(width/8)+127)/128,128,0,ctx->stream>>>((side ? second : first)->ptr,
+                reinterpret_cast<const unsigned*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
+                reinterpret_cast<float4*>(output->ptr), side, batch, active, ek, width/4, tw/4, pieces);
+        else sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
             reinterpret_cast<const char4*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
             batch, active, width/4, tw/4, pieces, ek);
         if (check_kernel_launch("int8 FT sum")) return -1;
@@ -713,6 +770,7 @@ __global__ void sfnn2_packed_bias_ek_backward_kernel(const int* indices, const i
         grad = __half2float(rounded) / scale;
     }
     size_t threat_offset = piece_rows * width, ek_offset = threat_offset + 216720 * threat_width;
+    if (!ek_rows) return;
     int n = counts[sample];
     if (n < 0) {
         for (size_t a = 0; a < active; ++a) {
@@ -797,11 +855,71 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
     }
 }
 
+// Each block handles adjacent pairs of columns within a single row.
+// Schedule columns of a row next to each other so the index and upstream
+// gradient reads can share cache lines across blocks, independent of width.
+template<bool Half>
+__global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input,
+    const int* positions, const int* offsets, float2* output, unsigned width, unsigned tw, float scale) {
+    const unsigned tiles = (tw/2 + blockDim.x - 1)/blockDim.x;
+    const unsigned row = blockIdx.x / tiles;
+    const unsigned col = (blockIdx.x % tiles) * blockDim.x + threadIdx.x;
+    if (col >= tw / 2) return;
+    const int begin = offsets[row], end = offsets[row+1];
+    if (begin == end) return;
+    const unsigned src = col < tw/4 ? col : col + (width-tw)/4;
+    float2 accum[4] = {};
+    int k = begin;
+    for (; k + 3 < end; k += 4) {
+        #pragma unroll
+        for (int j=0; j<4; ++j) {
+            const unsigned i = positions[k+j]*(width/2)+src;
+            const float2 g = Half ? __half22float2(half_input[i]) : input[i];
+            accum[j].x += g.x;
+            accum[j].y += g.y;
+        }
+    }
+    for (; k < end; ++k) {
+        const unsigned i = positions[k]*(width/2)+src;
+        const float2 g = Half ? __half22float2(half_input[i]) : input[i];
+        accum[0].x += g.x;
+        accum[0].y += g.y;
+    }
+    float2& out = output[row*(tw/2)+col];
+    out.x += ((accum[0].x+accum[1].x)+(accum[2].x+accum[3].x))*scale;
+    out.y += ((accum[0].y+accum[1].y)+(accum[2].y+accum[3].y))*scale;
+}
+
+// For unsampled batches the inverse gather can consume the derivative
+// directly in its target precision. Bias always uses the unrounded values.
+template<bool Half>
+__global__ void sfnn2_activation_to_gather(const float* pre, const float* upstream, float* grad,
+    __half* rounded, float* bias, unsigned long long* counts, unsigned batch, unsigned width, unsigned side) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch * (width/2)) return;
+    const unsigned half = width/2, sample = i/half, col = i%half;
+    const unsigned j = sample*width+col;
+    const float x=pre[j], y=pre[j+half], g=upstream[j+side*half];
+    constexpr float cap = 255.f/256.f;
+    const bool valid = isfinite(x) && isfinite(y);
+    const float dx = !valid ? NAN : (x>0.f && x<cap) ? g*fminf(cap,fmaxf(0.f,y)) : 0.f;
+    const float dy = !valid ? NAN : (y>0.f && y<cap) ? g*fminf(cap,fmaxf(0.f,x)) : 0.f;
+    atomicAdd(bias+col,dx);
+    atomicAdd(bias+col+half,dy);
+    if constexpr (Half) {
+        rounded[j] = sfnn_scaled_half_gradient(dx,16384.f*batch,counts);
+        rounded[j+half] = sfnn_scaled_half_gradient(dy,16384.f*batch,counts);
+    } else {
+        grad[j] = dx;
+        grad[j+half] = dy;
+    }
+}
+
 extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int half_grad, int trailing_padding,
-    int defer_shared, int compute_bias) {
+    int defer_shared, int compute_bias, BulletOuCudaCppF32Buffer* pre, BulletOuCudaCppF32Buffer* incoming, int side) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
@@ -822,17 +940,19 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     const bool supported_width = width == 1024 || width == 1536 || width == 2048 || width == 2304;
     bool gather_piece = defer_shared && trailing_padding && piece_rows == 73305 && supported_width && batch >= 1024
         && active <= 256 && std::getenv("BULLETOU_PACKED_PIECE_SCATTER") == nullptr;
+    const bool compact = !ek_rows && threat_width % 4 == 0 && !std::getenv("BULLETOU_THREAT_SCATTER");
+    const size_t inverse_rows = piece_rows + (compact ? 216720 : 0);
     if (gather_piece) {
-        const size_t prefix_blocks = (piece_rows + 1023) / 1024;
+        const size_t prefix_blocks = (inverse_rows + 1023) / 1024;
         size_t requested = 0;
         const auto charge = [&](size_t capacity, size_t need, size_t size) {
             if (capacity < need) requested += need * size;
         };
-        charge(ctx->sfnn_inverse_counts_len, piece_rows, sizeof(int));
-        charge(ctx->sfnn_inverse_offsets_len, piece_rows + 1, sizeof(int));
+        charge(ctx->sfnn_inverse_counts_len, inverse_rows, sizeof(int));
+        charge(ctx->sfnn_inverse_offsets_len, inverse_rows + 1, sizeof(int));
         charge(ctx->sfnn_inverse_block_sums_len, prefix_blocks, sizeof(int));
         charge(ctx->sfnn_inverse_block_offsets_len, prefix_blocks + 1, sizeof(int));
-        charge(ctx->sfnn_inverse_write_counters_len, piece_rows, sizeof(int));
+        charge(ctx->sfnn_inverse_write_counters_len, inverse_rows, sizeof(int));
         charge(ctx->sfnn_inverse_positions_len, batch * active, sizeof(int));
         if (half_grad) charge(ctx->sfnn_ft_half_grads_len, 2 * ((batch * width + 1) / 2), sizeof(__half));
         if (requested) {
@@ -854,7 +974,8 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
             if (prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
         }
     }
-    bool split = gather_piece && width == 1536 && threat_width == 512 &&
+    const bool gather_threat = gather_piece && compact;
+    bool split = gather_piece && !gather_threat && width == 1536 && threat_width == 512 &&
         (batch == 65536 || std::getenv("BULLETOU_PACKED_SPLIT_BACKWARD_TEST") != nullptr) &&
         std::getenv("BULLETOU_PACKED_SPLIT_BACKWARD_REFERENCE") == nullptr;
     const size_t split_need = batch * (active + 1);
@@ -879,7 +1000,27 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
             else ctx->sfnn2_packed_backward_scratch_len = split_need;
         }
     }
-    if (split) {
+    if (pre) {
+        if (!compute_bias || side < 0 || side > 1 || pre == upstream || incoming == upstream ||
+            validate_buffer(ctx,pre,batch*width,"packed FT preactivation") ||
+            validate_buffer(ctx,incoming,batch*width,"packed FT incoming gradient"))
+            return fail_message("invalid FT gather activation");
+        auto derive = [&](auto mode) {
+            sfnn2_activation_to_gather<decltype(mode)::value><<<(batch*(width/2)+255)/256,256,0,ctx->stream>>>(
+                pre->ptr,incoming->ptr,upstream->ptr,ctx->sfnn_ft_half_grads,bias_gradient->ptr,
+                ctx->sfnn_ft_half_grad_clipped,batch,width,side);
+        };
+        // On workspace fallback leave conversion to the original scatter kernel.
+        if (gather_threat && half_grad) derive(std::true_type{}); else derive(std::false_type{});
+        if (check_kernel_launch("packed FT activation to gather")) return -1;
+        compute_bias = 0;
+    }
+    if (gather_threat) {
+        if (!pre && (compute_bias || half_grad))
+            sfnn2_packed_bias_ek_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,nullptr,nullptr,
+                upstream->ptr,gradients->ptr,bias_gradient->ptr,batch,active,width,threat_width,piece_rows,0,
+                half_grad,compute_bias,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr);
+    } else if (split) {
         int samples = 0, threats = 0;
         if (block_count_1d(batch,256,&samples,"packed backward extract") ||
             block_count_1d(batch*threat_width,256,&threats,"packed backward threat")) return -1;
@@ -888,7 +1029,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         sfnn2_packed_extract_ek_rows_kernel<<<samples,256,0,ctx->stream>>>(indices->ptr,ek,counts,
             batch,active,piece_rows,ek_rows);
         if (check_kernel_launch("packed backward extract")) return -1;
-        sfnn2_packed_bias_ek_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,ek,counts,
+        if (ek_rows || compute_bias || half_grad) sfnn2_packed_bias_ek_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,ek,counts,
             upstream->ptr,gradients->ptr,bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,
             half_grad,compute_bias,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr);
         if (check_kernel_launch("packed backward bias and EK")) return -1;
@@ -900,7 +1041,24 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         gather_piece && half_grad ? ctx->sfnn_ft_half_grads : nullptr,compute_bias);
     if (check_kernel_launch("SFNN2 packed FT backward")) return -1;
     if (gather_piece) {
-        if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, piece_rows)) return -1;
+        if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, inverse_rows)) return -1;
+        if (gather_threat) {
+            auto launch = [&](auto mode, size_t first, size_t rows, size_t stride) {
+                constexpr unsigned threads = 128;
+                const unsigned blocks = rows*((stride/2+threads-1)/threads);
+                sfnn2_gather_rows<decltype(mode)::value><<<blocks,threads,0,ctx->stream>>>(
+                    reinterpret_cast<const float2*>(upstream->ptr),reinterpret_cast<const __half2*>(ctx->sfnn_ft_half_grads),
+                    ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+first,
+                    reinterpret_cast<float2*>(gradients->ptr+first*width),width,stride,
+                    half_grad ? 1.f/(16384.f*static_cast<float>(batch)) : 1.f);
+            };
+            auto gather = [&](auto mode) {
+                launch(mode,0,piece_rows,width);
+                launch(mode,piece_rows,216720,threat_width);
+            };
+            if (half_grad) gather(std::true_type{}); else gather(std::false_type{});
+            return check_kernel_launch("packed FT inverse piece and threat gather");
+        }
         const dim3 gather_block(64,4);
         if (half_grad) {
             const dim3 gather_grid((piece_rows + 3) / 4, (width + 127) / 128);
