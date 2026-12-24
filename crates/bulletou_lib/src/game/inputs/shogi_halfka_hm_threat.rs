@@ -542,6 +542,7 @@ pub(super) fn for_each_attack<F: FnMut(Square)>(
     for_each_attack_impl::<false, _>(pt, color, from, occ, callback);
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn for_each_occupied_attack<F: FnMut(Square)>(
     pt: PieceType, color: Color, from: Square, occ: &Occupied, callback: F,

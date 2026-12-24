@@ -3,7 +3,7 @@
 use super::SparseInputType;
 use super::shogi_halfka::is_hm_mirror;
 use super::shogi_halfka_hm2::{fill_halfka_hm2_grouped, group_board_squares, HALFKA_HM2_DIMENSIONS};
-use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_occupied_attack, normalize_sq, Occupied, ThreatClass, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
+use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_attack, normalize_sq, Occupied, ThreatClass, NUM_ATTACK_PATTERNS, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
 use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
 
 const THREAT_WIDTHS: [usize; 9] = crate::sfnn2_threat::ATTACK_COUNTS;
@@ -125,6 +125,70 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
     fill_cyf::<false>(board, stm, nstm, threat, nee, ek)
 }
 
+// All four orientations share the same physical attack. Store the index
+// within the attacker's class and the oriented tie-break for SymDedup.
+const REVERSED: u16 = 1 << 15;
+#[derive(Clone, Copy, Default)]
+struct ThreatEdge {
+    offset: [u16; 4],
+    reverse: u16,
+    to: u8,
+    next: u8,
+}
+
+#[derive(Default)]
+struct ThreatAttacks {
+    mask: u128,
+    edges: Vec<ThreatEdge>,
+}
+
+static THREAT_EDGES: std::sync::LazyLock<Vec<ThreatAttacks>> = std::sync::LazyLock::new(|| {
+    let mut table = Vec::new();
+    table.resize_with(NUM_ATTACK_PATTERNS * 81, ThreatAttacks::default);
+    let orders = &*ATTACK_ORDER_TABLE;
+    let offsets = &*FROM_OFFSET_TABLE;
+    for pt in 1..=PieceType::Dragon as u8 {
+        let pt = PieceType::from_u8(pt);
+        let Some(class) = ThreatClass::from_piece_type(pt) else { continue };
+        for color in [Color::Black, Color::White] {
+            let pattern = attack_pattern_id(class, color);
+            for from in 0..81u8 {
+                let row = &mut table[pattern * 81 + from as usize];
+                if !row.edges.is_empty() { continue; }
+                let mut targets = Vec::new();
+                for_each_attack(pt, color, Square(from), &Occupied::from_bits(0), |sq| targets.push(sq));
+                for (i, &Square(to)) in targets.iter().enumerate() {
+                    // With one blocker the remaining squares on that ray disappear.
+                    // Other rays follow in the original enumeration order.
+                    let mut count = 0;
+                    for_each_attack(pt, color, Square(from),
+                        &Occupied::from_bits(1 << to), |_| count += 1);
+                    let next = (i + 1 + targets.len() - count) as u8;
+                    row.mask |= 1 << to;
+                    let mut edge = ThreatEdge { to, next, ..Default::default() };
+                    for (v, norm) in NORMALIZED.iter().enumerate() {
+                        let a = norm[from as usize];
+                        let b = norm[to as usize];
+                        let p = attack_pattern_id(class, if v < 2 { color } else { color.opponent() });
+                        let order = orders.get(p, a, b);
+                        assert_ne!(order, u8::MAX);
+                        let offset = offsets.get(p, a) + order as usize;
+                        assert!(offset < REVERSED as usize);
+                        edge.offset[v] = offset as u16 | if a.index() < b.index() { REVERSED } else { 0 };
+                    }
+                    // The forward ray is unobstructed, so the reverse attack
+                    // needs only the target's empty-board movement pattern.
+                    for p in 0..NUM_ATTACK_PATTERNS {
+                        if orders.get(p, Square(to), Square(from)) != u8::MAX { edge.reverse |= 1 << p; }
+                    }
+                    row.edges.push(edge);
+                }
+            }
+        }
+    }
+    table
+});
+
 fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32],
     threat: bool, nee: bool, ek: bool) -> (usize, usize) {
     assert!(!nee || threat, "CYF NEE requires ThreatFull");
@@ -151,44 +215,36 @@ fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
     if threat {
         let occ = Occupied::from_bits(occupied);
         let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
-        let norm = [0, 1].map(|v| &NORMALIZED[2 * usize::from(views[v] != Color::Black) + usize::from(mirrors[v])]);
-        let offsets = &*FROM_OFFSET_TABLE;
-        let orders = &*ATTACK_ORDER_TABLE;
+        let orientation = [0, 1].map(|v| 2 * views[v] as usize + usize::from(mirrors[v]));
+        let table = &*THREAT_EDGES;
         for raw in occ.squares() {
             let from = Square(raw);
             let attacker = board.piece_on(from);
             let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
             let class = ac as usize;
-            let attacker_prefix = THREAT_PREFIX[class];
-            let from_norm = [norm[0][from.index()], norm[1][from.index()]];
-            let attack_patterns = [attack_pattern_id(ac, if views[0] == Color::Black { attacker.color } else { attacker.color.opponent() }),
-                attack_pattern_id(ac, if views[1] == Color::Black { attacker.color } else { attacker.color.opponent() })];
-            let from_offsets = [offsets.get(attack_patterns[0], from_norm[0]), offsets.get(attack_patterns[1], from_norm[1])];
-            for_each_occupied_attack(attacker.piece_type, attacker.color, from, &occ, |to| {
-                let target = board.piece_on(to);
-                let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { return };
-                // The forward attack already guarantees an unobstructed ray.
-                // A reverse lookup on the empty board therefore suffices.
+            let pattern = attack_pattern_id(ac, attacker.color);
+            let row = &table[pattern * 81 + from.index()];
+            if row.mask & occupied == 0 { continue; }
+            let mut i = 0;
+            while let Some(edge) = row.edges.get(i) {
+                if occupied & (1 << edge.to) == 0 { i += 1; continue; }
+                i = edge.next as usize;
+                let target = board.piece_on(Square(edge.to));
+                let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { continue };
                 let mutual = SYMDEDUP && class <= dc as usize
-                    && orders.get(attack_pattern_id(dc, target.color), to, from) != u8::MAX;
-                if mutual && class < dc as usize { return; }
+                    && edge.reverse & (1 << attack_pattern_id(dc, target.color)) != 0;
+                if mutual && class < dc as usize { continue; }
                 for (v, &view) in views.iter().enumerate() {
                     let a_side = usize::from(attacker.color != view);
                     let d_side = usize::from(target.color != view);
                     if nee && a_side == 1 && d_side == 1 { continue; }
-                    let to_n = norm[v][to.index()];
-                    // Same class: compare only AFTER rotation and king file mirroring.
-                    // The retained direction may differ between perspectives.
-                    if mutual && from_norm[v].index() < to_n.index() { continue; }
-                    let base = a_side * (THREAT_INPUTS / 2) + attacker_prefix
+                    let oriented = edge.offset[orientation[v]];
+                    if mutual && oriented & REVERSED != 0 { continue; }
+                    let base = a_side * (THREAT_INPUTS / 2) + THREAT_PREFIX[class]
                         + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
-                    let order = orders.get(attack_patterns[v], from_norm[v], to_n);
-                    debug_assert_ne!(order, u8::MAX);
-                    let index = base + from_offsets[v] + order as usize;
-                    debug_assert!(index < THREAT_INPUTS);
-                    emit(v, HALFKA_HM2_DIMENSIONS + index);
+                    emit(v, HALFKA_HM2_DIMENSIONS + base + usize::from(oriented & !REVERSED));
                 }
-            });
+            }
         }
     }
     if ek {
@@ -210,6 +266,48 @@ fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
 mod tests {
     use super::*;
     use crate::shogi::types::Piece;
+
+    #[test]
+    fn threat_table_preserves_ray_order_and_orientation() {
+        use super::super::shogi_halfka_hm_threat::for_each_occupied_attack;
+        for pt in 1..=PieceType::Dragon as u8 {
+            let pt = PieceType::from_u8(pt);
+            let Some(class) = ThreatClass::from_piece_type(pt) else { continue };
+            for color in [Color::Black, Color::White] {
+                for from in (0..81).map(Square) {
+                    let row = &THREAT_EDGES[attack_pattern_id(class, color) * 81 + from.index()];
+                    for mask in [0, u128::MAX, 0x0123_4567_89ab_cdef_1234, 0xaaaa_aaaa_aaaa_aaaa_aaaa] {
+                        let mut expected = Vec::new();
+                        for_each_occupied_attack(pt, color, from, &Occupied::from_bits(mask), |to| expected.push(to));
+                        let mut actual = Vec::new();
+                        let mut i = 0;
+                        while let Some(edge) = row.edges.get(i) {
+                            assert!(i < edge.next as usize && edge.next as usize <= row.edges.len());
+                            if mask & (1 << edge.to) == 0 { i += 1; continue; }
+                            actual.push(Square(edge.to));
+                            i = edge.next as usize;
+                        }
+                        assert_eq!(expected, actual);
+                        assert_eq!(mask & row.mask == 0, expected.is_empty());
+                    }
+                    for edge in &row.edges {
+                        for view in [Color::Black, Color::White] {
+                            for mirror in [false, true] {
+                                let a = normalize_sq(from, view, mirror);
+                                let b = normalize_sq(Square(edge.to), view, mirror);
+                                let p = attack_pattern_id(class, if view == Color::Black { color } else { color.opponent() });
+                                let value = edge.offset[2 * view as usize + mirror as usize];
+                                assert_eq!(value & REVERSED != 0, a.index() < b.index());
+                                assert_eq!(usize::from(value & !REVERSED),
+                                    FROM_OFFSET_TABLE.get(p, a) + ATTACK_ORDER_TABLE.get(p, a, b) as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn threat_rows(board: &ShogiBoard, symdedup: bool) -> [Vec<usize>; 2] {
         let mut stm = [0; CYF_MAX_ACTIVE];
         let mut nstm = [0; CYF_MAX_ACTIVE];
