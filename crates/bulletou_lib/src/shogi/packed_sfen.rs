@@ -345,11 +345,45 @@ fn huffman_index_to_piece_type(idx: usize) -> PieceType {
     }
 }
 
+// Both board and hand symbols fit in eight bits, including color and promotion.
+// Generate the lookup table from the bit decoder to keep one source of truth.
+type Symbols = [(Piece, bool, u8); 256];
+
+fn symbol_table(decode: fn(&mut BitStream) -> (Piece, bool)) -> Symbols {
+    std::array::from_fn(|byte| {
+        let data = [byte as u8];
+        let mut stream = BitStream::new(&data);
+        let (piece, boxed) = decode(&mut stream);
+        (piece, boxed, stream.cursor() as u8)
+    })
+}
+
+#[inline]
+fn next_symbol(stream: &mut BitStream, table: &Symbols) -> Option<(Piece, bool)> {
+    let i = stream.bit_cursor / 8;
+    let bytes = stream.data.get(i..i + 2)?;
+    let window = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let index = (window >> (stream.bit_cursor % 8)) as u8;
+    let (piece, boxed, bits) = table[index as usize];
+    stream.bit_cursor += bits as usize;
+    Some((piece, boxed))
+}
+
 /// 盤上の駒をデコード
 ///
 /// YaneuraOu sfen_packer.cpp の read_board_piece_from_stream() に準拠。
 /// 形式: Huffman符号 + 成りbit(金以外) + 先後bit
+#[inline]
 pub(crate) fn decode_board_piece(stream: &mut BitStream) -> Piece {
+    static BOARD: std::sync::LazyLock<Symbols> =
+        std::sync::LazyLock::new(|| symbol_table(|s| (decode_board_piece_bits(s), false)));
+    match next_symbol(stream, &BOARD) {
+        Some((piece, _)) => piece,
+        None => decode_board_piece_bits(stream),
+    }
+}
+
+fn decode_board_piece_bits(stream: &mut BitStream) -> Piece {
     // Huffman 符号をデコードして駒種を取得
     let mut code = 0u32;
     let mut bits = 0u8;
@@ -393,7 +427,13 @@ pub(crate) fn decode_board_piece(stream: &mut BitStream) -> Piece {
 ///
 /// 戻り値: (駒, 駒箱フラグ)
 /// - 駒箱フラグが true の場合、その駒は持ち駒ではなく駒箱の駒
+#[inline]
 pub(crate) fn decode_hand_piece(stream: &mut BitStream) -> (Piece, bool) {
+    static HAND: std::sync::LazyLock<Symbols> = std::sync::LazyLock::new(|| symbol_table(decode_hand_piece_bits));
+    next_symbol(stream, &HAND).unwrap_or_else(|| decode_hand_piece_bits(stream))
+}
+
+fn decode_hand_piece_bits(stream: &mut BitStream) -> (Piece, bool) {
     // 手駒の Huffman 符号は盤上より1ビット少ない（bit0 を省略）
     let mut code = 0u32;
     let mut bits = 0u8;
@@ -467,6 +507,25 @@ impl crate::value::loader::LoadableDataType for PackedSfenValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_tables_match_bit_decoder_at_every_alignment() {
+        for word in 0..=u16::MAX {
+            let data = word.to_le_bytes();
+            for offset in 0..=16 {
+                let mut fast = BitStream::new(&data);
+                let mut slow = BitStream::new(&data);
+                fast.bit_cursor = offset;
+                slow.bit_cursor = offset;
+                assert_eq!(decode_board_piece(&mut fast), decode_board_piece_bits(&mut slow));
+                assert_eq!(fast.cursor(), slow.cursor());
+                fast.bit_cursor = offset;
+                slow.bit_cursor = offset;
+                assert_eq!(decode_hand_piece(&mut fast), decode_hand_piece_bits(&mut slow));
+                assert_eq!(fast.cursor(), slow.cursor());
+            }
+        }
+    }
 
     #[test]
     fn test_packed_sfen_value_size() {
