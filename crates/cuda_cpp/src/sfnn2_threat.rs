@@ -863,6 +863,68 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn packed_ranger_and_norm_match_scalar_reference() {
+        let ctx = Context::new(0).unwrap();
+        let shape = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
+            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        // Five input rows contributing to the same output column.
+        let ek = 4 + 216720 * 2;
+        let indices = [0, 4, ek, ek + 4, ek + 8];
+        let mut host = vec![0.; shape.weight_elements().unwrap()];
+        let mut w = [0.1_f64, -0.2, 0.3, -0.4, 0.5];
+        for (&i, &x) in indices.iter().zip(&w) { host[i] = x as f32; }
+        let mut ft = PackedFtRunner::new(&ctx, shape, &host, &[0.; 4]).unwrap();
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+            physical_decay: 0., shared_decay: 0. };
+        let mut slow = w;
+        let mut m = [0_f64; 5];
+        let mut v = [0_f64; 5];
+        let mut g = vec![0.; host.len()];
+        for step in 1..=12_i32 {
+            let lr = 0.0002 + 0.00005 * f64::from(step);
+            let norm = w.iter().map(|x| x*x).sum::<f64>().sqrt();
+            let b1 = 0.99_f64;
+            let b2 = 0.999_f64;
+            let t = f64::from(step);
+            let limit = 2. / (1. - b2) - 1.;
+            let rho = limit - 2. * t / (b2.powi(-step) - 1.);
+            for (j, &i) in indices.iter().enumerate() {
+                let grad = 0.13 * (j+1) as f64 - 0.025 * t;
+                g[i] = grad as f32;
+                m[j] = b1 * m[j] + (1. - b1) * grad;
+                v[j] = b2 * v[j] + (1. - b2) * grad * grad;
+                let mut direction = m[j] / (1. - b1.powi(step));
+                if rho > 5. {
+                    let r = (rho-4.) * (rho-2.) * limit / ((limit-4.) * (limit-2.) * rho);
+                    direction *= (r * (1. - b2.powi(step))).sqrt() / (v[j].sqrt() + 1e-8);
+                }
+                w[j] *= 1. - lr * 0.2 * (1. - 1. / (norm + 1e-8));
+                w[j] -= lr * [0.25, 0.5, 1., 1., 1.][j] * direction;
+                if step % 6 == 0 {
+                    slow[j] = (slow[j] + w[j]) / 2.;
+                    w[j] = slow[j];
+                }
+            }
+            ft.gradients.upload(&ctx, &g).unwrap();
+            ft.bias_gradient.upload(&ctx, &[0.; 4]).unwrap();
+            ft.gradient_ready = true;
+            ft.regularize(&ctx, 0.2 * lr as f32).unwrap();
+            let params = RangerUpdateParams { radam: RAdamUpdateParams { step: step as u64,
+                learning_rate: lr as f32, beta1: 0.99, ..Default::default() }, ..Default::default() };
+            ft.step_with_params(&ctx, params, groups, false).unwrap();
+            let actual = ft.weights.download(&ctx).unwrap();
+            let actual_slow = ft.weight_optimizer.slow_params.download(&ctx).unwrap();
+            for (j, &i) in indices.iter().enumerate() {
+                for (got, expected) in [(actual[i], w[j]), (actual_slow[i], slow[j])] {
+                    assert!((f64::from(got) - expected).abs() < 1e-6,
+                        "step {step}, group {j}: {got} vs {expected}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn norm_loss_uses_output_groups_including_compact_and_shared_rows() {
         let ctx = Context::new(0).unwrap();
         let shape = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
