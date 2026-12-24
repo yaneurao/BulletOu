@@ -67,17 +67,22 @@ __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
 
 // Build a per-update int8 copy after adding the shared rows. The optimizer
 // continues to own the original FP32 weights and gradients.
-__global__ void sfnn2_pack_i8(const float* weights, signed char* cache,
+// Widths are multiples of eight. Use four weights per thread and
+// compute the shared-row address only once per vector.
+__global__ void sfnn2_pack_i8(const float4* weights, char4* cache,
     size_t pieces, size_t threats, size_t ek, size_t shared, size_t tw, bool factor) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t physical = pieces + threats + ek;
     if (i >= physical) return;
-    float x = weights[i];
-    if (i < pieces && shared)
-        x += weights[physical + i % shared];
-    else if (i >= pieces && i < pieces + threats && factor)
-        x += weights[physical + shared + sfnn2_threat_pair((i - pieces) / tw) * tw + (i - pieces) % tw];
-    cache[i] = static_cast<signed char>(sfnn2_packed_weight(x, 2));
+    float4 x = weights[i];
+    if ((i < pieces && shared) || (i >= pieces && i < pieces + threats && factor)) {
+        const size_t j = i < pieces ? i % shared
+            : shared + sfnn2_threat_pair((i - pieces) / tw) * tw + (i - pieces) % tw;
+        const float4 y = weights[physical + j];
+        x.x += y.x; x.y += y.y; x.z += y.z; x.w += y.w;
+    }
+    const auto q = [](float value) { return static_cast<signed char>(sfnn2_packed_weight(value, 2)); };
+    cache[i] = make_char4(q(x.x), q(x.y), q(x.z), q(x.w));
 }
 
 __global__ void sfnn2_sum_i8(const int* indices, const char4* cache, const float* bias, float4* output,
@@ -183,8 +188,9 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
         validate_i32_buffer(ctx, second, batch*active, "int8 FT second") ||
         validate_buffer(ctx, a, batch*width, "int8 FT output") || validate_buffer(ctx, b, batch*width, "int8 FT output")) return -1;
     if (validate_buffer(ctx, output, batch*width, "int8 FT activation")) return -1;
-    sfnn2_pack_i8<<<(n+255)/256,256,0,ctx->stream>>>(weights->ptr, reinterpret_cast<signed char*>(cache->ptr),
-        pieces*width, 216720*tw, ek*width, shared*width, tw, factor);
+    sfnn2_pack_i8<<<(n/4+255)/256,256,0,ctx->stream>>>(
+        reinterpret_cast<const float4*>(weights->ptr), reinterpret_cast<char4*>(cache->ptr),
+        pieces*width/4, 216720*tw/4, ek*width/4, shared*width/4, tw/4, factor);
     if (check_kernel_launch("int8 FT pack")) return -1;
     for (int side = 0; side < 2; ++side) {
         if (active <= 257)
