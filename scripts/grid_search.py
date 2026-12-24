@@ -220,7 +220,7 @@ EPOCH_SETTING_KEYS = {
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
     "sfnn_l1_revive_contribution_threshold", "sfnn_l2_revive_contribution_threshold",
     "sfnn_ft_factorizer", "all_optim",
-    "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
+    "ft_bucket_lr_mult", "threat_lr_mult", "ft_grad_keep", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_bn_qat", "sfnn_bn_qat_freeze_stats",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
@@ -264,6 +264,9 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
             elif key in ("save_rate", "sfnn_l1_revive_lr_suppress_sb"):
                 if type(item) is not int or item < 0:
                     raise ValueError(f"{key}.{name} must be a nonnegative integer")
+            elif key == "ft_grad_keep":
+                if type(item) not in (int, float) or not math.isfinite(item) or not 0.05 <= item <= 1.0:
+                    raise ValueError(f"{key}.{name} must be in [0.05, 1.0]")
             elif key == "sfnn_l1_factorizer":
                 if item not in ("axis", "shared", "pair"):
                     raise ValueError(f"{key}.{name} must be axis/shared/pair")
@@ -372,6 +375,9 @@ def check_settings(settings: dict) -> None:
     for key in ("ft_bucket_lr_mult", "threat_lr_mult"):
         if key in settings and (type(settings[key]) not in (float, int) or not math.isfinite(settings[key]) or settings[key] < 0):
             raise ValueError(f"{key} must be finite and nonnegative")
+    keep = settings.get("ft_grad_keep", 1.0)
+    if type(keep) not in (int, float) or not math.isfinite(keep) or not 0.05 <= keep <= 1.0:
+        raise ValueError("ft_grad_keep must be in [0.05, 1.0]")
     k = settings.get("bce_error_weight_k", 0)
     if isinstance(k, bool) or not isinstance(k, (int, float)) or not math.isfinite(k) or k < 0:
         raise ValueError("bce_error_weight_k must be finite and >= 0")

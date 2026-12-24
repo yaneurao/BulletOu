@@ -17,6 +17,14 @@ import grid_search as grid
 
 
 class GridSearchTests(unittest.TestCase):
+    def test_ft_grad_keep_epoch_schedule(self):
+        schedule = {"epoch1": 1.0, "epoch3": 0.5, "epoch5": 1.0}
+        for epoch, expected in [(1, 1.0), (2, 1.0), (3, 0.5), (4, 0.5), (5, 1.0)]:
+            self.assertEqual(grid.resolve_epoch_settings({"ft_grad_keep": schedule}, epoch)["ft_grad_keep"], expected)
+        for bad in (0.049, 1.01, True, "0.5"):
+            with self.assertRaises(ValueError):
+                grid.resolve_epoch_settings({"ft_grad_keep": {"epoch1": 1.0, "epoch3": bad}}, 1)
+
     def test_sfnnv20_teacher_epoch_schedule(self):
         schedule = {"epoch1": "old", "epoch9": "new", "epoch11": "old"}
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8", "teacher": schedule}
@@ -1546,6 +1554,20 @@ class GridSearchTests(unittest.TestCase):
             self.assertEqual(grid.trial_dir(self.output, before), grid.trial_dir(self.output, after))
             self.assertEqual(after["settings"]["teacher"], teacher)
             self.assertEqual(after["epoch_settings"]["1"]["settings"]["teacher"], self.common["teacher"])
+
+    def test_resume_adds_ft_grad_schedule_to_existing_trial(self):
+        self.common.update({"arch": "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_64_k4k4",
+                            "sfnn_threat_width": 512, "sfnn_threat_factorizer": True})
+        grid.atomic_json(self.settings_path, self.common)
+        argv, old = self.saved_scale_grid()
+        schedule = {"epoch1": 1.0, "epoch3": 0.5}
+        grid.atomic_json(self.settings_path, {**self.common, "ft_grad_keep": schedule})
+        requested = grid.make_plan(grid.parse_args([*argv, "--resume"]))
+        merged, selected = grid.plan_resume(self.output, old, requested)
+        self.assertEqual(selected, {1, 2, 3})
+        for before, after in zip(old["trials"], merged["trials"]):
+            self.assertEqual(grid.trial_dir(self.output, before), grid.trial_dir(self.output, after))
+            self.assertEqual(after["settings"]["ft_grad_keep"], schedule)
 
     def test_resume_common_changes_preserve_historical_epochs_and_original_launch(self):
         argv, old = self.saved_scale_grid()

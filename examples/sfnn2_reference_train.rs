@@ -514,7 +514,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         const EPOCH_ALLOWED: &[&str] = &["teacher", "lr", "lr_min", "save_rate", "superbatches", "warmup", "sfnn_qat", "ft_bucket_lr_mult",
-            "threat_lr_mult", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
+            "threat_lr_mult", "ft_grad_keep", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
             "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
@@ -742,15 +742,16 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 make_sfnn2_runner(&ctx, arch, b.layout.batch_size, model_active,
                     identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?
             });
-            runner.as_ref().unwrap().set_ft_gradient_sampling(&ctx, args.ft_grad_keep, args.teacher_shuffle_seed)
-                .map_err(|e| e.to_string())?;
-            if args.ft_grad_keep < 1.0 { eprintln!("  SFNN2 FT gradient sampling: keep={} seed={}", args.ft_grad_keep, args.teacher_shuffle_seed); }
         }
         let step = losses.len() + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
         if cached_epoch_args.as_ref().is_none_or(|(epoch, _)| *epoch != position.epoch) {
             let at = args_at_epoch(args, position.epoch)?;
             let r = runner.as_ref().unwrap();
+            if cached_epoch_args.as_ref().is_none_or(|(_, previous)| previous.ft_grad_keep != at.ft_grad_keep) {
+                r.set_ft_gradient_sampling(&ctx, at.ft_grad_keep, at.teacher_shuffle_seed).map_err(|e| e.to_string())?;
+                eprintln!("  SFNN2 FT gradient sampling: keep={} seed={}", at.ft_grad_keep, at.teacher_shuffle_seed);
+            }
             r.set_ft_half_moments(&ctx, at.sfnn_ft_fp16_moments).map_err(|e| e.to_string())?;
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
             eprintln!("  SFNN2 epoch {}: fake quantization={}, exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
@@ -2258,32 +2259,40 @@ mod tests {
         if let Ok(keep) = std::env::var("BULLETOU_PACKED_TEST_FT_GRAD_KEEP") {
             args.ft_grad_keep = keep.parse().unwrap();
         }
+        let scheduled = std::env::var_os("BULLETOU_PACKED_TEST_FT_GRAD_SCHEDULE").is_some();
+        if scheduled {
+            args.epoch_settings_json = Some(r#"{"ft_grad_keep":{"epoch1":1.0,"epoch3":0.5}}"#.into());
+            args.max_epochs = Some(2);
+        }
         let factorizer = args.sfnn_threat_factorizer;
         let identity = ReferenceArgs { arch: CYF_ARCH.into(), teacher: teacher.clone(), progress_bin: progress,
             steps: 2, batch_size: 32, lr: 0.001, device: 0, seed: 1, score_drop_abs: 0,
             checkpoint_out: None, nn_bin_out: None, resume_from: None, test_teacher: Some(teacher),
             test_positions: 17, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None, trace_updates: false };
         let first_losses = run_scheduled_batches(&args, &identity).unwrap();
-        assert_eq!(first_losses.len(), 1);
-        let first = root.join("0001-0001sb");
+        let first_epoch = if scheduled { 2 } else { 1 };
+        assert_eq!(first_losses.len(), first_epoch);
+        let first = root.join(format!("{first_epoch:04}-0001sb"));
         assert!(is_complete_checkpoint_dir(&first));
         assert!(first.join("nn.bin").is_file());
         let (_, packed) = load_numbered_checkpoint_impl(&first, &identity, Some((32, factorizer))).unwrap();
-        assert_eq!(packed.unwrap().ft.optimizer_step, 1);
+        assert_eq!(packed.unwrap().ft.optimizer_step, first_epoch as u64);
         assert!(load_numbered_checkpoint_impl(&first, &identity, Some((64, factorizer))).is_err());
-        args.resume = Some(true); args.max_epochs = Some(2);
+        args.resume = Some(true); args.max_epochs = Some(first_epoch + 1);
         let resumed_losses = run_scheduled_batches(&args, &identity).unwrap();
         assert_eq!(resumed_losses.len(), 1);
-        let second = root.join("0002-0001sb");
+        let second = root.join(format!("{:04}-0001sb", first_epoch + 1));
         assert!(is_complete_checkpoint_dir(&second));
-        assert_eq!(load_numbered_checkpoint_impl(&second, &identity, Some((32, factorizer))).unwrap().1.unwrap().ft.optimizer_step, 2);
+        assert_eq!(load_numbered_checkpoint_impl(&second, &identity, Some((32, factorizer))).unwrap().1.unwrap().ft.optimizer_step, (first_epoch + 1) as u64);
         let mut continuous = args.clone();
         continuous.resume = Some(false); continuous.output = Some(root.join("continuous"));
         continuous.save_rate = Some(0); continuous.save_epoch_end = false;
         let losses = run_scheduled_batches(&continuous, &identity).unwrap();
-        assert_eq!(losses.len(), 2);
-        assert!((losses[0] - first_losses[0]).abs() < 1e-6);
-        assert!((losses[1] - resumed_losses[0]).abs() < 1e-6);
+        assert_eq!(losses.len(), first_epoch + 1);
+        for (continuous, saved) in losses.iter().zip(&first_losses) {
+            assert!((continuous - saved).abs() < 1e-6);
+        }
+        assert!((losses[first_epoch] - resumed_losses[0]).abs() < 1e-6);
         assert!(root.starts_with(std::env::temp_dir()));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2634,6 +2643,14 @@ mod tests {
         check_scheduled_epoch_settings(&args, 2).unwrap();
         assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 1).unwrap()).ft_bucket, 0.25);
         assert_eq!(scheduled_layer_lrs(&args_at_epoch(&args, 2).unwrap()).ft_bucket, 0.5);
+        args.sfnn_threat_width = Some(32);
+        args.epoch_settings_json = Some(r#"{"ft_grad_keep":{"epoch1":1.0,"epoch3":0.5,"epoch5":1.0}}"#.into());
+        for (epoch, expected) in [(1, 1.0), (2, 1.0), (3, 0.5), (4, 0.5), (5, 1.0)] {
+            assert_eq!(args_at_epoch(&args, epoch).unwrap().ft_grad_keep, expected);
+            check_scheduled_epoch_settings(&args, epoch).unwrap();
+        }
+        args.epoch_settings_json = Some(r#"{"ft_grad_keep":{"epoch1":1.0,"epoch3":0.01}}"#.into());
+        assert!(args_at_epoch(&args, 1).is_err());
         args.epoch_settings_json = None;
         args.ft_bucket_lr_mult = -0.5;
         assert!(check_scheduled_epoch_settings(&args, 2).is_err());

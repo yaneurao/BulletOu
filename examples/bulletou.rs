@@ -4408,7 +4408,7 @@ const EPOCH_SETTING_KEYS: &[&str] = &[
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
     "ft_factorizer", "all_optim",
     "sfnn_l1_factorizer",
-    "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
+    "ft_bucket_lr_mult", "threat_lr_mult", "ft_grad_keep", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_bn_qat", "sfnn_bn_qat_freeze_stats",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
@@ -4440,6 +4440,9 @@ fn validate_epoch_setting(key: &str, value: &serde_json::Value) -> Result<(), St
                 return Err(format!("teacher.{name} must be a nonempty path"));
             }
             continue;
+        }
+        if key == "ft_grad_keep" && !v.as_f64().is_some_and(|x| x.is_finite() && (0.05..=1.0).contains(&x)) {
+            return Err(format!("ft_grad_keep.{name} must be in [0.05, 1.0]"));
         }
         if key == "sfnn_l1_factorizer" {
             if !matches!(v.as_str(), Some("axis" | "shared" | "pair")) {
@@ -4584,7 +4587,7 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
         assign!(superbatches, save_rate, warmup, sfnn_qat, all_optim, sfnn_l1_revive_lr_suppress_sb, sfnn_l1_revive, sfnn_l2_revive, ft_factorizer, sfnn_bn_affine_lr_multiplier, sfnn_bn_qat, sfnn_bn_qat_freeze_stats, sfnn_ft_saturation_penalty, sfnn_ft_saturation_rate, sfnn_ft_saturation_patience,
             sfnn_l1_revive_contribution_threshold, sfnn_l2_revive_contribution_threshold, sfnn_ft_revive, sfnn_ft_revive_contribution_threshold, sfnn_ft_revive_saturation_threshold, sfnn_ft_revive_batches,
             lr, lr_min, batches_per_update, sfnn_gptq, sfnn_qat_l1, sfnn_qat_ft, sfnn_ft_fp16, sfnn_ft_fp16_grad, sfnn_ft_fp16_act, sfnn_ft_fp16_moments, sfnn_qat_l2, sfnn_qat_l3, sfnn_freeze_l1, sfnn_l2_l3_center, sfnn_l1_center, sfnn_l1_effective_weight_clip,
-            ft_bucket_lr_mult, threat_lr_mult, sfnn_l2_bias_lr_mult, sfnn_l3_lr_mult,
+            ft_bucket_lr_mult, threat_lr_mult, ft_grad_keep, sfnn_l2_bias_lr_mult, sfnn_l3_lr_mult,
             sfnn_norm_loss_strength, sfnn_saturation_penalty,
             sfnn_saturation_threshold, optimizer_weight_clip, ft_weight_decay, virtual_ft_weight_decay, dense_weight_decay, factorized_weight_decay, bce_error_weight_k);
     }

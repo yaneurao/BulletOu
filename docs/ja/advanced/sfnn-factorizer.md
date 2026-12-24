@@ -696,3 +696,5 @@ Threat幅とfactorizerの有無はcheckpointの形状に含まれます。異な
 SFNNv20のpacked Threat経路では、`"ft_grad_keep": 0.5` のように指定すると、tataraの`--ft-grad-keep`と同様にFT重み勾配の計算対象局面を確率的に間引きます。指定範囲は0.05〜1.0で、既定の1.0では間引きません。値は各局面の固定確率ではなく、勾配の大きさに応じた確率の平均目標です。採用された勾配は実際の採用確率の逆数で補正します。駒・Threat・EKとそのfactorizerのFT重みが対象で、FT biasと後段の勾配は全局面を使います。
 
 乱数は `teacher_shuffle_seed` とoptimizer更新回数から決めます。局面を間引くため、速度と学習結果への影響は実際の設定で確認してください。`all_optim` のtrueとfalseに対応します。Threat部分幅またはThreat factorizerを指定しない経路では、1.0以外は指定できません。
+
+epochごとに変更する場合、例えば `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}` と指定します。epoch 1と2は全局面、epoch 3以降は平均50%を使います。checkpointから再開した場合も、再開するepochの設定が適用されます。

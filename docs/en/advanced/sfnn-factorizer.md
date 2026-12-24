@@ -681,3 +681,5 @@ The width and factorizer are part of the checkpoint layout and cannot be changed
 For the SFNNv20 packed Threat path, `"ft_grad_keep": 0.5` enables tatara-style stochastic sampling of positions for FT weight gradients. The range is 0.05-1.0; the default 1.0 disables sampling. The value is a target mean probability, with probabilities chosen according to per-position gradient norms. Kept gradients are corrected by the inverse of the actual sampling probability. Piece, Threat and EK weights and their FT factorizers are sampled; FT bias and later layers use all positions.
 
 The draw is determined by `teacher_shuffle_seed` and the optimizer step. Check both speed and training quality for your settings. Both values of `all_optim` are supported. Values below 1.0 require a Threat width or Threat factorizer.
+
+To change the target at an epoch boundary, use `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}`. The active epoch's value is also applied when resuming a checkpoint.
