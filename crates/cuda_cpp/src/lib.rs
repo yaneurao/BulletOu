@@ -10003,12 +10003,13 @@ fn ranger_update_device_with_half_moments_mode(ctx: &Context, params: RangerUpda
 fn ranger_update_device_range(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool,
     offset: usize, count: usize) -> Result<()> {
-    ranger_update_device_range_norm(ctx, params, state, half, adamw, offset, count, 0, 0, None)
+    ranger_update_device_range_norm(ctx, params, state, half, adamw, offset, count, 0, 0, None, None)
 }
 
 fn ranger_update_device_range_norm(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool,
-    offset: usize, count: usize, norm_stride: usize, norm_width: usize, live_moments: Option<&I32Buffer>) -> Result<()> {
+    offset: usize, count: usize, norm_stride: usize, norm_width: usize, live_moments: Option<&I32Buffer>,
+    active: Option<(&I32Buffer, usize)>) -> Result<()> {
     params.validate()?;
     if params.norm_loss_strength != 0.0 {
         return Err(CudaCppError::message("per-range FT learning rates do not support norm loss"));
@@ -10038,7 +10039,8 @@ fn ranger_update_device_range_norm(ctx: &Context, params: RangerUpdateParams,
         i32::from(params.clip_after_lookahead), i32::from(sgd), state.gradients.as_ptr(),
         state.weights.as_ptr(), state.momentum.as_ptr(), state.velocity.as_ptr(), state.slow_params.as_ptr(),
         half.map_or(std::ptr::null_mut(), |h| h.raw.as_ptr()), norm_stride, norm_width,
-        live_moments.map_or(std::ptr::null_mut(), I32Buffer::as_ptr)) })
+        live_moments.map_or(std::ptr::null_mut(), I32Buffer::as_ptr),
+        active.map_or(std::ptr::null_mut(), |(rows, _)| rows.as_ptr()), active.map_or(0, |(_, start)| start)) })
 }
 
 pub fn ranger_update_stacked_dirty_device(
@@ -11128,6 +11130,7 @@ mod ffi {
             velocity: *mut BulletOuCudaCppF32Buffer, slow: *mut BulletOuCudaCppF32Buffer,
             half: *mut BulletOuCudaCppHalfMoments, norm_stride: usize, norm_width: usize,
             live_moments: *mut BulletOuCudaCppI32Buffer,
+            active_rows: *mut BulletOuCudaCppI32Buffer, row_start: usize,
         ) -> i32;
         pub fn bulletou_cuda_cpp_ft_half_moments_create(ctx: *mut BulletOuCudaCppContext,
             momentum: *mut BulletOuCudaCppF32Buffer, velocity: *mut BulletOuCudaCppF32Buffer,

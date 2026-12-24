@@ -115,8 +115,6 @@ struct BulletOuCudaCppContext {
     size_t sfnn_inverse_block_sums_len = 0;
     int* sfnn_inverse_block_offsets = nullptr;
     size_t sfnn_inverse_block_offsets_len = 0;
-    int* sfnn_inverse_write_counters = nullptr;
-    size_t sfnn_inverse_write_counters_len = 0;
     int* sfnn_inverse_positions = nullptr;
     size_t sfnn_inverse_positions_len = 0;
     int* sfnn_ft_sort_counts = nullptr;
@@ -4557,11 +4555,13 @@ __global__ void sfnn_inverse_prefix_add_block_offsets_kernel(
     int* offsets,
     const int* block_offsets,
     size_t n_features,
-    size_t num_blocks) {
+    size_t num_blocks, int* counts, int* active_rows, bool accumulate) {
     size_t tid = threadIdx.x;
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
     if (idx < n_features) {
-        offsets[idx] += block_offsets[blockIdx.x];
+        // Record the union of both views before reusing counts as absolute cursors.
+        if (active_rows) active_rows[idx] = (counts[idx] != 0) || (accumulate && active_rows[idx]);
+        counts[idx] = offsets[idx] += block_offsets[blockIdx.x];
     }
     if (blockIdx.x == 0 && tid == 0) {
         offsets[n_features] = block_offsets[num_blocks];
@@ -4570,8 +4570,7 @@ __global__ void sfnn_inverse_prefix_add_block_offsets_kernel(
 
 __global__ void sfnn_inverse_scatter_positions_kernel(
     const int* indices,
-    const int* offsets,
-    int* write_counters,
+    int* cursors,
     int* positions,
     size_t total_entries,
     size_t max_active,
@@ -4583,8 +4582,8 @@ __global__ void sfnn_inverse_scatter_positions_kernel(
     size_t sample = tid / max_active;
     int feature = indices[tid];
     if (feature >= 0 && static_cast<size_t>(feature) < n_features) {
-        int pos = atomicAdd(&write_counters[feature], 1);
-        positions[offsets[feature] + pos] = static_cast<int>(sample);
+        int pos = atomicAdd(&cursors[feature], 1);
+        positions[pos] = static_cast<int>(sample);
     }
 }
 
@@ -6121,7 +6120,7 @@ __global__ void dense_qat_l1_packed(const int* input, const int* weights, const 
     }
 }
 
-int launch_sfnn_build_inverse_index(BulletOuCudaCppContext*, const int*, size_t, size_t, size_t);
+int launch_sfnn_build_inverse_index(BulletOuCudaCppContext*, const int*, size_t, size_t, size_t, int* = nullptr, bool = false);
 
 // Index tiles rather than physically permuting the FT activations. The extra
 // capacity of one tile per bucket covers padding at bucket boundaries.
@@ -7837,11 +7836,6 @@ int ensure_sfnn_inverse_index_scratch(
             prefix_blocks + 1,
             "cudaMalloc sfnn inverse block offsets") != 0 ||
         ensure_i32_scratch(
-            &ctx->sfnn_inverse_write_counters,
-            &ctx->sfnn_inverse_write_counters_len,
-            n_features,
-            "cudaMalloc sfnn inverse write counters") != 0 ||
-        ensure_i32_scratch(
             &ctx->sfnn_inverse_positions,
             &ctx->sfnn_inverse_positions_len,
             total_entries,
@@ -7856,7 +7850,7 @@ int launch_sfnn_build_inverse_index(
     const int* indices,
     size_t batch,
     size_t max_active,
-    size_t n_features) {
+    size_t n_features, int* active_rows, bool accumulate) {
     constexpr int count_threads = 256;
     constexpr int scan_threads = 1024;
     const size_t total_entries = batch * max_active;
@@ -7865,13 +7859,7 @@ int launch_sfnn_build_inverse_index(
         return -1;
     }
 
-    if (memset_i32_async(ctx, ctx->sfnn_inverse_counts, n_features, 0, "cudaMemsetAsync sfnn inverse counts") != 0 ||
-        memset_i32_async(
-            ctx,
-            ctx->sfnn_inverse_write_counters,
-            n_features,
-            0,
-            "cudaMemsetAsync sfnn inverse write counters") != 0) {
+    if (memset_i32_async(ctx, ctx->sfnn_inverse_counts, n_features, 0, "cudaMemsetAsync sfnn inverse counts") != 0) {
         return -1;
     }
 
@@ -7908,15 +7896,14 @@ int launch_sfnn_build_inverse_index(
         ctx->sfnn_inverse_offsets,
         ctx->sfnn_inverse_block_offsets,
         n_features,
-        prefix_blocks);
+        prefix_blocks, ctx->sfnn_inverse_counts, active_rows, accumulate);
     if (check_kernel_launch("sfnn_inverse_prefix_add_block_offsets_kernel launch") != 0) {
         return -1;
     }
 
     sfnn_inverse_scatter_positions_kernel<<<blocks, count_threads, 0, ctx->stream>>>(
         indices,
-        ctx->sfnn_inverse_offsets,
-        ctx->sfnn_inverse_write_counters,
+        ctx->sfnn_inverse_counts,
         ctx->sfnn_inverse_positions,
         total_entries,
         max_active,
@@ -9622,7 +9609,6 @@ extern "C" int bulletou_cuda_cpp_context_destroy(BulletOuCudaCppContext* ctx) {
         free_i32_scratch(ctx->sfnn_inverse_offsets, ctx->sfnn_inverse_offsets_len, "cudaFree sfnn inverse offsets") != 0 ||
         free_i32_scratch(ctx->sfnn_inverse_block_sums, ctx->sfnn_inverse_block_sums_len, "cudaFree sfnn inverse block sums") != 0 ||
         free_i32_scratch(ctx->sfnn_inverse_block_offsets, ctx->sfnn_inverse_block_offsets_len, "cudaFree sfnn inverse block offsets") != 0 ||
-        free_i32_scratch(ctx->sfnn_inverse_write_counters, ctx->sfnn_inverse_write_counters_len, "cudaFree sfnn inverse write counters") != 0 ||
         free_i32_scratch(ctx->sfnn_inverse_positions, ctx->sfnn_inverse_positions_len, "cudaFree sfnn inverse positions") != 0 ||
         free_i32_scratch(ctx->sfnn_ft_sort_counts, ctx->sfnn_ft_sort_counts_len, "cudaFree FT sort counts") != 0 ||
         free_i32_scratch(ctx->sfnn_ft_sort_positions, ctx->sfnn_ft_sort_positions_len, "cudaFree FT sort positions") != 0 ||
@@ -10839,12 +10825,13 @@ template<bool Half, bool Masked>
 __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
     const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
     float lr, float step, int denom, float decay, float beta1, float beta2, float eps,
-    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask) {
+    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     unsigned col = i % stride;
     if (col >= stride/2) col += (width-stride)/2;
-    const float4 f = factors[col], g = grad[i];
+    const float4 f = factors[col];
+    const float4 g = (!active_rows || active_rows[i / stride]) ? grad[i] : make_float4(0.f,0.f,0.f,0.f);
     float4 w = weights[i], moment, velocity;
     const unsigned lane = i % 32;
     unsigned live = ~0u;
@@ -10915,7 +10902,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* momentum,
     BulletOuCudaCppF32Buffer* velocity, BulletOuCudaCppF32Buffer* slow,
     BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width,
-    BulletOuCudaCppI32Buffer* live_moments) {
+    BulletOuCudaCppI32Buffer* live_moments, BulletOuCudaCppI32Buffer* active_rows, size_t row_start) {
     if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
         return fail_message("invalid optimizer range or unsupported norm loss");
     if (validate_buffer(ctx, gradients, total, "range gradients") ||
@@ -10948,6 +10935,9 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
             count % norm_stride || !ctx->sfnn2_norm_partials || count/4 > UINT_MAX - 256 ||
             (half && h.momentum_scale != FT_MOMENTUM_SCALE))
             return fail_message("invalid packed FT column norm update");
+        if (active_rows && (row_start > active_rows->len || count/norm_stride > active_rows->len - row_start ||
+            validate_i32_buffer(ctx,active_rows,active_rows->len,"FT active rows")))
+            return fail_message("invalid packed FT active rows");
         if (live_moments && (half || offset % 128 || count % 128 ||
             validate_i32_buffer(ctx,live_moments,total/128,"FT moment mask")))
             return fail_message("invalid packed FT moment mask");
@@ -10960,7 +10950,8 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
                 count/4,norm_stride/4,norm_width/4,gradient_factor,learning_rate,step_size,use_denom,decay,
                 beta1,beta2,epsilon,min_weight,max_weight,do_lookahead,lookahead_alpha,clip_after_lookahead,
                 half ? h.clipped : nullptr,
-                live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr);
+                live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr,
+                active_rows ? active_rows->ptr + row_start : nullptr);
         };
         if (half) launch(std::true_type{},std::false_type{});
         else if (live_moments) launch(std::false_type{},std::true_type{});

@@ -268,7 +268,7 @@ __global__ void sample_mask_indices(int* a, int* b, const float* factors, unsign
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, const float*, float*, const float*,
-    size_t, size_t, size_t, size_t, size_t, size_t, bool, bool);
+    size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*);
 
 extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b, BulletOuCudaCppF32Buffer* bias,
@@ -277,7 +277,8 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     size_t batch, size_t width, size_t active, float ratio, unsigned long long seed,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
     BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
-    BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered, int bytes) {
+    BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered, int bytes,
+    BulletOuCudaCppI32Buffer* active_rows) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -351,10 +352,12 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,seed,step,4);
     if (check_kernel_launch("sampling draw")) return -1;
     if (gather) {
+        if (active_rows && validate_i32_buffer(ctx,active_rows,pieces+216720+ek,"sampled FT active rows")) return -1;
+        int* rows = active_rows ? active_rows->ptr : nullptr;
         sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
         if (check_kernel_launch("mask sampled rows")) return -1;
-        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half,true) ||
-            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half,false)) return -1;
+        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half,true,rows) ||
+            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half,false,rows)) return -1;
         *gathered = 1;
         return ok();
     }

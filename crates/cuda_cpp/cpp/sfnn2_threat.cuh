@@ -942,8 +942,8 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, const float* input, float* gradients,
-    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view) {
-    if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720+ek)) return -1;
+    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows) {
+    if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720+ek,active_rows,!first_view)) return -1;
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
         gradients,factors,batch,width,tw,pieces,ek,first_view);
 }
@@ -988,7 +988,8 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int half_grad, int trailing_padding,
-    int defer_shared, int compute_bias, BulletOuCudaCppF32Buffer* pre, BulletOuCudaCppF32Buffer* incoming, int side, int bytes) {
+    int defer_shared, int compute_bias, BulletOuCudaCppF32Buffer* pre, BulletOuCudaCppF32Buffer* incoming, int side, int bytes,
+    BulletOuCudaCppI32Buffer* active_rows) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
@@ -1020,7 +1021,6 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         charge(ctx->sfnn_inverse_offsets_len, inverse_rows + 1, sizeof(int));
         charge(ctx->sfnn_inverse_block_sums_len, prefix_blocks, sizeof(int));
         charge(ctx->sfnn_inverse_block_offsets_len, prefix_blocks + 1, sizeof(int));
-        charge(ctx->sfnn_inverse_write_counters_len, inverse_rows, sizeof(int));
         charge(ctx->sfnn_inverse_positions_len, batch * active, sizeof(int));
         if (half_grad) charge(ctx->sfnn_ft_half_grads_len, 2 * ((batch * width + 1) / 2), sizeof(__half));
         if (requested) {
@@ -1043,6 +1043,16 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         }
     }
     const bool gather_threat = gather_piece && compact;
+    if (active_rows) {
+        const size_t rows = piece_rows + 216720 + ek_rows;
+        if (!pre || validate_i32_buffer(ctx,active_rows,rows,"packed FT active rows"))
+            return fail_message("invalid FT activity buffer");
+        // Scatter cannot prove inactivity. Force a full read even if only one view falls back.
+        if (!gather_threat) {
+            auto err = cudaMemsetAsync(active_rows->ptr, 1, rows * sizeof(int), ctx->stream);
+            if (err != cudaSuccess) return fail("mark all FT rows active", err);
+        }
+    }
     if (pre) {
         if (!compute_bias || side < 0 || side > 1 || pre == upstream || incoming == upstream ||
             validate_buffer(ctx,pre,batch*width,"packed FT preactivation") ||
@@ -1070,7 +1080,8 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         gather_piece && half_grad ? ctx->sfnn_ft_half_grads : nullptr,compute_bias);
     if (check_kernel_launch("SFNN2 packed FT backward")) return -1;
     if (gather_piece) {
-        if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, inverse_rows)) return -1;
+        if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, inverse_rows,
+            gather_threat && active_rows ? active_rows->ptr : nullptr, side != 0)) return -1;
         if (gather_threat)
             return gather_ft_sections<false>(ctx,upstream->ptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr,
                 gradients->ptr,nullptr,batch,width,threat_width,piece_rows,ek_rows,pre && side == 0);
