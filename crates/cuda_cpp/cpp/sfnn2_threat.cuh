@@ -240,12 +240,18 @@ __global__ void sfnn2_packed_ft_accumulate_eight_kernel(const int* indices, cons
         if (index < 0) { if (trailing_padding) break; else continue; }
         const size_t row = static_cast<size_t>(index);
         if (row < piece_rows) {
+            // Both cache strides and offsets are multiples of eight half values.
+            uint4 packed{};
+            if constexpr (CACHED)
+                packed = *reinterpret_cast<const uint4*>(piece_cache + row * width + col);
             #pragma unroll
             for (int lane = 0; lane < LANES; ++lane) {
                 const size_t c = col + lane;
                 bool fallback = true;
                 if constexpr (CACHED) {
-                    const __half cached = piece_cache[row * width + c];
+                    const unsigned word = lane < 4 ? (lane < 2 ? packed.x : packed.y)
+                                                   : (lane < 6 ? packed.z : packed.w);
+                    const __half cached = __ushort_as_half(static_cast<unsigned short>(word >> ((lane & 1) * 16)));
                     if (__half_as_ushort(cached) != 0x7e00u) { sum[lane] += __half2float(cached); fallback = false; }
                 }
                 if (fallback) {
@@ -259,12 +265,18 @@ __global__ void sfnn2_packed_ft_accumulate_eight_kernel(const int* indices, cons
             if (within >= th) continue;
             const size_t compact = within + (col >= width / 2 ? th : 0);
             const size_t threat_row = row - piece_rows;
+            // Both cache strides and offsets are multiples of eight half values.
+            uint4 packed{};
+            if constexpr (CACHED)
+                packed = *reinterpret_cast<const uint4*>(threat_cache + threat_row * threat_width + compact);
             #pragma unroll
             for (int lane = 0; lane < LANES; ++lane) {
                 const size_t c = compact + lane;
                 bool fallback = true;
                 if constexpr (CACHED) {
-                    const __half cached = threat_cache[threat_row * threat_width + c];
+                    const unsigned word = lane < 4 ? (lane < 2 ? packed.x : packed.y)
+                                                   : (lane < 6 ? packed.z : packed.w);
+                    const __half cached = __ushort_as_half(static_cast<unsigned short>(word >> ((lane & 1) * 16)));
                     if (__half_as_ushort(cached) != 0x7e00u) { sum[lane] += __half2float(cached); fallback = false; }
                 }
                 if (fallback) {
@@ -593,15 +605,19 @@ __global__ void sfnn2_packed_extract_ek_rows_kernel(const int* indices, int* ek,
     size_t batch, size_t active, size_t piece_rows, size_t ek_rows) {
     size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
-    int count = 0;
+    // The split path has active <= 256. EK grows from the front and
+    // Threat from the back of the same scratch row. The two cannot overlap.
+    int count = 0, threats = 0;
     for (size_t a = 0; a < active; ++a) {
         int index = indices[sample * active + a];
         if (index < 0) break;
         size_t row = static_cast<size_t>(index);
         if (row >= piece_rows + 216720 + ek_rows) { count = -1; break; }
         if (row >= piece_rows + 216720) ek[sample * active + count++] = static_cast<int>(row - piece_rows - 216720);
+        else if (row >= piece_rows)
+            ek[(sample + 1) * active - 1 - threats++] = static_cast<int>(row - piece_rows);
     }
-    counts[sample] = count;
+    counts[sample] = count < 0 ? -1 : (threats << 16) | count;
 }
 
 __global__ void sfnn2_packed_bias_ek_backward_kernel(const int* indices, const int* ek, const int* counts,
@@ -637,27 +653,26 @@ __global__ void sfnn2_packed_bias_ek_backward_kernel(const int* indices, const i
         }
         return;
     }
+    n &= 0xffff;
     for (int j = 0; j < n; ++j) atomicAdd(gradients + ek_offset +
         static_cast<size_t>(ek[sample * active + j]) * width + col, grad);
 }
 
-__global__ void sfnn2_packed_threat_backward_kernel(const int* indices, const int* counts, const float* upstream,
+__global__ void sfnn2_packed_threat_backward_kernel(const int* rows, const int* counts, const float* upstream,
     float* gradients, size_t batch, size_t active, size_t width, size_t threat_width, size_t piece_rows,
     int half_grad, const __half* half_values) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= batch * threat_width) return;
     size_t sample = i / threat_width, compact = i % threat_width;
-    if (counts[sample] < 0) return;
+    const int count = counts[sample] >> 16;
+    if (count <= 0) return;
     size_t th = threat_width / 2, col = compact < th ? compact : width / 2 + compact - th;
     float grad = upstream[sample * width + col];
     if (half_grad) grad = __half2float(half_values[sample * width + col]) / (16384.0f * static_cast<float>(batch));
     size_t threat_offset = piece_rows * width;
-    for (size_t a = 0; a < active; ++a) {
-        int index = indices[sample * active + a];
-        if (index < 0) break;
-        size_t row = static_cast<size_t>(index);
-        if (row >= piece_rows && row < piece_rows + 216720)
-            atomicAdd(gradients + threat_offset + (row - piece_rows) * threat_width + compact, grad);
+    for (int j = 0; j < count; ++j) {
+        const int row = rows[(sample + 1) * active - 1 - j];
+        atomicAdd(gradients + threat_offset + row * threat_width + compact, grad);
     }
 }
 
@@ -800,7 +815,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
             upstream->ptr,gradients->ptr,bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,
             half_grad,compute_bias,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr);
         if (check_kernel_launch("packed backward bias and EK")) return -1;
-        sfnn2_packed_threat_backward_kernel<<<threats,256,0,ctx->stream>>>(indices->ptr,counts,upstream->ptr,gradients->ptr,
+        sfnn2_packed_threat_backward_kernel<<<threats,256,0,ctx->stream>>>(ek,counts,upstream->ptr,gradients->ptr,
             batch,active,width,threat_width,piece_rows,half_grad,half_grad ? ctx->sfnn_ft_half_grads : nullptr);
     } else sfnn2_packed_ft_backward_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,upstream->ptr,gradients->ptr,
         bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,
