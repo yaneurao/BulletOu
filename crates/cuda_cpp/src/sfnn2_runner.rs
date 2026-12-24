@@ -83,6 +83,7 @@ pub struct Runner {
     stacks: usize,
     h2: usize,
     factorizer: Option<sfnn2_ft::Factorizer>,
+    packed_norm: RefCell<Option<F32Buffer>>,
     packed_ft: Option<RefCell<sfnn2_threat::PackedFtRunner>>,
     stm: I32Buffer,
     nstm: I32Buffer,
@@ -221,6 +222,7 @@ impl Runner {
             stacks,
             h2,
             factorizer,
+            packed_norm: RefCell::new(None),
             packed_ft: None,
             stm: I32Buffer::new(ctx, batch * active)?,
             nstm: I32Buffer::new(ctx, batch * active)?,
@@ -650,11 +652,23 @@ impl Runner {
             && std::env::var_os("BULLETOU_PACKED_LAYOUT_REFERENCE").is_none();
         let direct_rows = packed_transpose && qat && self.width % 128 == 0 && self.batch <= 65536
             && self.shared_l1(false).is_none() && std::env::var_os("BULLETOU_QAT_DOT_REFERENCE").is_none();
+        // Only pass partial sums produced by this forward. Packed weights
+        // stay unchanged until step_with_norm, including across dense updates.
+        let mut scratch = self.packed_norm.borrow_mut();
+        let mut norm = None;
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(qat)?;
+            // Very narrow matrices lack enough independent columns to
+            // hide the latency of walking all rows in the fused kernel.
+            if norm_rate != 0.0 && packed.uses_i8_pack() && self.width >= 512
+                && (self.width >= 1024 || packed.shape().threat_width >= 256)
+                && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none() {
+                if scratch.is_none() { *scratch = Some(F32Buffer::new(ctx, self.width * 256)?); }
+                norm = scratch.as_ref();
+            }
             let output = unsafe { packed.forward_validated_packed24(ctx, batch.stm, batch.nstm,
-                packed_active.expect("packed batch active width"), packed24, staged)? };
+                packed_active.expect("packed batch active width"), packed24, staged, norm)? };
             if packed_transpose {
                 if !direct_rows {
                     sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
@@ -851,7 +865,7 @@ impl Runner {
             )?;
         }
         if let (Some(packed), Some((ft_params, groups))) = (&self.packed_ft, packed_update) {
-            packed.borrow_mut().step_with_norm(ctx, ft_params, groups, adamw, norm_rate)?;
+            packed.borrow_mut().step_with_norm(ctx, ft_params, groups, adamw, norm_rate, norm)?;
         }
         if self.pair_effective_l1.is_some() {
             sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], None, 16*self.width, self.stacks, 2)?;

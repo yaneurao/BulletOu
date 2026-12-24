@@ -3,12 +3,12 @@ use super::*;
 
 pub(super) fn regularize_dense(ctx: &Context, weights: &F32Buffer, length: usize, rate: f32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), weights.as_ptr(), length,
-        0, 0, 0, 0, 0, 0, rate, 0) })
+        0, 0, 0, 0, 0, 0, rate, 0, std::ptr::null_mut()) })
 }
 
 pub(super) fn regularize_ft(ctx: &Context, weights: &F32Buffer, rows: usize, width: usize, rate: f32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), weights.as_ptr(), 0,
-        width, 0, rows, 0, 0, 0, rate, 0) })
+        width, 0, rows, 0, 0, 0, rate, 0, std::ptr::null_mut()) })
 }
 
 fn validate_sparse_row_scalar(row: &[i32], rows: usize) -> Option<usize> {
@@ -64,7 +64,8 @@ fn validate_sparse_row(row: &[i32], rows: usize) -> Option<usize> {
 unsafe extern "C" {
     fn bulletou_sfnn2_norm_loss(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer, length: usize, width: usize, compact: usize,
-        piece: usize, threat: usize, extra: usize, shared: usize, rate: f32, defer: i32) -> i32;
+        piece: usize, threat: usize, extra: usize, shared: usize, rate: f32, defer: i32,
+        sums: *mut ffi::BulletOuCudaCppF32Buffer) -> i32;
     fn bulletou_sfnn2_packed_upload24(ctx: *mut ffi::BulletOuCudaCppContext,
         staging: *mut ffi::BulletOuCudaCppI32Buffer, output: *mut ffi::BulletOuCudaCppI32Buffer,
         host: *const u8, count: usize) -> i32;
@@ -94,7 +95,8 @@ unsafe extern "C" {
         weights: *mut ffi::BulletOuCudaCppF32Buffer, bias: *mut ffi::BulletOuCudaCppF32Buffer,
         out: *mut ffi::BulletOuCudaCppF32Buffer, cache: *mut ffi::BulletOuCudaCppF32Buffer, first: *mut ffi::BulletOuCudaCppI32Buffer,
         second: *mut ffi::BulletOuCudaCppI32Buffer, a: *mut ffi::BulletOuCudaCppF32Buffer, b: *mut ffi::BulletOuCudaCppF32Buffer,
-        batch: usize, active: usize, width: usize, tw: usize, pieces: usize, ek: usize, shared: usize, factor: i32, bytes: i32) -> i32;
+        batch: usize, active: usize, width: usize, tw: usize, pieces: usize, ek: usize, shared: usize, factor: i32, bytes: i32,
+        sums: *mut ffi::BulletOuCudaCppF32Buffer) -> i32;
     fn bulletou_sfnn2_packed_ft_accumulate(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -258,6 +260,10 @@ impl PackedFtSnapshot {
 }
 
 impl PackedFtRunner {
+    pub(super) fn uses_i8_pack(&self) -> bool {
+        self.shape.fake_quant && self.i8_clamp && self.shape.width % 8 == 0 && self.shape.threat_width % 8 == 0
+    }
+
     pub fn shape(&self) -> PackedFtShape { self.shape }
     pub(crate) fn validate_indices(&self, first: &[i32], second: &[i32]) -> Result<usize> {
         let rows = self.shape.piece_rows + 216720 + self.shape.ek_rows;
@@ -493,7 +499,7 @@ impl PackedFtRunner {
     }
 
     pub(crate) fn forward_validated(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize) -> Result<&F32Buffer> {
-        unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false) }
+        unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false, None) }
     }
 
     // Derive the same transfer length for asynchronous staging and unpacking.
@@ -528,7 +534,9 @@ impl PackedFtRunner {
 
     /// Packed bytes must encode each validated row, optionally omitting a
     /// uniform number of trailing -1 entries in both views.
-    pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>, staged: bool) -> Result<&F32Buffer> {
+    pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>, staged: bool,
+        norm: Option<&F32Buffer>) -> Result<&F32Buffer> {
+        if norm.is_some() && !self.uses_i8_pack() { return Err(CudaCppError::message("FT norm cache requires int8 pack")); }
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
         }
@@ -559,7 +567,7 @@ impl PackedFtRunner {
                     self.output.as_ptr(), self.i8_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
                     self.first.as_ptr(), self.second.as_ptr(), shape.batch, active, shape.width, shape.threat_width,
                     shape.piece_rows, shape.ek_rows, shape.shared_piece_rows, i32::from(shape.threat_factorizer),
-                    i32::from(self.byte_pre)) })?;
+                    i32::from(self.byte_pre), norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr)) })?;
             } else {
                 // The scalar engine path handles non-vector-aligned Threat widths.
                 ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, 2, true)?;
@@ -689,14 +697,15 @@ impl PackedFtRunner {
 
     #[cfg(test)]
     pub(super) fn regularize(&self, ctx: &Context, rate: f32) -> Result<()> {
-        self.prepare_norm(ctx, rate, false)
+        self.prepare_norm(ctx, rate, false, None)
     }
 
-    fn prepare_norm(&self, ctx: &Context, rate: f32, defer: bool) -> Result<()> {
+    fn prepare_norm(&self, ctx: &Context, rate: f32, defer: bool, norm: Option<&F32Buffer>) -> Result<()> {
         let s = self.shape;
         check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), self.weights.as_ptr(), 0,
             s.width, s.threat_width, s.piece_rows, 216720, s.ek_rows + s.shared_piece_rows,
-            if s.threat_factorizer { 324 } else { 0 }, rate, i32::from(defer)) })?;
+            if s.threat_factorizer { 324 } else { 0 }, rate, i32::from(defer),
+            norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr)) })?;
         regularize_dense(ctx, &self.bias, s.width, rate)
     }
 
@@ -749,11 +758,11 @@ impl PackedFtRunner {
 
     pub(crate) fn step_with_params(&mut self, ctx: &Context, params: RangerUpdateParams,
         groups: PackedFtOptimizerGroups, adamw: bool) -> Result<()> {
-        self.step_with_norm(ctx, params, groups, adamw, 0.0)
+        self.step_with_norm(ctx, params, groups, adamw, 0.0, None)
     }
 
     pub(super) fn step_with_norm(&mut self, ctx: &Context, params: RangerUpdateParams,
-        groups: PackedFtOptimizerGroups, adamw: bool, rate: f32) -> Result<()> {
+        groups: PackedFtOptimizerGroups, adamw: bool, rate: f32, norm: Option<&F32Buffer>) -> Result<()> {
         if !self.gradient_ready { return Err(CudaCppError::message("packed Threat FT update requires gradients")); }
         self.validate_next_step(params, groups, adamw)?;
         let kind = optimizer_kind(params, adamw);
@@ -772,7 +781,7 @@ impl PackedFtRunner {
             && !adamw && params.sgd_momentum.is_none()
             && ranges.iter().all(|&(_, _, mult, _)| params.radam.learning_rate * mult > 0.0)
             && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none();
-        if rate != 0.0 { self.prepare_norm(ctx, rate, fused)?; }
+        if rate != 0.0 { self.prepare_norm(ctx, rate, fused, norm)?; }
         self.gradient_ready = false;
         for (start, end, multiplier, decay) in ranges {
             if start == end { continue; }
@@ -963,9 +972,17 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn packed_ranger_fused_norm_matches_separate_steps() {
+        compare_packed_norm(false, true);
+        compare_packed_norm(true, true);
+        compare_packed_norm(true, false);
+    }
+
+    fn compare_packed_norm(pack: bool, factor: bool) {
         let ctx = Context::new(0).unwrap();
-        let shape = PackedFtShape { batch: 1, active: 2, width: 16, threat_width: 8,
-            piece_rows: 3, ek_rows: 1, shared_piece_rows: 2, threat_factorizer: true, fake_quant: false };
+        let shape = PackedFtShape { batch: 1, active: 2, width: 16, threat_width: if factor { 8 } else { 16 },
+            piece_rows: 513, ek_rows: 1, shared_piece_rows: if factor { 2 } else { 0 },
+            threat_factorizer: factor, fake_quant: pack };
+        let sums = pack.then(|| F32Buffer::new(&ctx, shape.width * 256).unwrap());
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0.02, shared_decay: 0.01 };
         let host: Vec<_> = (0..shape.weight_elements().unwrap()).map(|i| (i%37) as f32 * 0.001 - 0.015).collect();
@@ -974,6 +991,20 @@ mod tests {
             let mut b = PackedFtRunner::new(&ctx, shape, &host, &[0.; 16]).unwrap();
             for ft in [&mut a, &mut b] { ft.set_half_moments(&ctx, half).unwrap(); }
             for step in 1..=7 {
+                if pack {
+                    a.set_i8_clamp(true);
+                    b.set_i8_clamp(true);
+                    let first = [0, 513];
+                    let second = [217232, 217233]; // last Threat and EK
+                    let reference = a.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
+                    let actual = unsafe { b.forward_validated_packed24(&ctx, &first, &second, 2,
+                        None, false, sums.as_ref()) }.unwrap().download(&ctx).unwrap();
+                    assert_eq!(reference, actual);
+                    assert!(a.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())
+                        .eq(b.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())));
+                    a.discard_pending();
+                    b.discard_pending();
+                }
                 let params = RangerUpdateParams { radam: RAdamUpdateParams { step,
                     learning_rate: 0.0005, beta1: 0.99, ..Default::default() }, ..Default::default() };
                 // Include untouched rows and rows whose previous momentum
@@ -989,7 +1020,7 @@ mod tests {
                 }
                 a.regularize(&ctx, 0.001).unwrap();
                 a.step_with_params(&ctx, params, groups, false).unwrap();
-                b.step_with_norm(&ctx, params, groups, false, 0.001).unwrap();
+                b.step_with_norm(&ctx, params, groups, false, 0.001, sums.as_ref()).unwrap();
                 assert!(b.gradients.download(&ctx).unwrap().iter().all(|x| x.to_bits() == 0));
                 for (left, right) in [(&a.weights, &b.weights),
                     (&a.weight_optimizer.slow_params, &b.weight_optimizer.slow_params)] {
@@ -1727,7 +1758,7 @@ mod tests {
                         r.set_half_gradients(half);
                         r.set_gradient_sampling(&ctx, keep, 42).unwrap();
                         let out = unsafe { r.forward_validated_packed24(&ctx,&a,&b,2,
-                            Some((&pa,&pb)),false) }.unwrap().download(&ctx).unwrap();
+                            Some((&pa,&pb)),false,None) }.unwrap().download(&ctx).unwrap();
                         assert_eq!(r.byte_pre, bytes);
                         let (dw, db) = r.backward(&ctx,&g).unwrap();
                         (out,dw.download(&ctx).unwrap(),db.download(&ctx).unwrap(),

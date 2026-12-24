@@ -85,6 +85,55 @@ __global__ void sfnn2_pack_i8(const float4* weights, char4* cache,
     cache[i] = make_char4(q(x.x), q(x.y), q(x.z), q(x.w));
 }
 
+namespace sfnn2_norm {
+constexpr unsigned Parts = 256;
+
+// Follow Layout::partial's row order exactly. Norms use the original FP32
+// parameters; only the int8 training cache includes the shared row.
+__global__ void pack_reduce(const float4* w, char4* cache, float4* partial,
+    unsigned width, unsigned tw, unsigned pieces, unsigned ek, unsigned shared, bool factor) {
+    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= width) return;
+    const unsigned part = blockIdx.y;
+    const unsigned within = col % (width/2);
+    const unsigned c = within + (col >= width/2 ? tw/2 : 0);
+    const size_t threat = size_t(pieces)*width, extra = threat + 216720*tw;
+    const float4* base = w + extra + size_t(ek)*width;
+    float4 sum = {};
+    const auto add = [&](float4 x) {
+        sum.x += x.x*x.x; sum.y += x.y*x.y;
+        sum.z += x.z*x.z; sum.w += x.w*x.w;
+    };
+    const auto store = [&](size_t i, float4 x, float4 y) {
+        const auto q = [](float v) { return static_cast<signed char>(sfnn2_packed_weight(v,2)); };
+        cache[i] = make_char4(q(x.x+y.x),q(x.y+y.y),q(x.z+y.z),q(x.w+y.w));
+    };
+    #pragma unroll 4
+    for (unsigned r=part; r<pieces; r+=Parts) {
+        const size_t i = size_t(r)*width+col;
+        float4 x = w[i]; add(x);
+        store(i,x,shared ? base[(r%shared)*width+col] : float4{});
+    }
+    if (within < tw/2) {
+        #pragma unroll 4
+        for (unsigned r=part; r<216720; r+=Parts) {
+            const size_t i = threat + r*tw+c;
+            float4 x = w[i]; add(x);
+            store(i,x,factor ? base[size_t(shared)*width+sfnn2_threat_pair(r)*tw+c] : float4{});
+        }
+    }
+    for (unsigned r=part; r<ek+shared; r+=Parts) {
+        const size_t i = extra + size_t(r)*width+col;
+        float4 x = w[i]; add(x);
+        if (r<ek) store(i,x,float4{});
+    }
+    if (factor && within < tw/2)
+        for (unsigned r=part; r<324; r+=Parts)
+            add(base[size_t(shared)*width+r*tw+c]);
+    partial[part*width+col] = sum;
+}
+}
+
 __global__ void sfnn2_sum_i8(const int* indices, const char4* cache, const float* bias, float4* output,
     int batch, int active, int w, int tw, int pieces, int ek) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -190,7 +239,8 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
     BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* cache,
     BulletOuCudaCppI32Buffer* first, BulletOuCudaCppI32Buffer* second,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b,
-    size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor, int bytes) {
+    size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor, int bytes,
+    BulletOuCudaCppF32Buffer* norm) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
         width % 8 || !tw || tw > width || tw % 8 || !pieces || pieces > 783280 || ek > 783280 - pieces ||
         shared > 1000000 || (factor != 0 && factor != 1) || set_context_device(ctx)) return fail_message("invalid int8 FT shape");
@@ -201,9 +251,16 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
         validate_i32_buffer(ctx, second, batch*active, "int8 FT second") ||
         validate_buffer(ctx, a, batch*width, "int8 FT output") || validate_buffer(ctx, b, batch*width, "int8 FT output")) return -1;
     if (validate_buffer(ctx, output, batch*width, "int8 FT activation")) return -1;
-    sfnn2_pack_i8<<<(n/4+255)/256,256,0,ctx->stream>>>(
-        reinterpret_cast<const float4*>(weights->ptr), reinterpret_cast<char4*>(cache->ptr),
-        pieces*width/4, 216720*tw/4, ek*width/4, shared*width/4, tw/4, factor);
+    if (norm) {
+        if (validate_buffer(ctx,norm,width*sfnn2_norm::Parts,"FT pack norm partials")) return -1;
+        sfnn2_norm::pack_reduce<<<dim3((width/4+63)/64,sfnn2_norm::Parts),64,0,ctx->stream>>>(
+            reinterpret_cast<const float4*>(weights->ptr),reinterpret_cast<char4*>(cache->ptr),
+            reinterpret_cast<float4*>(norm->ptr),width/4,tw/4,pieces,ek,shared,factor);
+    } else {
+        sfnn2_pack_i8<<<(n/4+255)/256,256,0,ctx->stream>>>(
+            reinterpret_cast<const float4*>(weights->ptr), reinterpret_cast<char4*>(cache->ptr),
+            pieces*width/4, 216720*tw/4, ek*width/4, shared*width/4, tw/4, factor);
+    }
     if (check_kernel_launch("int8 FT pack")) return -1;
     for (int side = 0; side < 2; ++side) {
         if (active <= 257)
@@ -1345,7 +1402,6 @@ extern "C" int bulletou_sfnn2_packed_ft_range_stats(BulletOuCudaCppContext* ctx,
 // One L2 norm per output, or one for a complete bias tensor. FT rows
 // are input-major; a compact Threat row covers the prefix of each half.
 namespace sfnn2_norm {
-constexpr unsigned Parts = 256;
 
 __device__ float scale(float sum, float rate) {
     return 1.f - rate * (1.f - 1.f / (sqrtf(sum) + 1.e-8f));
@@ -1404,12 +1460,12 @@ __global__ void reduce(const float* w, Layout l, float* scratch) {
         scratch[blockIdx.y * l.width + col] = l.partial(w, col, blockIdx.y);
 }
 
-__global__ void finish(float* scratch, unsigned width, float rate) {
+__global__ void finish(const float* scratch, float* factors, unsigned width, float rate) {
     const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= width) return;
     float sum = 0.f;
     for (unsigned i = 0; i < Parts; ++i) sum += scratch[i * width + col];
-    scratch[col] = scale(sum, rate);
+    factors[col] = scale(sum, rate);
 }
 
 __global__ void apply(float* w, size_t n, unsigned stride, unsigned width, const float* factors) {
@@ -1423,7 +1479,7 @@ __global__ void apply(float* w, size_t n, unsigned stride, unsigned width, const
 
 extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
     size_t length, size_t width, size_t compact, size_t piece, size_t threat, size_t extra,
-    size_t shared, float rate, int defer) {
+    size_t shared, float rate, int defer, BulletOuCudaCppF32Buffer* packed_sums) {
     if (!ctx || !w || set_context_device(ctx) || !std::isfinite(rate) || rate < 0.f)
         return fail_message("invalid SFNNv20 norm loss");
     if (length) {
@@ -1446,9 +1502,13 @@ extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCud
     auto* sums = ctx->sfnn2_norm_partials;
     sfnn2_norm::Layout l{static_cast<unsigned>(width),static_cast<unsigned>(compact),piece,threat,extra,shared};
     const unsigned blocks = (width + 63) / 64;
-    sfnn2_norm::reduce<<<dim3(blocks,sfnn2_norm::Parts),64,0,ctx->stream>>>(w->ptr,l,sums);
-    if (check_kernel_launch("FT norm reduction")) return -1;
-    sfnn2_norm::finish<<<blocks,64,0,ctx->stream>>>(sums,l.width,rate);
+    if (packed_sums) {
+        if (validate_buffer(ctx,packed_sums,width*sfnn2_norm::Parts,"FT norm partials")) return -1;
+    } else {
+        sfnn2_norm::reduce<<<dim3(blocks,sfnn2_norm::Parts),64,0,ctx->stream>>>(w->ptr,l,sums);
+        if (check_kernel_launch("FT norm reduction")) return -1;
+    }
+    sfnn2_norm::finish<<<blocks,64,0,ctx->stream>>>(packed_sums ? packed_sums->ptr : sums,sums,l.width,rate);
     if (check_kernel_launch("FT norm scale")) return -1;
     if (defer) return ok();
     size_t off = 0;
