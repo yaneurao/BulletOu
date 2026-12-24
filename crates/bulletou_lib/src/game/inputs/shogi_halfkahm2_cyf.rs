@@ -175,6 +175,35 @@ static THREAT_EDGES: std::sync::LazyLock<Vec<ThreatAttacks>> = std::sync::LazyLo
     table
 });
 
+// Precompute the contribution of each attacker/target pair, independent of squares.
+// Index by the two physical pieces, then select the perspective.
+#[derive(Clone, Copy, Default)]
+struct ThreatPair {
+    base: [u32; 2],
+    reverse: u16,
+    same_class: bool,
+}
+
+const PIECES: usize = 2 * (PieceType::Dragon as usize + 1);
+static THREAT_PAIRS: std::sync::LazyLock<[[ThreatPair; PIECES]; PIECES]> = std::sync::LazyLock::new(|| {
+    let mut pairs = [[ThreatPair::default(); PIECES]; PIECES];
+    for (a, row) in pairs.iter_mut().enumerate() {
+        let Some(ac) = ThreatClass::from_piece_type(PieceType::from_u8((a / 2) as u8)) else { continue };
+        let class = ac as usize;
+        for (d, pair) in row.iter_mut().enumerate() {
+            let Some(dc) = ThreatClass::from_piece_type(PieceType::from_u8((d / 2) as u8)) else { continue };
+            let color = if d % 2 == 0 { Color::Black } else { Color::White };
+            if class <= dc as usize { pair.reverse = 1 << attack_pattern_id(dc, color); }
+            pair.same_class = class == dc as usize;
+            for v in 0..2 {
+                pair.base[v] = (HALFKA_HM2_DIMENSIONS + ((a % 2) ^ v) * (THREAT_INPUTS / 2)
+                    + THREAT_PREFIX[class] + THREAT_WIDTHS[class] * (((d % 2) ^ v) * 9 + dc as usize)) as u32;
+            }
+        }
+    }
+    pairs
+});
+
 fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32],
     threat: bool, nee: bool, ek: bool) -> (usize, usize) {
     assert!(!nee || threat, "CYF NEE requires ThreatFull");
@@ -203,32 +232,29 @@ fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
         let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
         let orientation = [0, 1].map(|v| 2 * views[v] as usize + usize::from(mirrors[v]));
         let table = &*THREAT_EDGES;
+        let pairs = &*THREAT_PAIRS;
         for raw in occ.squares() {
             let from = Square(raw);
             let attacker = board.piece_on(from);
             let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
-            let class = ac as usize;
             let pattern = attack_pattern_id(ac, attacker.color);
             let row = &table[pattern * 81 + from.index()];
             if row.mask & occupied == 0 { continue; }
+            let pair_row = &pairs[2 * attacker.piece_type as usize + attacker.color as usize];
             let mut i = 0;
             while let Some(edge) = row.edges.get(i) {
                 if occupied & (1 << edge.to) == 0 { i += 1; continue; }
                 i = edge.next as usize;
                 let target = board.piece_on(Square(edge.to));
-                let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else { continue };
-                let mutual = SYMDEDUP && class <= dc as usize
-                    && edge.reverse & (1 << attack_pattern_id(dc, target.color)) != 0;
-                if mutual && class < dc as usize { continue; }
+                let pair = &pair_row[2 * target.piece_type as usize + target.color as usize];
+                if pair.base[0] == 0 { continue; } // Kings never participate in Threat.
+                let mutual = SYMDEDUP && edge.reverse & pair.reverse != 0;
+                if mutual && !pair.same_class { continue; }
                 for (v, &view) in views.iter().enumerate() {
-                    let a_side = usize::from(attacker.color != view);
-                    let d_side = usize::from(target.color != view);
-                    if nee && a_side == 1 && d_side == 1 { continue; }
+                    if nee && attacker.color != view && target.color != view { continue; }
                     let oriented = edge.offset[orientation[v]];
                     if mutual && oriented & REVERSED != 0 { continue; }
-                    let base = a_side * (THREAT_INPUTS / 2) + THREAT_PREFIX[class]
-                        + THREAT_WIDTHS[class] * (d_side * 9 + dc as usize);
-                    emit(v, HALFKA_HM2_DIMENSIONS + base + usize::from(oriented & !REVERSED));
+                    emit(v, pair.base[view as usize] as usize + usize::from(oriented & !REVERSED));
                 }
             }
         }
@@ -252,6 +278,29 @@ fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
 mod tests {
     use super::*;
     use crate::shogi::types::Piece;
+
+    #[test]
+    fn threat_pair_table_matches_both_perspectives() {
+        for (a, row) in THREAT_PAIRS.iter().enumerate() {
+            for (d, pair) in row.iter().enumerate() {
+                let class = |i: usize| ThreatClass::from_piece_type(PieceType::from_u8((i / 2) as u8));
+                let color = |i: usize| if i % 2 == 0 { Color::Black } else { Color::White };
+                let (Some(ac), Some(dc)) = (class(a), class(d)) else {
+                    assert_eq!(pair.base, [0, 0]);
+                    continue;
+                };
+                let reverse = if ac as usize <= dc as usize { 1 << attack_pattern_id(dc, color(d)) } else { 0 };
+                assert_eq!(pair.reverse, reverse);
+                assert_eq!(pair.same_class, ac as usize == dc as usize);
+                for view in [Color::Black, Color::White] {
+                    let target = 9 * usize::from(color(d) != view) + dc as usize;
+                    let expected = HALFKA_HM2_DIMENSIONS + usize::from(color(a) != view) * (THREAT_INPUTS / 2)
+                        + THREAT_PREFIX[ac as usize] + THREAT_WIDTHS[ac as usize] * target;
+                    assert_eq!(pair.base[view as usize] as usize, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn threat_table_preserves_ray_order_and_orientation() {
