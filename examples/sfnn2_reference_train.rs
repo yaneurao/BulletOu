@@ -730,6 +730,13 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         && std::env::var_os("BULLETOU_PACKED_SERIAL_UPLOAD").is_none() {
         Some(Context::new(identity_args.device).map_err(|e| e.to_string())?)
     } else { None };
+    // Submission time misses work completed while waiting for the next
+    // teacher batch. Record each step on the compute stream. A start event
+    // queued behind the previous step excludes the overlapping upload time.
+    let timers = if transfer.is_some() {
+        let event = || bulletou_cuda_cpp::Event::new(&ctx).map_err(|e| e.to_string());
+        Some([(event()?, event()?), (event()?, event()?)])
+    } else { None };
     let mut pending_loss = false;
     let mut queue_times = [0.0_f64; 3];
     let wall_started = std::time::Instant::now();
@@ -810,6 +817,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let bytes = packed24.as_ref().map(|p| p.slices());
         let lrs = scheduled_layer_lrs(epoch_args);
         let adamw = epoch_args.optimizer == OptimizerKind::AdamW;
+        if let Some(timers) = &timers {
+            timers[step % 2].0.record(&ctx).map_err(|e| e.to_string())?;
+        }
         let (previous, current) = if let Some(transfer) = &transfer {
             unsafe { r.step_overlap_packed24(&ctx, transfer, input, params, loss_kind, output_inv_scale,
                 epoch_args.sfnn_qat, lrs, adamw, bytes, pending_loss, flush) }.map_err(|e| e.to_string())?
@@ -818,8 +828,26 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 epoch_args.sfnn_qat, lrs, adamw, bytes) }.map_err(|e| e.to_string())?;
             (None, Some(loss))
         };
+        if let Some(timers) = &timers {
+            let (start, end) = &timers[step % 2];
+            end.record(&ctx).map_err(|e| e.to_string())?;
+            let elapsed = |a: &bulletou_cuda_cpp::Event, b: &bulletou_cuda_cpp::Event| {
+                b.elapsed_ms_since(a).map(|ms| std::time::Duration::from_secs_f64(f64::from(ms) / 1000.0))
+                    .map_err(|e| e.to_string())
+            };
+            if previous.is_some() {
+                // Reading the previous loss already synchronized its end event.
+                let (a, b) = &timers[(step - 1) % 2];
+                train_elapsed += elapsed(a, b)?;
+            }
+            if current.is_some() {
+                end.synchronize().map_err(|e| e.to_string())?;
+                train_elapsed += elapsed(start, end)?;
+            }
+        } else {
+            train_elapsed += train_started.elapsed();
+        }
         pending_loss = current.is_none();
-        train_elapsed += train_started.elapsed();
         if let Some(packed) = packed24 {
             packed.recycle_host(b);
         }
@@ -2171,6 +2199,9 @@ mod tests {
             "--sfnn-threat-width","512","--sfnn-threat-factorizer","--sfnn-l1-factorizer","pair","--sfnn-qat","true",
             "--test-teacher",&teacher,"--test-positions","5","--test-sample","sequential",
             "--validation-rate","1","--quantized-validation-rate","1"]).unwrap();
+        if let Ok(keep) = std::env::var("BULLETOU_PACKED_TEST_FT_GRAD_KEEP") {
+            args.ft_grad_keep = keep.parse().unwrap();
+        }
         args.all_optim=std::env::var("BULLETOU_PACKED_TEST_ALL_OPTIM").map_or(true,|v| v!="false");
         if std::env::var_os("BULLETOU_PACKED_TEST_NO_QAT").is_some() { args.sfnn_qat = false; }
         args.epoch_settings_json = match std::env::var("BULLETOU_PACKED_TEST_SWITCH").as_deref() {
