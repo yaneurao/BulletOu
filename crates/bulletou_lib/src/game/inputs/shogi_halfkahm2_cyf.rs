@@ -2,7 +2,7 @@
 //! Shared input mapping for CYF FT8 and mixed FT networks.
 use super::SparseInputType;
 use super::shogi_halfka::is_hm_mirror;
-use super::shogi_halfka_hm2::{fill_halfka_hm2_feature_indices_from_board, HALFKA_HM2_DIMENSIONS};
+use super::shogi_halfka_hm2::{fill_halfka_hm2_grouped, group_board_squares, HALFKA_HM2_DIMENSIONS};
 use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_occupied_attack, normalize_sq, Occupied, ThreatClass, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
 use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
 
@@ -67,19 +67,22 @@ impl SparseInputType for ShogiHalfKaHm2CyfOptions {
     fn description(&self) -> String { self.shorthand() }
 }
 
+#[cfg(test)]
 fn entering_king_points(board: &ShogiBoard, color: Color) -> usize {
+    grouped_points(board, color, &group_board_squares(board))
+}
+
+fn grouped_points(board: &ShogiBoard, color: Color, groups: &[u128; 30]) -> usize {
     let hand = board.hand(color);
     let mut points: usize = hand.counts[..5].iter().map(|&n| n as usize).sum();
     points += 5 * (usize::from(hand.counts[5]) + usize::from(hand.counts[6]));
-    let first_rank = if color == Color::Black { 0 } else { 6 };
-    for file in 0..9 {
-        for rank in first_rank..first_rank + 3 {
-            let piece = board.board[file * 9 + rank];
-            if piece.is_none() || piece.color != color || piece.piece_type == PieceType::King { continue; }
-            points += if matches!(piece.piece_type, PieceType::Bishop | PieceType::Rook | PieceType::Horse | PieceType::Dragon) { 5 } else { 1 };
-        }
-    }
-    points
+    const FIRST_THREE: u128 = ((1u128 << 81) - 1) / 511 * 7;
+    let camp = if color == Color::Black { FIRST_THREE } else { FIRST_THREE << 6 };
+    let group = |pt: PieceType| groups[pt as usize * 2 + color as usize];
+    let majors = group(PieceType::Bishop) | group(PieceType::Rook) | group(PieceType::Horse) | group(PieceType::Dragon);
+    let mut pieces = 0;
+    for &pt in &crate::shogi::types::BOARD_PIECE_TYPES { pieces |= group(pt); }
+    points + (pieces & camp).count_ones() as usize + 4 * (majors & camp).count_ones() as usize
 }
 
 /// Returns required lengths even when an output buffer is too small.
@@ -91,14 +94,16 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
     assert!(!nee || threat, "CYF NEE requires ThreatFull");
     let views = [board.side_to_move, board.side_to_move.opponent()];
     if views.iter().any(|&view| !board.king_square(view).is_valid()) { return (0, 0); }
-    let (mut a, mut b) = fill_halfka_hm2_feature_indices_from_board(board, stm, nstm);
+    let groups = group_board_squares(board);
+    let (mut a, mut b) = fill_halfka_hm2_grouped(board, &groups, stm, nstm);
+    let occupied = !(groups[0] | groups[1]) & ((1u128 << 81) - 1);
     let mut emit = |v: usize, index: usize| {
         let (out, count) = if v == 0 { (&mut *stm, &mut a) } else { (&mut *nstm, &mut b) };
         if *count < out.len() { out[*count] = index as i32; }
         *count += 1;
     };
     // YaneuraOu emits one zero-BonaPiece feature for every absent piece.
-    let present = board.board.iter().filter(|p| p.is_some()).count()
+    let present = occupied.count_ones() as usize
         + board.black_hand.counts.iter().map(|&n| n as usize).sum::<usize>()
         + board.white_hand.counts.iter().map(|&n| n as usize).sum::<usize>();
     for _ in present..40 {
@@ -108,7 +113,7 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
         }
     }
     if threat {
-        let occ = Occupied::from_board(board);
+        let occ = Occupied::from_bits(occupied);
         let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
         for raw in occ.squares() {
             let from = Square(raw);
@@ -140,7 +145,7 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
         }
     }
     if ek {
-        let points = [entering_king_points(board, views[0]), entering_king_points(board, views[1])];
+        let points = views.map(|view| grouped_points(board, view, &groups));
         for (v, &view) in views.iter().enumerate() {
             let mirror = is_hm_mirror(board.king_square(view), view);
             for (owner_index, owner) in [view, view.opponent()].into_iter().enumerate() {

@@ -488,6 +488,10 @@ pub(super) struct Occupied {
 }
 
 impl Occupied {
+    pub(super) fn from_bits(bits: u128) -> Self {
+        Self { bits: [bits as u64, (bits >> 64) as u64] }
+    }
+
     pub(super) fn from_board(board: &ShogiBoard) -> Self {
         let mut bits = [0u64; 2];
         for sq in 0..81u8 {

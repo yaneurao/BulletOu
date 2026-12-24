@@ -139,8 +139,14 @@ fn halfka_hm2_index(king_sq_idx: usize, bp: usize) -> usize {
 pub(crate) fn fill_halfka_hm2_feature_indices_from_board(
     board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32],
 ) -> (usize, usize) {
+    fill_halfka_hm2_grouped(board, &group_board_squares(board), stm, nstm)
+}
+
+pub(super) fn fill_halfka_hm2_grouped(
+    board: &ShogiBoard, groups: &[u128; 30], stm: &mut [i32], nstm: &mut [i32],
+) -> (usize, usize) {
     let mut count = 0usize;
-    map_halfka_hm2_features(board, |a, b| {
+    map_grouped_features(board, groups, |a, b| {
         if count < stm.len() { stm[count] = a as i32; }
         if count < nstm.len() { nstm[count] = b as i32; }
         count += 1;
@@ -149,18 +155,22 @@ pub(crate) fn fill_halfka_hm2_feature_indices_from_board(
 }
 
 #[inline]
-fn group_board_squares(board: &ShogiBoard) -> [u128; 30] {
+pub(super) fn group_board_squares(board: &ShogiBoard) -> [u128; 30] {
     let mut groups = [0u128; 30];
     for (square, &piece) in board.board.iter().enumerate() {
-        if piece.piece_type != PieceType::None && piece.piece_type != PieceType::King {
-            let group = (piece.piece_type as usize) * 2 + piece.color as usize;
-            groups[group] |= 1u128 << square;
-        }
+        // Keep empty squares and kings too, for reuse by CYF. The HalfKA
+        // enumeration below still visits only BOARD_PIECE_TYPES.
+        let group = (piece.piece_type as usize) * 2 + piece.color as usize;
+        groups[group] |= 1u128 << square;
     }
     groups
 }
 
-fn map_halfka_hm2_features<F: FnMut(usize, usize)>(board: &ShogiBoard, mut f: F) {
+fn map_halfka_hm2_features<F: FnMut(usize, usize)>(board: &ShogiBoard, f: F) {
+    map_grouped_features(board, &group_board_squares(board), f);
+}
+
+fn map_grouped_features<F: FnMut(usize, usize)>(board: &ShogiBoard, squares_by_piece: &[u128; 30], mut f: F) {
     let stm = board.side_to_move;
     let nstm = stm.opponent();
 
@@ -176,7 +186,6 @@ fn map_halfka_hm2_features<F: FnMut(usize, usize)>(board: &ShogiBoard, mut f: F)
     // Group squares in one board scan, then enumerate piece type, color and
     // square in the same order as board.pieces() did. Keeping the order also
     // preserves the FP32 accumulation order in the FT forward pass.
-    let squares_by_piece = group_board_squares(board);
 
     // 盤上駒 (王以外)
     for &pt in &BOARD_PIECE_TYPES {
