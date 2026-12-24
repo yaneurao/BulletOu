@@ -858,9 +858,9 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
 // Each block handles adjacent pairs of columns within a single row.
 // Schedule columns of a row next to each other so the index and upstream
 // gradient reads can share cache lines across blocks, independent of width.
-template<bool Half>
+template<bool Half, bool Sampled = false>
 __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input,
-    const int* positions, const int* offsets, float2* output, unsigned width, unsigned tw, float scale) {
+    const int* positions, const int* offsets, float2* output, unsigned width, unsigned tw, float scale, const float* factors = nullptr) {
     const unsigned tiles = (tw/2 + blockDim.x - 1)/blockDim.x;
     const unsigned row = blockIdx.x / tiles;
     const unsigned col = (blockIdx.x % tiles) * blockDim.x + threadIdx.x;
@@ -868,26 +868,53 @@ __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input
     const int begin = offsets[row], end = offsets[row+1];
     if (begin == end) return;
     const unsigned src = col < tw/4 ? col : col + (width-tw)/4;
+    const auto load = [&](unsigned pos) {
+        const unsigned i = pos*(width/2)+src;
+        float2 g = Half ? __half22float2(half_input[i]) : input[i];
+        if constexpr (Sampled) {
+            // Match the original FP32 scaling before accumulation, including
+            // its rounding. The batch-size guard makes scale a power of two.
+            const float f = factors[pos];
+            g.x = __fmul_rn(g.x*scale,f);
+            g.y = __fmul_rn(g.y*scale,f);
+        }
+        return g;
+    };
     float2 accum[4] = {};
     int k = begin;
     for (; k + 3 < end; k += 4) {
         #pragma unroll
         for (int j=0; j<4; ++j) {
-            const unsigned i = positions[k+j]*(width/2)+src;
-            const float2 g = Half ? __half22float2(half_input[i]) : input[i];
+            const float2 g = load(positions[k+j]);
             accum[j].x += g.x;
             accum[j].y += g.y;
         }
     }
     for (; k < end; ++k) {
-        const unsigned i = positions[k]*(width/2)+src;
-        const float2 g = Half ? __half22float2(half_input[i]) : input[i];
+        const float2 g = load(positions[k]);
         accum[0].x += g.x;
         accum[0].y += g.y;
     }
+    if constexpr (Sampled) scale = 1.f;
     float2& out = output[row*(tw/2)+col];
     out.x += ((accum[0].x+accum[1].x)+(accum[2].x+accum[3].x))*scale;
     out.y += ((accum[0].y+accum[1].y)+(accum[2].y+accum[3].y))*scale;
+}
+
+int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, const float* input, float* gradients,
+    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, bool half) {
+    if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720)) return -1;
+    const auto launch = [&](auto mode, size_t start, size_t rows, size_t stride) {
+        const unsigned threads = 128;
+        const unsigned blocks = rows*((stride/2+threads-1)/threads);
+        sfnn2_gather_rows<decltype(mode)::value,true><<<blocks,threads,0,ctx->stream>>>(
+            reinterpret_cast<const float2*>(input),reinterpret_cast<const __half2*>(input),
+            ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
+            reinterpret_cast<float2*>(gradients+start*width),width,stride,half ? 1.f/(16384.f*batch) : 1.f,factors);
+    };
+    auto run = [&](auto mode) { launch(mode,0,pieces,width); launch(mode,pieces,216720,tw); };
+    if (half) run(std::true_type{}); else run(std::false_type{});
+    return check_kernel_launch("sampled FT gather");
 }
 
 // For unsampled batches the inverse gather can consume the derivative
@@ -963,7 +990,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
             // kernel remains available when the temporary workspace is too large.
             if (available < requested || available - requested < 512ULL * 1024 * 1024) gather_piece = false;
         }
-        if (gather_piece && ensure_sfnn_inverse_index_scratch(ctx, piece_rows, batch * active, prefix_blocks)) return -1;
+        if (gather_piece && ensure_sfnn_inverse_index_scratch(ctx, inverse_rows, batch * active, prefix_blocks)) return -1;
     }
     if (half_grad) {
         const int status = prepare_sfnn_ft_half_gradients(ctx, gather_piece ? (batch * width + 1) / 2 : 0);

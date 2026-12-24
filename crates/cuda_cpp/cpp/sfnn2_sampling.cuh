@@ -157,7 +157,7 @@ __global__ void bulletou_sample_norm_bias(const float* a, const float* b, float*
 
 // Each warp processes one position. Defer the second half of each lane's sum
 // so the norm uses the same addition order as ft_sampling::norm.
-template<unsigned Width, bool HalfGrad>
+template<unsigned Width, bool HalfGrad, bool Packed = false>
 __global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
     float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts) {
     const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -184,11 +184,19 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
             atomicAdd(bias+c+Half,dy[p]);
             if constexpr (HalfGrad) {
                 const float scale = 16384.f * batch;
-                dx[p] = __half2float(sfnn_scaled_half_gradient(dx[p],scale,counts)) / scale;
-                dy[p] = __half2float(sfnn_scaled_half_gradient(dy[p],scale,counts)) / scale;
+                const __half hx = sfnn_scaled_half_gradient(dx[p],scale,counts);
+                const __half hy = sfnn_scaled_half_gradient(dy[p],scale,counts);
+                dx[p] = __half2float(hx) / scale;
+                dy[p] = __half2float(hy) / scale;
+                if constexpr (Packed) {
+                    reinterpret_cast<__half*>(dst)[i] = hx;
+                    reinterpret_cast<__half*>(dst)[i+Half] = hy;
+                }
             }
-            dst[i]=dx[p];
-            dst[i+Half]=dy[p];
+            if constexpr (!Packed) {
+                dst[i]=dx[p];
+                dst[i+Half]=dy[p];
+            }
         }
         sum += dx[0]*dx[0]+dx[1]*dx[1];
         tail[k] = dy[0]*dy[0]+dy[1]*dy[1];
@@ -246,13 +254,26 @@ __global__ void bulletou_sample_apply(float* a, float* b, int* ia, int* ib,
     }
     if (i < batch * active && factors[i / active] == 0.0f) { ia[i] = -1; ib[i] = -1; }
 }
+// Drop entire index rows before building the inverse lists. Surviving
+// positions keep their original derivatives until the gather reads them.
+__global__ void sample_mask_indices(int* a, int* b, const float* factors, unsigned active) {
+    const unsigned sample = blockIdx.x;
+    if (factors[sample] != 0.f) return;
+    for (unsigned j=threadIdx.x; j<active; j+=blockDim.x)
+        a[sample*active+j] = b[sample*active+j] = -1;
+}
+
+int gather_sampled_ft(BulletOuCudaCppContext*, const int*, const float*, float*, const float*,
+    size_t, size_t, size_t, size_t, size_t, bool);
+
 extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b, BulletOuCudaCppF32Buffer* bias,
     BulletOuCudaCppF32Buffer* factors, BulletOuCudaCppI32Buffer* state,
     BulletOuCudaCppI32Buffer* ia, BulletOuCudaCppI32Buffer* ib,
     size_t batch, size_t width, size_t active, float ratio, unsigned long long seed,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
-    BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream) {
+    BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
+    BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, int* gathered) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -262,6 +283,20 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         validate_i32_buffer(ctx,state,4*130,"sampling search state") ||
         validate_i32_buffer(ctx,ia,batch*active,"sampling first indices") ||
         validate_i32_buffer(ctx,ib,batch*active,"sampling second indices")) return -1;
+    if (gathered) *gathered = 0;
+    const size_t rows = pieces+216720;
+    bool gather = gradients && gathered && first && pieces && pieces<=783280 && tw && tw<=width &&
+        tw%4==0 && active<=256 && batch<=65536 && (batch & (batch-1))==0;
+    if (gather) {
+        if (validate_buffer(ctx,gradients,pieces*width+216720*tw,"sampled FT gradients")) return -1;
+        if (ctx->sfnn_inverse_positions_len < batch*active || ctx->sfnn_inverse_counts_len < rows) {
+            size_t available=0,total=0;
+            const auto status = cudaMemGetInfo(&available,&total);
+            if (status != cudaSuccess) return fail("sampled FT workspace memory query",status);
+            if (available < (batch*active+4*rows)*sizeof(int)+512ULL*1024*1024) gather=false;
+        }
+        if (gather && ensure_sfnn_inverse_index_scratch(ctx,rows,batch*active,(rows+1023)/1024)) return -1;
+    }
     if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"sampling prepare")) return -1;
@@ -272,7 +307,10 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             validate_buffer(ctx,upstream,batch*width,"sampling upstream")) return -1;
         const auto launch = [&](auto size) {
             constexpr unsigned W = decltype(size)::value;
-            if (half_grad)
+            if (half_grad && gather)
+                sampled_activation_norm<W,true,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+                    upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped);
+            else if (half_grad)
                 sampled_activation_norm<W,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped);
             else
@@ -303,6 +341,14 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     ft_sampling_draw<<<(batch+255)/256,256,0,ctx->stream>>>(factors->ptr,0,nullptr,0,nullptr,0,
         reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,seed,step,4);
     if (check_kernel_launch("sampling draw")) return -1;
+    if (gather) {
+        sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
+        if (check_kernel_launch("mask sampled rows")) return -1;
+        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,half_grad) ||
+            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,half_grad)) return -1;
+        *gathered = 1;
+        return ok();
+    }
     if (first && active <= 4096) {
         sampled_apply_rows<<<static_cast<unsigned>(batch),128,0,ctx->stream>>>(
             reinterpret_cast<float4*>(a->ptr),reinterpret_cast<float4*>(b->ptr),
