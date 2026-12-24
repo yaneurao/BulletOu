@@ -196,6 +196,8 @@ pub struct PackedFtRunner {
     weight_optimizer: RangerParamState,
     bias_optimizer: RangerParamState,
     half_moments: Option<FtHalfMoments>,
+    // Derived from FP32 moments, never checkpointed. One word covers 128 weights.
+    live_moments: Option<I32Buffer>,
     half_gradients: bool,
     i8_clamp: bool,
     byte_pre_enabled: bool,
@@ -318,7 +320,7 @@ impl PackedFtRunner {
             bias_gradient: F32Buffer::new(ctx, shape.width)?,
             weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
-            half_moments: None, half_gradients: false, i8_clamp: false,
+            half_moments: None, live_moments: None, half_gradients: false, i8_clamp: false,
             byte_pre_enabled: std::env::var_os("BULLETOU_FT_PRE_REFERENCE").is_none(),
             byte_pre: false, i8_cache: None, sampling: None, half_counts: [0; 2], last_active: shape.active,
             ready: false, gradient_ready: false, gradients_cleared: false, optimizer_step: 0, optimizer_kind: None,
@@ -359,6 +361,7 @@ impl PackedFtRunner {
             return Err(CudaCppError::message("packed Threat FT moment conversion requires a completed update"));
         }
         if enabled != self.half_moments.is_some() {
+            self.live_moments = None;
             check(unsafe { bulletou_sfnn2_packed_release_f32_piece_cache(ctx.as_ptr()) })?;
         }
         let s = self.shape;
@@ -451,6 +454,7 @@ impl PackedFtRunner {
             return Err(CudaCppError::message("packed Threat FT restore shape or state mismatch"));
         }
         let elements = state.shape.weight_elements()?;
+        self.live_moments = None;
         self.weights.upload(ctx, &state.weights)?;
         self.bias.upload(ctx, &state.bias)?;
         self.weight_optimizer.upload(ctx, elements, RangerParamHostState {
@@ -781,6 +785,15 @@ impl PackedFtRunner {
             && !adamw && params.sgd_momentum.is_none()
             && ranges.iter().all(|&(_, _, mult, _)| params.radam.learning_rate * mult > 0.0)
             && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none();
+        // A dropped or partially failed update must not leave stale bits.
+        // Unaligned ranges always take the ordinary path for this fixed shape.
+        let mut live = self.live_moments.take();
+        if !fused || self.half_moments.is_some() || std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_some() {
+            live = None;
+        } else if live.is_none() && ranges.iter().any(|&(a, b, _, _)| a < b && a % 128 == 0 && b % 128 == 0) {
+            // All ones forces a full read on the first step, also after restore.
+            live = Some(I32Buffer::from_host(ctx, &vec![-1; end / 128])?);
+        }
         if rate != 0.0 { self.prepare_norm(ctx, rate, fused, norm)?; }
         self.gradient_ready = false;
         for (start, end, multiplier, decay) in ranges {
@@ -793,7 +806,8 @@ impl PackedFtRunner {
                 gradients: &self.gradients, weights: &self.weights,
                 momentum: &self.weight_optimizer.momentum, velocity: &self.weight_optimizer.velocity,
                 slow_params: &self.weight_optimizer.slow_params,
-            }, self.half_moments.as_ref(), adamw, start, end - start, stride, s.width)?;
+            }, self.half_moments.as_ref(), adamw, start, end - start, stride, s.width,
+                live.as_ref().filter(|_| start % 128 == 0 && end % 128 == 0))?;
         }
         let mut bias_params = params;
         bias_params.radam.decay = 0.0;
@@ -802,6 +816,7 @@ impl PackedFtRunner {
             momentum: &self.bias_optimizer.momentum, velocity: &self.bias_optimizer.velocity,
             slow_params: &self.bias_optimizer.slow_params,
         }, None, adamw)?;
+        self.live_moments = live;
         self.gradients_cleared = true;
         self.optimizer_step = params.radam.step;
         self.optimizer_kind = Some(kind);
@@ -980,7 +995,7 @@ mod tests {
     fn compare_packed_norm(pack: bool, factor: bool) {
         let ctx = Context::new(0).unwrap();
         let shape = PackedFtShape { batch: 1, active: 2, width: 16, threat_width: if factor { 8 } else { 16 },
-            piece_rows: 513, ek_rows: 1, shared_piece_rows: if factor { 2 } else { 0 },
+            piece_rows: if pack { 513 } else { 512 }, ek_rows: 1, shared_piece_rows: if factor { 2 } else { 0 },
             threat_factorizer: factor, fake_quant: pack };
         let sums = pack.then(|| F32Buffer::new(&ctx, shape.width * 256).unwrap());
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
@@ -1011,6 +1026,14 @@ mod tests {
                 // still matters after the gradient becomes zero.
                 let mut gradients = host.clone();
                 gradients[..128].fill(0.);
+                // The first warp starts empty, then one lane becomes live.
+                // Exercise an independent mask word in the Threat range too.
+                let start = shape.piece_rows * shape.width;
+                gradients[start..start+128].fill(0.);
+                if step == 3 {
+                    gradients[36] = 0.001;
+                    gradients[start+124] = -0.001;
+                }
                 if step > 2 { gradients[128..256].fill(0.); }
                 gradients[256..260].fill(-0.0);
                 for ft in [&mut a, &mut b] {
@@ -1021,6 +1044,18 @@ mod tests {
                 a.regularize(&ctx, 0.001).unwrap();
                 a.step_with_params(&ctx, params, groups, false).unwrap();
                 b.step_with_norm(&ctx, params, groups, false, 0.001, sums.as_ref()).unwrap();
+                if !pack && !half && std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_none()
+                    && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none() {
+                    let bits = b.live_moments.as_ref().unwrap().download(&ctx).unwrap();
+                    assert_eq!(bits[0], if step < 3 { 0 } else { 1 << 9 });
+                    assert_eq!(bits[start/128], if step < 3 { 0 } else { i32::MIN });
+                    if step == 4 {
+                        let saved = b.snapshot(&ctx).unwrap();
+                        assert!(saved == a.snapshot(&ctx).unwrap());
+                        b.restore_snapshot(&ctx, &saved).unwrap();
+                        assert!(b.live_moments.is_none());
+                    }
+                }
                 assert!(b.gradients.download(&ctx).unwrap().iter().all(|x| x.to_bits() == 0));
                 for (left, right) in [(&a.weights, &b.weights),
                     (&a.weight_optimizer.slow_params, &b.weight_optimizer.slow_params)] {
@@ -1033,6 +1068,12 @@ mod tests {
             }
             assert!(a.snapshot(&ctx).unwrap() == b.snapshot(&ctx).unwrap(),
                 "packed Ranger state differs after seven updates (half={half})");
+            if !pack && !half {
+                b.set_half_moments(&ctx, true).unwrap();
+                assert!(b.live_moments.is_none());
+                b.set_half_moments(&ctx, false).unwrap();
+                assert!(b.live_moments.is_none());
+            }
         }
     }
 

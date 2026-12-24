@@ -10835,17 +10835,24 @@ __device__ __forceinline__ bool sfnn2_changed(float4 a, float4 b) {
 
 struct alignas(8) Sfnn2Half4 { __half2 lo, hi; };
 
-template<bool Half>
+template<bool Half, bool Masked>
 __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
     const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
     float lr, float step, int denom, float decay, float beta1, float beta2, float eps,
-    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts) {
+    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     unsigned col = i % stride;
     if (col >= stride/2) col += (width-stride)/2;
     const float4 f = factors[col], g = grad[i];
     float4 w = weights[i], moment, velocity;
+    const unsigned lane = i % 32;
+    unsigned live = ~0u;
+    if constexpr (Masked) {
+        // One bit per float4, set if either moment is not all positive zero.
+        // The launch guarantees complete warps and disjoint mask words.
+        live = __shfl_sync(0xffffffffu, lane == 0 ? mask[i / 32] : 0u, 0);
+    }
     if constexpr (Half) {
         const auto hm = static_cast<const Sfnn2Half4*>(m)[i];
         const auto hv = static_cast<const Sfnn2Half4*>(v)[i];
@@ -10853,6 +10860,8 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
         const float2 c = __half22float2(hv.lo), d = __half22float2(hv.hi);
         moment = make_float4(a.x/FT_MOMENTUM_SCALE,a.y/FT_MOMENTUM_SCALE,b.x/FT_MOMENTUM_SCALE,b.y/FT_MOMENTUM_SCALE);
         velocity = make_float4(c.x/FT_VELOCITY_SCALE,c.y/FT_VELOCITY_SCALE,d.x/FT_VELOCITY_SCALE,d.y/FT_VELOCITY_SCALE);
+    } else if (Masked && !(live & (1u << lane))) {
+        moment = velocity = make_float4(0.f,0.f,0.f,0.f);
     } else {
         moment = static_cast<float4*>(m)[i];
         velocity = static_cast<float4*>(v)[i];
@@ -10878,6 +10887,11 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
         store(m,moment,FT_MOMENTUM_SCALE);
         store(v,velocity,FT_VELOCITY_SCALE);
     } else {
+        if constexpr (Masked) {
+            const unsigned next = __ballot_sync(0xffffffffu,
+                sfnn2_changed(moment, zero) || sfnn2_changed(velocity, zero));
+            if (lane == 0 && live != next) mask[i / 32] = next;
+        }
         if (sfnn2_changed(old_m, moment)) static_cast<float4*>(m)[i] = moment;
         if (sfnn2_changed(old_v, velocity)) static_cast<float4*>(v)[i] = velocity;
     }
@@ -10900,7 +10914,8 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     int clip_after_lookahead, int sgd, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* momentum,
     BulletOuCudaCppF32Buffer* velocity, BulletOuCudaCppF32Buffer* slow,
-    BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width) {
+    BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width,
+    BulletOuCudaCppI32Buffer* live_moments) {
     if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
         return fail_message("invalid optimizer range or unsupported norm loss");
     if (validate_buffer(ctx, gradients, total, "range gradients") ||
@@ -10933,17 +10948,23 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
             count % norm_stride || !ctx->sfnn2_norm_partials || count/4 > UINT_MAX - 256 ||
             (half && h.momentum_scale != FT_MOMENTUM_SCALE))
             return fail_message("invalid packed FT column norm update");
-        const auto launch = [&](auto hp) {
-            sfnn2_ranger_norm_update<decltype(hp)::value><<<(count/4+255)/256,256,0,ctx->stream>>>(
+        if (live_moments && (half || offset % 128 || count % 128 ||
+            validate_i32_buffer(ctx,live_moments,total/128,"FT moment mask")))
+            return fail_message("invalid packed FT moment mask");
+        const auto launch = [&](auto hp, auto masked) {
+            sfnn2_ranger_norm_update<decltype(hp)::value,decltype(masked)::value><<<(count/4+255)/256,256,0,ctx->stream>>>(
                 reinterpret_cast<float4*>(g.ptr), reinterpret_cast<float4*>(w.ptr),
                 half ? static_cast<void*>(h.momentum) : static_cast<void*>(m.ptr),
                 half ? static_cast<void*>(h.velocity) : static_cast<void*>(v.ptr),
                 reinterpret_cast<float4*>(s.ptr),reinterpret_cast<float4*>(ctx->sfnn2_norm_partials),
                 count/4,norm_stride/4,norm_width/4,gradient_factor,learning_rate,step_size,use_denom,decay,
                 beta1,beta2,epsilon,min_weight,max_weight,do_lookahead,lookahead_alpha,clip_after_lookahead,
-                half ? h.clipped : nullptr);
+                half ? h.clipped : nullptr,
+                live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr);
         };
-        if (half) launch(std::true_type{}); else launch(std::false_type{});
+        if (half) launch(std::true_type{},std::false_type{});
+        else if (live_moments) launch(std::false_type{},std::true_type{});
+        else launch(std::false_type{},std::false_type{});
         return check_kernel_launch("packed FT column norm update");
     }
     if (sgd) return bulletou_cuda_cpp_sgd_momentum_update_device(ctx, count, gradient_factor,
