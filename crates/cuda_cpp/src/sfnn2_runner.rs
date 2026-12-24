@@ -483,6 +483,32 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
         packed24: Option<(&[u8], &[u8])>,
     ) -> Result<ScalarLossReadback> {
+        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24)? };
+        self.loss.download(ctx)
+    }
+
+    /// The training loop only uses the scalar. Keep the stream fence, but
+    /// avoid reading back two per-position arrays and the weighted sum.
+    ///
+    /// # Safety
+    /// Same packed input requirements as step_with_qat_lrs_optimizer_packed24.
+    pub unsafe fn step_mean_packed24(
+        &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
+        kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
+        packed24: Option<(&[u8], &[u8])>,
+    ) -> Result<f32> {
+        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24)? };
+        let mut mean = [0.0];
+        self.loss.mean.download_prefix(ctx, &mut mean)?;
+        Ok(mean[0])
+    }
+
+    // Both callers synchronize by reading loss before releasing the input.
+    unsafe fn enqueue_training_step(
+        &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
+        kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
+        packed24: Option<(&[u8], &[u8])>,
+    ) -> Result<()> {
         if self.packed_ft.is_some() && (params.sgd_momentum.is_some()
             || params.tatara_sgd || params.norm_loss_strength != 0.0 || params.lookahead_period != u64::MAX
             || (lrs.weight_decays.is_none() && params.radam.decay != 0.0)) {
@@ -753,7 +779,7 @@ impl Runner {
         } else if self.weights.len() == 10 {
             sfnn2_dense::clip_l1_shared(ctx, &self.weights[2], &self.weights[8], self.width, self.stacks)?;
         }
-        self.loss.download(ctx)
+        Ok(())
     }
 
     /// Clip FT physical + virtual weights, leaving virtual rows and optimizer state intact.
@@ -1208,13 +1234,13 @@ mod tests {
                     lookahead_period: u64::MAX, ..Default::default() };
                 let a = packed.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
-                let c = unsafe { compressed.step_with_qat_lrs_optimizer_packed24(&ctx, batch(), params,
+                let c = unsafe { compressed.step_mean_packed24(&ctx, batch(), params,
                     ScalarLossKind::BceWithLogits, 1.0, qat, LayerLrMultipliers::default(), adamw,
                     Some((&[0,0,0,1,0,0], &[0,0,0,255,255,255]))) }.unwrap();
                 let b = full.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
                 assert!((a.mean-b.mean).abs() < 1e-7);
-                assert_eq!(a.mean, c.mean);
+                assert_eq!(a.mean, c);
             }
             let (dense, packed_ft) = packed.snapshot_packed(&ctx).unwrap();
             assert_eq!((dense.clone(), packed_ft.clone()), compressed.snapshot_packed(&ctx).unwrap());

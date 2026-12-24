@@ -692,12 +692,18 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if positions.is_empty() { return Err("SFNN2 validation teacher has no positions".into()); }
         Some(positions)
     } else { None };
+    let mut teacher_threads = cuda_cpp_effective_teacher_threads(args);
+    // Leave CPU headroom for CUDA submission and copies while preparing a
+    // packed Threat batch. Explicit worker counts always take precedence.
+    if packed_layout.is_some() && args.threads.unwrap_or(0) == 0 && teacher_threads > 8 {
+        teacher_threads -= (teacher_threads - 8).min(4);
+    }
     let base_config = SfnnTeacherBatchConfig {
         teacher: &identity_args.teacher, batch_size: identity_args.batch_size,
         batch_index: 0,
         dataloader_resume_pos: None, layerstack_bucket: layerstack.bucket_kind(),
         buffer_mb: args.buffer_mb, loader_threads: cuda_cpp_effective_loader_threads(args),
-        threads: cuda_cpp_effective_teacher_threads(args), queue_depth,
+        threads: teacher_threads, queue_depth,
         lambda: 1.0, scale: 400.0,
         win_rate_model: !matches!(loss_config, ReferenceLoss::Legacy),
         wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target, ReferenceLoss::Stockfish2026 => stockfish_teacher_target() },
@@ -786,11 +792,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let train_started = std::time::Instant::now();
         // The producer validates each emitted feature, fills trailing padding
         // with -1, and packs these exact arrays after constructing them.
-        let loss = unsafe { r.step_with_qat_lrs_optimizer_packed24(&ctx, sfnn2_runner::Batch {
+        let loss = unsafe { r.step_mean_packed24(&ctx, sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
         }, params, loss_kind, output_inv_scale, epoch_args.sfnn_qat, scheduled_layer_lrs(epoch_args), epoch_args.optimizer == OptimizerKind::AdamW,
             packed24.as_ref().map(|p| p.slices())) }
-            .map_err(|e| e.to_string())?.mean;
+            .map_err(|e| e.to_string())?;
         train_elapsed += train_started.elapsed();
         if let Some(packed) = packed24 {
             packed.recycle_host(b);
