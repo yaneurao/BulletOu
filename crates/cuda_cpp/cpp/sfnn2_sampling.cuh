@@ -155,9 +155,13 @@ __global__ void bulletou_sample_norm_bias(const float* a, const float* b, float*
 }
 
 
+__device__ __forceinline__ float ft_pre_value(const float* storage, size_t i, bool bytes) {
+    return bytes ? reinterpret_cast<const unsigned char*>(storage)[i] / 256.f : storage[i];
+}
+
 // Each warp processes one position. Defer the second half of each lane's sum
 // so the norm uses the same addition order as ft_sampling::norm.
-template<unsigned Width, bool HalfGrad, bool Packed = false>
+template<unsigned Width, bool HalfGrad, bool Packed, bool Bytes>
 __global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
     float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts) {
     const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -176,7 +180,7 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
         for (unsigned p=0;p<2;++p) {
             const float* src = p ? second : first;
             float* dst = p ? b : a;
-            const float x=src[i], y=src[i+Half], g=upstream[i+p*Half];
+            const float x=ft_pre_value(src,i,Bytes), y=ft_pre_value(src,i+Half,Bytes), g=upstream[i+p*Half];
             const bool valid = isfinite(x) && isfinite(y);
             dx[p] = !valid ? NAN : (x > 0.f && x < Cap) ? g*fminf(Cap,fmaxf(0.f,y)) : 0.f;
             dy[p] = !valid ? NAN : (y > 0.f && y < Cap) ? g*fminf(Cap,fmaxf(0.f,x)) : 0.f;
@@ -273,7 +277,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     size_t batch, size_t width, size_t active, float ratio, unsigned long long seed,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
     BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
-    BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered) {
+    BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered, int bytes) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -306,17 +310,21 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             validate_buffer(ctx,first,batch*width,"sampling activation first") ||
             validate_buffer(ctx,second,batch*width,"sampling activation second") ||
             validate_buffer(ctx,upstream,batch*width,"sampling upstream")) return -1;
-        const auto launch = [&](auto size) {
+        const auto run = [&](auto size, auto format) {
             constexpr unsigned W = decltype(size)::value;
+            constexpr bool Bytes = decltype(format)::value;
             if (pack_half && gather)
-                sampled_activation_norm<W,true,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+                sampled_activation_norm<W,true,true,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped);
             else if (half_grad)
-                sampled_activation_norm<W,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+                sampled_activation_norm<W,true,false,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped);
             else
-                sampled_activation_norm<W,false><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+                sampled_activation_norm<W,false,false,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),nullptr);
+        };
+        const auto launch = [&](auto size) {
+            if (bytes) run(size, std::true_type{}); else run(size, std::false_type{});
         };
         switch (width) {
             case 1024: launch(std::integral_constant<unsigned,1024>{}); break;

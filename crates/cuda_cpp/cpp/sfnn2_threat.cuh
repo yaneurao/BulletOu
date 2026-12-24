@@ -130,7 +130,7 @@ __device__ __forceinline__ void add_i8x4(unsigned v, unsigned& even, unsigned& o
 }
 
 __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
-    const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces) {
+    const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces, bool bytes) {
     const int half = w / 2, th = tw / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch * half) return;
@@ -149,14 +149,18 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
             x = pieces * w + 216720 * tw + (row - pieces - 216720) * w + col; y = x + half;
         } else {
             const float4 nan = make_float4(NAN,NAN,NAN,NAN);
-            pre[sample*w+col] = pre[sample*w+col+half] = out[sample*w+side*half+col] = nan;
+            out[sample*w+side*half+col] = nan;
+            if (bytes) {
+                auto* dst = reinterpret_cast<uchar4*>(pre);
+                dst[sample*w+col] = dst[sample*w+col+half] = make_uchar4(0,0,0,0);
+            } else pre[sample*w+col] = pre[sample*w+col+half] = nan;
             return;
         }
         add_i8x4(cache[x], xe, xo);
         add_i8x4(cache[y], ye, yo);
         shift += 128;
     }
-    float xs[4], ys[4], result[4];
+    int xs[4], ys[4]; float result[4];
     #pragma unroll
     for (int k=0;k<4;++k) {
         const int j = 4*col+k;
@@ -164,12 +168,21 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
         const int by = __float2int_rn(fminf(32767.f,fmaxf(-32767.f,bias[j+4*half]*256.f)));
         const int x = static_cast<int16_t>((((k&1)?xo:xe) >> ((k/2)*16)) + bx - shift);
         const int y = static_cast<int16_t>((((k&1)?yo:ye) >> ((k/2)*16)) + by - shift);
-        xs[k] = x/256.f;
-        ys[k] = y/256.f;
+        xs[k] = x;
+        ys[k] = y;
         result[k] = ((min(255,max(0,x))*min(255,max(0,y))) >> 9) / 128.f;
     }
-    pre[sample*w+col] = make_float4(xs[0],xs[1],xs[2],xs[3]);
-    pre[sample*w+col+half] = make_float4(ys[0],ys[1],ys[2],ys[3]);
+    if (bytes) {
+        // Derivatives need only clamp(x, 0, 255) and the strict interior
+        // predicate, both exact after clamping the wrapped integer.
+        auto* dst = reinterpret_cast<uchar4*>(pre);
+        const auto clip = [](int v) { return static_cast<unsigned char>(min(255,max(0,v))); };
+        dst[sample*w+col] = make_uchar4(clip(xs[0]),clip(xs[1]),clip(xs[2]),clip(xs[3]));
+        dst[sample*w+col+half] = make_uchar4(clip(ys[0]),clip(ys[1]),clip(ys[2]),clip(ys[3]));
+    } else {
+        pre[sample*w+col] = make_float4(xs[0]/256.f,xs[1]/256.f,xs[2]/256.f,xs[3]/256.f);
+        pre[sample*w+col+half] = make_float4(ys[0]/256.f,ys[1]/256.f,ys[2]/256.f,ys[3]/256.f);
+    }
     out[sample*w+side*half+col] = make_float4(result[0],result[1],result[2],result[3]);
 }
 
@@ -177,7 +190,7 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
     BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* cache,
     BulletOuCudaCppI32Buffer* first, BulletOuCudaCppI32Buffer* second,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b,
-    size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor) {
+    size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor, int bytes) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
         width % 8 || !tw || tw > width || tw % 8 || !pieces || pieces > 783280 || ek > 783280 - pieces ||
         shared > 1000000 || (factor != 0 && factor != 1) || set_context_device(ctx)) return fail_message("invalid int8 FT shape");
@@ -196,7 +209,7 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
         if (active <= 257)
             sfnn2_sum_i8_pairs<<<(batch*(width/8)+127)/128,128,0,ctx->stream>>>((side ? second : first)->ptr,
                 reinterpret_cast<const unsigned*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
-                reinterpret_cast<float4*>(output->ptr), side, batch, active, ek, width/4, tw/4, pieces);
+                reinterpret_cast<float4*>(output->ptr), side, batch, active, ek, width/4, tw/4, pieces, bytes);
         else sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
             reinterpret_cast<const char4*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
             batch, active, width/4, tw/4, pieces, ek);
@@ -875,12 +888,12 @@ int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, const flo
 // directly in its target precision. Bias always uses the unrounded values.
 template<bool Half>
 __global__ void sfnn2_activation_to_gather(const float* pre, const float* upstream, float* grad,
-    __half* rounded, float* bias, unsigned long long* counts, unsigned batch, unsigned width, unsigned side) {
+    __half* rounded, float* bias, unsigned long long* counts, unsigned batch, unsigned width, unsigned side, bool bytes) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch * (width/2)) return;
     const unsigned half = width/2, sample = i/half, col = i%half;
     const unsigned j = sample*width+col;
-    const float x=pre[j], y=pre[j+half], g=upstream[j+side*half];
+    const float x=ft_pre_value(pre,j,bytes), y=ft_pre_value(pre,j+half,bytes), g=upstream[j+side*half];
     constexpr float cap = 255.f/256.f;
     const bool valid = isfinite(x) && isfinite(y);
     const float dx = !valid ? NAN : (x>0.f && x<cap) ? g*fminf(cap,fmaxf(0.f,y)) : 0.f;
@@ -900,7 +913,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int half_grad, int trailing_padding,
-    int defer_shared, int compute_bias, BulletOuCudaCppF32Buffer* pre, BulletOuCudaCppF32Buffer* incoming, int side) {
+    int defer_shared, int compute_bias, BulletOuCudaCppF32Buffer* pre, BulletOuCudaCppF32Buffer* incoming, int side, int bytes) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
@@ -963,7 +976,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         auto derive = [&](auto mode) {
             sfnn2_activation_to_gather<decltype(mode)::value><<<(batch*(width/2)+255)/256,256,0,ctx->stream>>>(
                 pre->ptr,incoming->ptr,upstream->ptr,ctx->sfnn_ft_half_grads,bias_gradient->ptr,
-                ctx->sfnn_ft_half_grad_clipped,batch,width,side);
+                ctx->sfnn_ft_half_grad_clipped,batch,width,side,bytes);
         };
         // On workspace fallback leave conversion to the original scatter kernel.
         if (gather_threat && half_grad) derive(std::true_type{}); else derive(std::false_type{});
@@ -1050,14 +1063,15 @@ extern "C" int bulletou_sfnn2_packed_shared_gradient(BulletOuCudaCppContext* ctx
 
 __global__ void sfnn2_packed_ft_activation_kernel(const float* first, const float* second,
     const float* upstream, float* output, float* first_grad, float* second_grad,
-    size_t batch, size_t width, int fake_quant) {
+    size_t batch, size_t width, int fake_quant, int bytes) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= batch * width) return;
     const size_t sample = i / width, col = i % width, half = width / 2;
     const bool other = col >= half;
     const size_t unit = col % half;
-    const float* input = (other ? second : first) + sample * width;
-    const float x = input[unit], y = input[unit + half];
+    const float* input = other ? second : first;
+    const float x = ft_pre_value(input, sample * width + unit, bytes);
+    const float y = ft_pre_value(input, sample * width + unit + half, bytes);
     if (!isfinite(x) || !isfinite(y)) {
         if (output) output[i] = NAN;
         else { float* grad = (other ? second_grad : first_grad) + sample * width; grad[unit] = NAN; grad[unit + half] = NAN; }
@@ -1079,7 +1093,7 @@ __global__ void sfnn2_packed_ft_activation_kernel(const float* first, const floa
 extern "C" int bulletou_sfnn2_packed_ft_activation(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* first, BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* first_grad, BulletOuCudaCppF32Buffer* second_grad,
-    size_t batch, size_t width, int fake_quant) {
+    size_t batch, size_t width, int fake_quant, int bytes) {
     const bool forward = output != nullptr;
     if (!ctx || !batch || batch > 65536 || !width || width > 4096 || width % 2 ||
         (fake_quant != 0 && fake_quant != 1) ||
@@ -1097,7 +1111,7 @@ extern "C" int bulletou_sfnn2_packed_ft_activation(BulletOuCudaCppContext* ctx,
     if (block_count_1d(n,256,&blocks,"SFNN2 packed FT activation")) return -1;
     sfnn2_packed_ft_activation_kernel<<<blocks,256,0,ctx->stream>>>(first->ptr,second->ptr,
         upstream ? upstream->ptr : nullptr,output ? output->ptr : nullptr,first_grad ? first_grad->ptr : nullptr,
-        second_grad ? second_grad->ptr : nullptr,batch,width,fake_quant);
+        second_grad ? second_grad->ptr : nullptr,batch,width,fake_quant,bytes);
     return check_kernel_launch("SFNN2 packed FT activation");
 }
 
