@@ -246,6 +246,35 @@ pub(crate) fn forward_backward_with_rows(
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires CUDA"]
+    fn qat_row_dot_matches_float_accumulation_and_fallbacks() {
+        let ctx = Context::new(0).unwrap();
+        let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
+        let (batch, inputs, stacks, h2) = (17, 1536, 3, 64);
+        let mut rows: Vec<_> = (0..batch*inputs).map(|i| ((i*11)%37) as f32 / 128.).collect();
+        rows[..inputs].fill(127./128.); // partial-sum bound
+        rows[3*inputs+8] = 0.013; // off grid
+        let x = f(&rows);
+        let buckets = I32Buffer::from_host(&ctx, &(0..batch as i32).map(|i| i%3).collect::<Vec<_>>()).unwrap();
+        let mut weights: Vec<_> = (0..stacks*16*inputs).map(|i| ((i*7%31) as f32-15.) / 128.).collect();
+        weights[16*inputs+13] = 1.5; // out-of-range weight sentinel
+        let w1=f(&weights); let b1=f(&vec![0.012;stacks*16]);
+        let w2=f(&vec![0.03;stacks*h2*32]); let b2=f(&vec![0.04;stacks*h2]);
+        let w3=f(&vec![0.01;stacks*(32+2*h2)]); let b3=f(&vec![0.0;stacks]);
+        let quant=F32Buffer::new(&ctx,weights.len()/4).unwrap();
+        prepare_l1_mode(&ctx,&w1,None,&quant,inputs,stacks,true).unwrap();
+        let run = |fast: bool| {
+            let out=F32Buffer::new(&ctx,batch).unwrap();
+            let cache=F32Buffer::new(&ctx,batch*(49+3*h2)).unwrap();
+            forward_backward_with_rows(&ctx,&x,&buckets,
+                Weights {w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3},
+                &out,None,batch,inputs,stacks,2,None,Some(&cache),Some(&quant),false,fast.then_some(&x)).unwrap();
+            (out.download(&ctx).unwrap(), cache.download(&ctx).unwrap())
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
     fn dense_16_64_last_unit_has_correct_forward_and_gradient() {
         let ctx = Context::new(0).unwrap();
         let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();

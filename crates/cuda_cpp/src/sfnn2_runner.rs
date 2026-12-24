@@ -628,13 +628,17 @@ impl Runner {
                 ].iter().all(|name| std::env::var_os(name).is_none()));
         let packed_transpose = transpose && self.packed_ft.is_some()
             && std::env::var_os("BULLETOU_PACKED_LAYOUT_REFERENCE").is_none();
+        let direct_rows = packed_transpose && qat && self.width % 128 == 0 && self.batch <= 65536
+            && self.shared_l1(false).is_none() && std::env::var_os("BULLETOU_QAT_DOT_REFERENCE").is_none();
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(qat)?;
             let output = unsafe { packed.forward_validated_packed24(ctx, batch.stm, batch.nstm,
                 packed_active.expect("packed batch active width"), packed24, staged)? };
             if packed_transpose {
-                sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
+                if !direct_rows {
+                    sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
+                }
             } else {
                 self.ft_out.copy_from(ctx, output)?;
             }
@@ -666,14 +670,16 @@ impl Runner {
             // so it uses the other buffer to avoid overwriting the gradient.
             sfnn2_dense::transpose_ft(ctx, &self.ft_out, &self.ft_upstream, self.batch, self.width)?;
         }
-        let dense_input = if transpose { &self.ft_upstream } else { &self.ft_out };
+        let packed_rows = self.packed_ft.as_ref().filter(|_| packed_transpose).map(|p| p.borrow());
+        let row_input = packed_rows.as_ref().map(|p| p.activation_output());
+        let dense_input = if direct_rows { row_input.unwrap() } else if transpose { &self.ft_upstream } else { &self.ft_out };
         let ft_gradient = if transpose { &self.ft_out } else { &self.ft_upstream };
         if qat {
             sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1,
                 if self.pair_effective_l1.is_some() { None } else { self.weights.get(8) },
                 &self.quant_l1, self.width, self.stacks, true)?;
         }
-        sfnn2_dense::forward_backward_shared_mode(
+        sfnn2_dense::forward_backward_with_rows(
             ctx,
             dense_input,
             &self.buckets,
@@ -687,7 +693,8 @@ impl Runner {
             self.shared_l1(false),
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
-            transpose,
+            transpose && !direct_rows,
+            row_input.filter(|_| direct_rows),
         )?;
         let reference_loss_sum = std::env::var_os("BULLETOU_SFNN2_LOSS_SUM_REFERENCE").is_some();
         scalar_loss_device_from_buffers_with_finalize(
@@ -705,7 +712,6 @@ impl Runner {
             check(unsafe { bulletou_sfnn2_loss_sum(ctx.as_ptr(), self.loss.per_sample.as_ptr(),
                 self.loss.weighted_sum.as_ptr(), self.loss.mean.as_ptr(), self.batch) })?;
         }
-        let packed_rows = self.packed_ft.as_ref().filter(|_| packed_transpose).map(|p| p.borrow());
         sfnn2_dense::forward_backward_with_rows(
             ctx,
             dense_input,
@@ -729,8 +735,8 @@ impl Runner {
             self.shared_l1(true),
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
-            transpose,
-            packed_rows.as_ref().map(|p| p.activation_output()),
+            transpose && !direct_rows,
+            row_input,
         )?;
         drop(packed_rows);
         if let Some(packed) = &self.packed_ft {

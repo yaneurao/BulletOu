@@ -71,6 +71,53 @@ __device__ __forceinline__ void sfnn2_bucket_atomic_add(float* address, float va
     atomicAdd(address, value);
 }
 
+// Accumulate QAT L1 products in groups of four. The integer result is
+// identical to sequential FP32 if every partial sum fits in 24 significant
+// bits. Otherwise leave a sentinel for the ordinary floating point path.
+__global__ void sfnn2_l1_dot_rows(const float* x, const int* buckets, const int* weights,
+    const float* bias, float* cache, unsigned batch, unsigned inputs, unsigned stacks, unsigned stride) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (sample >= batch) return;
+    const unsigned b = buckets[sample];
+    if (b >= stacks) return;
+    float* out = cache + sample * stride;
+    int accum[16] = {};
+    unsigned bad = 0, total = 0;
+    for (unsigned j = lane; j < inputs/4; j += 32) {
+        const float4 v = reinterpret_cast<const float4*>(x + sample * inputs)[j];
+        const float vals[4] = {v.x,v.y,v.z,v.w};
+        unsigned packed = 0;
+        #pragma unroll
+        for (int k=0;k<4;++k) {
+            const int a = __float2int_rn(vals[k]*128.f);
+            bad |= static_cast<unsigned>(a)>127 || vals[k] != a/128.f;
+            total += static_cast<unsigned>(a);
+            packed |= static_cast<unsigned>(a) << (8*k);
+        }
+        #pragma unroll
+        for (unsigned u=0;u<16;++u) {
+            const int w = weights[(b*16+u)*(inputs/4)+j];
+            bad |= __vcmpeq4(w,0x80808080u);
+            accum[u] = dense_qat_dp4a(w,static_cast<int>(packed),accum[u]);
+        }
+    }
+    for (int d=16;d;d>>=1) total += __shfl_down_sync(0xffffffff,total,d);
+    const float qbias = nearbyintf(bias[b*16+(lane%16)]*16384.f);
+    const unsigned bound = __shfl_sync(0xffffffff,total,0)*127u;
+    if (__any_sync(0xffffffff, bad || !(fabsf(qbias) <= 16777216.f - static_cast<float>(bound)))) {
+        if (!lane) out[0] = NAN;
+        return;
+    }
+    #pragma unroll
+    for (unsigned u=0;u<16;++u) {
+        int sum = accum[u];
+        #pragma unroll
+        for (int d=16;d;d>>=1) sum += __shfl_down_sync(0xffffffff,sum,d);
+        if (!lane) out[u] = (sum + nearbyintf(bias[b*16+u]*16384.f))/16384.f;
+    }
+}
+
 template<int H2>
 __global__ void sfnn2_dense_reference_kernel(
     const float* x, const int* buckets, const float* w1, const float* b1,
@@ -78,7 +125,7 @@ __global__ void sfnn2_dense_reference_kernel(
     const float* upstream, float* output, float* gx, float* gw1, float* gb1,
     float* gw2, float* gb2, float* gw3, float* gb3,
     size_t batch, size_t inputs, size_t stacks, int qat,
-    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1, bool tiled_gx, bool reuse_input, bool tiled_l2, bool tiled_l3) {
+    const float* shared_w, const float* shared_b, float* gshared_w, float* gshared_b, float* cache, const signed char* quant_w1, int transposed, bool tiled_l1, bool tiled_gx, bool reuse_input, bool tiled_l2, bool tiled_l3, bool dot_rows) {
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     constexpr size_t cache_stride = 49 + 3*H2;
@@ -104,7 +151,15 @@ __global__ void sfnn2_dense_reference_kernel(
         for (size_t i = 0; i < H2; ++i) h2[i] = c[48+i];
         for (size_t i = 0; i < 2*H2; ++i) a2[i] = c[48+H2+i];
     } else {
-        if ((qat == 0 || qat == 2) && reuse_input) {
+        if (dot_rows && isfinite(cache[sample*cache_stride])) {
+            #pragma unroll
+            for (unsigned u=0;u<16;++u) {
+                const float v = cache[sample*cache_stride+u];
+                h1[u] = v;
+                a1[u] = sfnn2_fake_clip(v*v);
+                a1[16+u] = sfnn2_fake_clip(v);
+            }
+        } else if ((qat == 0 || qat == 2) && reuse_input) {
             #pragma unroll
             for (size_t i = 0; i < 16; ++i)
                 h1[i] = qat == 2 ? nearbyintf((b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f))*16384.0f)/16384.0f : b1[b*16+i] + (shared_b ? shared_b[i] : 0.0f);
@@ -435,13 +490,20 @@ extern "C" int bulletou_sfnn2_dense_reference(
     }
     int blocks=0;
     if (block_count_1d(batch,128,&blocks,"SFNN2 dense reference")) return -1;
-    const bool tiled_l1 = upstream && cache && (qat == 0 || qat == 2) && transposed && !shared_w && !gshared_w &&
+    const bool tiled_l1 = upstream && cache && (qat == 0 || qat == 2) && (transposed || rows) && !shared_w && !gshared_w &&
         (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
     const bool tiled_gx = tiled_l1 && (qat == 0 || quant_w1) && (batch+15)/16+stacks <= 65535 &&
         std::getenv("BULLETOU_SFNN2_GX_REFERENCE") == nullptr;
     const bool tiled_l2 = tiled_l1 && h2 == 64 && inputs == 1536 && stacks == 16 && batch == 65536 &&
         std::getenv("BULLETOU_SFNN2_L2_REFERENCE") == nullptr;
     const bool tiled_l3 = tiled_l2 && std::getenv("BULLETOU_SFNN2_L3_REFERENCE") == nullptr;
+    const bool dot_rows = !upstream && rows && cache && qat == 2 && quant_w1 && !shared_w &&
+        inputs % 128 == 0 && batch <= 65536 && stacks <= 4096;
+    if (dot_rows) {
+        sfnn2_l1_dot_rows<<<(batch+7)/8,256,0,ctx->stream>>>(rows->ptr,buckets->ptr,
+            reinterpret_cast<const int*>(quant_w1->ptr),b1->ptr,cache->ptr,batch,inputs,stacks,cache_stride);
+        if (check_kernel_launch("SFNN2 QAT dot rows")) return -1;
+    }
 #define LAUNCH_SFNN2_DENSE(H) sfnn2_dense_reference_kernel<H><<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr, \
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr, \
         gb1?gb1->ptr:nullptr,gw2?gw2->ptr:nullptr,gb2?gb2->ptr:nullptr,gw3?gw3->ptr:nullptr,gb3?gb3->ptr:nullptr, \
@@ -450,7 +512,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
         std::getenv("BULLETOU_SFNN2_L1_REUSE_INPUT") != nullptr || \
         ((qat == 2 || (qat == 0 && batch == 65536 && inputs == 1536 && stacks == 16)) && transposed && \
          (inputs == 1024 || inputs == 1536 || inputs == 2048 || inputs == 2304) && \
-         std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr),tiled_l2,tiled_l3)
+         std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr),tiled_l2,tiled_l3,dot_rows)
     if (h2 == 64) { LAUNCH_SFNN2_DENSE(64); } else { LAUNCH_SFNN2_DENSE(32); }
 #undef LAUNCH_SFNN2_DENSE
     if (check_kernel_launch("SFNN2 dense reference")) return -1;
