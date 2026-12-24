@@ -264,7 +264,7 @@ __global__ void sample_mask_indices(int* a, int* b, const float* factors, unsign
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, const float*, float*, const float*,
-    size_t, size_t, size_t, size_t, size_t, bool);
+    size_t, size_t, size_t, size_t, size_t, size_t, bool);
 
 extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b, BulletOuCudaCppF32Buffer* bias,
@@ -273,7 +273,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     size_t batch, size_t width, size_t active, float ratio, unsigned long long seed,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
     BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
-    BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, int* gathered) {
+    BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -284,11 +284,12 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         validate_i32_buffer(ctx,ia,batch*active,"sampling first indices") ||
         validate_i32_buffer(ctx,ib,batch*active,"sampling second indices")) return -1;
     if (gathered) *gathered = 0;
-    const size_t rows = pieces+216720;
-    bool gather = gradients && gathered && first && pieces && pieces<=783280 && tw && tw<=width &&
-        tw%4==0 && active<=256 && batch<=65536 && (batch & (batch-1))==0;
+    const size_t rows = pieces+216720+ek;
+    bool gather = gradients && gathered && pieces && pieces<=783280 && ek<=783280-pieces &&
+        width<=4096 && width%4==0 && tw && tw<=width && tw%4==0 && active<=256 && batch<=65536;
+    const bool pack_half = half_grad && first && (batch & (batch-1))==0;
     if (gather) {
-        if (validate_buffer(ctx,gradients,pieces*width+216720*tw,"sampled FT gradients")) return -1;
+        if (validate_buffer(ctx,gradients,(pieces+ek)*width+216720*tw,"sampled FT gradients")) return -1;
         if (ctx->sfnn_inverse_positions_len < batch*active || ctx->sfnn_inverse_counts_len < rows) {
             size_t available=0,total=0;
             const auto status = cudaMemGetInfo(&available,&total);
@@ -307,7 +308,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             validate_buffer(ctx,upstream,batch*width,"sampling upstream")) return -1;
         const auto launch = [&](auto size) {
             constexpr unsigned W = decltype(size)::value;
-            if (half_grad && gather)
+            if (pack_half && gather)
                 sampled_activation_norm<W,true,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped);
             else if (half_grad)
@@ -344,8 +345,8 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     if (gather) {
         sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
         if (check_kernel_launch("mask sampled rows")) return -1;
-        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,half_grad) ||
-            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,half_grad)) return -1;
+        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half) ||
+            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half)) return -1;
         *gathered = 1;
         return ok();
     }

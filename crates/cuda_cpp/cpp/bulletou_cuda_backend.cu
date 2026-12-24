@@ -130,8 +130,6 @@ struct BulletOuCudaCppContext {
     size_t sfnn2_packed_piece_cache_len = 0;
     float* sfnn2_packed_f32_piece_cache = nullptr;
     size_t sfnn2_packed_f32_piece_cache_len = 0;
-    int* sfnn2_packed_backward_scratch = nullptr;
-    size_t sfnn2_packed_backward_scratch_len = 0;
     __half* sfnn2_packed_threat_cache = nullptr;
     size_t sfnn2_packed_threat_cache_len = 0;
     float* sfnn2_ft_float_grads = nullptr;
@@ -9626,7 +9624,6 @@ extern "C" int bulletou_cuda_cpp_context_destroy(BulletOuCudaCppContext* ctx) {
         free_i32_scratch(ctx->sfnn_inverse_block_offsets, ctx->sfnn_inverse_block_offsets_len, "cudaFree sfnn inverse block offsets") != 0 ||
         free_i32_scratch(ctx->sfnn_inverse_write_counters, ctx->sfnn_inverse_write_counters_len, "cudaFree sfnn inverse write counters") != 0 ||
         free_i32_scratch(ctx->sfnn_inverse_positions, ctx->sfnn_inverse_positions_len, "cudaFree sfnn inverse positions") != 0 ||
-        free_i32_scratch(ctx->sfnn2_packed_backward_scratch, ctx->sfnn2_packed_backward_scratch_len, "cudaFree packed backward scratch") != 0 ||
         free_i32_scratch(ctx->sfnn_ft_sort_counts, ctx->sfnn_ft_sort_counts_len, "cudaFree FT sort counts") != 0 ||
         free_i32_scratch(ctx->sfnn_ft_sort_positions, ctx->sfnn_ft_sort_positions_len, "cudaFree FT sort positions") != 0 ||
         free_i32_scratch(ctx->dense_qat_l1_raw, ctx->dense_qat_l1_raw_len, "cudaFree dense QAT L1") != 0 ||
