@@ -110,7 +110,7 @@ pub fn fill_halfkahm2_cyf_options(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
     if threat {
         let occ = Occupied::from_board(board);
         let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
-        for raw in 0..81 {
+        for raw in occ.squares() {
             let from = Square(raw);
             let attacker = board.piece_on(from);
             let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };

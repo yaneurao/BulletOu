@@ -506,6 +506,28 @@ impl Occupied {
     pub(super) fn is_occupied(&self, sq: u8) -> bool {
         if sq < 64 { (self.bits[0] >> sq) & 1 != 0 } else { (self.bits[1] >> (sq - 64)) & 1 != 0 }
     }
+
+    #[inline]
+    pub(super) fn squares(&self) -> OccupiedSquares {
+        OccupiedSquares { bits: self.bits }
+    }
+}
+
+pub(super) struct OccupiedSquares { bits: [u64; 2] }
+impl Iterator for OccupiedSquares {
+    type Item = u8;
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        if self.bits[0] != 0 {
+            let sq = self.bits[0].trailing_zeros() as u8;
+            self.bits[0] &= self.bits[0] - 1;
+            Some(sq)
+        } else if self.bits[1] != 0 {
+            let sq = 64 + self.bits[1].trailing_zeros() as u8;
+            self.bits[1] &= self.bits[1] - 1;
+            Some(sq)
+        } else { None }
+    }
 }
 
 /// 実盤面上の攻撃先マスを列挙し、コールバックを呼ぶ
@@ -1028,6 +1050,8 @@ mod tests {
                 if occupied { *piece = Piece::new(Color::Black, PieceType::Pawn); }
             }
             let occ = Occupied::from_board(&board);
+            let expected_squares: Vec<u8> = (0..81).filter(|&sq| board.board[sq as usize].is_some()).collect();
+            assert_eq!(occ.squares().collect::<Vec<_>>(), expected_squares);
             for raw in 0..81 {
                 for color in [Color::Black, Color::White] {
                     for pt in [PieceType::Pawn, PieceType::Lance, PieceType::Knight, PieceType::Silver,
