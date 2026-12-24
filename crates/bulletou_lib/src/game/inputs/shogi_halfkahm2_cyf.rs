@@ -66,8 +66,8 @@ impl ShogiHalfKaHm2CyfOptions {
         assert!(!nee || threat, "CYF NEE requires ThreatFull");
         Self { threat, nee, ek, symdedup: false }
     }
-    pub fn full_ek(symdedup: bool) -> Self {
-        Self { threat: true, nee: false, ek: true, symdedup }
+    pub fn full_threat(symdedup: bool) -> Self {
+        Self { threat: true, nee: false, ek: false, symdedup }
     }
     pub fn input_size(self) -> usize {
         HALFKA_HM2_DIMENSIONS + if self.threat { THREAT_INPUTS } else { 0 } + if self.ek { 1296 } else { 0 }
@@ -75,7 +75,7 @@ impl ShogiHalfKaHm2CyfOptions {
     pub fn active_bound(self) -> usize { 40 + if self.threat { 40 * 39 } else { 0 } + if self.ek { 2 } else { 0 } }
     pub fn fill(self, board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32]) -> (usize, usize) {
         if self.symdedup {
-            fill_cyf::<true>(board, stm, nstm, true, false, true)
+            fill_cyf::<true>(board, stm, nstm, true, false, self.ek)
         } else {
             fill_halfkahm2_cyf_options(board, stm, nstm, self.threat, self.nee, self.ek)
         }
@@ -213,7 +213,7 @@ mod tests {
     fn threat_rows(board: &ShogiBoard, symdedup: bool) -> [Vec<usize>; 2] {
         let mut stm = [0; CYF_MAX_ACTIVE];
         let mut nstm = [0; CYF_MAX_ACTIVE];
-        let (a, b) = ShogiHalfKaHm2CyfOptions::full_ek(symdedup).fill(board, &mut stm, &mut nstm);
+        let (a, b) = ShogiHalfKaHm2CyfOptions::full_threat(symdedup).fill(board, &mut stm, &mut nstm);
         [&stm[..a], &nstm[..b]].map(|indices| {
             let mut rows = indices.iter().map(|&i| i as usize)
                 .filter(|i| (HALFKA_HM2_DIMENSIONS..EK_START).contains(i)).collect::<Vec<_>>();

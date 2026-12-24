@@ -431,7 +431,10 @@ impl Network {
         r.read_exact(&mut arch)?;
         let arch = std::str::from_utf8(&arch).map_err(|_| invalid("invalid SFNN2 architecture"))?;
         let (base_arch, threat_width) = if let Some((base, token)) = arch.split_once(",ThreatWidth=") {
-            if rows != CYF_FT_ROWS || !expected_arch.contains("_CYF_THREATFULL_") || token.is_empty()
+            let with_ek = rows == CYF_FT_ROWS && expected_arch.contains("_CYF_THREATFULL_");
+            let without_ek = rows == FT_ROWS + crate::sfnn2_threat::THREAT_ROWS
+                && (expected_arch.contains("_HALFKAHM2_THREATFULL_") || expected_arch.contains("_HALFKAHM2_THREATFULLSD_"));
+            if !(with_ek || without_ek) || token.is_empty()
                 || !token.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid("invalid ThreatWidth architecture"));
             }
@@ -517,6 +520,23 @@ mod tests {
         let (_, buckets) = quantize_auxiliary(&w, None, 2, 4).unwrap();
         assert_eq!((buckets[0].w2.len(), buckets[0].b2.len(), buckets[0].w3.len()), (2048,64,160));
         assert_eq!((buckets[0].w2[0], buckets[1].w2[0], buckets[1].b2[0], buckets[1].w3[0]), (0,3,2,5));
+    }
+    #[test]
+    fn compact_threat_profiles_require_matching_header_without_ek() {
+        let layout = crate::sfnn2_threat::PackedLayout::new(4, 2, FT_ROWS, 0, 1629, true).unwrap();
+        let weights = vec![0.0; layout.elements];
+        let rows = FT_ROWS + crate::sfnn2_threat::THREAT_ROWS;
+        let full = "SFNNV20_HALFKAHM2_THREATFULL_4_16_64_K4K4";
+        let sd = "SFNNV20_HALFKAHM2_THREATFULLSD_4_16_64_K4K4";
+        for (arch, wrong) in [(full, sd), (sd, full)] {
+            let bucket = Bucket { b1: vec![0;16], w1: vec![0;64], b2: vec![0;64],
+                w2: vec![0;2048], b3: 7, w3: vec![0;160] };
+            let mut bytes = Vec::new();
+            write_packed_network_impl(&mut bytes, arch, layout, &weights, &[0;4], &[bucket], false, true).unwrap();
+            assert!(Network::read_layout_with_h2(&bytes[..], wrong, rows, 1, 4, 64).is_err());
+            let net = Network::read_layout_with_h2(&bytes[..], arch, rows, 1, 4, 64).unwrap();
+            assert_eq!(net.ft_weights.len(), rows * 4);
+        }
     }
     #[test]
     fn compact_threat_16_64_file_roundtrip() {

@@ -800,8 +800,8 @@ impl Runner {
             let half = self.ft_half_moments.borrow();
             if i == 0 && (lrs.ft_bucket != 1.0 || lrs.threat != 1.0 || lrs.weight_decays.is_some()) {
                 let base = self.factorizer.map_or(self.rows, |f| f.base);
-                let factorized_end = if base == 291_321 { 73_305 } else { base };
-                let threat_end = if base == 291_321 { 290_025 } else { factorized_end };
+                let factorized_end = if matches!(base, 290_025 | 291_321) { 73_305 } else { base };
+                let threat_end = if matches!(base, 290_025 | 291_321) { 290_025 } else { factorized_end };
                 let bucket_mult = lrs.ft_bucket;
                 let d = lrs.weight_decays;
                 let ranges = [(0, factorized_end, bucket_mult, d.map(|x| x.ft)),

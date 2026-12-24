@@ -12,6 +12,7 @@ const CHECKPOINT_BATCHES_PER_SUPERBATCH: &str = "sfnn2-batches-per-superbatch.tx
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReferenceArch {
+    CyfFull(FullThreatArch),
     Halfka,
     HalfkaK5,
     HalfkaK5Ft1536,
@@ -37,6 +38,9 @@ impl ReferenceArch {
         let canonical = if let Some(suffix) = upper.strip_prefix("SFNN2_") {
             format!("SFNNV20_{suffix}")
         } else { upper };
+        if let Some(profile) = FullThreatArch::parse(&canonical) {
+            return Ok(Self::CyfFull(profile));
+        }
         if canonical == OLD_CYF_ARCH {
             Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
         } else {
@@ -48,30 +52,37 @@ impl ReferenceArch {
         }
     }
     fn width(self) -> usize {
-        match self { Self::Halfka | Self::HalfkaK5 | Self::HalfkaK8 | Self::HalfkaK8Hand4 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::HalfkaK8Ft1536 | Self::Cyf1536 | Self::Cyf1536H64K4 => 1536,
+        match self { Self::CyfFull(profile) => profile.width, Self::Halfka | Self::HalfkaK5 | Self::HalfkaK8 | Self::HalfkaK8Hand4 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::HalfkaK8Ft1536 | Self::Cyf1536 | Self::Cyf1536H64K4 => 1536,
             Self::Halfka2048 | Self::HalfkaK5Ft2048 | Self::HalfkaK8Ft2048 | Self::Cyf2048 => 2048, Self::Halfka2304 | Self::HalfkaK5Ft2304 | Self::HalfkaK8Ft2304 | Self::Cyf2304 => 2304 }
     }
     fn is_k5(self) -> bool { matches!(self, Self::HalfkaK5 | Self::HalfkaK5Ft1536 | Self::HalfkaK5Ft2048 | Self::HalfkaK5Ft2304) }
     fn is_k8(self) -> bool { matches!(self, Self::HalfkaK8 | Self::HalfkaK8Ft1536 | Self::HalfkaK8Ft2048 | Self::HalfkaK8Ft2304) }
-    fn is_cyf(self) -> bool { matches!(self, Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304 | Self::Cyf1536H64K4) }
-    fn h2(self) -> usize { if self == Self::Cyf1536H64K4 { 64 } else { 32 } }
+    fn is_k4(self) -> bool {
+        matches!(self, Self::Cyf1536H64K4 | Self::CyfFull(FullThreatArch { k4: true, .. }))
+    }
+    fn ek_rows(self) -> usize { if self.is_cyf() && !matches!(self, Self::CyfFull(_)) { 1296 } else { 0 } }
+    fn is_cyf(self) -> bool { matches!(self, Self::CyfFull(_) | Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304 | Self::Cyf1536H64K4) }
+    fn h2(self) -> usize { if self.is_k4() { 64 } else { 32 } }
     fn name(self) -> String {
-        if self == Self::Cyf1536H64K4 { "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1536_16_64_K4K4".into() }
+        if let Self::CyfFull(profile) = self { return profile.cli_name().to_ascii_uppercase(); }
+        if self.is_k4() { "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1536_16_64_K4K4".into() }
         else if self == Self::HalfkaK8Hand4 { "SFNNV20_HALFKAHM2_1024_16_32_K8K8_PROGRESS8_HAND4".into() }
         else if self.is_cyf() { format!("SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
         else { format!("SFNNV20_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k8() { "K8K8" } else if self.is_k5() { "K5K5" } else { "K3K3" }) }
     }
     fn feature(self) -> CudaCppSfnnFeatureKind {
-        if self.is_cyf() { CudaCppSfnnFeatureKind::Halfka2hmCyf } else { CudaCppSfnnFeatureKind::Halfka2hm }
+        if let Self::CyfFull(profile) = self {
+            CudaCppSfnnFeatureKind::CyfFull { symdedup: profile.symdedup }
+        } else if self.is_cyf() { CudaCppSfnnFeatureKind::Halfka2hmCyf } else { CudaCppSfnnFeatureKind::Halfka2hm }
     }
     fn rows(self) -> usize {
         self.feature().base_input_size()
     }
     fn stacks(self) -> usize {
-        if self == Self::Cyf1536H64K4 { 16 } else if self == Self::HalfkaK8Hand4 { 2048 } else if self.is_cyf() { 8 } else if self.is_k8() { 512 } else if self.is_k5() { 200 } else { 72 }
+        if self.is_k4() { 16 } else if self == Self::HalfkaK8Hand4 { 2048 } else if self.is_cyf() { 8 } else if self.is_k8() { 512 } else if self.is_k5() { 200 } else { 72 }
     }
     fn layerstack(self) -> Result<LayerStackMode, String> {
-        parse_sfnn_layerstack_spec(if self == Self::Cyf1536H64K4 { "k4k4" } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
+        parse_sfnn_layerstack_spec(if self.is_k4() { "k4k4" } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
     }
 }
 
@@ -285,7 +296,7 @@ fn make_sfnn2_packed_runner(
     use bulletou_lib::sfnn2_threat::PackedLayout;
     if !arch.is_cyf() { return Err("partial Threat requires a CYF ThreatFull architecture".into()); }
     let piece_rows = sfnn2_file::FT_ROWS;
-    let ek_rows = 1296;
+    let ek_rows = arch.ek_rows();
     let layout = PackedLayout::new(arch.width(), threat_width, piece_rows, ek_rows, 1629, threat_factorizer)
         .map_err(str::to_owned)?;
     let shape = PackedFtShape { batch, active, width: arch.width(), threat_width, piece_rows, ek_rows,
@@ -607,9 +618,11 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
     validate_cli_options(args, raw)?;
     let mut args = args.clone();
     if args.resume.is_none() { args.resume = Some(false); }
+    let arch = args.train_arch().ok_or("SFNN2 architecture missing")?.cli_name();
+    let k4 = ReferenceArch::parse(&arch)?.is_k4();
     let identity = ReferenceArgs {
-        arch: args.train_arch().ok_or("SFNN2 architecture missing")?.cli_name(),
-        teacher: args.teacher.clone(), progress_bin: if args.train_arch() == Some(TrainArch::Sfnn2(Sfnn2Arch::CyfFt1536H64K4)) {
+        arch,
+        teacher: args.teacher.clone(), progress_bin: if k4 {
             PathBuf::new()
         } else { args.sfnn_progress_bin.clone().ok_or("SFNN2 requires sfnn_progress_bin")? },
         steps: 1, batch_size: effective_batch_size(&args), lr: args.lr, device: args.cuda_cpp_device, seed: 1,
@@ -641,7 +654,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         Some((width, args.sfnn_threat_factorizer))
     } else { None };
-    if arch == ReferenceArch::Cyf1536H64K4 && (packed_layout.is_none() || !sfnn2_pair_setting(args)?) {
+    if arch.is_k4() && (packed_layout.is_none() || !sfnn2_pair_setting(args)?) {
         return Err("SFNNv20 1536-16-64 k4k4 requires packed Threat and pair L1 factorizer".into());
     }
     if let Some((width, factorizer)) = packed_layout {
@@ -1418,7 +1431,7 @@ fn make_update_probes(
     let mut specs = vec![("FT-piece", 0, cells(&pieces)), ("FT-shared", 0, cells(&virtual_rows))];
     if arch.is_cyf() {
         specs.push(("FT-threat", 0, cells(&threats)));
-        specs.push(("FT-CYF_EK", 0, cells(&ek)));
+        if arch.ek_rows() != 0 { specs.push(("FT-CYF_EK", 0, cells(&ek))); }
     }
     specs.push(("L1-bucket", 2, (bucket * 16 * width..(bucket + 1) * 16 * width).collect()));
     specs.push(("L1-shared", 8, (0..16 * width).collect()));
@@ -1557,7 +1570,7 @@ fn write_numbered_checkpoint_impl(
     if requested_packed != packed.is_some() || packed.is_some_and(|p|
         !reference_arch.is_cyf() || p.ft.shape.threat_width != args.sfnn_threat_width.unwrap_or(reference_arch.width()) ||
         p.ft.shape.threat_factorizer != args.sfnn_threat_factorizer || p.ft.shape.piece_rows != sfnn2_file::FT_ROWS ||
-        p.ft.shape.ek_rows != 1296 || p.ft.shape.shared_piece_rows != 1629) {
+        p.ft.shape.ek_rows != reference_arch.ek_rows() || p.ft.shape.shared_piece_rows != 1629) {
         return Err("SFNN2 checkpoint Threat layout differs from its settings".into());
     }
     if !identity_args.arch.eq_ignore_ascii_case(&expected_arch)
@@ -1739,7 +1752,7 @@ fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout
         || state.snapshot.ft_factorizer != if packed.is_some() { None } else { Some(sfnn2_ft::Factorizer { base: arch.rows(), virtual_rows: 1629, alpha: 1.0 }) }
         || packed.as_ref().zip(packed_layout).is_some_and(|(p, (width, factorizer))|
             p.ft.shape.threat_width != width || p.ft.shape.threat_factorizer != factorizer ||
-            p.ft.shape.piece_rows != sfnn2_file::FT_ROWS || p.ft.shape.ek_rows != 1296 || p.ft.shape.shared_piece_rows != 1629)
+            p.ft.shape.piece_rows != sfnn2_file::FT_ROWS || p.ft.shape.ek_rows != arch.ek_rows() || p.ft.shape.shared_piece_rows != 1629)
         || cursor != sidecar_cursor || saved.identity != identity
         || recorded_positions != Some(expected_positions) || recorded_batch != Some(saved_batches)
     {
@@ -1962,6 +1975,7 @@ fn build_packed_validation_batch(
     let options = match feature {
         CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed =>
             ShogiHalfKaHm2CyfOptions::new(true, true, true),
+        CudaCppSfnnFeatureKind::CyfFull { symdedup } => ShogiHalfKaHm2CyfOptions::full_threat(symdedup),
         CudaCppSfnnFeatureKind::CyfVariant(a) => CudaCppSfnnFeatureKind::options(a),
         _ => return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress),
     };
@@ -2169,7 +2183,7 @@ fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_che
     use std::io::Write;
     let s = state.ft.shape;
     if !arch.is_cyf() || s.width != arch.width() || s.piece_rows != sfnn2_file::FT_ROWS ||
-        s.ek_rows != 1296 || s.shared_piece_rows != 1629 || state.dense.shape.stacks != arch.stacks() {
+        s.ek_rows != arch.ek_rows() || s.shared_piece_rows != 1629 || state.dense.shape.stacks != arch.stacks() {
         return Err("packed Threat export architecture differs from checkpoint".into());
     }
     let groups = &state.dense.snapshot.weights;
@@ -2219,6 +2233,48 @@ mod tests {
         #[cfg(not(windows))] unsafe {
             if enabled { std::env::set_var(name, "1"); } else { std::env::remove_var(name); }
         }
+    }
+
+    #[test]
+    fn full_threat_profiles_roundtrip_and_agree_in_both_validation_paths() {
+        // Two opposing pawns on 16 and 17, kings on 4 and 76, rest in the piece box.
+        let mut pos = bulletou_lib::shogi::PackedSfenValue::default();
+        pos.as_bytes_mut()[0] = 8;
+        pos.as_bytes_mut()[1] = 76;
+        for bit in [30, 33, 34].into_iter().chain((101..256).step_by(3)) {
+            pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8);
+        }
+        for (profile, count, label) in [
+            ("", 2, "halfkahm2_cyf_threat"),
+            ("SD", 1, "halfkahm2_cyf_threat_symdedup"),
+            ("_NEE", 2, "halfkahm2_cyf"),
+        ] {
+            for tail in ["1024_16_32_Progress8", "1536_16_32_Progress8", "2048_16_32_Progress8",
+                "2304_16_32_Progress8", "1536_16_64_k4k4"] {
+                let name = if profile == "_NEE" {
+                    format!("SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_{tail}")
+                } else {
+                    format!("SFNNv20_halfkahm2_ThreatFull{profile}_{tail}")
+                };
+                let parsed: TrainArch = name.parse().unwrap();
+                assert_eq!(parsed.cli_name(), name);
+                let arch = ReferenceArch::parse(&name).unwrap();
+                assert_eq!(arch.name(), name.to_ascii_uppercase());
+                let feature = arch.feature();
+                assert_eq!(feature.input_label(), label);
+                assert_eq!(arch.rows(), if profile == "_NEE" { 291_321 } else { 290_025 });
+                if !tail.ends_with("k4k4") { continue; }
+                let layer = arch.layerstack().unwrap();
+                let full = build_sfnn_validation_fast_batch(feature, layer, &[pos], None).unwrap();
+                let packed = build_packed_validation_batch(feature, layer, &[pos], None, 256).unwrap();
+                for (a, b) in [(&full.stm, &packed.stm), (&full.nstm, &packed.nstm)] {
+                    assert_eq!(b, &a[..b.len()]);
+                    assert_eq!(a.iter().filter(|&&i| (73305..290025).contains(&i)).count(), count);
+                }
+            }
+        }
+        assert!("SFNNv20_halfkahm2_CYF_ThreatFull_NEE_SymDedup_CYF_EK_1536_16_64_k4k4"
+            .parse::<TrainArch>().is_err());
     }
 
     #[test]

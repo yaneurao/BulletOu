@@ -1166,7 +1166,38 @@ enum TrainArch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FullThreatArch {
+    width: usize,
+    k4: bool,
+    symdedup: bool,
+}
+
+impl FullThreatArch {
+    fn parse(name: &str) -> Option<Self> {
+        let tail = name.strip_prefix("SFNNV20_HALFKAHM2_THREATFULL")?;
+        let symdedup = tail.starts_with("SD_");
+        let shape = tail.strip_prefix("SD_").or_else(|| tail.strip_prefix('_'))?;
+        let (width, k4) = match shape {
+            "1536_16_64_K4K4" => (1536, true),
+            "1024_16_32_PROGRESS8" => (1024, false),
+            "1536_16_32_PROGRESS8" => (1536, false),
+            "2048_16_32_PROGRESS8" => (2048, false),
+            "2304_16_32_PROGRESS8" => (2304, false),
+            _ => return None,
+        };
+        Some(Self { width, k4, symdedup })
+    }
+
+    fn cli_name(self) -> String {
+        let profile = if self.symdedup { "SD" } else { "" };
+        let head = if self.k4 { "64_k4k4" } else { "32_Progress8" };
+        format!("SFNNv20_halfkahm2_ThreatFull{profile}_{}_16_{head}", self.width)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sfnn2Arch {
+    CyfFull(FullThreatArch),
     Halfkahm2,
     Halfkahm2K5,
     Halfkahm2K5Ft1536,
@@ -1188,8 +1219,9 @@ enum Sfnn2Arch {
 }
 
 impl Sfnn2Arch {
-    fn cli_name(self) -> &'static str {
+    fn cli_name(self) -> String {
         match self {
+            Self::CyfFull(arch) => return arch.cli_name(),
             Self::Halfkahm2 => "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
             Self::Halfkahm2K5 => "SFNNv20_halfkahm2_1024_16_32_k5k5_progress8",
             Self::Halfkahm2K5Ft1536 => "SFNNv20_halfkahm2_1536_16_32_k5k5_progress8",
@@ -1208,7 +1240,7 @@ impl Sfnn2Arch {
             Self::CyfFt2048 => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2048_16_32_Progress8",
             Self::CyfFt2304 => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_2304_16_32_Progress8",
             Self::CyfFt1536H64K4 => "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_64_k4k4",
-        }
+        }.to_owned()
     }
 }
 
@@ -1234,7 +1266,7 @@ impl TrainArch {
             Self::Kppt => "KPPT".to_string(),
             Self::KppKkpt => "KPP_KKPT".to_string(),
             Self::Nnue(arch) => arch.cli_name(),
-            Self::Sfnn2(arch) => arch.cli_name().to_string(),
+            Self::Sfnn2(arch) => arch.cli_name(),
         }
     }
 }
@@ -1259,10 +1291,13 @@ impl std::str::FromStr for TrainArch {
         if s.eq_ignore_ascii_case("KPP_KKPT") || s.eq_ignore_ascii_case("KPP-KKPT") {
             return Ok(Self::KppKkpt);
         }
+        if let Some(profile) = FullThreatArch::parse(&canonical) {
+            return Ok(Self::Sfnn2(Sfnn2Arch::CyfFull(profile)));
+        }
         for arch in [Sfnn2Arch::Halfkahm2, Sfnn2Arch::Halfkahm2K5, Sfnn2Arch::Halfkahm2K5Ft1536, Sfnn2Arch::Halfkahm2K5Ft2048, Sfnn2Arch::Halfkahm2K5Ft2304, Sfnn2Arch::Halfkahm2K8, Sfnn2Arch::Halfkahm2K8Ft1536, Sfnn2Arch::Halfkahm2K8Ft2048, Sfnn2Arch::Halfkahm2K8Ft2304, Sfnn2Arch::Halfkahm2K8Hand4, Sfnn2Arch::CyfThreatNeeCyfEk, Sfnn2Arch::Halfkahm2Ft1536,
             Sfnn2Arch::Halfkahm2Ft2048, Sfnn2Arch::Halfkahm2Ft2304, Sfnn2Arch::CyfFt1536,
             Sfnn2Arch::CyfFt2048, Sfnn2Arch::CyfFt2304, Sfnn2Arch::CyfFt1536H64K4] {
-            if canonical.eq_ignore_ascii_case(arch.cli_name()) {
+            if canonical.eq_ignore_ascii_case(&arch.cli_name()) {
                 return Ok(Self::Sfnn2(arch));
             }
         }
@@ -14511,6 +14546,7 @@ enum CudaCppSfnnFeatureKind {
     Halfka2hmCyf,
     Halfka2hmCyfMixed,
     CyfVariant(NnueArch),
+    CyfFull { symdedup: bool },
     Halfka2,
     Ka2,
 }
@@ -14526,7 +14562,7 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka2hm => "SFNN_HALFKA2HM",
             Self::Halfka2hmCyf => "SFNN_HALFKA2HM_CYF_FT8",
             Self::Halfka2hmCyfMixed => "SFNN_HALFKA2HM_CYF_MIXED",
-            Self::CyfVariant(_) => "SFNN_HALFKA2HM_CYF",
+            Self::CyfVariant(_) | Self::CyfFull { .. } => "SFNN_HALFKA2HM_CYF",
             Self::Halfka2 => "SFNN_HALFKA2",
             Self::Ka2 => "SFNN_KA2",
         }
@@ -14537,7 +14573,7 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => "HalfKA_hm1",
             Self::Halfka2hm => "HalfKA_hm2",
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => "HalfKA_hm2 CYF ThreatFull NEE EK",
-            Self::CyfVariant(_) => "HalfKA_hm2 CYF",
+            Self::CyfVariant(_) | Self::CyfFull { .. } => "HalfKA_hm2 CYF",
             Self::Halfka2 => "HalfKA2",
             Self::Ka2 => "KA2",
         }
@@ -14548,6 +14584,8 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => "halfkahm1",
             Self::Halfka2hm => "halfkahm2",
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => "halfkahm2_cyf",
+            Self::CyfFull { symdedup: true } => "halfkahm2_cyf_threat_symdedup",
+            Self::CyfFull { symdedup: false } => "halfkahm2_cyf_threat",
             Self::CyfVariant(a) => match a.cyf_flags {
                 0 => "halfkahm2_cyf_base", 1 => "halfkahm2_cyf_threat", 3 => "halfkahm2_cyf_threat_nee",
                 4 => "halfkahm2_cyf_ek", 5 => "halfkahm2_cyf_threat_ek", 7 => "halfkahm2_cyf",
@@ -14562,7 +14600,7 @@ impl CudaCppSfnnFeatureKind {
         match self {
             Self::Halfka1hm => NnueFeatureSet::HalfKaHm1,
             Self::Halfka2hm => NnueFeatureSet::HalfKaHm2,
-            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) => NnueFeatureSet::HalfKaHm2,
+            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) | Self::CyfFull { .. } => NnueFeatureSet::HalfKaHm2,
             Self::Halfka2 => NnueFeatureSet::HalfKa2,
             Self::Ka2 => NnueFeatureSet::Ka2,
         }
@@ -14573,6 +14611,7 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => ShogiHalfKaHm1.num_inputs(),
             Self::Halfka2hm => ShogiHalfKaHm2.num_inputs(),
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => ShogiHalfKaHm2Cyf.num_inputs(),
+            Self::CyfFull { symdedup } => ShogiHalfKaHm2CyfOptions::full_threat(symdedup).input_size(),
             Self::CyfVariant(a) => Self::options(a).input_size(),
             Self::Halfka2 => ShogiHalfKa2.num_inputs(),
             Self::Ka2 => ShogiKa2.num_inputs(),
@@ -14581,7 +14620,7 @@ impl CudaCppSfnnFeatureKind {
 
     fn virtual_rows(self) -> usize {
         match self {
-            Self::Halfka2 | Self::Halfka2hm | Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) => bulletou_lib::game::inputs::PIECE_INPUTS,
+            Self::Halfka2 | Self::Halfka2hm | Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) | Self::CyfFull { .. } => bulletou_lib::game::inputs::PIECE_INPUTS,
             Self::Halfka1hm | Self::Ka2 => 0,
         }
     }
@@ -14599,6 +14638,7 @@ impl CudaCppSfnnFeatureKind {
             Self::Halfka1hm => ShogiHalfKaHm1.max_active(),
             Self::Halfka2hm => ShogiHalfKaHm2.max_active(),
             Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => ShogiHalfKaHm2Cyf.max_active(),
+            Self::CyfFull { symdedup } => ShogiHalfKaHm2CyfOptions::full_threat(symdedup).active_bound(),
             Self::CyfVariant(a) => Self::options(a).active_bound(),
             Self::Halfka2 => ShogiHalfKa2.max_active(),
             Self::Ka2 => ShogiKa2.max_active(),
@@ -16754,6 +16794,8 @@ where
     use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_from_memory;
 
     match feature_kind {
+        CudaCppSfnnFeatureKind::CyfFull { symdedup } => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, cache, batch_count, visitor),
         CudaCppSfnnFeatureKind::CyfVariant(a) => for_each_sfnn_teacher_fast_batch_from_memory(
             CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, cache, batch_count, visitor),
         CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => for_each_sfnn_teacher_fast_batch_from_memory(
@@ -16810,8 +16852,12 @@ where
     use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_single_epoch;
 
     match (feature_kind, single_epoch) {
+        (CudaCppSfnnFeatureKind::CyfFull { symdedup }, false) => for_each_sfnn_teacher_fast_batch(
+            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, batch_count, visitor),
         (CudaCppSfnnFeatureKind::CyfVariant(a), false) => for_each_sfnn_teacher_fast_batch(
             CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::CyfFull { symdedup }, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, batch_count, visitor),
         (CudaCppSfnnFeatureKind::CyfVariant(a), true) => for_each_sfnn_teacher_fast_batch_single_epoch(
             CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
         (CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, false) =>
@@ -23311,6 +23357,9 @@ fn build_sfnn_validation_fast_batch(
     for (sample, pos) in positions.iter().enumerate() {
         let sparse_offset = sample * max_active;
         let (stm_count, nstm_count) = match feature_kind {
+            CudaCppSfnnFeatureKind::CyfFull { symdedup } => fill_sparse_validation_features(
+                ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.source_label(), pos,
+                &mut stm[sparse_offset..sparse_offset + max_active], &mut nstm[sparse_offset..sparse_offset + max_active])?,
             CudaCppSfnnFeatureKind::CyfVariant(a) => fill_sparse_validation_features(
                 CudaCppSfnnFeatureKind::options(a), feature_kind.source_label(), pos,
                 &mut stm[sparse_offset..sparse_offset + max_active], &mut nstm[sparse_offset..sparse_offset + max_active])?,
@@ -24006,6 +24055,7 @@ fn build_sfnn_initial_weights_for_cuda_cpp(
         // three blocks: HalfKA, threats and entering-king features.
         let blocks: Vec<usize> = match feature_kind {
             CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => vec![73_305, 216_720, 1_296],
+            CudaCppSfnnFeatureKind::CyfFull { .. } => vec![73_305, 216_720],
             CudaCppSfnnFeatureKind::CyfVariant(arch) => {
                 let o = CudaCppSfnnFeatureKind::options(arch);
                 let mut b = vec![73_305];
@@ -28393,7 +28443,7 @@ fn cuda_cpp_sfnn_layer_lr_multipliers(
 ) -> bulletou_cuda_cpp::SfnnLayerLrMultipliers {
     let feature = cuda_cpp_sfnn_feature_kind_from_arch(args.arch()).ok();
     let (bucket_rows, threat_rows) = match feature {
-        Some(CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed) => (73_305, 216_720),
+        Some(CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed | CudaCppSfnnFeatureKind::CyfFull { .. }) => (73_305, 216_720),
         Some(CudaCppSfnnFeatureKind::CyfVariant(a)) => (73_305, if CudaCppSfnnFeatureKind::options(a).threat { 216_720 } else { 0 }),
         Some(CudaCppSfnnFeatureKind::Ka2) | None => (0, 0),
         Some(kind) => (kind.base_input_size(), 0),
@@ -31093,9 +31143,9 @@ mod tests {
             assert_eq!(parsed, TrainArch::Sfnn2(arch));
             assert_eq!(parsed.cli_name(), arch.cli_name());
             assert_eq!(parsed.nnue_arch(), None);
-            let args = Args::try_parse_from(["bulletou", "--teacher", "unused.bin", "--arch", arch.cli_name()]).unwrap();
+            let args = Args::try_parse_from(["bulletou", "--teacher", "unused.bin", "--arch", &arch.cli_name()]).unwrap();
             assert_eq!(args.train_arch(), Some(parsed));
-            assert!(args.output_dir().to_string_lossy().contains(arch.cli_name()));
+            assert!(args.output_dir().to_string_lossy().contains(&arch.cli_name()));
             assert!(args.ensure_sfnn2_training_connected().unwrap_err().contains("not connected yet"));
         }
         let error = "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_EK_1024_16_32_Progress8"

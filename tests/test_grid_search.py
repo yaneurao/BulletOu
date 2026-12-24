@@ -1487,6 +1487,11 @@ class GridSearchTests(unittest.TestCase):
             grid.check_settings({**base, "arch": self.common["arch"]})
         k4 = {**base, "arch": "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_64_k4k4", "sfnn_threat_width": 512}
         grid.check_settings(k4)
+        for shape in (base, k4):
+            for suffix in ("", "SD"):
+                grid.check_settings({**shape, "arch": shape["arch"].replace("_CYF_ThreatFull_NEE_CYF_EK", "_ThreatFull" + suffix)})
+            with self.assertRaises(ValueError):
+                grid.check_settings({**shape, "arch": shape["arch"].replace("_NEE", "_NEE_SymDedup")})
         with self.assertRaises(ValueError):
             grid.check_settings({**k4, "sfnn_threat_width": 1538})
 

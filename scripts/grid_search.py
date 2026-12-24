@@ -325,8 +325,8 @@ def check_settings(settings: dict) -> None:
         raise ValueError("sfnn_threat_factorizer must be true/false")
     if threat_width is not None or threat_factorizer:
         arch = str(settings.get("arch", "")).upper()
-        if not arch.startswith(("SFNNV20_", "SFNN2_")) or "_CYF_THREATFULL_NEE_CYF_EK_" not in arch:
-            raise ValueError("Threat width/factorizer requires an SFNNv20 CYF ThreatFull NEE CYF_EK architecture")
+        if not re.match(r"^(?:SFNNV20|SFNN2)_HALFKAHM2_(?:CYF_THREATFULL_NEE_CYF_EK|THREATFULL(?:SD)?)_[0-9]+_16_", arch):
+            raise ValueError("Threat width/factorizer requires SFNNv20 ThreatFull, ThreatFullSD or CYF_ThreatFull_NEE_CYF_EK")
         match = re.search(r"_(\d+)_16_(?:32_PROGRESS8|64_K4K4)$", arch)
         if match and threat_width is not None and threat_width > int(match.group(1)):
             raise ValueError("sfnn_threat_width cannot exceed the FT width")
