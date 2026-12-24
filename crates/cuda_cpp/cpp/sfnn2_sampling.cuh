@@ -154,6 +154,45 @@ __global__ void bulletou_sample_norm_bias(const float* a, const float* b, float*
     if (threadIdx.x % 32 == 0) norms[sample] = sqrtf(sum);
 }
 
+
+// Each warp processes one position. Defer the second half of each lane's sum
+// so the norm uses the same addition order as ft_sampling::norm.
+template<unsigned Width>
+__global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
+    float* a, float* b, float* bias, float* norms, unsigned batch) {
+    const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (sample >= batch) return;
+    constexpr unsigned Half = Width/2;
+    constexpr float Cap = 255.f/256.f;
+    const unsigned lane = threadIdx.x % 32;
+    float tail[Half/32];
+    float sum = 0.f;
+    #pragma unroll
+    for (unsigned k=0;k<Half/32;++k) {
+        const unsigned c = k*32+lane;
+        const unsigned i = sample*Width+c;
+        float dx[2], dy[2];
+        #pragma unroll
+        for (unsigned p=0;p<2;++p) {
+            const float* src = p ? second : first;
+            float* dst = p ? b : a;
+            const float x=src[i], y=src[i+Half], g=upstream[i+p*Half];
+            const bool valid = isfinite(x) && isfinite(y);
+            dx[p] = !valid ? NAN : (x > 0.f && x < Cap) ? g*fminf(Cap,fmaxf(0.f,y)) : 0.f;
+            dy[p] = !valid ? NAN : (y > 0.f && y < Cap) ? g*fminf(Cap,fmaxf(0.f,x)) : 0.f;
+            dst[i]=dx[p];
+            dst[i+Half]=dy[p];
+            atomicAdd(bias+c,dx[p]);
+            atomicAdd(bias+c+Half,dy[p]);
+        }
+        sum += dx[0]*dx[0]+dx[1]*dx[1];
+        tail[k] = dy[0]*dy[0]+dy[1]*dy[1];
+    }
+    #pragma unroll
+    for (unsigned k=0;k<Half/32;++k) sum += tail[k];
+    sum = ft_sampling::warp_sum(sum);
+    if (!lane) norms[sample] = sqrtf(sum);
+}
 __global__ void bulletou_sample_prepare(float* a, float* b, float* bias, size_t batch,
     size_t width, int half_grad, unsigned long long* counts) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -167,6 +206,31 @@ __global__ void bulletou_sample_prepare(float* a, float* b, float* bias, size_t 
         b[i] = __half2float(sfnn_scaled_half_gradient(y, scale, counts)) / scale;
     }
 }
+// One block per position avoids per-element divisions and lets a whole
+// block skip gradient traffic when the draw requires no rescaling.
+__global__ void sampled_apply_rows(float4* a, float4* b, int* ia, int* ib,
+    const float* factors, unsigned active) {
+    const unsigned sample = blockIdx.x;
+    const float factor = factors[sample];
+    if (factor == 1.f) return;
+    if (factor == 0.f) {
+        for (unsigned j = threadIdx.x; j < active; j += blockDim.x) {
+            ia[sample * active + j] = -1;
+            ib[sample * active + j] = -1;
+        }
+    }
+    for (unsigned j = threadIdx.x; j < 384; j += blockDim.x) {
+        const unsigned i = sample * 384 + j;
+        if (factor == 0.f) {
+            a[i] = b[i] = make_float4(0.f,0.f,0.f,0.f);
+        } else {
+            const float4 x = a[i], y = b[i];
+            a[i] = make_float4(x.x*factor,x.y*factor,x.z*factor,x.w*factor);
+            b[i] = make_float4(y.x*factor,y.y*factor,y.z*factor,y.w*factor);
+        }
+    }
+}
+
 __global__ void bulletou_sample_apply(float* a, float* b, int* ia, int* ib,
     const float* factors, size_t batch, size_t width, size_t active) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -182,7 +246,8 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* factors, BulletOuCudaCppI32Buffer* state,
     BulletOuCudaCppI32Buffer* ia, BulletOuCudaCppI32Buffer* ib,
     size_t batch, size_t width, size_t active, float ratio, unsigned long long seed,
-    unsigned long long step, int half_grad) {
+    unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
+    BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -195,7 +260,14 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"sampling prepare")) return -1;
-    if (!half_grad && width <= 4096 && batch <= 65536 && !std::getenv("BULLETOU_SAMPLE_NORM_REFERENCE")) {
+    if (first) {
+        if (half_grad || width != 1536 || batch > 65536 ||
+            validate_buffer(ctx,first,batch*width,"sampling activation first") ||
+            validate_buffer(ctx,second,batch*width,"sampling activation second") ||
+            validate_buffer(ctx,upstream,batch*width,"sampling upstream")) return -1;
+        sampled_activation_norm<1536><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+            upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch));
+    } else if (!half_grad && width <= 4096 && batch <= 65536 && !std::getenv("BULLETOU_SAMPLE_NORM_REFERENCE")) {
         bulletou_sample_norm_bias<<<(batch+7)/8,256,0,ctx->stream>>>(a->ptr,b->ptr,bias->ptr,
             factors->ptr,static_cast<unsigned>(batch),static_cast<unsigned>(width));
     } else {
@@ -212,6 +284,12 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     ft_sampling_draw<<<(batch+255)/256,256,0,ctx->stream>>>(factors->ptr,0,nullptr,0,nullptr,0,
         reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,seed,step,4);
     if (check_kernel_launch("sampling draw")) return -1;
+    if (first && active <= 4096) {
+        sampled_apply_rows<<<static_cast<unsigned>(batch),128,0,ctx->stream>>>(
+            reinterpret_cast<float4*>(a->ptr),reinterpret_cast<float4*>(b->ptr),
+            ia->ptr,ib->ptr,factors->ptr,static_cast<unsigned>(active));
+        return check_kernel_launch("sampling row apply");
+    }
     if (block_count_1d(batch*std::max(width,active),256,&blocks,"sampling apply")) return -1;
     bulletou_sample_apply<<<blocks,256,0,ctx->stream>>>(a->ptr,b->ptr,ia->ptr,ib->ptr,factors->ptr,batch,width,active);
     return check_kernel_launch("sampling apply");
