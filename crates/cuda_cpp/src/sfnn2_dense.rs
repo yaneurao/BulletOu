@@ -406,7 +406,12 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         let full_batch = std::env::var_os("BULLETOU_SFNN2_L1_TEST_FULL_BATCH").is_some();
         for qat in [0, 2] {
-        for inputs in if full_batch { vec![1536] } else { vec![132, 768, 1024, 1536, 2048, 2304] } {
+        // Exercise both input layouts with the same dimensions, including
+        // a partial final tile and the largest bucket reduction split.
+        for (inputs, rows) in if full_batch { vec![(1536, false), (1536, true)] } else {
+            vec![(132, false), (132, true), (768, true), (1024, false),
+                 (1536, true), (1536, false), (2048, false), (2304, true)]
+        } {
         for h2 in if full_batch { vec![64] } else if inputs == 1536 { vec![32,64] } else { vec![32] } {
             let (batch, stacks) = if full_batch { (65536,16) } else {
                 // Exercise each reduction split, including sparse bucket sets.
@@ -414,8 +419,6 @@ mod tests {
             };
             let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
             let mut host_x: Vec<f32> = (0..batch * inputs).map(|i| (i % 17) as f32 / 128.0).collect();
-            // Cover a partial column tile and the row-major packed FT path.
-            let rows = inputs == 132 || inputs == 768;
             host_x[if rows { 15*inputs+3 } else { batch*3+15 }] = f32::NAN;
             let x = f(&host_x);
             // Exercise an unsplit bucket at the threshold, a split bucket just
