@@ -865,11 +865,11 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
 }
 
 // Each warp handles 32 adjacent pairs of columns in one feature row.
-// Four independent rows share a block, including partially filled edge tiles.
+// Each warp owns one feature row, including partially filled edge tiles.
 template<bool Half, bool Sampled = false>
 __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input,
     const int* positions, const int* offsets, float2* output, unsigned width, unsigned tw, unsigned rows,
-    float scale, const float* factors = nullptr) {
+    float scale, const float* factors, bool first_view) {
     // Traverse a narrow slice of the batch across many feature rows. This
     // reuses activation gradients in L2 without changing the reduction order.
     const unsigned row = blockIdx.x * blockDim.y + threadIdx.y;
@@ -907,23 +907,30 @@ __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input
     }
     if constexpr (Sampled) scale = 1.f;
     float2& out = output[row*(tw/2)+col];
-    out.x += ((accum[0].x+accum[1].x)+(accum[2].x+accum[3].x))*scale;
-    out.y += ((accum[0].y+accum[1].y)+(accum[2].y+accum[3].y))*scale;
+    // The runner clears the whole gradient buffer before the first
+    // perspective. Preserve the FP32 add (including signed zero) while
+    // avoiding an unnecessary global load. Empty rows were skipped above.
+    const float2 prev = first_view ? make_float2(0.f, 0.f) : out;
+    out.x = prev.x + ((accum[0].x+accum[1].x)+(accum[2].x+accum[3].x))*scale;
+    out.y = prev.y + ((accum[0].y+accum[1].y)+(accum[2].y+accum[3].y))*scale;
 }
 
 // Input rows and weight offsets differ after the partial-width section.
 // Use this same layout for either precision, with or without sampling.
 template<bool Sampled>
 int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __half* rounded,
-    float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek) {
+    float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek,
+    bool first_view) {
     const auto launch = [&](auto mode, size_t start, size_t offset, size_t rows, size_t stride) {
         if (!rows) return;
-        const dim3 threads(32, 4);
+        // Amortize scheduling on dense FP32 sections. Sparse sections
+        // benefit from smaller blocks when their row lengths vary.
+        const dim3 threads(32, !decltype(mode)::value && batch >= 32768 && rows <= 2*batch ? 16 : 4);
         const dim3 blocks((rows + threads.y - 1) / threads.y, (stride/2 + threads.x - 1) / threads.x);
         sfnn2_gather_rows<decltype(mode)::value,Sampled><<<blocks,threads,0,ctx->stream>>>(
             reinterpret_cast<const float2*>(input),reinterpret_cast<const __half2*>(rounded),
             ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-            reinterpret_cast<float2*>(gradients+offset),width,stride,rows,rounded ? 1.f/(16384.f*batch) : 1.f,factors);
+            reinterpret_cast<float2*>(gradients+offset),width,stride,rows,rounded ? 1.f/(16384.f*batch) : 1.f,factors,first_view);
     };
     auto run = [&](auto mode) {
         launch(mode,0,0,pieces,width);
@@ -935,35 +942,46 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, const float* input, float* gradients,
-    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half) {
+    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view) {
     if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720+ek)) return -1;
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
-        gradients,factors,batch,width,tw,pieces,ek);
+        gradients,factors,batch,width,tw,pieces,ek,first_view);
 }
 
 // For unsampled batches the inverse gather can consume the derivative
 // directly in its target precision. Bias always uses the unrounded values.
+constexpr unsigned FtBiasGroup = 16;
 template<bool Half>
 __global__ void sfnn2_activation_to_gather(const float* pre, const float* upstream, float* grad,
     __half* rounded, float* bias, unsigned long long* counts, unsigned batch, unsigned width, unsigned side, bool bytes) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * (width/2)) return;
-    const unsigned half = width/2, sample = i/half, col = i%half;
-    const unsigned j = sample*width+col;
-    const float x=ft_pre_value(pre,j,bytes), y=ft_pre_value(pre,j+half,bytes), g=upstream[j+side*half];
-    constexpr float cap = 255.f/256.f;
-    const bool valid = isfinite(x) && isfinite(y);
-    const float dx = !valid ? NAN : (x>0.f && x<cap) ? g*fminf(cap,fmaxf(0.f,y)) : 0.f;
-    const float dy = !valid ? NAN : (y>0.f && y<cap) ? g*fminf(cap,fmaxf(0.f,x)) : 0.f;
-    atomicAdd(bias+col,dx);
-    atomicAdd(bias+col+half,dy);
-    if constexpr (Half) {
-        rounded[j] = sfnn_scaled_half_gradient(dx,16384.f*batch,counts);
-        rounded[j+half] = sfnn_scaled_half_gradient(dy,16384.f*batch,counts);
-    } else {
-        grad[j] = dx;
-        grad[j+half] = dy;
+    const unsigned half = width/2, first = (i/half)*FtBiasGroup, col = i%half;
+    if (first >= batch) return;
+    // Sum a short run of positions in FP32 before the global atomic.
+    // This reduces both contention and rounding when small terms are
+    // accumulated after an outlier. Only the row gradients use FP16.
+    float sx = 0.f, sy = 0.f;
+    const unsigned end = min(batch,first+FtBiasGroup);
+    #pragma unroll 4
+    for (unsigned sample=first; sample<end; ++sample) {
+        const unsigned j = sample*width+col;
+        const float x=ft_pre_value(pre,j,bytes), y=ft_pre_value(pre,j+half,bytes), g=upstream[j+side*half];
+        constexpr float cap = 255.f/256.f;
+        const bool valid = isfinite(x) && isfinite(y);
+        const float dx = !valid ? NAN : (x>0.f && x<cap) ? g*fminf(cap,fmaxf(0.f,y)) : 0.f;
+        const float dy = !valid ? NAN : (y>0.f && y<cap) ? g*fminf(cap,fmaxf(0.f,x)) : 0.f;
+        sx += dx;
+        sy += dy;
+        if constexpr (Half) {
+            rounded[j] = sfnn_scaled_half_gradient(dx,16384.f*batch,counts);
+            rounded[j+half] = sfnn_scaled_half_gradient(dy,16384.f*batch,counts);
+        } else {
+            grad[j] = dx;
+            grad[j+half] = dy;
+        }
     }
+    atomicAdd(bias+col,sx);
+    atomicAdd(bias+col+half,sy);
 }
 
 extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
@@ -1030,8 +1048,9 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
             validate_buffer(ctx,pre,batch*width,"packed FT preactivation") ||
             validate_buffer(ctx,incoming,batch*width,"packed FT incoming gradient"))
             return fail_message("invalid FT gather activation");
+        const size_t groups = (batch + FtBiasGroup - 1) / FtBiasGroup;
         auto derive = [&](auto mode) {
-            sfnn2_activation_to_gather<decltype(mode)::value><<<(batch*(width/2)+255)/256,256,0,ctx->stream>>>(
+            sfnn2_activation_to_gather<decltype(mode)::value><<<(groups*(width/2)+255)/256,256,0,ctx->stream>>>(
                 pre->ptr,incoming->ptr,upstream->ptr,ctx->sfnn_ft_half_grads,bias_gradient->ptr,
                 ctx->sfnn_ft_half_grad_clipped,batch,width,side,bytes);
         };
@@ -1054,7 +1073,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, inverse_rows)) return -1;
         if (gather_threat)
             return gather_ft_sections<false>(ctx,upstream->ptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr,
-                gradients->ptr,nullptr,batch,width,threat_width,piece_rows,ek_rows);
+                gradients->ptr,nullptr,batch,width,threat_width,piece_rows,ek_rows,pre && side == 0);
         const dim3 gather_block(64,4);
         if (half_grad) {
             const dim3 gather_grid((piece_rows + 3) / 4, (width + 127) / 128);

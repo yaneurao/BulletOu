@@ -2100,6 +2100,49 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn packed_gather_accumulates_overlapping_views_and_clears_abandoned_gradients() {
+        // Cover both a full batch and a partial final bias group.
+        check_overlapping_views(65536);
+        check_overlapping_views(1025);
+    }
+
+    fn check_overlapping_views(batch: usize) {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch, active: 3, width: 8, threat_width: 4,
+            piece_rows: 5, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut runner = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 8]).unwrap();
+        // Power-of-two inputs make each FP32 bias sum exact.
+        let g = 1.0 / 65536.0;
+        let total = g * batch as f32;
+        let dy = F32Buffer::from_host(&ctx, &[g,g,g,g,2.*g,2.*g,2.*g,2.*g].repeat(s.batch)).unwrap();
+        let a = [0, 1, 5].repeat(s.batch);
+        let b = [1, 2, 5].repeat(s.batch);
+        for half in [false, true] {
+            runner.set_half_gradients(half);
+            runner.forward(&ctx, &[3, 4, 6].repeat(s.batch), &b).unwrap();
+            runner.backward(&ctx, &dy).unwrap();
+            runner.discard_pending();
+            runner.forward(&ctx, &a, &b).unwrap();
+            let (grad, bias) = runner.backward(&ctx, &dy).unwrap();
+            let values = grad.download(&ctx).unwrap();
+            assert_eq!(bias.download(&ctx).unwrap(), vec![1.5*total; 8]);
+            // Allow FP16 roundoff only for the non-power-of-two batch.
+            let close = |x: f32, expected: f32| {
+                let error = (x - total * expected).abs();
+                assert!(error == 0.0 || (batch == 1025 && half && expected != 0.0 && error < 1e-7), "{x} != {total} * {expected}");
+            };
+            // First only, both, second only, then two abandoned rows.
+            for (row, expected) in [0.5, 1.5, 1.0, 0.0, 0.0].into_iter().enumerate() {
+                for &value in &values[row*8..row*8+8] { close(value, expected); }
+            }
+            for &value in &values[40..44] { close(value, 1.5); }
+            assert!(values[44..].iter().all(|&v| v == 0.0));
+            runner.discard_pending();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn sampled_gather_matches_materialized_gradients() {
         let ctx = Context::new(0).unwrap();
         for width in [128, 1024] {
