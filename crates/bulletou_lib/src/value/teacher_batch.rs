@@ -276,9 +276,9 @@ impl PackedSparse24 {
         self.recycle_host(batch);
     }
 
-    /// Exclude the four bytes reserved for vector stores from the wire format.
+    /// Both buffers contain exactly three bytes per feature index.
     pub fn slices(&self) -> (&[u8], &[u8]) {
-        (&self.first[..self.first.len()-4], &self.second[..self.second.len()-4])
+        (&self.first, &self.second)
     }
 }
 
@@ -3196,21 +3196,33 @@ fn sfnn_feature_indices_valid(indices: &[i32], input_size: usize) -> bool {
 unsafe fn pack_sparse24_avx2(src: &[i32], dst: &mut [u8]) {
     use std::arch::x86_64::*;
     unsafe {
-        let mask = _mm_setr_epi8(0,1,2,4,5,6,8,9,10,12,13,14,-1,-1,-1,-1);
-        let mut i=0;
-        while i+8 <= src.len() && i*3+28 <= dst.len() {
-            let v=_mm256_loadu_si256(src.as_ptr().add(i).cast());
-            let a=_mm_shuffle_epi8(_mm256_castsi256_si128(v),mask);
-            let b=_mm_shuffle_epi8(_mm256_extracti128_si256(v,1),mask);
-            _mm_storeu_si128(dst.as_mut_ptr().add(i*3).cast(),a);
-            _mm_storeu_si128(dst.as_mut_ptr().add(i*3+12).cast(),b);
-            i+=8;
+        let n = src.len();
+        assert!(n <= dst.len() / 3);
+        if n < 8 {
+            for (&v, bytes) in src.iter().zip(dst.chunks_exact_mut(3)) {
+                bytes.copy_from_slice(&v.to_le_bytes()[..3]);
+            }
+            return;
         }
-        while i<src.len() {
-            let v=src[i] as u32;
-            dst[i*3]=v as u8; dst[i*3+1]=(v>>8) as u8; dst[i*3+2]=(v>>16) as u8;
-            i+=1;
+        // Drop the high byte of each index in each 128-bit lane, then join
+        // the two 12-byte payloads. Store exactly 24 bytes, even at row ends.
+        let mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(0,1,2,4,5,6,8,9,10,12,13,14,-1,-1,-1,-1));
+        let order = _mm256_setr_epi32(0,1,2,4,5,6,7,7);
+        let mut pack = |i: usize| {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast());
+            let pairs = _mm256_shuffle_epi8(v, mask);
+            let packed = _mm256_permutevar8x32_epi32(pairs, order);
+            let ptr = dst.as_mut_ptr().add(i * 3);
+            _mm_storeu_si128(ptr.cast(), _mm256_castsi256_si128(packed));
+            _mm_storel_epi64(ptr.add(16).cast(), _mm256_extracti128_si256(packed, 1));
+        };
+        let mut i = 0;
+        while i < n - 8 {
+            pack(i);
+            i += 8;
         }
+        // Overlap the previous group with identical bytes for a partial tail.
+        pack(n - 8);
     }
 }
 
@@ -3227,14 +3239,12 @@ fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: 
     let src_width = batch.layout.max_active;
     let width = if transfer_stride == 0 { src_width } else { transfer_stride };
     if width == 0 || width > src_width { return None; }
-    let a_len = batch.layout.batch_size.checked_mul(width)?.checked_mul(3)?.checked_add(4)?;
-    let b_len = a_len;
+    let len = batch.layout.batch_size.checked_mul(width)?.checked_mul(3)?;
     let (mut a, mut b) = recycled.try_recv().unwrap_or_default();
-    a.resize(a_len);
-    b.resize(b_len);
+    a.resize(len);
+    b.resize(len);
     // The CYF builder checks every non-padding feature against input_size;
     // the caller requires input_size <= 2^23, so signed 24-bit is lossless.
-    // The extra four bytes allow the final unaligned vector store.
     if width < src_width {
         // Encode directly from the producer rows. The 32-bit buffers keep
         // their original stride and are immediately reusable next batch.
@@ -3246,8 +3256,8 @@ fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: 
         if let Some(pool) = pool {
             const ROWS: usize = 256;
             pool.install(|| {
-                batch.stm.par_chunks(src_width*ROWS).zip(a[..a_len-4].par_chunks_mut(width*3*ROWS))
-                    .chain(batch.nstm.par_chunks(src_width*ROWS).zip(b[..b_len-4].par_chunks_mut(width*3*ROWS)))
+                batch.stm.par_chunks(src_width*ROWS).zip(a.par_chunks_mut(width*3*ROWS))
+                    .chain(batch.nstm.par_chunks(src_width*ROWS).zip(b.par_chunks_mut(width*3*ROWS)))
                     .for_each(encode);
             });
         } else {
@@ -3257,8 +3267,8 @@ fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: 
     } else if let Some(pool) = pool {
         const BLOCK: usize = 128 * 1024;
         pool.install(|| {
-            batch.stm.par_chunks(BLOCK).zip(a[..a_len-4].par_chunks_mut(BLOCK*3))
-                .chain(batch.nstm.par_chunks(BLOCK).zip(b[..b_len-4].par_chunks_mut(BLOCK*3)))
+            batch.stm.par_chunks(BLOCK).zip(a.par_chunks_mut(BLOCK*3))
+                .chain(batch.nstm.par_chunks(BLOCK).zip(b.par_chunks_mut(BLOCK*3)))
                 .for_each(|(src, dst)| unsafe { pack_sparse24_avx2(src, dst) });
         });
     } else {
@@ -3691,12 +3701,15 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn sparse24_pack_roundtrips_padding_and_boundaries() {
         if !std::arch::is_x86_feature_detected!("avx2") { return; }
-        for n in 0..65 {
+        for n in 0..=257 {
             let input: Vec<i32> = (0..n).map(|i| match i % 5 {
                 0 => -1, 1 => 0, 2 => 73_305, 3 => 291_320, _ => (1 << 23) - 1,
             }).collect();
-            let mut packed = vec![0; n * 3 + 4];
-            unsafe { pack_sparse24_avx2(&input, &mut packed); }
+            let mut storage = vec![0xa5; n * 3 + 2];
+            unsafe { pack_sparse24_avx2(&input, &mut storage[1..1 + n * 3]); }
+            assert_eq!(storage[0], 0xa5);
+            assert_eq!(storage[1 + n * 3], 0xa5);
+            let packed = &storage[1..1 + n * 3];
             for (i, &expected) in input.iter().enumerate() {
                 let j = i * 3;
                 let v = u32::from(packed[j]) | (u32::from(packed[j + 1]) << 8) | (u32::from(packed[j + 2]) << 16);
