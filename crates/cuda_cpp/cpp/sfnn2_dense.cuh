@@ -262,7 +262,7 @@ __global__ void sfnn2_dense_reference_kernel(
     const size_t sample = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (sample >= batch) return;
     constexpr size_t cache_stride = 49 + 3*H2;
-    if (dot_rows && isfinite(cache[sample*cache_stride+cache_stride-1])) return;
+    if (qat == 2 && dot_rows && isfinite(cache[sample*cache_stride+cache_stride-1])) return;
     if (cache && !upstream) cache[sample*cache_stride+cache_stride-1] = NAN;
     const int bucket = buckets[sample];
     if (bucket < 0 || static_cast<size_t>(bucket) >= stacks) {
@@ -290,8 +290,19 @@ __global__ void sfnn2_dense_reference_kernel(
             for (unsigned u=0;u<16;++u) {
                 const float v = cache[sample*cache_stride+u];
                 h1[u] = v;
-                a1[u] = sfnn2_fake_clip(v*v);
-                a1[16+u] = sfnn2_fake_clip(v);
+                if (qat == 1) {
+                    // dot_rows rejects sums beyond exact FP32 integer range.
+                    // Recover the exact fixed-point value before either shift.
+                    const int64_t sum = __float2int_rn(v * 16384.f);
+                    q1[u] = static_cast<int>(sum);
+                    qa1[u] = static_cast<int>(min(int64_t{127}, (sum * sum) >> 21));
+                    qa1[16+u] = min(127, max(0, q1[u] >> 7));
+                    a1[u] = qa1[u] / 128.f;
+                    a1[16+u] = qa1[16+u] / 128.f;
+                } else {
+                    a1[u] = sfnn2_fake_clip(v*v);
+                    a1[16+u] = sfnn2_fake_clip(v);
+                }
             }
         } else if ((qat == 0 || qat == 2) && reuse_input) {
             #pragma unroll
@@ -651,12 +662,14 @@ extern "C" int bulletou_sfnn2_dense_reference(
     const bool tiled_l2 = tiled_l1 && batch >= 32 * stacks &&
         std::getenv("BULLETOU_SFNN2_L2_REFERENCE") == nullptr;
     const bool tiled_l3 = tiled_l2 && std::getenv("BULLETOU_SFNN2_L3_REFERENCE") == nullptr;
-    const bool dot_rows = !upstream && rows && cache && qat == 2 && quant_w1 && !shared_w &&
+    const bool dot_rows = !upstream && rows && cache && (qat == 2 || (qat == 1 && !transposed && rows == x)) && quant_w1 && !shared_w &&
         inputs % 128 == 0 && batch <= 65536 && stacks <= 4096;
     if (dot_rows) {
         sfnn2_l1_dot_rows<<<(batch+7)/8,256,0,ctx->stream>>>(rows->ptr,buckets->ptr,
             reinterpret_cast<const int*>(quant_w1->ptr),b1->ptr,cache->ptr,batch,inputs,stacks,cache_stride,byte_rows);
         if (check_kernel_launch("SFNN2 QAT dot rows")) return -1;
+    }
+    if (dot_rows && qat == 2) {
         if (ensure_f32_scratch(&ctx->sfnn2_l2_columns,&ctx->sfnn2_l2_columns_len,
             stacks*h2*32,"SFNN2 QAT L2 columns")) return -1;
         sfnn2_prepare_l2_columns<<<stacks*h2/32,256,0,ctx->stream>>>(w2->ptr,ctx->sfnn2_l2_columns);

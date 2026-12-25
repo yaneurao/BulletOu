@@ -286,6 +286,22 @@ mod tests {
                     &out,None,batch,inputs,stacks,2,None,Some(&cache),Some(&quant),false,fast.then_some(x),bytes).unwrap();
                 (out.download(&ctx).unwrap(), cache.download(&ctx).unwrap())
             };
+            // Engine-integer validation shares only the L1 dot product with
+            // QAT. Test both shifts, both skip units and every cached output
+            // against direct on-the-fly quantization, including fallback rows.
+            prepare_l1_mode(&ctx,&w1,None,&quant,inputs,stacks,false).unwrap();
+            let integer = |fast: bool| {
+                let out = F32Buffer::new(&ctx, batch).unwrap();
+                let cache = F32Buffer::new(&ctx, batch*(49+3*h2)).unwrap();
+                cache.fill(&ctx, 123.0).unwrap();
+                forward_backward_with_rows(&ctx,&x,&buckets,
+                    Weights {w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3},
+                    &out,None,batch,inputs,stacks,1,None,Some(&cache),fast.then_some(&quant),
+                    false,fast.then_some(&x),false).unwrap();
+                (out.download(&ctx).unwrap(), cache.download(&ctx).unwrap())
+            };
+            assert_eq!(integer(true), integer(false));
+            prepare_l1_mode(&ctx,&w1,None,&quant,inputs,stacks,true).unwrap();
             let (fast, cached) = run(true, false);
             let (reference, expected) = run(false, false);
             let (byte_out, byte_cache) = run(true, true);

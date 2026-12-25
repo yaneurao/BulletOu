@@ -33,6 +33,22 @@ pub struct Batch<'a> {
     pub entry_weights: &'a [f32],
 }
 
+/// Owned, immutable validation inputs. Reuse only with the same feature and
+/// bucket bounds. Model outputs are always recomputed with current weights.
+pub struct ValidationBatch {
+    stm: Vec<i32>, nstm: Vec<i32>, buckets: Vec<i32>,
+    targets: Vec<f32>, entry_weights: Vec<f32>,
+    bounds: (usize, usize, usize, usize),
+    active: Option<usize>,
+}
+
+impl ValidationBatch {
+    fn batch(&self) -> Batch<'_> {
+        Batch { stm: &self.stm, nstm: &self.nstm, buckets: &self.buckets,
+            targets: &self.targets, entry_weights: &self.entry_weights }
+    }
+}
+
 /// Counts at the upper QAT activation limit, over real validation positions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SaturationCounts {
@@ -365,30 +381,68 @@ impl Runner {
     }
 
     fn forward_impl_mode(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool) -> Result<Vec<f32>> {
-        let packed_active = self.validate_batch(&batch)?;
+        let active = self.validate_batch(&batch)?;
+        self.forward_checked(ctx, batch, mode, cache, active)
+    }
+
+    fn validation_bounds(&self) -> (usize, usize, usize, usize) {
+        let rows = self.packed_ft.as_ref().map_or_else(|| self.factorizer.map_or(self.rows, |f| f.base), |p| {
+            let s = p.borrow().shape();
+            s.piece_rows + 216720 + s.ek_rows
+        });
+        (self.batch, self.active, rows, self.stacks)
+    }
+
+    pub fn prepare_validation(&self, stm: Vec<i32>, nstm: Vec<i32>, buckets: Vec<i32>,
+        targets: Vec<f32>, entry_weights: Vec<f32>) -> Result<ValidationBatch> {
+        let mut data = ValidationBatch { stm, nstm, buckets, targets, entry_weights,
+            bounds: self.validation_bounds(), active: None };
+        data.active = self.validate_batch(&data.batch())?;
+        Ok(data)
+    }
+
+    pub fn forward_validation(&self, ctx: &Context, data: &ValidationBatch, integer: bool) -> Result<Vec<f32>> {
+        if data.bounds != self.validation_bounds() || data.active.is_some() != self.packed_ft.is_some() {
+            return Err(CudaCppError::message("SFNN2 validation layout changed"));
+        }
+        self.forward_checked(ctx, data.batch(), i32::from(integer), false, data.active)
+    }
+
+    fn forward_checked(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool,
+        packed_active: Option<usize>) -> Result<Vec<f32>> {
         self.prepare_pair_l1(ctx)?;
         if self.packed_ft.is_none() {
             self.stm.upload(ctx, batch.stm)?;
             self.nstm.upload(ctx, batch.nstm)?;
         }
         self.buckets.upload(ctx, batch.buckets)?;
-        if mode == 2 {
-            if self.packed_ft.is_none() {
+        let transpose = mode == 0 && self.transpose_ft;
+        let dot_rows = mode == 1 && self.width % 128 == 0 && self.batch <= 65536;
+        if mode == 2 || dot_rows {
+            if mode == 2 && self.packed_ft.is_none() {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
             }
             sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1,
                 if self.pair_effective_l1.is_some() { None } else { self.weights.get(8) },
-                &self.quant_l1, self.width, self.stacks, true)?;
+                &self.quant_l1, self.width, self.stacks, mode == 2)?;
         }
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
-            packed.set_fake_quant(mode == 2)?;
+            // With int8 clamp the packed training kernel computes the same
+            // integer activation, but byte derivatives cannot supply qstats.
+            let fast_integer = mode == 1 && !cache && self.batch <= 65536 && packed.i8_forward_available();
+            packed.set_fake_quant(mode == 2 || fast_integer)?;
             let active = packed_active.expect("packed batch active width");
-            let output = if mode == 1 { packed.forward_integer_validated(ctx, batch.stm, batch.nstm, active)? }
+            let output = if mode == 1 && !fast_integer { packed.forward_integer_validated(ctx, batch.stm, batch.nstm, active)? }
                 else { packed.forward_validated(ctx, batch.stm, batch.nstm, active)? };
-            self.ft_out.copy_from(ctx, output)?;
+            if transpose {
+                sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
+            } else {
+                self.ft_out.copy_from(ctx, output)?;
+            }
             if mode == 1 && cache { packed.write_integer_cache(ctx, &self.ft_cache)?; }
             packed.discard_pending();
+            if fast_integer { packed.set_fake_quant(false)?; }
         } else { sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,
@@ -406,10 +460,12 @@ impl Runner {
             cache.then_some(&self.ft_cache),
             (mode == 2).then_some(&self.quant_ft),
             false,
-        )?; }
-        sfnn2_dense::forward_backward_shared_mode(
+        )?;
+        if transpose { sfnn2_dense::transpose_ft(ctx, &self.ft_out, &self.ft_upstream, self.batch, self.width)?; }
+        }
+        sfnn2_dense::forward_backward_with_rows(
             ctx,
-            &self.ft_out,
+            if transpose { &self.ft_upstream } else { &self.ft_out },
             &self.buckets,
             self.dense_weights(),
             &self.dense_out,
@@ -419,9 +475,10 @@ impl Runner {
             self.stacks,
             mode,
             self.shared_l1(false),
-            cache.then_some(&self.dense_cache),
-            (mode == 2).then_some(&self.quant_l1),
-            false,
+            (cache || dot_rows).then_some(&self.dense_cache),
+            (mode == 2 || dot_rows).then_some(&self.quant_l1),
+            transpose,
+            dot_rows.then_some(&self.ft_out), false,
         )?;
         self.dense_out.download(ctx)
     }
@@ -1141,10 +1198,26 @@ mod tests {
             let expected = ordinary.forward_impl_mode(&ctx, batch(), mode, false).unwrap();
             assert!((actual[0] - expected[0]).abs() < 1e-6, "mode {mode}: {actual:?} != {expected:?}");
         }
+        let b = batch();
+        let prepared = compact.prepare_validation(b.stm.to_vec(), b.nstm.to_vec(), b.buckets.to_vec(),
+            b.targets.to_vec(), b.entry_weights.to_vec()).unwrap();
+        for integer in [false, true, false] {
+            assert_eq!(compact.forward_validation(&ctx, &prepared, integer).unwrap(),
+                compact.forward(&ctx, batch(), integer).unwrap());
+        }
+        assert!(ordinary.forward_validation(&ctx, &prepared, false).is_err());
         assert!(compact.snapshot(&ctx).is_err());
         assert_eq!(compact.forward_quantized_saturation(&ctx, batch(), 1).unwrap(),
             ordinary.forward_quantized_saturation(&ctx, batch(), 1).unwrap());
-        assert!(compact.step(&ctx, batch(), RangerUpdateParams::default(), ScalarLossKind::BceWithLogits, 1.0).is_err());
+        // Validation caches inputs, never the network output. They must
+        // remain usable after the packed runner updates its live weights.
+        let before = compact.forward_validation(&ctx, &prepared, false).unwrap();
+        let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 1, learning_rate: 0.005,
+            ..Default::default() }, ..Default::default() };
+        assert!(compact.step(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1.0).unwrap().mean.is_finite());
+        let after = compact.forward_validation(&ctx, &prepared, false).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(after, compact.forward(&ctx, batch(), false).unwrap());
     }
 
     #[test]

@@ -797,6 +797,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if positions.is_empty() { return Err("SFNN2 validation teacher has no positions".into()); }
         Some(positions)
     } else { None };
+    // One validation set, architecture and progress table for the entire run.
+    let mut validation_cache = ValidationCache::default();
     let mut teacher_threads = cuda_cpp_effective_teacher_threads(args);
     // Leave CPU headroom for CUDA submission and copies while preparing a
     // packed Threat batch. Explicit worker counts always take precedence.
@@ -1059,8 +1061,14 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             } else { None };
             if chunk.run_validation || chunk.run_quantized_validation {
                 let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
-                let metrics = validate_reference(r, &ctx, identity_args.batch_size, model_active,
-                    layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config, args.verbose)
+                let metrics = if args.verbose {
+                    validate_reference(r, &ctx, identity_args.batch_size, model_active,
+                        layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config, true)
+                } else {
+                    validation_cache.evaluate(r, &ctx, identity_args.batch_size, model_active,
+                        layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config,
+                        chunk.run_validation, chunk.run_quantized_validation)
+                }
                     .map_err(|e| format!("SFNN2 validation failed: {e}"))?;
                 print_sfnn2_scheduled_validation(chunk.epoch, chunk.superbatch, metrics,
                     chunk.run_validation, chunk.run_quantized_validation);
@@ -1909,6 +1917,17 @@ fn reference_metrics(
     let mut disagree_loss = 0.0f64;
     let mut agree_loss = 0.0f64;
     let collect_diagnostics = collect_diagnostics && !matches!(loss_config, ReferenceLoss::Stockfish2026);
+    // Expensive transcendental functions are independent. Retain the original
+    // serial summation order for bit-identical reported losses.
+    let samples = if matches!(loss_config, ReferenceLoss::Stockfish2026) && n >= 4096 {
+        let p = bulletou_lib::stockfish_2026_loss::Params::default();
+        let same = std::ptr::eq(float, quantized);
+        Some((0..n).into_par_iter().map(|i| {
+            let sample = |x: f32| p.sample(f64::from(x) * 600.0, f64::from(scores[i])).0;
+            let a = sample(float[i]);
+            (a, if same { a } else { sample(quantized[i]) })
+        }).collect::<Vec<_>>())
+    } else { None };
     for i in 0..n {
         if !float[i].is_finite() || !quantized[i].is_finite() {
             return Err(format!("non-finite validation output at position {i}"));
@@ -1918,7 +1937,9 @@ fn reference_metrics(
             ReferenceLoss::Bce { target, output_inv_scale } => (target.probability(f32::from(scores[i])), output_inv_scale),
             ReferenceLoss::Stockfish2026 => (stockfish_teacher_target().probability(f32::from(scores[i])), 1.0),
         };
-        let (sample_loss, q_sample_loss) = if matches!(loss_config, ReferenceLoss::Stockfish2026) {
+        let (sample_loss, q_sample_loss) = if let Some(values) = &samples {
+            values[i]
+        } else if matches!(loss_config, ReferenceLoss::Stockfish2026) {
             let p = bulletou_lib::stockfish_2026_loss::Params::default();
             (p.sample(f64::from(float[i]) * 600.0, f64::from(scores[i])).0,
              p.sample(f64::from(quantized[i]) * 600.0, f64::from(scores[i])).0)
@@ -2048,6 +2069,64 @@ fn validate_fake_sample(runner: &sfnn2_runner::Runner, ctx: &Context, batch_size
     let scores: Vec<i16>=positions.iter().map(|p| p.score()).collect();
     let outcomes: Vec<i8>=positions.iter().map(|p| p.game_result()).collect();
     reference_metrics(&values[..positions.len()],&values[..positions.len()],&scores,&outcomes,loss_config,false)
+}
+
+#[derive(Default)]
+struct ValidationCache {
+    batches: Vec<sfnn2_runner::ValidationBatch>,
+    bytes: usize,
+}
+
+impl ValidationCache {
+    fn evaluate(&mut self, runner: &sfnn2_runner::Runner, ctx: &Context, batch_size: usize,
+        max_active: usize, layerstack: LayerStackMode, feature: CudaCppSfnnFeatureKind,
+        positions: &[bulletou_lib::shogi::PackedSfenValue], progress: Option<&ShogiSfnnProgressQ16Params>,
+        loss: ReferenceLoss, float: bool, integer: bool) -> Result<ReferenceValidation, String> {
+        let mut f = Vec::new();
+        let mut q = Vec::new();
+        for (i, chunk) in positions.chunks(batch_size).enumerate() {
+            let transient;
+            let data = if let Some(cached) = self.batches.get(i) {
+                cached
+            } else {
+                let mut b = reference_validation_batch(runner, feature, layerstack, chunk, progress)?;
+                let stride = b.layout.max_active;
+                if stride > max_active { return Err("validation sparse layout exceeds training".into()); }
+                b.stm.resize(batch_size * stride, -1);
+                b.nstm.resize(batch_size * stride, -1);
+                b.buckets.resize(batch_size, 0);
+                b.targets.resize(batch_size, 0.0);
+                b.weights.resize(batch_size, 0.0);
+                let bytes = 4 * (b.stm.capacity() + b.nstm.capacity() + b.buckets.capacity()
+                    + b.targets.capacity() + b.weights.capacity());
+                let prepared = runner.prepare_validation(b.stm, b.nstm, b.buckets, b.targets, b.weights)
+                    .map_err(|e| e.to_string())?;
+                // Cache a contiguous prefix only. Stream oversized sets as before.
+                if i == self.batches.len() && self.bytes + bytes <= 2usize << 30 {
+                    self.bytes += bytes;
+                    self.batches.push(prepared);
+                    &self.batches[i]
+                } else {
+                    transient = prepared;
+                    &transient
+                }
+            };
+            if float {
+                let out = runner.forward_validation(ctx, data, false).map_err(|e| e.to_string())?;
+                f.extend_from_slice(&out[..chunk.len()]);
+            }
+            if integer {
+                let out = runner.forward_validation(ctx, data, true).map_err(|e| e.to_string())?;
+                q.extend_from_slice(&out[..chunk.len()]);
+            }
+        }
+        let scores: Vec<_> = positions.iter().map(|p| p.score()).collect();
+        let outcomes: Vec<_> = positions.iter().map(|p| p.game_result()).collect();
+        // The summary writer omits disabled columns. Reuse the computed slice
+        // for the unused side of the shared metrics routine.
+        reference_metrics(if float { &f } else { &q }, if integer { &q } else { &f },
+            &scores, &outcomes, loss, false)
+    }
 }
 
 fn validate_reference(

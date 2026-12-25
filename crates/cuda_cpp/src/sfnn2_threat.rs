@@ -271,7 +271,11 @@ impl PackedFtSnapshot {
 
 impl PackedFtRunner {
     pub(super) fn uses_i8_pack(&self) -> bool {
-        self.shape.fake_quant && self.i8_clamp && self.shape.width % 8 == 0 && self.shape.threat_width % 8 == 0
+        self.shape.fake_quant && self.i8_forward_available()
+    }
+
+    pub(super) fn i8_forward_available(&self) -> bool {
+        self.i8_clamp && self.shape.width % 8 == 0 && self.shape.threat_width % 8 == 0
     }
 
     pub fn shape(&self) -> PackedFtShape { self.shape }
