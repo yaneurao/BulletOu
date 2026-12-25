@@ -1034,6 +1034,20 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 lr_start: schedule.lr_for_step(epoch_args, step - chunk.batches_per_superbatch, identity_args.batch_size),
                 lr_end: lr, dataloader_pos: cursor,
             };
+            let validate = chunk.run_validation || chunk.run_quantized_validation;
+            let mut evaluate = || -> Result<ReferenceValidation, String> {
+                let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
+                if args.verbose {
+                    validate_reference(r, &ctx, identity_args.batch_size, model_active,
+                        layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config, true)
+                } else {
+                    validation_cache.evaluate(r, &ctx, identity_args.batch_size, model_active,
+                        layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config,
+                        chunk.run_validation, chunk.run_quantized_validation)
+                }
+                .map_err(|e| format!("SFNN2 validation failed: {e}"))
+            };
+            let mut pending_metrics = None;
             let dir = if chunk.save_checkpoint {
                 let cursor = sample.dataloader_pos.ok_or("SFNN2 teacher cursor missing at checkpoint")?;
                 let dir = if packed_layout.is_some() {
@@ -1044,8 +1058,19 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                         cursor: sfnn2_cursor::encode(cursor).map_err(str::to_owned)?.to_vec() }).map_err(|e| e.to_string())?;
                     let state = r.packed_checkpoint(&ctx, chunk.epoch as u64, chunk.superbatch as u64,
                         prior_steps + step as u64, saved_cursor).map_err(|e| e.to_string())?;
-                    write_numbered_checkpoint_impl(epoch_args, segment_args, &state.dense, Some(&state), log, None,
-                        |path| export_packed_nn_bin(path, &state, arch))?
+                    // The snapshot owns all host tensors. Keep CUDA on this
+                    // thread and join the writer even on validation failure.
+                    let save = move || write_numbered_checkpoint_impl(epoch_args, segment_args,
+                        &state.dense, Some(&state), log, None, |path| export_packed_nn_bin(path, &state, arch));
+                    if validate && !args.verbose {
+                        std::thread::scope(|scope| {
+                            let writer = scope.spawn(save);
+                            pending_metrics = Some(evaluate());
+                            writer.join().map_err(|_| "SFNN2 checkpoint writer panicked".to_string())?
+                        })?
+                    } else {
+                        save()?
+                    }
                 } else {
                     let state = make_checkpoint(segment_args, arch, identity, r, &ctx, model_active, cursor,
                         chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
@@ -1059,17 +1084,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 last_saved = Some(dir.clone());
                 Some(dir)
             } else { None };
-            if chunk.run_validation || chunk.run_quantized_validation {
-                let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
-                let metrics = if args.verbose {
-                    validate_reference(r, &ctx, identity_args.batch_size, model_active,
-                        layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config, true)
-                } else {
-                    validation_cache.evaluate(r, &ctx, identity_args.batch_size, model_active,
-                        layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config,
-                        chunk.run_validation, chunk.run_quantized_validation)
-                }
-                    .map_err(|e| format!("SFNN2 validation failed: {e}"))?;
+            if validate {
+                let metrics = pending_metrics.unwrap_or_else(evaluate)?;
                 print_sfnn2_scheduled_validation(chunk.epoch, chunk.superbatch, metrics,
                     chunk.run_validation, chunk.run_quantized_validation);
                 if let Some(d) = metrics.diagnostics {
