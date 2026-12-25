@@ -24,11 +24,43 @@ fn float_bytes(values: &[f32]) -> &[u8] {
 fn read_floats(r: &mut impl Read, hash: &mut u64, count: usize) -> io::Result<Vec<f32>> {
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| invalid("packed FT snapshot allocation failed"))?;
-    let mut bytes = [0; 16384];
-    while values.len() < count {
-        let n = (count-values.len()).min(bytes.len()/4);
-        get(r, hash, &mut bytes[..n*4])?;
-        for b in bytes[..n*4].chunks_exact(4) { values.push(f32::from_le_bytes([b[0],b[1],b[2],b[3]])); }
+    values.resize(count, 0.0);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: the destination is initialized and exclusively borrowed.
+        // f32 has no padding and every four-byte pattern is a valid f32.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(
+            values.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(values.as_slice())) };
+        const BLOCK: usize = 4 << 20;
+        if bytes.len() <= BLOCK {
+            get(r, hash, bytes)?;
+        } else {
+            // Hash completed blocks in file order, without copying or
+            // allocating a second tensor. Dropping tx also ends a short read.
+            std::thread::scope(|scope| -> io::Result<()> {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<&[u8]>(2);
+                let worker = scope.spawn(move || {
+                    for block in rx { mix(hash, block); }
+                });
+                for block in bytes.chunks_mut(BLOCK) {
+                    r.read_exact(block)?;
+                    tx.send(block).map_err(|_| io::Error::other("FT checksum worker stopped"))?;
+                }
+                drop(tx);
+                worker.join().map_err(|_| io::Error::other("FT checksum thread failed"))
+            })?;
+        }
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut bytes = [0; 16384];
+        for chunk in values.chunks_mut(bytes.len() / 4) {
+            let src = &mut bytes[..chunk.len() * 4];
+            get(r, hash, src)?;
+            for (v, b) in chunk.iter_mut().zip(src.chunks_exact(4)) {
+                *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
     }
     Ok(values)
 }
@@ -145,6 +177,22 @@ pub(crate) fn read_from(mut r: impl Read, actual_size: u64) -> io::Result<Packed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_tensor_hashes_in_order_and_rejects_short_reads() {
+        let n = (3 << 20) + 7;
+        let bytes: Vec<u8> = (0..4*n).map(|i| (i ^ (i >> 21)) as u8).collect();
+        let mut expected = OFFSET;
+        mix(&mut expected, &bytes);
+        let mut actual = OFFSET;
+        let values = read_floats(&mut bytes.as_slice(), &mut actual, n).unwrap();
+        assert_eq!(actual, expected);
+        for (value, b) in values.iter().zip(bytes.chunks_exact(4)) {
+            assert_eq!(value.to_le_bytes(), b);
+        }
+        let mut short = &bytes[..bytes.len()-1];
+        assert_eq!(read_floats(&mut short, &mut actual, n).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn snapshot_roundtrip_rejects_overwrite_corruption_and_truncation() {
