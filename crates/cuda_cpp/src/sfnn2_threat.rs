@@ -2244,7 +2244,7 @@ mod tests {
     fn sampled_gather_matches_materialized_gradients() {
         let ctx = Context::new(0).unwrap();
         // Cover multiple 64-column tiles and a partial final bias group.
-        for (width, batch) in [(128, 1024), (1024, 1024), (384, 1025)] {
+        for (width, batch) in [(128, 1024), (1024, 1024), (384, 1025), (1024, 8192)] {
             for ek_rows in [0, 3] {
                 let s = PackedFtShape { batch, active: 5, width, threat_width: 8,
                     piece_rows: 5, ek_rows, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };

@@ -163,12 +163,13 @@ __device__ __forceinline__ float ft_pre_value(const float* storage, size_t i, bo
 // so the norm uses the same addition order as ft_sampling::norm.
 template<unsigned Width, bool HalfGrad, bool Packed, bool Bytes>
 __global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
-    float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts) {
+    float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts, bool split_bias) {
     const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (sample >= batch) return;
     constexpr unsigned Half = Width/2;
     constexpr float Cap = 255.f/256.f;
     const unsigned lane = threadIdx.x % 32;
+    if (split_bias) bias += (sample % 32) * Width;
     float tail[Half/32];
     float sum = 0.f;
     #pragma unroll
@@ -210,6 +211,15 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
     sum = ft_sampling::warp_sum(sum);
     if (!lane) norms[sample] = sqrtf(sum);
 }
+__global__ void sampled_merge_bias(float* bias, const float* partial, unsigned width) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    float sum = 0.f;
+    #pragma unroll
+    for (unsigned i=0; i<32; ++i) sum += partial[i*width+c];
+    bias[c] += sum;
+}
+
 __global__ void bulletou_sample_prepare(float* a, float* b, float* bias, size_t batch,
     size_t width, int half_grad, unsigned long long* counts) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -311,18 +321,25 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             validate_buffer(ctx,first,batch*width,"sampling activation first") ||
             validate_buffer(ctx,second,batch*width,"sampling activation second") ||
             validate_buffer(ctx,upstream,batch*width,"sampling upstream")) return -1;
+        // The inverse index is rebuilt by gather after the bias reduction on this stream.
+        const bool split_bias = gather && batch >= 4096 && ctx->sfnn_inverse_positions_len >= 32*width;
+        float* partial = split_bias ? reinterpret_cast<float*>(ctx->sfnn_inverse_positions) : bias->ptr;
+        if (split_bias) {
+            const auto status = cudaMemsetAsync(partial, 0, 32*width*sizeof(float), ctx->stream);
+            if (status != cudaSuccess) return fail("clear sampled bias", status);
+        }
         const auto run = [&](auto size, auto format) {
             constexpr unsigned W = decltype(size)::value;
             constexpr bool Bytes = decltype(format)::value;
             if (pack_half && gather)
                 sampled_activation_norm<W,true,true,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
-                    upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped);
+                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
             else if (half_grad)
                 sampled_activation_norm<W,true,false,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
-                    upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped);
+                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
             else
                 sampled_activation_norm<W,false,false,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
-                    upstream->ptr,a->ptr,b->ptr,bias->ptr,factors->ptr,static_cast<unsigned>(batch),nullptr);
+                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),nullptr,split_bias);
         };
         const auto launch = [&](auto size) {
             if (bytes) run(size, std::true_type{}); else run(size, std::false_type{});
@@ -333,6 +350,10 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             case 2048: launch(std::integral_constant<unsigned,2048>{}); break;
             case 2304: launch(std::integral_constant<unsigned,2304>{}); break;
             default: return fail_message("unsupported fused sampling width");
+        }
+        if (split_bias) {
+            if (check_kernel_launch("sampling partial bias")) return -1;
+            sampled_merge_bias<<<(width+127)/128,128,0,ctx->stream>>>(bias->ptr,partial,static_cast<unsigned>(width));
         }
     } else if (!half_grad && width <= 4096 && batch <= 65536 && !std::getenv("BULLETOU_SAMPLE_NORM_REFERENCE")) {
         bulletou_sample_norm_bias<<<(batch+7)/8,256,0,ctx->stream>>>(a->ptr,b->ptr,bias->ptr,
