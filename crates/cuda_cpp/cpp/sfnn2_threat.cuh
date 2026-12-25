@@ -892,27 +892,31 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
     }
 }
 
-// Each warp handles 32 adjacent pairs of columns in one feature row.
-// Each warp owns one feature row, including partially filled edge tiles.
-template<bool Half, bool Sampled = false>
-__global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input,
-    const int* positions, const int* offsets, float2* output, unsigned width, unsigned tw, unsigned rows,
+// Each warp covers 32 adjacent columns or pairs in one feature row.
+template<bool Half, bool Sampled, bool Scalar>
+__global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
+    const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
     float scale, const float* factors, bool first_view, unsigned tile_batch) {
     // Traverse a narrow slice of the batch across many feature rows. This
     // reuses activation gradients in L2 without changing the reduction order.
     const unsigned row = blockIdx.x * blockDim.y + threadIdx.y;
     const unsigned col = blockIdx.y * blockDim.x + threadIdx.x;
-    if (row >= rows || col >= tw / 2) return;
+    static_assert(!Scalar || !Half);
+    constexpr unsigned lanes = Scalar ? 1 : 2;
+    if (row >= rows || col >= tw / lanes) return;
     const int begin = offsets[row], end = offsets[row+1];
     if (begin == end) return;
-    const unsigned src = col < tw/4 ? col : col + (width-tw)/4;
-    // A warp consumes 32 float2 columns. Keep that slice contiguous across
-    // the batch, so successive rows reuse the same small working set.
-    const unsigned pitch = tile_batch ? 32 : width/2;
-    const unsigned origin = tile_batch ? (src/32)*tile_batch*32 + src%32 : src;
+    const unsigned src = col < tw/(2*lanes) ? col : col + (width-tw)/(2*lanes);
+    // The activation producer always tiles 64 floats, independent of load width.
+    constexpr unsigned tile = 64/lanes;
+    const unsigned pitch = tile_batch ? tile : width/lanes;
+    const unsigned origin = tile_batch ? (src/tile)*tile_batch*tile + src%tile : src;
     const auto load = [&](unsigned pos) {
         const unsigned i = pos*pitch+origin;
-        float2 g = Half ? __half22float2(half_input[i]) : input[i];
+        float2 g;
+        if constexpr (Scalar) g = make_float2(input[i],0.f);
+        else if constexpr (Half) g = __half22float2(half_input[i]);
+        else g = reinterpret_cast<const float2*>(input)[i];
         if constexpr (Sampled) {
             // Match the original FP32 scaling before accumulation, including
             // its rounding. The batch-size guard makes scale a power of two.
@@ -924,9 +928,9 @@ __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input
     };
     float2 accum[4] = {};
     int k = begin;
-    // Overlap indirect loads on long rows. Half inputs allow a larger
+    // Overlap indirect loads on long rows. Narrow loads allow a larger
     // group. Keep the same four accumulation chains and tail order.
-    constexpr int chunk = Half ? 16 : 12;
+    constexpr int chunk = Half || Scalar ? 16 : 12;
     for (; k + chunk - 1 < end; k += chunk) {
         #pragma unroll
         for (int j = 0; j < chunk; ++j) {
@@ -949,13 +953,19 @@ __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input
         accum[0].y += g.y;
     }
     if constexpr (Sampled) scale = 1.f;
-    float2& out = output[row*(tw/2)+col];
+    float* out = output + row*tw + col*lanes;
     // The runner clears the whole gradient buffer before the first
     // perspective. Preserve the FP32 add (including signed zero) while
     // avoiding an unnecessary global load. Empty rows were skipped above.
-    const float2 prev = first_view ? make_float2(0.f, 0.f) : out;
-    out.x = prev.x + ((accum[0].x+accum[1].x)+(accum[2].x+accum[3].x))*scale;
-    out.y = prev.y + ((accum[0].y+accum[1].y)+(accum[2].y+accum[3].y))*scale;
+    if constexpr (Scalar) {
+        const float prev = first_view ? 0.f : *out;
+        *out = prev + ((accum[0].x+accum[1].x)+(accum[2].x+accum[3].x))*scale;
+    } else {
+        float2& pair = *reinterpret_cast<float2*>(out);
+        const float2 prev = first_view ? make_float2(0.f, 0.f) : pair;
+        pair.x = prev.x + ((accum[0].x+accum[1].x)+(accum[2].x+accum[3].x))*scale;
+        pair.y = prev.y + ((accum[0].y+accum[1].y)+(accum[2].y+accum[3].y))*scale;
+    }
 }
 
 // Input rows and weight offsets differ after the partial-width section.
@@ -976,11 +986,22 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             if (batch >= 32768 && stride >= 128)
                 threads = rows <= 2*batch && stride >= 256 ? dim3(128,4) : dim3(64,8);
         }
-        const dim3 blocks((rows + threads.y - 1) / threads.y, (stride/2 + threads.x - 1) / threads.x);
-        sfnn2_gather_rows<decltype(mode)::value,Sampled><<<blocks,threads,0,ctx->stream>>>(
-            reinterpret_cast<const float2*>(input),reinterpret_cast<const __half2*>(rounded),
-            ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-            reinterpret_cast<float2*>(gradients+offset),width,stride,rows,rounded ? 1.f/(16384.f*batch) : 1.f,factors,first_view,tiled ? batch : 0);
+        const auto dispatch = [&](auto scalar) {
+            constexpr bool single = decltype(scalar)::value;
+            const size_t cols = single ? stride : stride/2;
+            const dim3 blocks((rows + threads.y - 1) / threads.y, (cols + threads.x - 1) / threads.x);
+            sfnn2_gather_rows<decltype(mode)::value,Sampled,single><<<blocks,threads,0,ctx->stream>>>(
+                input,reinterpret_cast<const __half2*>(rounded),
+                ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
+                gradients+offset,width,stride,rows,rounded ? 1.f/(16384.f*batch) : 1.f,factors,first_view,tiled ? batch : 0);
+        };
+        // Narrow the working set for sparse FP32 sections. Sampled rows
+        // already have fewer inputs and benefit from sharing factor loads.
+        if constexpr (!Sampled && !decltype(mode)::value) {
+            if (batch >= 32768 && rows > 2*batch && stride >= 128)
+                return dispatch(std::true_type{});
+        }
+        dispatch(std::false_type{});
     };
     auto run = [&](auto mode) {
         launch(mode,0,0,pieces,width);
