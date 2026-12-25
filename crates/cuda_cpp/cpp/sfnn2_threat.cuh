@@ -900,6 +900,19 @@ __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input
     };
     float2 accum[4] = {};
     int k = begin;
+    if constexpr (!Half && !Sampled) {
+        // Issue three groups of indirect loads together to hide latency on
+        // long rows. Keep the same four accumulation chains and tail order.
+        constexpr int chunk = 12;
+        for (; k + chunk - 1 < end; k += chunk) {
+            #pragma unroll
+            for (int j = 0; j < chunk; ++j) {
+                const float2 g = load(positions[k+j]);
+                accum[j%4].x += g.x;
+                accum[j%4].y += g.y;
+            }
+        }
+    }
     for (; k + 3 < end; k += 4) {
         #pragma unroll
         for (int j=0; j<4; ++j) {
