@@ -122,10 +122,36 @@ struct ThreatEdge {
     next: u8,
 }
 
-#[derive(Default)]
 struct ThreatAttacks {
     mask: u128,
+    by_square: [u8; 81],
     edges: Vec<ThreatEdge>,
+}
+
+impl Default for ThreatAttacks {
+    fn default() -> Self {
+        Self { mask: 0, by_square: [0; 81], edges: Vec::new() }
+    }
+}
+
+impl ThreatAttacks {
+    #[inline]
+    fn occupied_edges(&self, occupied: u128) -> impl Iterator<Item = &ThreatEdge> {
+        // Convert board order to attack order, visiting only occupied squares.
+        let mut targets = self.mask & occupied;
+        let mut bits = 0u32;
+        while targets != 0 {
+            bits |= 1 << self.by_square[targets.trailing_zeros() as usize];
+            targets &= targets - 1;
+        }
+        std::iter::from_fn(move || {
+            if bits == 0 { return None; }
+            let edge = &self.edges[bits.trailing_zeros() as usize];
+            // A blocker hides the rest of its ray even if it emits no feature.
+            bits &= u32::MAX << edge.next;
+            Some(edge)
+        })
+    }
 }
 
 static THREAT_EDGES: std::sync::LazyLock<Vec<ThreatAttacks>> = std::sync::LazyLock::new(|| {
@@ -143,6 +169,8 @@ static THREAT_EDGES: std::sync::LazyLock<Vec<ThreatAttacks>> = std::sync::LazyLo
                 if !row.edges.is_empty() { continue; }
                 let mut targets = Vec::new();
                 for_each_attack(pt, color, Square(from), &Occupied::from_bits(0), |sq| targets.push(sq));
+                // The final edge can shift by the entire row length.
+                assert!(targets.len() < u32::BITS as usize);
                 for (i, &Square(to)) in targets.iter().enumerate() {
                     // With one blocker the remaining squares on that ray disappear.
                     // Other rays follow in the original enumeration order.
@@ -150,6 +178,7 @@ static THREAT_EDGES: std::sync::LazyLock<Vec<ThreatAttacks>> = std::sync::LazyLo
                     for_each_attack(pt, color, Square(from),
                         &Occupied::from_bits(1 << to), |_| count += 1);
                     let next = (i + 1 + targets.len() - count) as u8;
+                    row.by_square[to as usize] = i as u8;
                     row.mask |= 1 << to;
                     let mut edge = ThreatEdge { to, next, ..Default::default() };
                     for (v, norm) in NORMALIZED.iter().enumerate() {
@@ -185,6 +214,14 @@ struct ThreatPair {
 }
 
 const PIECES: usize = 2 * (PieceType::Dragon as usize + 1);
+static THREAT_PATTERNS: std::sync::LazyLock<[Option<usize>; PIECES]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let class = ThreatClass::from_piece_type(PieceType::from_u8((i / 2) as u8))?;
+        let color = if i % 2 == 0 { Color::Black } else { Color::White };
+        Some(attack_pattern_id(class, color))
+    })
+});
+
 static THREAT_PAIRS: std::sync::LazyLock<[[ThreatPair; PIECES]; PIECES]> = std::sync::LazyLock::new(|| {
     let mut pairs = [[ThreatPair::default(); PIECES]; PIECES];
     for (a, row) in pairs.iter_mut().enumerate() {
@@ -232,19 +269,16 @@ fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
         let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
         let orientation = [0, 1].map(|v| 2 * views[v] as usize + usize::from(mirrors[v]));
         let table = &*THREAT_EDGES;
+        let patterns = &*THREAT_PATTERNS;
         let pairs = &*THREAT_PAIRS;
         for raw in occ.squares() {
             let from = Square(raw);
             let attacker = board.piece_on(from);
-            let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else { continue };
-            let pattern = attack_pattern_id(ac, attacker.color);
+            let index = 2 * attacker.piece_type as usize + attacker.color as usize;
+            let Some(pattern) = patterns[index] else { continue };
             let row = &table[pattern * 81 + from.index()];
-            if row.mask & occupied == 0 { continue; }
-            let pair_row = &pairs[2 * attacker.piece_type as usize + attacker.color as usize];
-            let mut i = 0;
-            while let Some(edge) = row.edges.get(i) {
-                if occupied & (1 << edge.to) == 0 { i += 1; continue; }
-                i = edge.next as usize;
+            let pair_row = &pairs[index];
+            for edge in row.occupied_edges(occupied) {
                 let target = board.piece_on(Square(edge.to));
                 let pair = &pair_row[2 * target.piece_type as usize + target.color as usize];
                 if pair.base[0] == 0 { continue; } // Kings never participate in Threat.
@@ -311,21 +345,21 @@ mod tests {
             for color in [Color::Black, Color::White] {
                 for from in (0..81).map(Square) {
                     let row = &THREAT_EDGES[attack_pattern_id(class, color) * 81 + from.index()];
-                    for mask in [0, u128::MAX, 0x0123_4567_89ab_cdef_1234, 0xaaaa_aaaa_aaaa_aaaa_aaaa] {
+                    for mask in [0, u128::MAX, 0x0123_4567_89ab_cdef_1234, 0xaaaa_aaaa_aaaa_aaaa_aaaa]
+                        .into_iter()
+                        .chain(row.edges.iter().flat_map(|edge| {
+                            let bit = 1u128 << edge.to;
+                            [bit, row.mask & !bit]
+                        }))
+                    {
                         let mut expected = Vec::new();
                         for_each_occupied_attack(pt, color, from, &Occupied::from_bits(mask), |to| expected.push(to));
-                        let mut actual = Vec::new();
-                        let mut i = 0;
-                        while let Some(edge) = row.edges.get(i) {
-                            assert!(i < edge.next as usize && edge.next as usize <= row.edges.len());
-                            if mask & (1 << edge.to) == 0 { i += 1; continue; }
-                            actual.push(Square(edge.to));
-                            i = edge.next as usize;
-                        }
+                        let actual: Vec<_> = row.occupied_edges(mask).map(|edge| Square(edge.to)).collect();
                         assert_eq!(expected, actual);
                         assert_eq!(mask & row.mask == 0, expected.is_empty());
                     }
-                    for edge in &row.edges {
+                    for (i, edge) in row.edges.iter().enumerate() {
+                        assert!(i < edge.next as usize && edge.next as usize <= row.edges.len());
                         for view in [Color::Black, Color::White] {
                             for mirror in [false, true] {
                                 let a = normalize_sq(from, view, mirror);
