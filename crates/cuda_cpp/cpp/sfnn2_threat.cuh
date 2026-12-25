@@ -969,7 +969,13 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
         // Amortize scheduling on large batches. Dense FP32 sections
         // benefit from more warps per block to reuse the same gradients.
         const int tile = batch < 32768 ? 4 : (!decltype(mode)::value && rows <= 2*batch ? 32 : 16);
-        const dim3 threads(32,tile);
+        dim3 threads(32,tile);
+        if constexpr (Sampled && decltype(mode)::value) {
+            // Share each sampled row's indices and factors across more warps.
+            // Keep 512 threads and use fewer columns for sparser sections.
+            if (batch >= 32768 && stride >= 128)
+                threads = rows <= 2*batch && stride >= 256 ? dim3(128,4) : dim3(64,8);
+        }
         const dim3 blocks((rows + threads.y - 1) / threads.y, (stride/2 + threads.x - 1) / threads.x);
         sfnn2_gather_rows<decltype(mode)::value,Sampled><<<blocks,threads,0,ctx->stream>>>(
             reinterpret_cast<const float2*>(input),reinterpret_cast<const __half2*>(rounded),
