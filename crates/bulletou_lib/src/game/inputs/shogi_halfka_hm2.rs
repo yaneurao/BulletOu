@@ -225,23 +225,34 @@ fn map_grouped_features<F: FnMut(usize, usize)>(board: &ShogiBoard, squares_by_p
     f(a + stm_sq[stm_king_sq.index()].index(), b + nstm_sq[nstm_king_sq.index()].index());
     f(a + stm_sq[nstm_king_sq.index()].index(), b + nstm_sq[stm_king_sq.index()].index());
 
+    // Hand::counts follows HAND_PIECE_TYPES. Each row holds the friendly
+    // and enemy indices for the first copy of that piece.
+    static HAND_BASE: std::sync::LazyLock<[[usize; 2]; 7]> = std::sync::LazyLock::new(|| {
+        HAND_PIECE_TYPES.map(|pt| [Color::Black, Color::White].map(|view| {
+            BonaPiece::from_hand_piece(view, Color::Black, pt, 1).value() as usize
+        }))
+    });
+    let bases = &*HAND_BASE;
     for owner in [Color::Black, Color::White] {
-        for &pt in &HAND_PIECE_TYPES {
-            let count = board.hand(owner).count(pt);
+        let enemy = usize::from(owner != stm);
+        for (&count, base) in board.hand(owner).counts.iter().zip(bases) {
             if count == 0 {
                 continue;
             }
-            for i in 1..=count {
-                let stm_bp = BonaPiece::from_hand_piece(stm, owner, pt, i);
-                if stm_bp == BonaPiece::ZERO {
-                    continue;
+            // Hand pieces have consecutive BonaPiece indices. File reflection
+            // affects only the king base, which is already normalized above.
+            let a = base[enemy];
+            let b = base[1 - enemy];
+            let count = usize::from(count);
+            if a.max(b) + count <= FE_HAND_END {
+                for i in 0..count {
+                    f(stm_base + a + i, nstm_base + b + i);
                 }
-                let stm_idx = halfka_hm2_index(stm_ksq, stm_bp.value() as usize);
-
-                let nstm_bp = BonaPiece::from_hand_piece(nstm, owner, pt, i);
-                let nstm_idx = halfka_hm2_index(nstm_ksq, nstm_bp.value() as usize);
-
-                f(stm_idx, nstm_idx);
+            } else {
+                // Preserve the generic mapping for out-of-range hand counts.
+                for i in 0..count {
+                    f(halfka_hm2_index(stm_ksq, a + i), halfka_hm2_index(nstm_ksq, b + i));
+                }
             }
         }
     }
@@ -291,6 +302,8 @@ mod tests {
             *piece = Piece::new(color, BOARD_PIECE_TYPES[i % BOARD_PIECE_TYPES.len()]);
         }
         for king in 0..81 {
+            board.black_hand.counts = [king % 19, 1, 2, 3, 4, 1, 2];
+            board.white_hand.counts = [18 - king % 19, 4, 3, 2, 1, 2, king % 4];
             board.black_king_sq = Square(king);
             board.white_king_sq = Square(((king as usize * 19 + 7) % 81) as u8);
             for stm in [Color::Black, Color::White] {
@@ -312,6 +325,14 @@ mod tests {
                     expected.push(halfka_hm2_index(k, F_KING as usize + k));
                     let enemy = orient(board.king_square(view.opponent())).index();
                     expected.push(halfka_hm2_index(k, E_KING as usize + enemy));
+                    for owner in [Color::Black, Color::White] {
+                        for pt in HAND_PIECE_TYPES {
+                            for copy in 1..=board.hand(owner).count(pt) {
+                                let bp = BonaPiece::from_hand_piece(view, owner, pt, copy);
+                                expected.push(halfka_hm2_index(k, bp.value() as usize));
+                            }
+                        }
+                    }
                     assert_eq!(actual.iter().map(|pair| pair[v]).collect::<Vec<_>>(), expected);
                 }
             }
