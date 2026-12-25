@@ -2936,6 +2936,8 @@ where
                 let mut produced_batches = 0usize;
                 let mut producer_error = None;
                 let mut producer_ready = std::time::Instant::now();
+                #[cfg(target_arch = "x86_64")]
+                let mut compact_bound = 96;
                 dataloader.load_and_map_batches_from_position(loader_start_position, config.batch_size, |batch| {
                     let producer_load_sec = producer_ready.elapsed().as_secs_f64();
                     let batch_index = config.batch_index + produced_batches;
@@ -2946,13 +2948,19 @@ where
                         #[cfg(target_arch = "x86_64")]
                         label if config.compact_sparse && label.starts_with("halfkahm2_cyf") => {
                             let boards = decoded.as_ref().map(|slot| slot.lock().unwrap());
-                            prepare_sfnn_fast_batch_with_compact_bound(
+                            let prepared = prepare_sfnn_fast_batch_with_compact_bound(
                                 label, batch, boards.as_deref(), config, rayon_pool.as_ref(), cyf_variant_filler(label),
-                                input_size, max_active, 128, sparse_rx.try_recv().unwrap_or_default(),
+                                input_size, max_active, compact_bound, sparse_rx.try_recv().unwrap_or_default(),
                                 (input_size <= (1 << 23) && sparse24_available()
                                     && std::env::var_os("BULLETOU_SEPARATE_ROW_COMPACTION").is_none())
                                     .then_some(&mut transfer_stride),
-                            )
+                            );
+                            // The builder retries oversized rows without dropping features.
+                            // Remember the actual high-water mark, not the retry buffer's
+                            // capacity. A multiple of 16 keeps i32 rows cache-line sized.
+                            let used = if transfer_stride == 0 { prepared.layout.max_active } else { transfer_stride };
+                            compact_bound = compact_bound.max(used.next_multiple_of(16).min(256));
+                            prepared
                         }
                         "halfka2" => prepare_sfnn_fast_batch_from_board_features(
                             input_label,
@@ -3923,6 +3931,22 @@ mod tests {
         assert_eq!(empty.layout.max_active, 1);
         assert_eq!(empty.stm, [-1]); assert_eq!(empty.nstm, [-1]);
         assert_eq!(empty.weights, [0.0]);
+        // The streaming producer starts at 96. A retry may allocate wider
+        // rows, but only the populated prefix is transferred to the GPU.
+        fn just_over(_: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32]) -> (usize, usize) {
+            for (i, v) in stm.iter_mut().take(97).enumerate() { *v = i as i32; }
+            nstm[0] = 7;
+            (97, 1)
+        }
+        let mut transfer = 0;
+        let wide = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, None, &parallel,
+            Some(&pool), just_over, CYF_INPUTS, CYF_MAX_ACTIVE, 96,
+            (vec![123; 192], vec![456; 192]), Some(&mut transfer));
+        assert_eq!(transfer, 97);
+        assert_eq!(wide.stm[96], 96);
+        assert!(wide.stm[97..].iter().all(|&v| v == -1));
+        assert_eq!(wide.nstm[0], 7);
+        assert!(wide.nstm[1..].iter().all(|&v| v == -1));
         let medium_retry = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &cfg, None,
             medium, CYF_INPUTS, CYF_MAX_ACTIVE);
         assert_eq!(medium_retry.layout.max_active, 200);
@@ -3960,8 +3984,8 @@ mod tests {
             fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
         config.compact_sparse = true; config.threads = 4;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-        let compact = prepare_sfnn_fast_batch_from_board_features("halfkahm2_cyf", &data, &config, Some(&pool),
-            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE);
+        let compact = prepare_sfnn_fast_batch_with_compact_bound("halfkahm2_cyf", &data, None, &config, Some(&pool),
+            fill_halfkahm2_cyf_indices, CYF_INPUTS, CYF_MAX_ACTIVE, 96, Default::default(), None);
         let stride = compact.layout.max_active;
         assert!((1..=256).contains(&stride));
         assert_eq!(compact.targets, full.targets); assert_eq!(compact.weights, full.weights);
