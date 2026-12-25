@@ -251,13 +251,17 @@ pub struct PackedFtSnapshot {
 impl PackedFtSnapshot {
     pub(crate) fn validate(&self) -> Result<()> {
         let elements = self.shape.weight_elements()?;
+        // Reduce exponent bits in blocks so the compiler can vectorize the scan.
+        let finite = |xs: &[f32]| xs.chunks(4096).all(|block| {
+            block.iter().fold(0u32, |bad, x| bad | u32::from(!x.is_finite())) == 0
+        });
         let valid = |s: &RangerParamStateReadback, n: usize| {
             s.momentum.len() == n && s.velocity.len() == n && s.slow_params.len() == n &&
-                s.momentum.iter().chain(&s.velocity).chain(&s.slow_params).all(|v| v.is_finite())
+                finite(&s.momentum) && finite(&s.velocity) && finite(&s.slow_params)
         };
         if self.optimizer_step == u64::MAX || (self.optimizer_step == 0) != self.optimizer_kind.is_none() ||
             self.weights.len() != elements || self.bias.len() != self.shape.width ||
-            self.weights.iter().chain(&self.bias).any(|v| !v.is_finite()) ||
+            !finite(&self.weights) || !finite(&self.bias) ||
             !valid(&self.weight_optimizer, elements) || !valid(&self.bias_optimizer, self.shape.width) {
             return Err(CudaCppError::message("invalid packed Threat FT snapshot"));
         }

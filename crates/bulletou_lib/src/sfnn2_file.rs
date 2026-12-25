@@ -135,20 +135,32 @@ fn write_packed_ft_rows_format(w: &mut impl Write, layout: crate::sfnn2_threat::
     }
     let rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
         .and_then(|n| n.checked_add(layout.ek_rows)).ok_or_else(|| invalid("packed SFNN2 FT row count overflow"))?;
-    let mut folded = vec![0.0; layout.width];
-    let mut bytes = vec![0u8; layout.width];
-    for row in 0..rows {
-        layout.folded_physical_row(weights, row, &mut folded).map_err(invalid)?;
-        for (out, value) in bytes.iter_mut().zip(&folded) {
-            if !value.is_finite() { return Err(invalid("non-finite packed FT weight")); }
-            let value = if clip { value.clamp(-127.0 / 256.0, 127.0 / 256.0) } else { *value };
-            *out = quantize(value, 256.0, 127)? as i8 as u8;
-        }
-        if compact && row >= layout.piece_rows && row < layout.piece_rows + crate::sfnn2_threat::THREAT_ROWS {
-            let half = layout.threat_width / 2;
-            w.write_all(&bytes[..half])?;
-            w.write_all(&bytes[layout.width / 2..layout.width / 2 + half])?;
-        } else {
+    use rayon::prelude::*;
+    // Keep the output ordered and bounded. Compact Threat rows store only
+    // the active prefix of each half, even when exporting a very wide FT.
+    let threat_end = layout.piece_rows + crate::sfnn2_threat::THREAT_ROWS;
+    let mut bytes = Vec::new();
+    for (start, end, stride) in [
+        (0, layout.piece_rows, layout.width),
+        (layout.piece_rows, threat_end, if compact { layout.threat_width } else { layout.width }),
+        (threat_end, rows, layout.width),
+    ] {
+        let block = ((8 << 20) / stride).max(1);
+        for base in (start..end).step_by(block) {
+            bytes.resize((end - base).min(block) * stride, 0u8);
+            bytes.par_chunks_mut(stride).enumerate().with_min_len(32).try_for_each_init(
+                || vec![0.0; layout.width],
+                |folded, (i, out)| -> io::Result<()> {
+                    layout.folded_physical_row(weights, base + i, folded).map_err(invalid)?;
+                    let half = stride / 2;
+                    let values = folded[..half].iter().chain(&folded[layout.width / 2..layout.width / 2 + half]);
+                    for (byte, &v) in out.iter_mut().zip(values) {
+                        if !v.is_finite() { return Err(invalid("non-finite packed FT weight")); }
+                        let v = if clip { v.clamp(-127.0 / 256.0, 127.0 / 256.0) } else { v };
+                        *byte = quantize(v, 256.0, 127)? as i8 as u8;
+                    }
+                    Ok(())
+                })?;
             w.write_all(&bytes)?;
         }
     }
@@ -624,6 +636,14 @@ mod tests {
         assert_eq!(bytes.len(), (1 + THREAT_ROWS + 1) * 4);
         assert_eq!(&bytes[..4], &[3,0,0,0]);
         assert_eq!(&bytes[4..8], &[7,0,0,0]);
+        let mut compact = Vec::new();
+        write_packed_ft_rows_format(&mut compact, layout, &weights, true, true).unwrap();
+        let mut expected = bytes[..4].to_vec();
+        for row in bytes[4..4 + THREAT_ROWS * 4].chunks_exact(4) {
+            expected.extend_from_slice(&[row[0], row[2]]);
+        }
+        expected.extend_from_slice(&bytes[4 + THREAT_ROWS * 4..]);
+        assert_eq!(compact, expected);
         assert_eq!(&bytes[(1+THREAT_ROWS)*4..], &[(-5i8) as u8,0,0,0]);
         weights[0] = 1.0;
         assert!(write_packed_ft_rows(&mut Vec::new(), layout, &weights).is_err());

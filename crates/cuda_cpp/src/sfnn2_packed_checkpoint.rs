@@ -85,7 +85,7 @@ impl PackedCheckpoint {
             let dense_start = w.stream_position()?;
             self.dense.write_to(&mut w)?;
             let packed_start = w.stream_position()?;
-            sfnn2_threat_checkpoint::write_to(&mut w, &self.ft)?;
+            sfnn2_threat_checkpoint::write_validated_to(&mut w, &self.ft)?;
             let end = w.stream_position()?;
             w.seek(SeekFrom::Start(8))?;
             w.write_all(&(packed_start - dense_start).to_le_bytes())?;

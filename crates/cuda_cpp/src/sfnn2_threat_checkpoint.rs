@@ -15,14 +15,12 @@ fn get(r: &mut impl Read, hash: &mut u64, bytes: &mut [u8]) -> io::Result<()> { 
 fn put_u64(w: &mut impl Write, h: &mut u64, value: u64) -> io::Result<()> { put(w, h, &value.to_le_bytes()) }
 fn get_u64(r: &mut impl Read, h: &mut u64) -> io::Result<u64> { let mut b = [0;8]; get(r,h,&mut b)?; Ok(u64::from_le_bytes(b)) }
 
-fn write_floats(w: &mut impl Write, hash: &mut u64, values: &[f32]) -> io::Result<()> {
-    let mut bytes = [0; 16384];
-    for chunk in values.chunks(bytes.len()/4) {
-        for (i,v) in chunk.iter().enumerate() { bytes[4*i..4*i+4].copy_from_slice(&v.to_le_bytes()); }
-        put(w, hash, &bytes[..chunk.len()*4])?;
-    }
-    Ok(())
+#[cfg(target_endian = "little")]
+fn float_bytes(values: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding; the shared view cannot outlive the source.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
+
 fn read_floats(r: &mut impl Read, hash: &mut u64, count: usize) -> io::Result<Vec<f32>> {
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| invalid("packed FT snapshot allocation failed"))?;
@@ -40,8 +38,8 @@ pub(crate) fn file_size(elements: usize, width: usize) -> io::Result<u64> {
         .ok_or_else(|| invalid("snapshot size overflow"))
 }
 
-pub(crate) fn write_to(mut w: impl Write, state: &PackedFtSnapshot) -> io::Result<()> {
-    state.validate().map_err(|_| invalid("invalid packed FT snapshot"))?;
+// Both save paths validate the immutable snapshot before opening the file.
+pub(crate) fn write_validated_to(mut w: impl Write, state: &PackedFtSnapshot) -> io::Result<()> {
     let mut hash = OFFSET;
     put(&mut w, &mut hash, MAGIC)?;
     let s = state.shape;
@@ -51,10 +49,23 @@ pub(crate) fn write_to(mut w: impl Write, state: &PackedFtSnapshot) -> io::Resul
         match state.optimizer_kind { None => 0, Some(PackedFtOptimizerKind::RAdam) => 1, Some(PackedFtOptimizerKind::AdamW) => 2, Some(PackedFtOptimizerKind::Ranger) => 3 }] {
         put_u64(&mut w,&mut hash,value)?;
     }
-    for values in [&state.weights,&state.weight_optimizer.momentum,&state.weight_optimizer.velocity,
+    let tensors = [&state.weights,&state.weight_optimizer.momentum,&state.weight_optimizer.velocity,
         &state.weight_optimizer.slow_params,&state.bias,&state.bias_optimizer.momentum,
-        &state.bias_optimizer.velocity,&state.bias_optimizer.slow_params] {
-        write_floats(&mut w,&mut hash,values)?;
+        &state.bias_optimizer.velocity,&state.bias_optimizer.slow_params];
+    // Compute the original byte-for-byte checksum concurrently with disk I/O.
+    #[cfg(target_endian = "little")]
+    std::thread::scope(|scope| -> io::Result<()> {
+        let worker = scope.spawn(|| {
+            for values in tensors { mix(&mut hash, float_bytes(values)); }
+        });
+        for values in tensors {
+            for chunk in float_bytes(values).chunks(4 << 20) { w.write_all(chunk)?; }
+        }
+        worker.join().map_err(|_| io::Error::other("FT checksum thread failed"))
+    })?;
+    #[cfg(target_endian = "big")]
+    for values in tensors {
+        for v in values { put(&mut w, &mut hash, &v.to_le_bytes())?; }
     }
     w.write_all(&hash.to_le_bytes())
 }
@@ -73,7 +84,7 @@ pub fn save_new(path: &Path, state: &PackedFtSnapshot) -> io::Result<()> {
         let file = OpenOptions::new().write(true).create_new(true).open(&partial)?;
         created = true;
         let mut w = BufWriter::new(file);
-        write_to(&mut w, state)?;
+        write_validated_to(&mut w, state)?;
         w.flush()?;
         let file = w.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
