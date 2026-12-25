@@ -10835,7 +10835,8 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
     if (col >= stride/2) col += (width-stride)/2;
     const float4 f = factors[col];
     const float4 g = (!active_rows || active_rows[i / stride]) ? grad[i] : make_float4(0.f,0.f,0.f,0.f);
-    float4 w = weights[i], moment, velocity;
+    const float4 original = weights[i];
+    float4 w = original, moment, velocity;
     const unsigned lane = i % 32;
     unsigned live = ~0u;
     if constexpr (Masked) {
@@ -10912,7 +10913,9 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
         w = make_float4(mix(w.x,prev.x),mix(w.y,prev.y),mix(w.z,prev.z),mix(w.w,prev.w));
         slow[i] = w;
     }
-    weights[i] = w;
+    // Even inactive rows can change through normalization, clipping or Lookahead.
+    // Compare the final bits so signed zero and nonfinite values are preserved.
+    if (sfnn2_changed(original, w)) weights[i] = w;
 }
 
 extern "C" int bulletou_cuda_cpp_ranger_update_range_device(

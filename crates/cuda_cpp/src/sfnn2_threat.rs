@@ -1080,9 +1080,14 @@ mod tests {
                     ft.bias_gradient.upload(&ctx, &[0.; 16]).unwrap();
                     ft.gradient_ready = true;
                 }
-                a.regularize(&ctx, 0.001).unwrap();
+                // During warmup the norm multiplier can round to one. With no
+                // decay, untouched vectors must then retain their exact bits.
+                let (rate, groups) = if step == 2 {
+                    (7e-9, PackedFtOptimizerGroups { physical_decay: 0., shared_decay: 0., ..groups })
+                } else { (0.001, groups) };
+                a.regularize(&ctx, rate).unwrap();
                 a.step_with_params(&ctx, params, groups, false).unwrap();
-                b.step_with_norm(&ctx, params, groups, false, 0.001, sums.as_ref()).unwrap();
+                b.step_with_norm(&ctx, params, groups, false, rate, sums.as_ref()).unwrap();
                 if !pack && std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_none()
                     && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none() {
                     let bits = b.live_moments.as_ref().unwrap().download(&ctx).unwrap();
