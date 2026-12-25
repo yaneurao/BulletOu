@@ -924,17 +924,15 @@ __global__ void sfnn2_gather_rows(const float2* input, const __half2* half_input
     };
     float2 accum[4] = {};
     int k = begin;
-    if constexpr (!Half && !Sampled) {
-        // Issue three groups of indirect loads together to hide latency on
-        // long rows. Keep the same four accumulation chains and tail order.
-        constexpr int chunk = 12;
-        for (; k + chunk - 1 < end; k += chunk) {
-            #pragma unroll
-            for (int j = 0; j < chunk; ++j) {
-                const float2 g = load(positions[k+j]);
-                accum[j%4].x += g.x;
-                accum[j%4].y += g.y;
-            }
+    // Overlap indirect loads on long rows. Half inputs allow a larger
+    // group. Keep the same four accumulation chains and tail order.
+    constexpr int chunk = Half ? 16 : 12;
+    for (; k + chunk - 1 < end; k += chunk) {
+        #pragma unroll
+        for (int j = 0; j < chunk; ++j) {
+            const float2 g = load(positions[k+j]);
+            accum[j%4].x += g.x;
+            accum[j%4].y += g.y;
         }
     }
     for (; k + 3 < end; k += 4) {
@@ -968,13 +966,9 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
     bool first_view, bool tiled = false) {
     const auto launch = [&](auto mode, size_t start, size_t offset, size_t rows, size_t stride) {
         if (!rows) return;
-        // Amortize scheduling on dense FP32 sections. Sparse sections
-        // benefit from smaller blocks when their row lengths vary.
-        int tile = 4;
-        if (!decltype(mode)::value && batch >= 32768) {
-            if constexpr (Sampled) tile = rows <= 2*batch ? 16 : 4;
-            else tile = rows <= 2*batch ? 32 : 16;
-        }
+        // Amortize scheduling on large batches. Dense FP32 sections
+        // benefit from more warps per block to reuse the same gradients.
+        const int tile = batch < 32768 ? 4 : (!decltype(mode)::value && rows <= 2*batch ? 32 : 16);
         const dim3 threads(32,tile);
         const dim3 blocks((rows + threads.y - 1) / threads.y, (stride/2 + threads.x - 1) / threads.x);
         sfnn2_gather_rows<decltype(mode)::value,Sampled><<<blocks,threads,0,ctx->stream>>>(
