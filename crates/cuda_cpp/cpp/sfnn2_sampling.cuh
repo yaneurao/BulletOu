@@ -169,7 +169,7 @@ __device__ __forceinline__ float2 sampled_derivative(float x, float y, float g) 
 
 // Each warp processes one position. Defer the second half of each lane's sum
 // so the norm uses the same addition order as ft_sampling::norm.
-template<unsigned Width, bool HalfGrad, bool SkipFp32, bool Bytes>
+template<unsigned Width, bool HalfGrad, bool SkipFp32, bool Bytes, bool DeferHalf = false>
 __global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
     float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts, bool split_bias) {
     const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -200,7 +200,7 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
                 const __half hy = sfnn_scaled_half_gradient(dy[p],scale,counts);
                 dx[p] = __half2float(hx) / scale;
                 dy[p] = __half2float(hy) / scale;
-                if constexpr (SkipFp32) {
+                if constexpr (SkipFp32 && !DeferHalf) {
                     reinterpret_cast<__half*>(dst)[i] = hx;
                     reinterpret_cast<__half*>(dst)[i+Half] = hy;
                 }
@@ -275,10 +275,9 @@ __global__ void bulletou_sample_apply(float* a, float* b, int* ia, int* ib,
     }
     if (i < batch * active && factors[i / active] == 0.0f) { ia[i] = -1; ib[i] = -1; }
 }
-// Drop entire index rows before building the inverse lists. Surviving
-// positions keep their original derivatives until the gather reads them.
-// With byte activations it is cheaper to recompute retained FP32 rows
-// than to materialize every row and scale it again for each feature.
+// For low keep ratios, recompute only retained rows from the byte cache.
+// Drop rejected positions before building either inverse index.
+template<bool HalfGrad>
 __global__ void sampled_retained_rows(int* ia, int* ib, const float* factors, unsigned active,
     const float* first, const float* second, const float* upstream, float* a, float* b, unsigned width) {
     const unsigned sample = blockIdx.x;
@@ -297,8 +296,17 @@ __global__ void sampled_retained_rows(int* ia, int* ib, const float* factors, un
             float* dst = p ? b : a;
             const float2 d = sampled_derivative(ft_pre_value(src,i,true),ft_pre_value(src,i+half,true),
                                                 upstream[i+p*half]);
-            dst[i] = __fmul_rn(d.x,factor);
-            dst[i+half] = __fmul_rn(d.y,factor);
+            if constexpr (HalfGrad) {
+                // Count clipping only in the norm pass. As in the direct packed
+                // path, apply the sampling factor after unpacking in gather.
+                const float scale = 16384.f * gridDim.x;
+                auto* packed = reinterpret_cast<__half*>(dst);
+                packed[i] = sfnn_scaled_half_gradient(d.x,scale);
+                packed[i+half] = sfnn_scaled_half_gradient(d.y,scale);
+            } else {
+                dst[i] = __fmul_rn(d.x,factor);
+                dst[i+half] = __fmul_rn(d.y,factor);
+            }
         }
     }
 }
@@ -346,6 +354,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         }
         if (gather && ensure_sfnn_inverse_index_scratch(ctx,rows,batch*active,(rows+1023)/1024)) return -1;
     }
+    const bool defer_half = gather && pack_half && bytes && ratio <= 0.25f;
     const bool defer_fp32 = gather && first && bytes && !half_grad && ratio <= 0.5f;
     if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
     int blocks = 0;
@@ -365,7 +374,10 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         const auto run = [&](auto size, auto format) {
             constexpr unsigned W = decltype(size)::value;
             constexpr bool Bytes = decltype(format)::value;
-            if (pack_half && gather)
+            if (defer_half)
+                sampled_activation_norm<W,true,true,true,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
+            else if (pack_half && gather)
                 sampled_activation_norm<W,true,true,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
             else if (half_grad)
@@ -412,8 +424,11 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     if (gather) {
         if (active_rows && validate_i32_buffer(ctx,active_rows,pieces+216720+ek,"sampled FT active rows")) return -1;
         int* rows = active_rows ? active_rows->ptr : nullptr;
-        if (defer_fp32)
-            sampled_retained_rows<<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
+        if (defer_half)
+            sampled_retained_rows<true><<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
+                first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
+        else if (defer_fp32)
+            sampled_retained_rows<false><<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
         else
             sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);

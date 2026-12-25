@@ -2251,7 +2251,7 @@ mod tests {
         // Cover multiple 64-column tiles and a partial final bias group.
         for (width, batch, bytes) in [
             (128, 1024, false), (1024, 1024, false), (384, 1025, false),
-            (1024, 8192, false), (1536, 1025, true),
+            (1024, 8192, false), (1536, 1025, true), (1024, 1024, true),
         ] {
             for ek_rows in [0, 3] {
                 let s = PackedFtShape { batch, active: 5, width, threat_width: 8,
@@ -2262,9 +2262,13 @@ mod tests {
                 let b: Vec<_> = (0..batch as i32).flat_map(|i|
                     [1, 2, 5+i%37, 216724, if ek_rows == 0 { 2 } else { 216727 }]).collect();
                 let dy: Vec<_> = (0..s.width*s.batch).map(|i| ((i%17) as f32-8.)*0.00001).collect();
-                let dy = F32Buffer::from_host(&ctx, &dy).unwrap();
                 for half in [false, true] {
-                    let keeps: &[f32] = if bytes && !half { &[0.25, 0.5, 0.75, 1.0] } else { &[0.5, 1.0] };
+                    let mut upstream = dy.clone();
+                    // Exercise a retained row that clips before the draw.
+                    let clipped = bytes && half && batch.is_power_of_two();
+                    if clipped { upstream[0] = 0.03125; }
+                    let dy = F32Buffer::from_host(&ctx, &upstream).unwrap();
+                    let keeps: &[f32] = if bytes { &[0.25, 0.5, 0.75, 1.0] } else { &[0.5, 1.0] };
                     for &keep in keeps {
                         let run = |separate| {
                             let mut r = PackedFtRunner::new(&ctx, s, &w, &vec![0.125; s.width]).unwrap();
@@ -2276,7 +2280,10 @@ mod tests {
                             assert_eq!(std::env::var_os("BULLETOU_PACKED_PIECE_SCATTER").is_some(), separate);
                             r.forward(&ctx, &a, &b).unwrap();
                             assert_eq!(r.byte_pre, bytes);
+                            let _ = ctx.take_ft_half_grad_counts().unwrap();
                             let (grad, bias) = r.backward(&ctx, &dy).unwrap();
+                            let counts = ctx.take_ft_half_grad_counts().unwrap();
+                            if clipped { assert!(counts[0] > 0); }
                             let result = (grad.download(&ctx).unwrap(), bias.download(&ctx).unwrap());
                             if !separate {
                                 // Recompute from the same physical gradients without the activity mask.
@@ -2288,10 +2295,11 @@ mod tests {
                                 assert!(result.0[start..].iter().zip(&full[start..]).all(|(x,y)| x.to_bits() == y.to_bits()));
                             }
                             let factors = r.sampling.as_ref().map(|v| v.2.download(&ctx).unwrap());
-                            (result, factors)
+                            (result, factors, counts)
                         };
-                        let ((g0,b0), factors) = run(true);
-                        let ((g1,b1), actual) = run(false);
+                        let ((g0,b0), factors, counts) = run(true);
+                        let ((g1,b1), actual, actual_counts) = run(false);
+                        assert_eq!(counts, actual_counts);
                         assert_eq!(factors, actual);
                         if let Some(f) = actual { assert!(f.contains(&0.0) && f.iter().any(|&x| x > 1.)); }
                         for (i,(x,y)) in g0.iter().chain(&b0).zip(g1.iter().chain(&b1)).enumerate() {
