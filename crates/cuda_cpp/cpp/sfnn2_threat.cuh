@@ -1015,6 +1015,9 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, const float* input, float* gradients,
     const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows) {
     if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720+ek,active_rows,!first_view)) return -1;
+    // A null factor array means the retained rows were already scaled.
+    if (!factors)
+        return gather_ft_sections<false>(ctx,input,nullptr,gradients,nullptr,batch,width,tw,pieces,ek,first_view);
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
         gradients,factors,batch,width,tw,pieces,ek,first_view);
 }

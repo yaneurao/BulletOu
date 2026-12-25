@@ -159,15 +159,22 @@ __device__ __forceinline__ float ft_pre_value(const float* storage, size_t i, bo
     return bytes ? reinterpret_cast<const unsigned char*>(storage)[i] / 256.f : storage[i];
 }
 
+// Use the same derivative and rounding in the norm pass and the retained-row pass.
+__device__ __forceinline__ float2 sampled_derivative(float x, float y, float g) {
+    constexpr float cap = 255.f/256.f;
+    if (!isfinite(x) || !isfinite(y)) return make_float2(NAN,NAN);
+    return make_float2((x > 0.f && x < cap) ? g*fminf(cap,fmaxf(0.f,y)) : 0.f,
+                       (y > 0.f && y < cap) ? g*fminf(cap,fmaxf(0.f,x)) : 0.f);
+}
+
 // Each warp processes one position. Defer the second half of each lane's sum
 // so the norm uses the same addition order as ft_sampling::norm.
-template<unsigned Width, bool HalfGrad, bool Packed, bool Bytes>
+template<unsigned Width, bool HalfGrad, bool SkipFp32, bool Bytes>
 __global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
     float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts, bool split_bias) {
     const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (sample >= batch) return;
     constexpr unsigned Half = Width/2;
-    constexpr float Cap = 255.f/256.f;
     const unsigned lane = threadIdx.x % 32;
     if (split_bias) bias += (sample % 32) * Width;
     float tail[Half/32];
@@ -182,9 +189,9 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
             const float* src = p ? second : first;
             float* dst = p ? b : a;
             const float x=ft_pre_value(src,i,Bytes), y=ft_pre_value(src,i+Half,Bytes), g=upstream[i+p*Half];
-            const bool valid = isfinite(x) && isfinite(y);
-            dx[p] = !valid ? NAN : (x > 0.f && x < Cap) ? g*fminf(Cap,fmaxf(0.f,y)) : 0.f;
-            dy[p] = !valid ? NAN : (y > 0.f && y < Cap) ? g*fminf(Cap,fmaxf(0.f,x)) : 0.f;
+            const float2 d = sampled_derivative(x,y,g);
+            dx[p] = d.x;
+            dy[p] = d.y;
             atomicAdd(bias+c,dx[p]);
             atomicAdd(bias+c+Half,dy[p]);
             if constexpr (HalfGrad) {
@@ -193,12 +200,12 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
                 const __half hy = sfnn_scaled_half_gradient(dy[p],scale,counts);
                 dx[p] = __half2float(hx) / scale;
                 dy[p] = __half2float(hy) / scale;
-                if constexpr (Packed) {
+                if constexpr (SkipFp32) {
                     reinterpret_cast<__half*>(dst)[i] = hx;
                     reinterpret_cast<__half*>(dst)[i+Half] = hy;
                 }
             }
-            if constexpr (!Packed) {
+            if constexpr (!SkipFp32) {
                 dst[i]=dx[p];
                 dst[i+Half]=dy[p];
             }
@@ -270,6 +277,32 @@ __global__ void bulletou_sample_apply(float* a, float* b, int* ia, int* ib,
 }
 // Drop entire index rows before building the inverse lists. Surviving
 // positions keep their original derivatives until the gather reads them.
+// With byte activations it is cheaper to recompute retained FP32 rows
+// than to materialize every row and scale it again for each feature.
+__global__ void sampled_retained_rows(int* ia, int* ib, const float* factors, unsigned active,
+    const float* first, const float* second, const float* upstream, float* a, float* b, unsigned width) {
+    const unsigned sample = blockIdx.x;
+    const float factor = factors[sample];
+    if (factor == 0.f) {
+        for (unsigned j=threadIdx.x; j<active; j+=blockDim.x)
+            ia[sample*active+j] = ib[sample*active+j] = -1;
+        return;
+    }
+    const unsigned half = width/2;
+    for (unsigned c=threadIdx.x; c<half; c+=blockDim.x) {
+        const unsigned i = sample*width+c;
+        #pragma unroll
+        for (unsigned p=0; p<2; ++p) {
+            const float* src = p ? second : first;
+            float* dst = p ? b : a;
+            const float2 d = sampled_derivative(ft_pre_value(src,i,true),ft_pre_value(src,i+half,true),
+                                                upstream[i+p*half]);
+            dst[i] = __fmul_rn(d.x,factor);
+            dst[i+half] = __fmul_rn(d.y,factor);
+        }
+    }
+}
+
 __global__ void sample_mask_indices(int* a, int* b, const float* factors, unsigned active) {
     const unsigned sample = blockIdx.x;
     if (factors[sample] != 0.f) return;
@@ -313,6 +346,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         }
         if (gather && ensure_sfnn_inverse_index_scratch(ctx,rows,batch*active,(rows+1023)/1024)) return -1;
     }
+    const bool defer_fp32 = gather && first && bytes && !half_grad && ratio <= 0.5f;
     if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"sampling prepare")) return -1;
@@ -337,6 +371,9 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             else if (half_grad)
                 sampled_activation_norm<W,true,false,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
+            else if (defer_fp32)
+                sampled_activation_norm<W,false,true,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),nullptr,split_bias);
             else
                 sampled_activation_norm<W,false,false,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),nullptr,split_bias);
@@ -375,10 +412,15 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     if (gather) {
         if (active_rows && validate_i32_buffer(ctx,active_rows,pieces+216720+ek,"sampled FT active rows")) return -1;
         int* rows = active_rows ? active_rows->ptr : nullptr;
-        sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
+        if (defer_fp32)
+            sampled_retained_rows<<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
+                first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
+        else
+            sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
+        const float* scale = defer_fp32 ? nullptr : factors->ptr;
         if (check_kernel_launch("mask sampled rows")) return -1;
-        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half,true,rows) ||
-            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,pack_half,false,rows)) return -1;
+        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,true,rows) ||
+            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,false,rows)) return -1;
         *gathered = 1;
         return ok();
     }

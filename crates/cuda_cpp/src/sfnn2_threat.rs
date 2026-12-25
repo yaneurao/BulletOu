@@ -2249,10 +2249,13 @@ mod tests {
     fn sampled_gather_matches_materialized_gradients() {
         let ctx = Context::new(0).unwrap();
         // Cover multiple 64-column tiles and a partial final bias group.
-        for (width, batch) in [(128, 1024), (1024, 1024), (384, 1025), (1024, 8192)] {
+        for (width, batch, bytes) in [
+            (128, 1024, false), (1024, 1024, false), (384, 1025, false),
+            (1024, 8192, false), (1536, 1025, true),
+        ] {
             for ek_rows in [0, 3] {
                 let s = PackedFtShape { batch, active: 5, width, threat_width: 8,
-                    piece_rows: 5, ek_rows, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+                    piece_rows: 5, ek_rows, shared_piece_rows: 1, threat_factorizer: true, fake_quant: bytes };
                 let w = vec![0.03125; s.weight_elements().unwrap()];
                 let a: Vec<_> = (0..batch as i32).flat_map(|i|
                     [0, 1, 5+i%109, 5, if ek_rows == 0 { -1 } else { 216725+i%3 }]).collect();
@@ -2261,14 +2264,18 @@ mod tests {
                 let dy: Vec<_> = (0..s.width*s.batch).map(|i| ((i%17) as f32-8.)*0.00001).collect();
                 let dy = F32Buffer::from_host(&ctx, &dy).unwrap();
                 for half in [false, true] {
-                    for keep in [0.5, 1.0] {
+                    let keeps: &[f32] = if bytes && !half { &[0.25, 0.5, 0.75, 1.0] } else { &[0.5, 1.0] };
+                    for &keep in keeps {
                         let run = |separate| {
                             let mut r = PackedFtRunner::new(&ctx, s, &w, &vec![0.125; s.width]).unwrap();
                             r.set_half_gradients(half);
+                            r.set_i8_clamp(bytes);
+                            r.byte_pre_enabled = bytes;
                             r.set_gradient_sampling(&ctx, keep, 42).unwrap();
                             set_native_test_env("BULLETOU_PACKED_PIECE_SCATTER", separate);
                             assert_eq!(std::env::var_os("BULLETOU_PACKED_PIECE_SCATTER").is_some(), separate);
                             r.forward(&ctx, &a, &b).unwrap();
+                            assert_eq!(r.byte_pre, bytes);
                             let (grad, bias) = r.backward(&ctx, &dy).unwrap();
                             let result = (grad.download(&ctx).unwrap(), bias.download(&ctx).unwrap());
                             if !separate {
