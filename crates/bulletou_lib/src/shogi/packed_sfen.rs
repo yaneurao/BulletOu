@@ -431,31 +431,39 @@ pub(crate) fn decode_board_piece(stream: &mut BitStream) -> Piece {
     }
 }
 
-// Decode two consecutive non-king squares from a 12-bit window. If the
-// second symbol needs more bits, consume only the first. Never peek past
-// the record boundary or consume a hand symbol after the final square.
+// A 12-bit prefix covers up to four complete squares. The table writes
+// four slots but advances only by complete symbols. Subsequent iterations
+// overwrite any unused slots before returning. Runs stop at each king.
 #[inline]
 fn decode_board_run(stream: &mut BitStream, out: &mut [Piece]) {
-    static PAIRS: std::sync::LazyLock<[(Piece, Piece, u8, u8); 4096]> = std::sync::LazyLock::new(|| {
+    const N: usize = 4;
+    static RUNS: std::sync::LazyLock<[([Piece; N], u8, u8); 4096]> = std::sync::LazyLock::new(|| {
         std::array::from_fn(|prefix| {
-            let bytes = (prefix as u16).to_le_bytes();
+            let bytes = (prefix as u32).to_le_bytes();
             let mut s = BitStream::new(&bytes);
-            let first = decode_board_piece_bits(&mut s);
-            let bits = s.cursor() as u8;
-            let second = decode_board_piece_bits(&mut s);
-            if s.cursor() <= 12 { (first, second, s.cursor() as u8, 2) }
-            else { (first, Piece::NONE, bits, 1) }
+            let mut pieces = [Piece::NONE; N];
+            let mut bits = 0;
+            let mut count = 0;
+            for slot in &mut pieces {
+                let piece = decode_board_piece_bits(&mut s);
+                if s.cursor() > 12 { break; }
+                *slot = piece;
+                bits = s.cursor() as u8;
+                count += 1;
+            }
+            (pieces, bits, count)
         })
     });
-    let table = &*PAIRS;
+    let table = &*RUNS;
     let mut pos = 0;
-    while pos + 1 < out.len() {
+    while pos + N <= out.len() {
         let i = stream.bit_cursor / 8;
-        let Some(bytes) = stream.data.get(i..i + 3) else { break };
-        let window = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
-        let (a, b, bits, count) = table[((window >> (stream.bit_cursor % 8)) & 4095) as usize];
-        out[pos] = a;
-        out[pos + 1] = b;
+        // Use one unaligned word load. Decode the tail one symbol at a
+        // time when the word would cross the end of this record.
+        let Some(bytes) = stream.data.get(i..i + 4) else { break };
+        let window = u32::from_le_bytes(bytes.try_into().unwrap());
+        let (pieces, bits, count) = table[((window >> (stream.bit_cursor % 8)) & 4095) as usize];
+        out[pos..pos+N].copy_from_slice(&pieces);
         pos += count as usize;
         stream.bit_cursor += bits as usize;
     }
@@ -588,6 +596,26 @@ impl crate::value::loader::LoadableDataType for PackedSfenValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_runs_preserve_cursor_for_every_prefix_and_alignment() {
+        for prefix in 0u32..4096 {
+            for shift in 0..8 {
+                // Bits after the prefix can complete a piece in the next lookup.
+                let data = ((prefix | 0x1555_5000) << shift).to_le_bytes();
+                let mut fast = BitStream::new(&data);
+                fast.bit_cursor = shift;
+                let mut slow = BitStream::new(&data);
+                slow.bit_cursor = shift;
+                let mut out = [Piece::NONE; 4];
+                decode_board_run(&mut fast, &mut out);
+                for piece in out {
+                    assert_eq!(piece, decode_board_piece_bits(&mut slow));
+                }
+                assert_eq!(fast.cursor(), slow.cursor());
+            }
+        }
+    }
 
     #[test]
     fn board_runs_match_single_symbol_decoder() {
