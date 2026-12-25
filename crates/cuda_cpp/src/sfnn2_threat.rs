@@ -199,7 +199,7 @@ pub struct PackedFtRunner {
     weight_optimizer: RangerParamState,
     bias_optimizer: RangerParamState,
     half_moments: Option<FtHalfMoments>,
-    // Derived from FP32 moments, never checkpointed. One word covers 128 weights.
+    // Derived from stored moment bits, never checkpointed. One word covers 128 weights.
     live_moments: Option<I32Buffer>,
     active_rows: Option<I32Buffer>,
     half_gradients: bool,
@@ -806,7 +806,7 @@ impl PackedFtRunner {
         // A dropped or partially failed update must not leave stale bits.
         // Unaligned ranges always take the ordinary path for this fixed shape.
         let mut live = self.live_moments.take();
-        if !fused || self.half_moments.is_some() || std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_some() {
+        if !fused || std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_some() {
             live = None;
         } else if live.is_none() && ranges.iter().any(|&(a, b, _, _)| a < b && a % 128 == 0 && b % 128 == 0) {
             // All ones forces a full read on the first step, also after restore.
@@ -1053,6 +1053,12 @@ mod tests {
                 // Exercise an independent mask word in the Threat range too.
                 let start = shape.piece_rows * shape.width;
                 gradients[start..start+128].fill(0.);
+                if half && step == 1 {
+                    // FP32 updates are nonzero, but the scaled FP16 values
+                    // round to +0 and -0. Only the latter needs a live bit.
+                    gradients[4] = 1.0e-16;
+                    gradients[8] = -1.0e-16;
+                }
                 if step == 3 {
                     gradients[36] = 0.001;
                     gradients[start+124] = -0.001;
@@ -1064,6 +1070,7 @@ mod tests {
                 }
                 if step != 3 {
                     active[..128/shape.width].fill(0);
+                    if half && step == 1 { active[0] = 1; }
                     active[shape.piece_rows..shape.piece_rows + 128/shape.threat_width].fill(0);
                 }
                 b.active_rows = Some(I32Buffer::from_host(&ctx, &active).unwrap());
@@ -1076,12 +1083,13 @@ mod tests {
                 a.regularize(&ctx, 0.001).unwrap();
                 a.step_with_params(&ctx, params, groups, false).unwrap();
                 b.step_with_norm(&ctx, params, groups, false, 0.001, sums.as_ref()).unwrap();
-                if !pack && !half && std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_none()
+                if !pack && std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_none()
                     && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none() {
                     let bits = b.live_moments.as_ref().unwrap().download(&ctx).unwrap();
-                    assert_eq!(bits[0], if step < 3 { 0 } else { 1 << 9 });
+                    let first = if half && step == 1 { 1 << 2 } else if step < 3 { 0 } else { 1 << 9 };
+                    assert_eq!(bits[0], first);
                     assert_eq!(bits[start/128], if step < 3 { 0 } else { i32::MIN });
-                    if step == 4 {
+                    if !half && step == 4 {
                         let saved = b.snapshot(&ctx).unwrap();
                         assert!(saved == a.snapshot(&ctx).unwrap());
                         b.restore_snapshot(&ctx, &saved).unwrap();

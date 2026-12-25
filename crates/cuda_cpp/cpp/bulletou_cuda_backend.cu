@@ -10843,9 +10843,14 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
         // The launch guarantees complete warps and disjoint mask words.
         live = __shfl_sync(0xffffffffu, lane == 0 ? mask[i / 32] : 0u, 0);
     }
+    Sfnn2Half4 hm, hv;
     if constexpr (Half) {
-        const auto hm = static_cast<const Sfnn2Half4*>(m)[i];
-        const auto hv = static_cast<const Sfnn2Half4*>(v)[i];
+        if (!Masked || (live & (1u << lane))) {
+            hm = static_cast<const Sfnn2Half4*>(m)[i];
+            hv = static_cast<const Sfnn2Half4*>(v)[i];
+        } else {
+            hm.lo = hm.hi = hv.lo = hv.hi = __float2half2_rn(0.f);
+        }
         const float2 a = __half22float2(hm.lo), b = __half22float2(hm.hi);
         const float2 c = __half22float2(hv.lo), d = __half22float2(hv.hi);
         moment = make_float4(a.x/FT_MOMENTUM_SCALE,a.y/FT_MOMENTUM_SCALE,b.x/FT_MOMENTUM_SCALE,b.y/FT_MOMENTUM_SCALE);
@@ -10868,14 +10873,28 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
     update(w.z,f.z,g.z,moment.z,velocity.z);
     update(w.w,f.w,g.w,moment.w,velocity.w);
     if constexpr (Half) {
-        const auto store = [&](void* dst, float4 val, float scale) {
+        const auto store = [&](void* dst, float4 val, float scale, Sfnn2Half4 prev) {
             Sfnn2Half4 out;
             out.lo = __floats2half2_rn(ft_half_moment_scaled(val.x,scale,counts),ft_half_moment_scaled(val.y,scale,counts));
             out.hi = __floats2half2_rn(ft_half_moment_scaled(val.z,scale,counts),ft_half_moment_scaled(val.w,scale,counts));
-            static_cast<Sfnn2Half4*>(dst)[i] = out;
+            // Compare stored bits after rounding and clipping. Only positive
+            // zero can be reconstructed without reading the next step.
+            const auto bits = [](Sfnn2Half4 h) {
+                uint2 u;
+                static_assert(sizeof(u) == sizeof(h));
+                memcpy(&u, &h, sizeof(u));
+                return u;
+            };
+            const uint2 a = bits(out), b = bits(prev);
+            if (a.x != b.x || a.y != b.y) static_cast<Sfnn2Half4*>(dst)[i] = out;
+            return a.x | a.y;
         };
-        store(m,moment,FT_MOMENTUM_SCALE);
-        store(v,velocity,FT_VELOCITY_SCALE);
+        const unsigned mb = store(m,moment,FT_MOMENTUM_SCALE,hm);
+        const unsigned vb = store(v,velocity,FT_VELOCITY_SCALE,hv);
+        if constexpr (Masked) {
+            const unsigned next = __ballot_sync(0xffffffffu, (mb | vb) != 0);
+            if (lane == 0 && live != next) mask[i / 32] = next;
+        }
     } else {
         if constexpr (Masked) {
             const unsigned next = __ballot_sync(0xffffffffu,
@@ -10941,7 +10960,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
         if (active_rows && (row_start > active_rows->len || count/norm_stride > active_rows->len - row_start ||
             validate_i32_buffer(ctx,active_rows,active_rows->len,"FT active rows")))
             return fail_message("invalid packed FT active rows");
-        if (live_moments && (half || offset % 128 || count % 128 ||
+        if (live_moments && (offset % 128 || count % 128 ||
             validate_i32_buffer(ctx,live_moments,total/128,"FT moment mask")))
             return fail_message("invalid packed FT moment mask");
         const auto launch = [&](auto hp, auto masked) {
@@ -10956,7 +10975,8 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
                 live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr,
                 active_rows ? active_rows->ptr + row_start : nullptr);
         };
-        if (half) launch(std::true_type{},std::false_type{});
+        if (half && live_moments) launch(std::true_type{},std::true_type{});
+        else if (half) launch(std::true_type{},std::false_type{});
         else if (live_moments) launch(std::false_type{},std::true_type{});
         else launch(std::false_type{},std::false_type{});
         return check_kernel_launch("packed FT column norm update");
