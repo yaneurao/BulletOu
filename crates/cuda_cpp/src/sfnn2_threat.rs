@@ -577,6 +577,19 @@ impl PackedFtRunner {
             ctx.synchronize()?;
             self.last_active = active;
         } else { self.upload_indices(ctx, first, second, active)?; }
+        self.forward_uploaded(ctx, norm, byte_rows)
+    }
+
+    // Indices stay resident until the next upload. Used immediately after
+    // the float pass on the same validation batch, with no training in between.
+    pub(super) fn repeat_integer(&mut self, ctx: &Context, fast: bool) -> Result<&F32Buffer> {
+        self.set_fake_quant(fast)?;
+        self.byte_pre = false;
+        if fast { self.forward_uploaded(ctx, None, false) } else { self.integer_uploaded(ctx) }
+    }
+
+    fn forward_uploaded(&mut self, ctx: &Context, norm: Option<&F32Buffer>, byte_rows: bool) -> Result<&F32Buffer> {
+        let active = self.last_active;
         let shape = PackedFtShape { active, ..self.shape };
         if shape.fake_quant && self.i8_clamp {
             if shape.width % 8 == 0 && shape.threat_width % 8 == 0 {
@@ -633,7 +646,11 @@ impl PackedFtRunner {
         }
         self.ready = false;
         self.upload_indices(ctx, first, second, active)?;
-        let shape = PackedFtShape { active, ..self.shape };
+        self.integer_uploaded(ctx)
+    }
+
+    fn integer_uploaded(&mut self, ctx: &Context) -> Result<&F32Buffer> {
+        let shape = PackedFtShape { active: self.last_active, ..self.shape };
         ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, 2, true)?;
         ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, 2, true)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, true)?;
@@ -1932,7 +1949,16 @@ mod tests {
             let old = r.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
             assert_ne!(old, expected);
             r.discard_pending();
+            // Reuse compacted indices, including the scalar fallback for
+            // unaligned Threat widths. Both sides have trailing padding.
             r.set_i8_clamp(true);
+            r.set_fake_quant(false).unwrap();
+            r.forward(&ctx, &first, &second).unwrap();
+            r.discard_pending();
+            let fast = r.i8_forward_available();
+            assert_eq!(r.repeat_integer(&ctx, fast).unwrap().download(&ctx).unwrap(), expected);
+            r.discard_pending();
+            r.set_fake_quant(true).unwrap();
             let got = r.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
             assert_eq!(got, expected);
             let upstream = F32Buffer::from_host(&ctx, &vec![1.0; width*2]).unwrap();

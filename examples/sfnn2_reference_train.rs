@@ -2073,7 +2073,7 @@ fn validate_fake_sample(runner: &sfnn2_runner::Runner, ctx: &Context, batch_size
 
 #[derive(Default)]
 struct ValidationCache {
-    batches: Vec<sfnn2_runner::ValidationBatch>,
+    batches: Vec<(sfnn2_runner::ValidationBatch, Vec<usize>)>,
     bytes: usize,
 }
 
@@ -2089,7 +2089,16 @@ impl ValidationCache {
             let data = if let Some(cached) = self.batches.get(i) {
                 cached
             } else {
-                let mut b = reference_validation_batch(runner, feature, layerstack, chunk, progress)?;
+                // The first 15 PackedSfen bits encode turn and both kings.
+                // Nearby inputs reuse FT rows. Restore the original order
+                // before scoring to preserve labels and loss summation order.
+                let mut order: Vec<_> = (0..chunk.len()).collect();
+                order.sort_unstable_by_key(|&j| {
+                    let bytes = chunk[j].as_bytes();
+                    u16::from_le_bytes([bytes[0], bytes[1]]) & 0x7fff
+                });
+                let sorted: Vec<_> = order.iter().map(|&j| chunk[j]).collect();
+                let mut b = reference_validation_batch(runner, feature, layerstack, &sorted, progress)?;
                 let stride = b.layout.max_active;
                 if stride > max_active { return Err("validation sparse layout exceeds training".into()); }
                 b.stm.resize(batch_size * stride, -1);
@@ -2098,9 +2107,10 @@ impl ValidationCache {
                 b.targets.resize(batch_size, 0.0);
                 b.weights.resize(batch_size, 0.0);
                 let bytes = 4 * (b.stm.capacity() + b.nstm.capacity() + b.buckets.capacity()
-                    + b.targets.capacity() + b.weights.capacity());
+                    + b.targets.capacity() + b.weights.capacity()) + order.capacity() * std::mem::size_of::<usize>();
                 let prepared = runner.prepare_validation(b.stm, b.nstm, b.buckets, b.targets, b.weights)
                     .map_err(|e| e.to_string())?;
+                let prepared = (prepared, order);
                 // Cache a contiguous prefix only. Stream oversized sets as before.
                 if i == self.batches.len() && self.bytes + bytes <= 2usize << 30 {
                     self.bytes += bytes;
@@ -2111,13 +2121,19 @@ impl ValidationCache {
                     &transient
                 }
             };
-            if float {
-                let out = runner.forward_validation(ctx, data, false).map_err(|e| e.to_string())?;
-                f.extend_from_slice(&out[..chunk.len()]);
-            }
-            if integer {
-                let out = runner.forward_validation(ctx, data, true).map_err(|e| e.to_string())?;
-                q.extend_from_slice(&out[..chunk.len()]);
+            let (inputs, order) = data;
+            let append = |dst: &mut Vec<f32>, output: &[f32]| {
+                let base = dst.len();
+                dst.resize(base + order.len(), 0.0);
+                for (&j, &value) in order.iter().zip(output) { dst[base + j] = value; }
+            };
+            if float && integer {
+                let (a, b) = runner.forward_validation_pair(ctx, inputs).map_err(|e| e.to_string())?;
+                append(&mut f, &a);
+                append(&mut q, &b);
+            } else {
+                let out = runner.forward_validation(ctx, inputs, integer).map_err(|e| e.to_string())?;
+                append(if integer { &mut q } else { &mut f }, &out);
             }
         }
         let scores: Vec<_> = positions.iter().map(|p| p.score()).collect();

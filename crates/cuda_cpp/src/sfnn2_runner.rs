@@ -382,7 +382,7 @@ impl Runner {
 
     fn forward_impl_mode(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool) -> Result<Vec<f32>> {
         let active = self.validate_batch(&batch)?;
-        self.forward_checked(ctx, batch, mode, cache, active)
+        self.forward_checked(ctx, batch, mode, cache, active, false)
     }
 
     fn validation_bounds(&self) -> (usize, usize, usize, usize) {
@@ -405,17 +405,26 @@ impl Runner {
         if data.bounds != self.validation_bounds() || data.active.is_some() != self.packed_ft.is_some() {
             return Err(CudaCppError::message("SFNN2 validation layout changed"));
         }
-        self.forward_checked(ctx, data.batch(), i32::from(integer), false, data.active)
+        self.forward_checked(ctx, data.batch(), i32::from(integer), false, data.active, false)
+    }
+
+    /// Share only the inputs and the current effective L1 between both passes.
+    pub fn forward_validation_pair(&self, ctx: &Context, data: &ValidationBatch) -> Result<(Vec<f32>, Vec<f32>)> {
+        let float = self.forward_validation(ctx, data, false)?;
+        let integer = self.forward_checked(ctx, data.batch(), 1, false, data.active, true)?;
+        Ok((float, integer))
     }
 
     fn forward_checked(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool,
-        packed_active: Option<usize>) -> Result<Vec<f32>> {
-        self.prepare_pair_l1(ctx)?;
-        if self.packed_ft.is_none() {
-            self.stm.upload(ctx, batch.stm)?;
-            self.nstm.upload(ctx, batch.nstm)?;
+        packed_active: Option<usize>, repeat: bool) -> Result<Vec<f32>> {
+        if !repeat {
+            self.prepare_pair_l1(ctx)?;
+            if self.packed_ft.is_none() {
+                self.stm.upload(ctx, batch.stm)?;
+                self.nstm.upload(ctx, batch.nstm)?;
+            }
+            self.buckets.upload(ctx, batch.buckets)?;
         }
-        self.buckets.upload(ctx, batch.buckets)?;
         let transpose = mode == 0 && self.transpose_ft;
         let dot_rows = mode == 1 && self.width % 128 == 0 && self.batch <= 65536;
         if mode == 2 || dot_rows {
@@ -433,12 +442,11 @@ impl Runner {
             let fast_integer = mode == 1 && !cache && self.batch <= 65536 && packed.i8_forward_available();
             packed.set_fake_quant(mode == 2 || fast_integer)?;
             let active = packed_active.expect("packed batch active width");
-            let output = if mode == 1 && !fast_integer { packed.forward_integer_validated(ctx, batch.stm, batch.nstm, active)? }
+            let output = if repeat { packed.repeat_integer(ctx, fast_integer)? }
+                else if mode == 1 && !fast_integer { packed.forward_integer_validated(ctx, batch.stm, batch.nstm, active)? }
                 else { packed.forward_validated(ctx, batch.stm, batch.nstm, active)? };
             if transpose {
                 sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
-            } else {
-                self.ft_out.copy_from(ctx, output)?;
             }
             if mode == 1 && cache { packed.write_integer_cache(ctx, &self.ft_cache)?; }
             packed.discard_pending();
@@ -463,9 +471,11 @@ impl Runner {
         )?;
         if transpose { sfnn2_dense::transpose_ft(ctx, &self.ft_out, &self.ft_upstream, self.batch, self.width)?; }
         }
+        let packed_rows = self.packed_ft.as_ref().filter(|_| !transpose).map(|p| p.borrow());
+        let input = if transpose { &self.ft_upstream }
+            else { packed_rows.as_ref().map_or(&self.ft_out, |p| p.activation_output()) };
         sfnn2_dense::forward_backward_with_rows(
-            ctx,
-            if transpose { &self.ft_upstream } else { &self.ft_out },
+            ctx, input,
             &self.buckets,
             self.dense_weights(),
             &self.dense_out,
@@ -478,7 +488,7 @@ impl Runner {
             (cache || dot_rows).then_some(&self.dense_cache),
             (mode == 2 || dot_rows).then_some(&self.quant_l1),
             transpose,
-            dot_rows.then_some(&self.ft_out), false,
+            dot_rows.then_some(input), false,
         )?;
         self.dense_out.download(ctx)
     }
@@ -1205,6 +1215,8 @@ mod tests {
             assert_eq!(compact.forward_validation(&ctx, &prepared, integer).unwrap(),
                 compact.forward(&ctx, batch(), integer).unwrap());
         }
+        assert_eq!(compact.forward_validation_pair(&ctx, &prepared).unwrap(),
+            (compact.forward(&ctx, batch(), false).unwrap(), compact.forward(&ctx, batch(), true).unwrap()));
         assert!(ordinary.forward_validation(&ctx, &prepared, false).is_err());
         assert!(compact.snapshot(&ctx).is_err());
         assert_eq!(compact.forward_quantized_saturation(&ctx, batch(), 1).unwrap(),
