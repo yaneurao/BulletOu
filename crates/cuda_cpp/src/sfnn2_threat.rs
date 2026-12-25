@@ -2177,18 +2177,19 @@ mod tests {
 
     fn check_overlapping_views(batch: usize) {
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch, active: 3, width: 8, threat_width: 4,
+        let s = PackedFtShape { batch, active: 4, width: 8, threat_width: 4,
             piece_rows: 5, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
         let mut runner = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 8]).unwrap();
         // Power-of-two inputs make each FP32 bias sum exact.
         let g = 1.0 / 65536.0;
         let total = g * batch as f32;
         let dy = F32Buffer::from_host(&ctx, &[g,g,g,g,2.*g,2.*g,2.*g,2.*g].repeat(s.batch)).unwrap();
-        let a = [0, 1, 5].repeat(s.batch);
-        let b = [1, 2, 5].repeat(s.batch);
+        // Also exercise one-sided sparse rows, including the last Threat row.
+        let a = [0, 1, 5, 7].repeat(s.batch);
+        let b = [1, 2, 5, 216724].repeat(s.batch);
         for half in [false, true] {
             runner.set_half_gradients(half);
-            runner.forward(&ctx, &[3, 4, 6].repeat(s.batch), &b).unwrap();
+            runner.forward(&ctx, &[3, 4, 6, 8].repeat(s.batch), &b).unwrap();
             runner.backward(&ctx, &dy).unwrap();
             runner.discard_pending();
             runner.forward(&ctx, &a, &b).unwrap();
@@ -2212,7 +2213,11 @@ mod tests {
                 for &value in &values[row*8..row*8+8] { close(value, expected); }
             }
             for &value in &values[40..44] { close(value, 1.5); }
-            assert!(values[44..].iter().all(|&v| v == 0.0));
+            assert!(values[44..48].iter().all(|&v| v == 0.0));
+            for &value in &values[48..52] { close(value, 0.5); }
+            let last = values.len()-4;
+            assert!(values[52..last].iter().all(|&v| v == 0.0));
+            for &value in &values[last..] { close(value, 1.0); }
             runner.discard_pending();
         }
     }
@@ -2221,14 +2226,15 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn sampled_gather_matches_materialized_gradients() {
         let ctx = Context::new(0).unwrap();
-        for width in [128, 1024] {
+        // Cover multiple 64-column tiles and a partial final bias group.
+        for (width, batch) in [(128, 1024), (1024, 1024), (384, 1025)] {
             for ek_rows in [0, 3] {
-                let s = PackedFtShape { batch: 1024, active: 5, width, threat_width: 8,
+                let s = PackedFtShape { batch, active: 5, width, threat_width: 8,
                     piece_rows: 5, ek_rows, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
                 let w = vec![0.03125; s.weight_elements().unwrap()];
-                let a: Vec<_> = (0..1024).flat_map(|i|
+                let a: Vec<_> = (0..batch as i32).flat_map(|i|
                     [0, 1, 5+i%109, 5, if ek_rows == 0 { -1 } else { 216725+i%3 }]).collect();
-                let b: Vec<_> = (0..1024).flat_map(|i|
+                let b: Vec<_> = (0..batch as i32).flat_map(|i|
                     [1, 2, 5+i%37, 216724, if ek_rows == 0 { 2 } else { 216727 }]).collect();
                 let dy: Vec<_> = (0..s.width*s.batch).map(|i| ((i%17) as f32-8.)*0.00001).collect();
                 let dy = F32Buffer::from_host(&ctx, &dy).unwrap();
