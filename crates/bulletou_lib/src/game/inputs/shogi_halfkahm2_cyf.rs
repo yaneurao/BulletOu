@@ -241,6 +241,26 @@ static THREAT_PAIRS: std::sync::LazyLock<[[ThreatPair; PIECES]; PIECES]> = std::
     pairs
 });
 
+// Filter attackers only. The full occupancy still blocks sliding pieces.
+#[inline]
+fn threat_attackers(groups: &[u128; 30], occupied: u128) -> u128 {
+    let group = |pt: PieceType, color: Color| groups[pt as usize * 2 + color as usize];
+    let targets = occupied & !(group(PieceType::King, Color::Black) | group(PieceType::King, Color::White));
+
+    // Shift potential targets back to their pawn and knight origins.
+    // Squares are file * 9 + rank, so clear ranks that would wrap files.
+    const FIRST: u128 = ((1u128 << 81) - 1) / 511;
+    const LAST: u128 = FIRST << 8;
+    const FIRST_TWO: u128 = FIRST | (FIRST << 1);
+    const LAST_TWO: u128 = LAST | (LAST >> 1);
+    let adjacent_files = (targets << 9) | (targets >> 9);
+    let idle = (group(PieceType::Pawn, Color::Black) & (!(targets << 1) | FIRST))
+        | (group(PieceType::Pawn, Color::White) & (!(targets >> 1) | LAST))
+        | (group(PieceType::Knight, Color::Black) & (!(adjacent_files << 2) | FIRST_TWO))
+        | (group(PieceType::Knight, Color::White) & (!(adjacent_files >> 2) | LAST_TWO));
+    targets & !idle
+}
+
 fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mut [i32],
     threat: bool, nee: bool, ek: bool) -> (usize, usize) {
     assert!(!nee || threat, "CYF NEE requires ThreatFull");
@@ -265,7 +285,7 @@ fn fill_cyf<const SYMDEDUP: bool>(board: &ShogiBoard, stm: &mut [i32], nstm: &mu
         }
     }
     if threat {
-        let occ = Occupied::from_bits(occupied);
+        let occ = Occupied::from_bits(threat_attackers(&groups, occupied));
         let mirrors = views.map(|view| is_hm_mirror(board.king_square(view), view));
         let orientation = [0, 1].map(|v| 2 * views[v] as usize + usize::from(mirrors[v]));
         let table = &*THREAT_EDGES;
@@ -331,6 +351,30 @@ mod tests {
                     let expected = HALFKA_HM2_DIMENSIONS + usize::from(color(a) != view) * (THREAT_INPUTS / 2)
                         + THREAT_PREFIX[ac as usize] + THREAT_WIDTHS[ac as usize] * target;
                     assert_eq!(pair.base[view as usize] as usize, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pawn_and_knight_attackers_match_board_geometry() {
+        for pt in [PieceType::Pawn, PieceType::Knight] {
+            for color in [Color::Black, Color::White] {
+                for from in (0..81).map(Square) {
+                    let src = 1u128 << from.index();
+                    let mut attacks = 0u128;
+                    for_each_attack(pt, color, from, &Occupied::from_bits(0), |sq| attacks |= 1u128 << sq.index());
+                    let mut groups = [0; 30];
+                    groups[pt as usize * 2 + color as usize] = src;
+                    for to in 0..81 {
+                        let dst = 1u128 << to;
+                        if src == dst { continue; }
+                        let candidates = threat_attackers(&groups, src | dst);
+                        assert_eq!(candidates & src != 0, attacks & dst != 0);
+                        groups[PieceType::King as usize * 2] = dst;
+                        assert_eq!(threat_attackers(&groups, src | dst), 0);
+                        groups[PieceType::King as usize * 2] = 0;
+                    }
                 }
             }
         }
