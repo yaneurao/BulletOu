@@ -656,6 +656,7 @@ impl Runner {
         // stay unchanged until step_with_norm, including across dense updates.
         let mut scratch = self.packed_norm.borrow_mut();
         let mut norm = None;
+        let mut byte_rows = false;
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
             packed.set_fake_quant(qat)?;
@@ -667,8 +668,11 @@ impl Runner {
                 if scratch.is_none() { *scratch = Some(F32Buffer::new(ctx, self.width * 256)?); }
                 norm = scratch.as_ref();
             }
+            let active = packed_active.expect("packed batch active width");
+            byte_rows = direct_rows && packed.uses_i8_pack() && active <= 257
+                && std::env::var_os("BULLETOU_FT_OUTPUT_REFERENCE").is_none();
             let output = unsafe { packed.forward_validated_packed24(ctx, batch.stm, batch.nstm,
-                packed_active.expect("packed batch active width"), packed24, staged, norm)? };
+                active, packed24, staged, norm, byte_rows)? };
             if packed_transpose {
                 if !direct_rows {
                     sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
@@ -728,7 +732,7 @@ impl Runner {
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
             transpose && !direct_rows,
-            row_input.filter(|_| direct_rows),
+            row_input.filter(|_| direct_rows), byte_rows,
         )?;
         let reference_loss_sum = std::env::var_os("BULLETOU_SFNN2_LOSS_SUM_REFERENCE").is_some();
         scalar_loss_device_from_buffers_with_finalize(
@@ -770,7 +774,7 @@ impl Runner {
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
             transpose && !direct_rows,
-            row_input,
+            row_input, byte_rows,
         )?;
         drop(packed_rows);
         if let Some(packed) = &self.packed_ft {

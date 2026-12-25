@@ -96,7 +96,7 @@ unsafe extern "C" {
         out: *mut ffi::BulletOuCudaCppF32Buffer, cache: *mut ffi::BulletOuCudaCppF32Buffer, first: *mut ffi::BulletOuCudaCppI32Buffer,
         second: *mut ffi::BulletOuCudaCppI32Buffer, a: *mut ffi::BulletOuCudaCppF32Buffer, b: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, tw: usize, pieces: usize, ek: usize, shared: usize, factor: i32, bytes: i32,
-        sums: *mut ffi::BulletOuCudaCppF32Buffer) -> i32;
+        sums: *mut ffi::BulletOuCudaCppF32Buffer, byte_rows: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_accumulate(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -507,7 +507,7 @@ impl PackedFtRunner {
     }
 
     pub(crate) fn forward_validated(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize) -> Result<&F32Buffer> {
-        unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false, None) }
+        unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false, None, false) }
     }
 
     // Derive the same transfer length for asynchronous staging and unpacking.
@@ -541,9 +541,13 @@ impl PackedFtRunner {
     }
 
     /// Packed bytes must encode each validated row, optionally omitting a
-    /// uniform number of trailing -1 entries in both views.
+    /// uniform number of trailing -1 entries in both views. If byte_rows is
+    /// enabled, only a byte-aware dense consumer may read the output buffer.
     pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>, staged: bool,
-        norm: Option<&F32Buffer>) -> Result<&F32Buffer> {
+        norm: Option<&F32Buffer>, byte_rows: bool) -> Result<&F32Buffer> {
+        if byte_rows && (!self.uses_i8_pack() || active > 257) {
+            return Err(CudaCppError::message("packed FT byte rows require vectorized int8 QAT"));
+        }
         if norm.is_some() && !self.uses_i8_pack() { return Err(CudaCppError::message("FT norm cache requires int8 pack")); }
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
@@ -575,7 +579,7 @@ impl PackedFtRunner {
                     self.output.as_ptr(), self.i8_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
                     self.first.as_ptr(), self.second.as_ptr(), shape.batch, active, shape.width, shape.threat_width,
                     shape.piece_rows, shape.ek_rows, shape.shared_piece_rows, i32::from(shape.threat_factorizer),
-                    i32::from(self.byte_pre), norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr)) })?;
+                    i32::from(self.byte_pre), norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), i32::from(byte_rows)) })?;
             } else {
                 // The scalar engine path handles non-vector-aligned Threat widths.
                 ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, 2, true)?;
@@ -1032,7 +1036,7 @@ mod tests {
                     let second = [217232, 217233]; // last Threat and EK
                     let reference = a.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
                     let actual = unsafe { b.forward_validated_packed24(&ctx, &first, &second, 2,
-                        None, false, sums.as_ref()) }.unwrap().download(&ctx).unwrap();
+                        None, false, sums.as_ref(), false) }.unwrap().download(&ctx).unwrap();
                     assert_eq!(reference, actual);
                     assert!(a.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())
                         .eq(b.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())));
@@ -1827,7 +1831,11 @@ mod tests {
                         r.set_half_gradients(half);
                         r.set_gradient_sampling(&ctx, keep, 42).unwrap();
                         let out = unsafe { r.forward_validated_packed24(&ctx,&a,&b,2,
-                            Some((&pa,&pb)),false,None) }.unwrap().download(&ctx).unwrap();
+                            Some((&pa,&pb)),false,None,bytes) }.unwrap().download(&ctx).unwrap();
+                        let out = if bytes {
+                            out[..width*s.batch/4].iter().flat_map(|v| v.to_bits().to_le_bytes())
+                                .map(|v| f32::from(v)/128.).collect()
+                        } else { out };
                         assert_eq!(r.byte_pre, bytes);
                         let (dw, db) = r.backward(&ctx,&g).unwrap();
                         (out,dw.download(&ctx).unwrap(),db.download(&ctx).unwrap(),

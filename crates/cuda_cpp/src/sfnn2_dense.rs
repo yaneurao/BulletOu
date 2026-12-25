@@ -46,7 +46,7 @@ unsafe extern "C" {
         cache: *mut ffi::BulletOuCudaCppF32Buffer,
         quant_w1: *mut ffi::BulletOuCudaCppF32Buffer,
         transposed: i32,
-        rows: *mut ffi::BulletOuCudaCppF32Buffer,
+        rows: *mut ffi::BulletOuCudaCppF32Buffer, byte_rows: i32,
     ) -> i32;
 }
 
@@ -191,7 +191,7 @@ pub(crate) fn forward_backward_shared_mode(
     stacks: usize, qat_mode: i32, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
 ) -> Result<()> {
     forward_backward_with_rows(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks,
-        qat_mode, shared, cache, quant_w1, transposed, None)
+        qat_mode, shared, cache, quant_w1, transposed, None, false)
 }
 
 // Optional row-major copy of the same FT activations, retained by packed FT.
@@ -199,7 +199,7 @@ pub(crate) fn forward_backward_with_rows(
     ctx: &Context, input: &F32Buffer, buckets: &I32Buffer, weights: Weights<'_>,
     output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
     stacks: usize, qat_mode: i32, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
-    rows: Option<&F32Buffer>,
+    rows: Option<&F32Buffer>, byte_rows: bool,
 ) -> Result<()> {
     if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
         return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
@@ -237,7 +237,7 @@ pub(crate) fn forward_backward_with_rows(
             ptr(cache),
             ptr(quant_w1),
             i32::from(transposed),
-            ptr(rows),
+            ptr(rows), i32::from(byte_rows),
         )
     })
 }
@@ -268,18 +268,35 @@ mod tests {
             let w3=f(&head); let b3=f(&[0.,0.,0.,0.,2048.,0.125]); // serial bias fallback
             let quant=F32Buffer::new(&ctx,weights.len()/4).unwrap();
             prepare_l1_mode(&ctx,&w1,None,&quant,inputs,stacks,true).unwrap();
-            let run = |fast: bool| {
+            // The non-grid row exercises only the floating-point path.
+            let mut words = vec![0.0f32; rows.len()];
+            for (word, chunk) in words.iter_mut().zip(rows.chunks_exact(4)) {
+                let bytes = std::array::from_fn(|i| (chunk[i]*128.) as u8);
+                *word = f32::from_bits(u32::from_le_bytes(bytes));
+            }
+            let packed = f(&words);
+            let run = |fast: bool, bytes: bool| {
+                let x = if bytes { &packed } else { &x };
                 let out=F32Buffer::new(&ctx,batch).unwrap();
                 let cache=F32Buffer::new(&ctx,batch*(49+3*h2)).unwrap();
                 // A finite marker from an earlier batch must never suppress fallback.
                 cache.fill(&ctx, 123.0).unwrap();
                 forward_backward_with_rows(&ctx,&x,&buckets,
                     Weights {w1:&w1,b1:&b1,w2:&w2,b2:&b2,w3:&w3,b3:&b3},
-                    &out,None,batch,inputs,stacks,2,None,Some(&cache),Some(&quant),false,fast.then_some(&x)).unwrap();
+                    &out,None,batch,inputs,stacks,2,None,Some(&cache),Some(&quant),false,fast.then_some(x),bytes).unwrap();
                 (out.download(&ctx).unwrap(), cache.download(&ctx).unwrap())
             };
-            let (fast, cached) = run(true);
-            let (reference, expected) = run(false);
+            let (fast, cached) = run(true, false);
+            let (reference, expected) = run(false, false);
+            let (byte_out, byte_cache) = run(true, true);
+            for sample in 0..batch {
+                if sample == 6 { continue; }
+                assert_eq!(byte_out[sample].to_bits(), reference[sample].to_bits());
+                let stride = 49+3*h2;
+                for i in sample*stride..(sample+1)*stride {
+                    assert_eq!(byte_cache[i].to_bits(), expected[i].to_bits(), "h2={h2} index={i}");
+                }
+            }
             for (i,(x,y)) in fast.iter().chain(&cached).zip(reference.iter().chain(&expected)).enumerate() {
                 assert_eq!(x.to_bits(), y.to_bits(), "h2={h2} index={i} fast={x} reference={y}");
             }
@@ -462,11 +479,25 @@ mod tests {
                 stacks*h2, stacks*(32+2*h2), stacks].map(|n| F32Buffer::new(&ctx,n).unwrap());
             let fast = make_grads();
             let reference = make_grads();
-            let run = |grads: Option<&[F32Buffer; 7]>, cached| forward_backward_with_rows(
-                &ctx, &x, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
+            // Run the fast QAT row path on the packed FT representation;
+            // leave the reference inputs as floats, including invalid samples.
+            let packed = (rows && qat == 2).then(|| {
+                let mut words = vec![0.0f32; host_x.len()];
+                for (word, chunk) in words.iter_mut().zip(host_x.chunks_exact(4)) {
+                    let bytes = std::array::from_fn(|i| if chunk[i].is_nan() { 255 } else { (chunk[i]*128.) as u8 });
+                    *word = f32::from_bits(u32::from_le_bytes(bytes));
+                }
+                f(&words)
+            });
+            let run = |grads: Option<&[F32Buffer; 7]>, cached: Option<&F32Buffer>| {
+                let bytes = packed.as_ref().filter(|_| cached.is_some());
+                let input = bytes.unwrap_or(&x);
+                forward_backward_with_rows(
+                &ctx, input, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
                 &output, grads.map(|g| Gradients { upstream: &upstream, input: &g[0], w1: &g[1], b1: &g[2],
                     w2: &g[3], b2: &g[4], w3: &g[5], b3: &g[6] }),
-                batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), !rows, rows.then_some(&x)).unwrap();
+                batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), !rows, rows.then_some(input), bytes.is_some()).unwrap();
+            };
             run(None, Some(&cache));
             run(Some(&fast), Some(&cache));
             run(Some(&reference), None);

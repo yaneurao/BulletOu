@@ -179,7 +179,7 @@ __device__ __forceinline__ void add_i8x4(unsigned v, unsigned& even, unsigned& o
 }
 
 __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
-    const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces, bool bytes) {
+    const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces, bool bytes, bool byte_rows) {
     const int half = w / 2, th = tw / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch * half) return;
@@ -198,7 +198,8 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
             x = pieces * w + 216720 * tw + (row - pieces - 216720) * w + col; y = x + half;
         } else {
             const float4 nan = make_float4(NAN,NAN,NAN,NAN);
-            out[sample*w+side*half+col] = nan;
+            if (byte_rows) reinterpret_cast<uchar4*>(out)[sample*w+side*half+col] = make_uchar4(255,255,255,255);
+            else out[sample*w+side*half+col] = nan;
             if (bytes) {
                 auto* dst = reinterpret_cast<uchar4*>(pre);
                 dst[sample*w+col] = dst[sample*w+col+half] = make_uchar4(0,0,0,0);
@@ -209,7 +210,7 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
         add_i8x4(cache[y], ye, yo);
         shift += 128;
     }
-    int xs[4], ys[4]; float result[4];
+    int xs[4], ys[4], result[4];
     #pragma unroll
     for (int k=0;k<4;++k) {
         const int j = 4*col+k;
@@ -219,7 +220,7 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
         const int y = static_cast<int16_t>((((k&1)?yo:ye) >> ((k/2)*16)) + by - shift);
         xs[k] = x;
         ys[k] = y;
-        result[k] = ((min(255,max(0,x))*min(255,max(0,y))) >> 9) / 128.f;
+        result[k] = ((min(255,max(0,x))*min(255,max(0,y))) >> 9);
     }
     if (bytes) {
         // Derivatives need only clamp(x, 0, 255) and the strict interior
@@ -232,7 +233,10 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
         pre[sample*w+col] = make_float4(xs[0]/256.f,xs[1]/256.f,xs[2]/256.f,xs[3]/256.f);
         pre[sample*w+col+half] = make_float4(ys[0]/256.f,ys[1]/256.f,ys[2]/256.f,ys[3]/256.f);
     }
-    out[sample*w+side*half+col] = make_float4(result[0],result[1],result[2],result[3]);
+    // QAT products are exactly 0..127 in units of 1/128. Reserve 255 for invalid rows.
+    if (byte_rows) reinterpret_cast<uchar4*>(out)[sample*w+side*half+col] =
+        make_uchar4(result[0],result[1],result[2],result[3]);
+    else out[sample*w+side*half+col] = make_float4(result[0]/128.f,result[1]/128.f,result[2]/128.f,result[3]/128.f);
 }
 
 extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
@@ -240,8 +244,8 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
     BulletOuCudaCppI32Buffer* first, BulletOuCudaCppI32Buffer* second,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b,
     size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor, int bytes,
-    BulletOuCudaCppF32Buffer* norm) {
-    if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
+    BulletOuCudaCppF32Buffer* norm, int byte_rows) {
+    if ((byte_rows && active > 257) || !ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
         width % 8 || !tw || tw > width || tw % 8 || !pieces || pieces > 783280 || ek > 783280 - pieces ||
         shared > 1000000 || (factor != 0 && factor != 1) || set_context_device(ctx)) return fail_message("invalid int8 FT shape");
     const size_t n = (pieces + ek) * width + 216720 * tw;
@@ -266,7 +270,7 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
         if (active <= 257)
             sfnn2_sum_i8_pairs<<<(batch*(width/8)+127)/128,128,0,ctx->stream>>>((side ? second : first)->ptr,
                 reinterpret_cast<const unsigned*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
-                reinterpret_cast<float4*>(output->ptr), side, batch, active, ek, width/4, tw/4, pieces, bytes);
+                reinterpret_cast<float4*>(output->ptr), side, batch, active, ek, width/4, tw/4, pieces, bytes, byte_rows);
         else sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
             reinterpret_cast<const char4*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
             batch, active, width/4, tw/4, pieces, ek);
