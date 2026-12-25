@@ -68,20 +68,39 @@ pub trait DataLoader<T>: Clone + Send + Sync + 'static {
     }
 
     fn map_chunks<F: FnMut(&[T]) -> bool>(&self, start_position: usize, f: F);
+
+    /// Consumers may swap in a spare allocation. Only elements in the supplied range
+    /// are live. Direct file loaders can read into the recycled storage.
+    #[doc(hidden)]
+    fn map_recycled_chunks<F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(&self, start: usize, mut f: F)
+    where T: Copy {
+        let mut buf = Vec::new();
+        self.map_chunks(start, |chunk| {
+            buf.clear();
+            buf.extend_from_slice(chunk);
+            f(&mut buf, 0..chunk.len())
+        })
+    }
 }
 
 /// Read raw chunks ahead of the thread that prepares training batches.
-/// Two reusable buffers allow disk reads to overlap processing without changing
+/// Reusable buffers allow disk reads to overlap processing without changing
 /// the source order or the position supplied to the underlying loader.
 #[derive(Clone)]
 pub(crate) struct RawPrefetchDataLoader<D> {
     loader: D,
     enabled: bool,
+    slots: usize,
 }
 
 impl<D> RawPrefetchDataLoader<D> {
     pub(crate) fn new(loader: D, enabled: bool) -> Self {
-        Self { loader, enabled }
+        Self { loader, enabled, slots: 2 }
+    }
+
+    pub(crate) fn with_slots(mut self, slots: usize) -> Self {
+        self.slots = slots.max(2);
+        self
     }
 }
 
@@ -100,24 +119,19 @@ impl<T: Copy + Send, D: DataLoader<T>> DataLoader<T> for RawPrefetchDataLoader<D
             return;
         }
         thread::scope(|scope| {
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<Vec<T>>(1);
-            let (empty_tx, empty_rx) = mpsc::sync_channel::<Vec<T>>(2);
-            empty_tx.send(Vec::new()).unwrap();
-            empty_tx.send(Vec::new()).unwrap();
+            let (ready_tx, ready_rx) = mpsc::sync_channel(self.slots - 1);
+            let (empty_tx, empty_rx) = mpsc::sync_channel::<Vec<T>>(self.slots);
+            for _ in 0..self.slots { empty_tx.send(Vec::new()).unwrap(); }
             let loader = &self.loader;
             let producer = scope.spawn(move || {
-                loader.map_chunks(start_position, |chunk| {
+                loader.map_recycled_chunks(start_position, |chunk, range| {
                     let Ok(mut buffer) = empty_rx.recv() else { return true };
-                    buffer.clear();
-                    buffer.extend_from_slice(chunk);
-                    ready_tx.send(buffer).is_err()
+                    std::mem::swap(chunk, &mut buffer);
+                    ready_tx.send((buffer, range)).is_err()
                 });
             });
-            while let Ok(mut buffer) = ready_rx.recv() {
-                if f(&buffer) {
-                    break;
-                }
-                buffer.clear();
+            while let Ok((buffer, range)) = ready_rx.recv() {
+                if f(&buffer[range]) { break; }
                 // The producer may already have finished while its last chunk
                 // is still queued. Drain that chunk even if recycling fails.
                 let _ = empty_tx.send(buffer);
@@ -1002,6 +1016,43 @@ fn splitmix64(mut x: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn psv_recycled_chunks_preserve_tail_and_cross_file_resume() {
+        use super::{DataLoader, DirectSequentialDataLoader, RawPrefetchDataLoader};
+        use crate::shogi::PackedSfenValue;
+        let dir = std::env::temp_dir().join(format!("bulletou-recycle-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        // Unequal lengths force reuse of both shorter and longer buffers.
+        let files: Vec<_> = (0..6).map(|i| dir.join(format!("{i}.bin"))).collect();
+        let start = 7;
+        let end = 467;
+        let boundaries = [0usize, 13, 120, 175, 310, 404, end];
+        for (file, pair) in files.iter().zip(boundaries.windows(2)) {
+            let range = pair[0]..pair[1];
+            let mut data = vec![0; range.len() * 40];
+            for (record, index) in data.chunks_exact_mut(40).zip(range) {
+                record[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            }
+            std::fs::write(file, data).unwrap();
+        }
+        let paths: Vec<_> = files.iter().map(|p| p.to_str().unwrap()).collect();
+        let loader = DirectSequentialDataLoader::new(&paths).with_single_epoch(true);
+        let loader = RawPrefetchDataLoader::new(loader, true).with_slots(2);
+        for stop in [13, 175, end] {
+            let mut next = start;
+            loader.map_chunks(start, |chunk: &[PackedSfenValue]| {
+                for pos in chunk {
+                    assert_eq!(&pos.as_bytes()[..8], &(next as u64).to_le_bytes());
+                    next += 1;
+                }
+                next == stop
+            });
+            assert_eq!(next, stop);
+        }
+        for path in files { std::fs::remove_file(path).unwrap(); }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn raw_prefetch_preserves_resume_order_and_early_stop() {
         use super::{DataLoader, MemoryDataLoader, RawPrefetchDataLoader};

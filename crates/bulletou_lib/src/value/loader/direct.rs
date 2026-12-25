@@ -131,14 +131,31 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
     }
 
     fn map_chunks<F: FnMut(&[T]) -> bool>(&self, start_position: usize, mut f: F) {
-        let buffer_size_mb = 256;
-        let buffer_size = buffer_size_mb * 1024 * 1024;
+        self.read_chunks(start_position, 256 << 20, |buf, range| f(&buf[range]));
+    }
+
+    fn map_recycled_chunks<F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(&self, start: usize, f: F) {
+        self.read_chunks(start, PREFETCH_BLOCK_BYTES, f);
+    }
+}
+
+// Preserve large, sequential OS requests. 160 MiB holds exactly 64
+// batches of 65536 PSV records and is a multiple of 2 MiB.
+const PREFETCH_BLOCK_BYTES: usize = 160 << 20;
+
+impl DirectSequentialDataLoader {
+    fn read_chunks<T: CanBeDirectlySequentiallyLoaded, F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(
+        &self, start_position: usize, buffer_size: usize, mut f: F,
+    ) {
         let data_size = std::mem::size_of::<T>() as u64;
-        let cap = buffer_size / data_size as usize;
+        let cap = (buffer_size / data_size as usize).max(1);
 
         // 1 epoch = 全 file の records 合計
         let mut positions_per_epoch: u64 = 0;
-        self.map_file_sizes(|_, this_size| positions_per_epoch += this_size / data_size);
+        self.map_file_sizes(|path, this_size| {
+            assert_eq!(this_size % data_size, 0, "partial record in {path}");
+            positions_per_epoch += this_size / data_size;
+        });
         let positions_per_epoch = positions_per_epoch as usize;
         assert!(positions_per_epoch > 0, "No readable records in data files.");
 
@@ -146,7 +163,7 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
         let mut epoch_idx = start_position / positions_per_epoch;
         let mut start_in_epoch = start_position % positions_per_epoch;
 
-        let mut buf = unsafe { zeroed_boxed_slice::<T>(cap) };
+        let mut buf = Vec::<T>::new();
 
         'dataloading: loop {
             let order =
@@ -165,6 +182,7 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
             for &file_idx in &order {
                 let file_path = &self.file_paths[file_idx];
                 let this_size = std::fs::metadata(file_path).unwrap().len();
+                assert_eq!(this_size % data_size, 0, "partial record in {file_path}");
                 let this_positions = (this_size / data_size) as usize;
 
                 if to_skip >= this_positions {
@@ -173,24 +191,32 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
                 }
 
                 let mut loader_file = File::open(file_path).unwrap();
-                if to_skip > 0 {
-                    loader_file.seek(SeekFrom::Current((to_skip * data_size as usize) as i64)).unwrap();
-                    to_skip = 0;
+                // For prefetched PSV reads, round down to a whole group of
+                // records ending at a 4 KiB boundary (512 records for PSV).
+                // Exclude the prefix from the consumer and its resume cursor.
+                let mut prefix = if buffer_size == PREFETCH_BLOCK_BYTES {
+                    let group = 4096usize >> data_size.trailing_zeros().min(12);
+                    to_skip % group.min(cap)
+                } else { 0 };
+                let start = to_skip - prefix;
+                let mut remaining = this_positions - start;
+                if start != 0 {
+                    loader_file.seek(SeekFrom::Start(start as u64 * data_size)).unwrap();
                 }
-
-                loop {
-                    let count = loader_file
-                        .read(unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), cap * size_of::<T>()) })
-                        .unwrap_or(0);
-
-                    if count == 0 {
-                        break;
+                to_skip = 0;
+                while remaining != 0 {
+                    let len = remaining.min(cap);
+                    if buf.len() < len {
+                        buf = unsafe { zeroed_boxed_slice::<T>(len) }.into_vec();
                     }
-
-                    assert_eq!(count % size_of::<T>(), 0);
-                    let len = count / size_of::<T>();
-
-                    if f(&buf[..len]) {
+                    // SAFETY: len initialized elements, and any bit pattern
+                    // is valid under CanBeDirectlySequentiallyLoaded.
+                    let bytes = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), len * size_of::<T>()) };
+                    loader_file.read_exact(bytes).unwrap_or_else(|e| panic!("failed reading {file_path}: {e}"));
+                    remaining -= len;
+                    let range = prefix..len;
+                    prefix = 0;
+                    if f(&mut buf, range) {
                         break 'dataloading;
                     }
                 }

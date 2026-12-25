@@ -1676,7 +1676,10 @@ where
         }
         DataFormat::Psv => {
             let loader = DirectSequentialDataLoader::new(&data_files_ref).with_single_epoch(single_epoch);
-            let loader = RawPrefetchDataLoader::new(loader, config.teacher_shuffle_buffer_batches == 0);
+            // Absorb variations in disk speed with a bounded queue of
+            // reusable 160 MiB blocks. Slots allocate lazily.
+            let loader = RawPrefetchDataLoader::new(loader, config.teacher_shuffle_buffer_batches == 0)
+                .with_slots(5);
             let record_size = std::mem::size_of::<PackedSfenValue>();
             let total_records = total_fixed_record_teacher_records("PSV", &data_files_owned, record_size)?;
             let (loader_start_position, base_record_index) = match config.dataloader_resume_pos {
