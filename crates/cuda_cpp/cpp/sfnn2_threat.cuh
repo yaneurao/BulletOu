@@ -178,16 +178,34 @@ __device__ __forceinline__ void add_i8x4(unsigned v, unsigned& even, unsigned& o
     odd += (v >> 8) & 0x00ff00ffu;
 }
 
+template<bool Tiled>
 __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
     const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces, bool bytes, bool byte_rows) {
     const int half = w / 2, th = tw / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * half) return;
-    const int sample = i / half, col = i % half;
+    // Each tiled warp visits one sample. Sweep the batch for the same
+    // column strip so nearby warps can reuse cached weight rows.
+    if (i >= batch * (Tiled ? 32 : half)) return;
+    const int sample = Tiled ? i / 32 : i / half;
+    const int col = Tiled ? blockIdx.y * 32 + i % 32 : i % half;
     unsigned xe = 0, xo = 0, ye = 0, yo = 0;
     int shift = 0;
+    int index = 0;
+    constexpr int unroll_count = Tiled ? 2 : 1;
+    #pragma unroll unroll_count
     for (int a = 0; a < active; ++a) {
-        const int row = indices[sample * active + a];
+        int row;
+        if constexpr (Tiled) {
+            // All lanes see the same terminator, including in the final
+            // partial group. Do not read into the next sample.
+            if (a % 32 == 0) {
+                const int j = a + threadIdx.x % 32;
+                index = j < active ? indices[sample * active + j] : -1;
+            }
+            row = __shfl_sync(0xffffffffu, index, a % 32);
+        } else {
+            row = indices[sample * active + a];
+        }
         if (row < 0) break;
         int x, y;
         if (row < pieces) { x = row * w + col; y = x + half; }
@@ -267,11 +285,17 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
     }
     if (check_kernel_launch("int8 FT pack")) return -1;
     for (int side = 0; side < 2; ++side) {
-        if (active <= 257)
-            sfnn2_sum_i8_pairs<<<(batch*(width/8)+127)/128,128,0,ctx->stream>>>((side ? second : first)->ptr,
-                reinterpret_cast<const unsigned*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
-                reinterpret_cast<float4*>(output->ptr), side, batch, active, ek, width/4, tw/4, pieces, bytes, byte_rows);
-        else sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
+        if (active <= 257) {
+            const auto launch = [&](auto tiled, dim3 grid, int threads) {
+                sfnn2_sum_i8_pairs<decltype(tiled)::value><<<grid,threads,0,ctx->stream>>>(
+                    (side ? second : first)->ptr, reinterpret_cast<const unsigned*>(cache->ptr), bias->ptr,
+                    reinterpret_cast<float4*>((side ? b : a)->ptr), reinterpret_cast<float4*>(output->ptr),
+                    side, batch, active, ek, width/4, tw/4, pieces, bytes, byte_rows);
+            };
+            // A warp covers 32 pairs of four columns. Only use full warps.
+            if (width % 256 == 0) launch(std::true_type{}, dim3((batch+7)/8,width/256), 256);
+            else launch(std::false_type{}, dim3((batch*(width/8)+127)/128), 128);
+        } else sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
             reinterpret_cast<const char4*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
             batch, active, width/4, tw/4, pieces, ek);
         if (check_kernel_launch("int8 FT sum")) return -1;

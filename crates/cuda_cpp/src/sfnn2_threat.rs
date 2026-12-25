@@ -1899,7 +1899,8 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn packed_training_i8_matches_engine_and_preserves_master() {
         let ctx = Context::new(0).unwrap();
-        for (width, tw) in [(16, 8), (16, 6), (16, 16)] {
+        // A partial Threat width can split a warp in the tiled int8 path.
+        for (width, tw) in [(16, 8), (16, 6), (16, 16), (256, 24)] {
             let s = PackedFtShape { batch: 2, active: 4, width, threat_width: tw, piece_rows: 3,
                 ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
             let mut weights = vec![0.0; s.weight_elements().unwrap()];
