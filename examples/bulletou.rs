@@ -5616,10 +5616,13 @@ struct Args {
     #[arg(long, default_value = "0")]
     loader_threads: usize,
 
-    /// Drop positions whose |score| >= this. Useful to exclude ?32000 mate
-    /// stamps. Set to 0 to disable.
+    /// Training score filter. Exclude |score| >= this value. Zero disables filtering.
     #[arg(long, default_value = "0")]
     score_drop_abs: u16,
+
+    /// Independent score filter for validation and quantized validation. Zero includes all scores.
+    #[arg(long, default_value_t = 0)]
+    validation_score_drop_abs: u16,
 
     /// Exclude positions where the side to move is in check from SFNN training.
     #[arg(long)]
@@ -6014,9 +6017,9 @@ struct Args {
     /// all positions from this file by default, runs them through
     /// the model, and emits per-superbatch
     /// `test_value_accuracy` and `test_value_loss` columns into
-    /// `learn.log`. Positions whose teacher score is 0 (draw stamp)
-    /// or `|score| >= --score-drop-abs` (mate stamp) are excluded
-    /// from both metrics.
+    /// `learn.log`. Use `--validation-score-drop-abs` to exclude
+    /// positions at or above an absolute teacher score from both metrics.
+    /// By default the training score filter does not affect validation.
     ///
     /// Only NNUE / SFNN eval types are supported (the network's raw
     /// output is a single scalar). KPPT family is skipped.
@@ -9979,7 +9982,7 @@ fn quantized_test_args_from_training_args(args: &Args, nn_bin: PathBuf) -> Resul
         test_positions: args.test_positions,
         test_sample: args.test_sample,
         test_seed: args.test_seed,
-        score_drop_abs: args.score_drop_abs,
+        score_drop_abs: args.validation_score_drop_abs,
         fv_scale: fv_scale.round() as i32,
         engine_max_eval: args.quantized_engine_max_eval,
         sfnn_ft_shift: 7,
@@ -31098,7 +31101,7 @@ impl TestPositionsCache {
             positions: test_positions,
             sample: if test_positions.is_some() { args.test_sample } else { TestSampleMode::Sequential },
             seed: if test_positions.is_some() { args.test_seed } else { 0 },
-            score_drop_abs: args.score_drop_abs,
+            score_drop_abs: args.validation_score_drop_abs,
         };
         let cache_cell = TEST_POSITIONS_CACHE.get_or_init(|| Mutex::new(None));
         if let Some(cache) = cache_cell
@@ -31130,7 +31133,7 @@ impl TestPositionsCache {
             Ok(positions) => {
                 let teacher_scores: Vec<i16> = positions.iter().map(|p| p.score()).collect();
                 let teacher_results: Vec<i8> = positions.iter().map(|p| p.game_result()).collect();
-                let cap = if args.score_drop_abs > 0 { Some(args.score_drop_abs) } else { None };
+                let cap = if args.validation_score_drop_abs > 0 { Some(args.validation_score_drop_abs) } else { None };
                 let sample_mask = build_validation_sample_mask(&teacher_scores, &teacher_results, cap);
                 eprintln!(
                     "  ...{} test positions ready: decisive={}, draws={}, mate_filtered={}, loss_n={}",

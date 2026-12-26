@@ -17,6 +17,12 @@ So the minimum setting needed to enable validation is `test_teacher`.
 
 If you want accuracy / loss every sb, set `validation_rate` to `1`. Use `0` for epoch-end-only validation, or `-1` to disable validation temporarily.
 
+### Training and validation score filters
+
+`score_drop_abs` controls training. Both regular and quantized validation use `validation_score_drop_abs` (CLI `--validation-score-drop-abs`). Each defaults to 0, which disables score filtering. A positive threshold excludes positions whose absolute teacher score is at least that value.
+
+For example, `"score_drop_abs": 4144, "validation_score_drop_abs": 0` filters training only. To resume with the previous behavior, set both thresholds to 4144. Historical metrics are not recomputed. Keep validation settings identical across runs when comparing results.
+
 ## 4.2 Example settings
 
 ```json

@@ -58,6 +58,7 @@ COMMON_COLUMNS = (
     "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_threat_width", "sfnn_threat_factorizer", "ft_grad_keep",
+    "score_drop_abs", "validation_score_drop_abs",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
     "sfnn_l1_revive", "sfnn_l1_revive_lr_suppress_sb", "sfnn_l1_initial_lr_suppress_sb",
@@ -312,6 +313,9 @@ def check_settings(settings: dict) -> None:
         and (settings.get("sfnn_threat_width") or settings.get("sfnn_threat_factorizer"))
     ):
         raise ValueError("ft_i8_clamp requires SFNNv20 with packed Threat")
+    cap = settings.get("validation_score_drop_abs", 0)
+    if type(cap) is not int or not 0 <= cap <= 65535:
+        raise ValueError("validation_score_drop_abs must be an integer in [0, 65535]")
     if type(settings.get("skip_in_check", False)) is not bool:
         raise ValueError("skip_in_check must be true/false")
     if settings.get("skip_in_check"):

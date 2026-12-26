@@ -23,6 +23,11 @@ class GridSearchTests(unittest.TestCase):
         grid.check_settings(settings)
         grid.check_settings({**settings, "loss": "stockfish-2026"})
         grid.check_settings({**settings, "loss_pow_exp": 1.5})
+        for cap in (0, 32000):
+            grid.check_settings({**settings, "validation_score_drop_abs": cap})
+        for cap in (-1, 65536, True, 0.5):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**settings, "validation_score_drop_abs": cap})
         for extra in ({"loss_bce_with_logits": True}, {"loss_pow_exp": 0.9}, {"loss_pow_exp": True}):
             with self.assertRaises(ValueError):
                 grid.check_settings({**settings, **extra})
