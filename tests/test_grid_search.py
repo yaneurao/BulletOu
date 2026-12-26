@@ -1504,6 +1504,23 @@ class GridSearchTests(unittest.TestCase):
                 grid.plan_resume(self.output, old, requested)
             self.assertEqual(before, (self.output / grid.MANIFEST).read_bytes())
 
+    def test_qat_after_warmup_requires_one_cycle(self):
+        options = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4",
+                   "sfnn_qat_after_warmup": True, "lr_schedule": "one-cycle"}
+        grid.check_settings(options)
+        for extra in ({"lr_schedule": "step"}, {"sfnn_qat_after_warmup": 1}):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**options, **extra})
+
+    def test_ft_qat_start_is_a_positive_global_sb(self):
+        options = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4"}
+        grid.check_settings({**options, "ft_weight_qat_start_sb": 10})
+        for value in (0, -1, True, 2.5, "10"):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**options, "ft_weight_qat_start_sb": value})
+        with self.assertRaises(ValueError):
+            grid.check_settings({**self.common, "ft_weight_qat_start_sb": 10})
+
     def test_i8_clamp_requires_packed_threat(self):
         options = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4", "ft_i8_clamp": True}
         with self.assertRaises(ValueError):

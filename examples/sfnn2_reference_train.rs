@@ -345,7 +345,7 @@ pub(super) struct OneCycle {
 impl OneCycle {
     pub(super) fn from_args(args: &Args) -> Result<Option<Self>, String> {
         if args.lr_schedule != LrScheduleKind::OneCycle {
-            if args.lr_total_steps.is_some() || args.lr_warmup_pct.is_some()
+            if args.sfnn_qat_after_warmup || args.lr_total_steps.is_some() || args.lr_warmup_pct.is_some()
                 || args.lr_div_factor.is_some() || args.lr_final_div_factor.is_some() {
                 return Err("one-cycle options require lr_schedule=one-cycle".into());
             }
@@ -379,6 +379,12 @@ impl OneCycle {
             return Err("invalid one-cycle horizon, peak lr, warmup fraction or division factors".into());
         }
         Ok(Some(cycle))
+    }
+
+    // Round the configured fraction to a whole update. In particular,
+    // f32(1/30) * 3662400 is slightly above 122080.
+    fn warmup_updates(self) -> u64 {
+        (f64::from(self.warmup) * self.steps as f64).round() as u64
     }
 
     // Zero-based global optimizer update. Epoch, teacher and checkpoint
@@ -583,7 +589,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "loss", "loss-pow-exp", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
-        "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "skip-in-check", "ft-i8-clamp", "teacher-shuffle-buffer-sbs",
+        "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "skip-in-check", "ft-i8-clamp", "ft-weight-qat-start-sb", "sfnn-qat-after-warmup", "teacher-shuffle-buffer-sbs",
         "teacher-shuffle-buffer-batches", "teacher-shuffle-seed", "sfnn-ft-factorizer", "ft-factorizer",
         "sfnn-l1-factorizer", "sfnn-factorizer", "sfnn-init", "sfnn-l1-effective-weight-clip", "cuda-cpp-device", "verbose",
         "all-optim", "sfnn-ft-fp16", "sfnn-ft-fp16-grad", "sfnn-ft-fp16-act", "sfnn-ft-fp16-moments", "sfnn2-ft-clip-interval",
@@ -656,9 +662,12 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
     Ok(())
 }
 
-/// Limited scheduled path used to verify the production scheduler and native
-/// checkpoint integration. It is intentionally not dispatched from the CLI.
-#[allow(dead_code)]
+// A checkpoint stores an epoch-local sb. Include completed epochs even when
+// starting a new process or switching teachers, and count a warmup epoch once.
+fn preceding_superbatches(args: &Args, epoch: usize) -> u64 {
+    (0..epoch).fold(0u64, |n, e| n.saturating_add(configured_epoch_superbatches(args, e) as u64))
+}
+
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
     let cycle = OneCycle::from_args(args)?;
     if let Some(c) = cycle {
@@ -853,6 +862,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut losses = Vec::new();
     let mut last_saved = previous;
     let mut cached_epoch_args: Option<(usize, Args)> = None;
+    let mut preceding_sb = 0u64;
+    let mut last_qat = None;
+    let qat_warmup = if args.sfnn_qat_after_warmup {
+        cycle.ok_or("sfnn_qat_after_warmup requires one-cycle")?.warmup_updates()
+    } else { 0 };
     let mut next_chunk = 0usize;
     let profile_queue = std::env::var_os("BULLETOU_PROFILE_QUEUE").is_some();
     let pin_sparse = queue_depth <= 8 && std::env::var_os("BULLETOU_PAGEABLE_SPARSE").is_none();
@@ -907,8 +921,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             let at = args_at_epoch(args, position.epoch)?;
             let r = runner.as_ref().unwrap();
             r.set_ft_i8_clamp(args.ft_i8_clamp).map_err(|e| e.to_string())?;
-            if args.ft_i8_clamp {
-                eprintln!("  SFNNv20 FT int8 forward: enabled={} scale=256", at.sfnn_qat);
+            if args.ft_weight_qat_start_sb > 1 {
+                preceding_sb = preceding_superbatches(args, position.epoch);
             }
             if cached_epoch_args.as_ref().is_none_or(|(_, previous)| previous.ft_grad_keep != at.ft_grad_keep) {
                 r.set_ft_gradient_sampling(&ctx, at.ft_grad_keep, at.teacher_shuffle_seed).map_err(|e| e.to_string())?;
@@ -916,13 +930,25 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             }
             r.set_ft_half_moments(&ctx, at.sfnn_ft_fp16_moments).map_err(|e| e.to_string())?;
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
-            eprintln!("  SFNN2 epoch {}: fake quantization={}, exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
-                position.epoch, at.sfnn_qat, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
+            eprintln!("  SFNN2 epoch {}: exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
+                position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
             eprintln!("  SFNN2 FT LR multipliers: bucket={} threat={} shared=1 bias=1", at.ft_bucket_lr_mult, at.threat_lr_mult);
             eprintln!("  SFNN2 weight decay: ft={} virtual_ft={} dense={} factorized={} bias=0", at.ft_weight_decay, at.virtual_ft_weight_decay, at.dense_weight_decay, at.factorized_weight_decay);
             cached_epoch_args = Some((position.epoch, at));
         }
         let epoch_args = &cached_epoch_args.as_ref().unwrap().1;
+        let completed = prior_steps + step as u64 - 1;
+        let dense_qat = epoch_args.sfnn_qat && completed >= qat_warmup;
+        let global_sb = preceding_sb.saturating_add(position.superbatch as u64);
+        let ft_qat = dense_qat && global_sb >= args.ft_weight_qat_start_sb;
+        let delay_ft = epoch_args.sfnn_qat && !ft_qat;
+        if last_qat != Some((dense_qat, ft_qat, delay_ft)) {
+            runner.as_ref().unwrap().set_training_ft_qat(!delay_ft);
+            eprintln!("  SFNNv20 epoch {} sb {} batch {}: dense QAT={}, FT QAT={}, FT int8 clamp={}",
+                position.epoch, position.superbatch, position.batch_in_superbatch,
+                dense_qat, ft_qat, epoch_args.sfnn_qat && args.ft_i8_clamp);
+            last_qat = Some((dense_qat, ft_qat, delay_ft));
+        }
         let lr = schedule.lr_for_step(epoch_args, step - 1, identity_args.batch_size);
         let params = RangerUpdateParams {
             radam: scheduled_radam_params(epoch_args, prior_steps + step as u64, lr)?,
@@ -962,10 +988,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
         let (previous, current) = if let Some(transfer) = &transfer {
             unsafe { r.step_overlap_packed24(&ctx, transfer, input, params, loss_kind, output_inv_scale,
-                epoch_args.sfnn_qat, lrs, adamw, bytes, pending_loss, flush) }.map_err(|e| e.to_string())?
+                dense_qat, lrs, adamw, bytes, pending_loss, flush) }.map_err(|e| e.to_string())?
         } else {
             let loss = unsafe { r.step_mean_packed24(&ctx, input, params, loss_kind, output_inv_scale,
-                epoch_args.sfnn_qat, lrs, adamw, bytes) }.map_err(|e| e.to_string())?;
+                dense_qat, lrs, adamw, bytes) }.map_err(|e| e.to_string())?;
             (None, Some(loss))
         };
         if let Some(timers) = &timers {
@@ -2713,6 +2739,24 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
+    #[test]
+    fn one_cycle_qat_warmup_rounds_to_exact_updates() {
+        let cycle = OneCycle { steps: 3662400, peak: 0.000875, warmup: 1.0 / 30.0, div: 25., final_div: 40. };
+        assert_eq!(cycle.warmup_updates(), 20 * 6104);
+        assert_eq!(OneCycle { warmup: 0., ..cycle }.warmup_updates(), 0);
+        assert_eq!(OneCycle { steps: 5108000, warmup: 0.05, ..cycle }.warmup_updates(), 255400);
+    }
+
+    #[test]
+    fn ft_qat_counts_variable_epoch_lengths() {
+        let mut args = Args::try_parse_from(["bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--ft-weight-qat-start-sb", "10", "--superbatches", "4", "--max-epochs", "3"]).unwrap();
+        args.epoch_settings_json = Some(r#"{"superbatches":{"epoch1":4,"epoch2":5}}"#.into());
+        assert_eq!(preceding_superbatches(&args, 1), 0);
+        assert_eq!(preceding_superbatches(&args, 2) + 5, 9);
+        assert_eq!(preceding_superbatches(&args, 3) + 1, args.ft_weight_qat_start_sb);
+    }
+
     #[test]
     fn periodic_ft_clip_uses_global_update_count_across_resume() {
         assert!(!periodic_ft_clip_due(0,16384));

@@ -5629,6 +5629,14 @@ struct Args {
     #[arg(long)]
     ft_i8_clamp: bool,
 
+    /// First global superbatch with SFNNv20 FT QAT (1-based). Dense QAT follows sfnn_qat.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    ft_weight_qat_start_sb: u64,
+
+    /// Suspend both dense and FT training QAT during the One Cycle LR rise.
+    #[arg(long)]
+    sfnn_qat_after_warmup: bool,
+
     /// Training target architecture. Use `KPPT` / `KPP_KKPT` for
     /// KPPT-family targets, or the YaneuraOu Makefile architecture name after
     /// removing `YANEURAOU_ENGINE_`, e.g. `NNUE_halfkp_256x2_32_32` or
@@ -13896,6 +13904,10 @@ fn main() {
         std::process::exit(2);
     });
     let mut args = Args::parse_from(raw_args.clone());
+    if (args.ft_weight_qat_start_sb != 1 || args.sfnn_qat_after_warmup) && !matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
+        eprintln!("error: delayed QAT requires SFNNv20");
+        std::process::exit(2);
+    }
     if args.ft_i8_clamp && !matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
         eprintln!("error: ft_i8_clamp requires SFNNv20 with packed Threat");
         std::process::exit(2);

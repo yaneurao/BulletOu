@@ -60,6 +60,8 @@ __global__ void sfnn2_threat_clip_kernel(float* physical, const float* shared,
 // piece, Threat, EK in that order. Mode 1 is unclipped fake quantization;
 // mode 2 matches the engine's clipped int8 rows and wrapping int16 accumulator.
 __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
+    // Mode 3 keeps the merged weight in the export range without rounding it.
+    if (mode == 3) return isfinite(value) ? fminf(127.f/256.f, fmaxf(-127.f/256.f, value)) : value;
     if (mode == 2) return nearbyintf(fminf(127.0f, fmaxf(-127.0f, value * 256.0f)));
     if (mode == 1) return nearbyintf(value * 256.0f) / 256.0f;
     return value;
@@ -456,7 +458,7 @@ extern "C" int bulletou_sfnn2_packed_prepare_f32_piece_cache(BulletOuCudaCppCont
 }
 
 // Adjacent output columns share each sparse feature-index load.
-template<bool CACHED>
+template<bool CACHED, bool CLIP = false>
 __global__ void sfnn2_packed_ft_accumulate_eight_kernel(const int* indices, const float* weights, const float* bias,
     float* output, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int trailing_padding,
@@ -495,7 +497,7 @@ __global__ void sfnn2_packed_ft_accumulate_eight_kernel(const int* indices, cons
                 if (fallback) {
                     float value = weights[row * width + c];
                     if (shared_piece_rows) value += weights[shared_piece_offset + (row % shared_piece_rows) * width + c];
-                    sum[lane] += sfnn2_packed_weight(value, CACHED ? 1 : 0);
+                    sum[lane] += sfnn2_packed_weight(value, CLIP ? 3 : CACHED ? 1 : 0);
                 }
             }
         } else if (row < piece_rows + 216720) {
@@ -520,13 +522,13 @@ __global__ void sfnn2_packed_ft_accumulate_eight_kernel(const int* indices, cons
                 if (fallback) {
                     float value = weights[threat_offset + threat_row * threat_width + c];
                     if (has_threat_shared) value += weights[shared_threat_offset + sfnn2_threat_pair(threat_row) * threat_width + c];
-                    sum[lane] += sfnn2_packed_weight(value, CACHED ? 1 : 0);
+                    sum[lane] += sfnn2_packed_weight(value, CLIP ? 3 : CACHED ? 1 : 0);
                 }
             }
         } else if (row < piece_rows + 216720 + ek_rows) {
             #pragma unroll
             for (int lane = 0; lane < LANES; ++lane)
-                sum[lane] += sfnn2_packed_weight(weights[ek_offset + (row - piece_rows - 216720) * width + col + lane], CACHED ? 1 : 0);
+                sum[lane] += sfnn2_packed_weight(weights[ek_offset + (row - piece_rows - 216720) * width + col + lane], CLIP ? 3 : CACHED ? 1 : 0);
         } else {
             #pragma unroll
             for (int lane = 0; lane < LANES; ++lane) output[sample * width + col + lane] = NAN;
@@ -596,7 +598,7 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
-        (has_threat_shared != 0 && has_threat_shared != 1) || (fake_quant < 0 || fake_quant > 2) ||
+        (has_threat_shared != 0 && has_threat_shared != 1) || (fake_quant < 0 || fake_quant > 3) ||
         (trailing_padding != 0 && trailing_padding != 1) || (use_piece_cache != 0 && use_piece_cache != 1) ||
         (use_f32_piece_cache != 0 && use_f32_piece_cache != 1) ||
         (use_f32_piece_cache && (fake_quant != 0 || use_piece_cache || use_threat_cache ||
@@ -616,7 +618,13 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
     const bool use_eight = width % 16 == 0 && threat_width % 16 == 0 &&
         ((width == 1536 && threat_width == 512) || std::getenv("BULLETOU_PACKED_FORWARD8") != nullptr) &&
         std::getenv("BULLETOU_PACKED_FORWARD_REFERENCE") == nullptr;
-    if (use_eight && !use_piece_cache && fake_quant == 0) {
+    if (fake_quant == 3 && width % 16 == 0 && threat_width % 16 == 0 &&
+        std::getenv("BULLETOU_PACKED_FORWARD_REFERENCE") == nullptr) {
+        if (block_count_1d(batch * (width / 8), 256, &blocks, "packed FT clipped accumulation")) return -1;
+        sfnn2_packed_ft_accumulate_eight_kernel<false,true><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
+            output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,trailing_padding,
+            nullptr,nullptr);
+    } else if (use_eight && !use_piece_cache && fake_quant == 0) {
         if (block_count_1d(batch * (width / 8), 256, &blocks, "packed FT eight-column accumulation")) return -1;
         if (use_f32_piece_cache)
             sfnn2_packed_ft_accumulate_eight_f32_kernel<<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,

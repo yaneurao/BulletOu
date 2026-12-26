@@ -515,7 +515,7 @@ impl PackedFtRunner {
     }
 
     pub(crate) fn forward_validated(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize) -> Result<&F32Buffer> {
-        unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false, None, false) }
+        unsafe { self.forward_validated_packed24(ctx, first, second, active, None, false, None, false, false) }
     }
 
     // Derive the same transfer length for asynchronous staging and unpacking.
@@ -552,7 +552,7 @@ impl PackedFtRunner {
     /// uniform number of trailing -1 entries in both views. If byte_rows is
     /// enabled, only a byte-aware dense consumer may read the output buffer.
     pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>, staged: bool,
-        norm: Option<&F32Buffer>, byte_rows: bool) -> Result<&F32Buffer> {
+        norm: Option<&F32Buffer>, byte_rows: bool, clip_float: bool) -> Result<&F32Buffer> {
         if byte_rows && (!self.uses_i8_pack() || active > 257) {
             return Err(CudaCppError::message("packed FT byte rows require vectorized int8 QAT"));
         }
@@ -577,7 +577,7 @@ impl PackedFtRunner {
             ctx.synchronize()?;
             self.last_active = active;
         } else { self.upload_indices(ctx, first, second, active)?; }
-        self.forward_uploaded(ctx, norm, byte_rows)
+        self.forward_uploaded(ctx, norm, byte_rows, clip_float)
     }
 
     // Indices stay resident until the next upload. Used immediately after
@@ -585,10 +585,10 @@ impl PackedFtRunner {
     pub(super) fn repeat_integer(&mut self, ctx: &Context, fast: bool) -> Result<&F32Buffer> {
         self.set_fake_quant(fast)?;
         self.byte_pre = false;
-        if fast { self.forward_uploaded(ctx, None, false) } else { self.integer_uploaded(ctx) }
+        if fast { self.forward_uploaded(ctx, None, false, false) } else { self.integer_uploaded(ctx) }
     }
 
-    fn forward_uploaded(&mut self, ctx: &Context, norm: Option<&F32Buffer>, byte_rows: bool) -> Result<&F32Buffer> {
+    fn forward_uploaded(&mut self, ctx: &Context, norm: Option<&F32Buffer>, byte_rows: bool, clip_float: bool) -> Result<&F32Buffer> {
         let active = self.last_active;
         let shape = PackedFtShape { active, ..self.shape };
         if shape.fake_quant && self.i8_clamp {
@@ -613,7 +613,8 @@ impl PackedFtRunner {
             return Ok(&self.output);
         }
         let mut cache_flags = 0;
-        if !shape.fake_quant && shape.batch == 65536 && shape.piece_rows == 73305 &&
+        let clamp_only = clip_float && self.i8_clamp && !shape.fake_quant;
+        if !clamp_only && !shape.fake_quant && shape.batch == 65536 && shape.piece_rows == 73305 &&
             shape.width == 1536 && shape.threat_width == 512 && shape.shared_piece_rows != 0 {
             let mut enabled = 0;
             check(unsafe { bulletou_sfnn2_packed_prepare_f32_piece_cache(ctx.as_ptr(), self.weights.as_ptr(), shape.batch,
@@ -626,8 +627,9 @@ impl PackedFtRunner {
                 shape.piece_rows, shape.width, shape.threat_width, shape.ek_rows, shape.shared_piece_rows,
                 i32::from(shape.threat_factorizer), &mut cache_flags) })?;
         }
-        ft_accumulate_mode_cached(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, i32::from(shape.fake_quant), true, cache_flags)?;
-        ft_accumulate_mode_cached(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, i32::from(shape.fake_quant), true, cache_flags)?;
+        let mode = if clamp_only { 3 } else { i32::from(shape.fake_quant) };
+        ft_accumulate_mode_cached(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, mode, true, cache_flags)?;
+        ft_accumulate_mode_cached(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, mode, true, cache_flags)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, self.shape.fake_quant)?;
         self.ready = true;
         Ok(&self.output)
@@ -1034,6 +1036,32 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn delayed_ft_qat_clips_merged_weights_without_rounding() {
+        let ctx = Context::new(0).unwrap();
+        for tw in [8, 16] {
+            let shape = PackedFtShape { batch: 1, active: 1, width: 16, threat_width: tw,
+                piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: false, fake_quant: false };
+            let mut w = vec![0.0; shape.weight_elements().unwrap()];
+            w[0] = 0.3;
+            w[1] = 0.001;
+            w[16] = -0.7;
+            w[17] = -0.001;
+            w[16 + 216720 * tw] = 0.3;
+            let mut r = PackedFtRunner::new(&ctx, shape, &w, &[0.0001; 16]).unwrap();
+            r.set_i8_clamp(true);
+            unsafe { r.forward_validated_packed24(&ctx, &[0], &[1], 1, None, false, None, false, true) }.unwrap();
+            let limit = 127.0 / 256.0;
+            assert_eq!(&r.first.download(&ctx).unwrap()[..2], &[limit + 0.0001, 0.001 + 0.0001]);
+            assert_eq!(&r.second.download(&ctx).unwrap()[..2], &[-limit + 0.0001, -0.001 + 0.0001]);
+            r.discard_pending();
+            r.set_fake_quant(true).unwrap();
+            r.forward(&ctx, &[0], &[1]).unwrap();
+            assert!(r.uses_i8_pack());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn packed_ranger_fused_norm_matches_separate_steps() {
         compare_packed_norm(false, true);
         compare_packed_norm(true, true);
@@ -1061,7 +1089,7 @@ mod tests {
                     let second = [217232, 217233]; // last Threat and EK
                     let reference = a.forward(&ctx, &first, &second).unwrap().download(&ctx).unwrap();
                     let actual = unsafe { b.forward_validated_packed24(&ctx, &first, &second, 2,
-                        None, false, sums.as_ref(), false) }.unwrap().download(&ctx).unwrap();
+                        None, false, sums.as_ref(), false, false) }.unwrap().download(&ctx).unwrap();
                     assert_eq!(reference, actual);
                     assert!(a.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())
                         .eq(b.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())));
@@ -1869,7 +1897,7 @@ mod tests {
                         r.set_half_gradients(half);
                         r.set_gradient_sampling(&ctx, keep, 42).unwrap();
                         let out = unsafe { r.forward_validated_packed24(&ctx,&a,&b,2,
-                            Some((&pa,&pb)),false,None,bytes) }.unwrap().download(&ctx).unwrap();
+                            Some((&pa,&pb)),false,None,bytes,false) }.unwrap().download(&ctx).unwrap();
                         let out = if bytes {
                             out[..width*s.batch/4].iter().flat_map(|v| v.to_bits().to_le_bytes())
                                 .map(|v| f32::from(v)/128.).collect()

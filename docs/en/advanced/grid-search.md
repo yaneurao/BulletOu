@@ -30,6 +30,12 @@ python .\scripts\grid_search.py `
 
 Each condition trains for one epoch of 32 SB. The source JSON is not modified. Precedence is common JSON < CLI overrides < explicit `--grid superbatches ...`. With both `--max-epochs` and `--epochs`, the former sets the training endpoint and the latter selects report epochs; report epochs beyond the endpoint are rejected. Without `--max-epochs`, `--epochs` retains its existing train-through-maximum behavior. Overrides also apply on `--resume`, including shortening the training endpoint. Saved checkpoints and original settings are retained. Repeat the arguments on resume to retain the overrides.
 
+## SFNNv20 QAT
+
+Set `"sfnn_qat": true, "sfnn_qat_after_warmup": true` to suspend both dense and FT QAT during the One Cycle LR rise. The latter option defaults to false. QAT starts after the global update count reaches the cycle length times `lr_warmup_pct`, rounded to the nearest whole update. With 600 superbatches and a fraction of 1/30, it starts at superbatch 21. Resume uses the saved update count. When `ft_weight_qat_start_sb` is also set, FT QAT waits for both conditions.
+
+For SFNNv20, `"sfnn_qat": true, "ft_weight_qat_start_sb": 10` starts dense QAT immediately and FT QAT at global superbatch 10. The index starts at 1 (the default), includes epoch 0 warmup and continues across epochs, teacher changes and resume. With `ft_i8_clamp: true`, floating-point training still clips merged FT weights to ±127/256 before FT QAT starts. Setting `sfnn_qat: false` disables both for that epoch. Quantized validation always uses integer inference.
+
 ## Verbose saturation diagnostics
 
 Training hides `[qstats]` / `[qstats-unit]` console lines by default. Use `python .\scripts\grid_search.py ... --verbose` to pass `--verbose` to BulletOu. Direct training also accepts `--verbose`, or `"verbose": true` in its settings JSON.

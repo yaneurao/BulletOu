@@ -110,6 +110,7 @@ pub struct Runner {
     pair_effective_l1: Option<(F32Buffer, F32Buffer)>,
     optimizer: Vec<RefCell<RangerParamState>>,
     ft_half_moments: RefCell<Option<FtHalfMoments>>,
+    train_ft_qat: Cell<bool>,
     ft_half_gradients: Cell<bool>,
     transpose_ft: bool,
     ft_half_counts: Cell<[u64; 2]>,
@@ -249,6 +250,7 @@ impl Runner {
             pair_effective_l1: None,
             optimizer,
             ft_half_moments: RefCell::new(None),
+            train_ft_qat: Cell::new(true),
             ft_half_gradients: Cell::new(false),
             transpose_ft: batch == 65_536 && matches!(width, 1024 | 1536 | 2048 | 2304),
             ft_half_counts: Cell::new([0; 2]),
@@ -293,6 +295,11 @@ impl Runner {
     }
 
     pub fn has_packed_ft(&self) -> bool { self.packed_ft.is_some() }
+
+    /// Gate FT rounding for training only. Validation always uses its requested mode.
+    pub fn set_training_ft_qat(&self, enabled: bool) {
+        self.train_ft_qat.set(enabled);
+    }
 
     pub fn set_ft_i8_clamp(&self, enabled: bool) -> Result<()> {
         if let Some(packed) = &self.packed_ft {
@@ -689,10 +696,11 @@ impl Runner {
         self.buckets.upload(ctx, batch.buckets)?;
         self.targets.upload(ctx, batch.targets)?;
         self.entry.upload(ctx, batch.entry_weights)?;
-        if qat && self.packed_ft.is_none() {
+        let ft_qat = qat && self.train_ft_qat.get();
+        if ft_qat && self.packed_ft.is_none() {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
         }
-        let eligible_float_cache = !qat && self.transpose_ft && self.batch >= 1024
+        let eligible_float_cache = !ft_qat && self.transpose_ft && self.batch >= 1024
             && self.factorizer.is_some_and(|f| matches!(f.base, 73_305 | 74_601 | 290_025 | 291_321))
             && std::env::var_os("BULLETOU_SFNN2_FLOAT_FT_CACHE_REFERENCE").is_none()
             && std::env::var_os("BULLETOU_SFNN2_FLOAT_FT_FORWARD_REFERENCE").is_none();
@@ -704,10 +712,10 @@ impl Runner {
             }
             if float_cache.is_none() { self.float_ft_cache_unavailable.set(true); }
         }
-        if qat { *float_cache = None; self.float_ft_cache_unavailable.set(false); }
+        if ft_qat { *float_cache = None; self.float_ft_cache_unavailable.set(false); }
         let use_float_cache = eligible_float_cache && float_cache.is_some();
         let transpose = self.transpose_ft;
-        let fused_transpose = self.packed_ft.is_none() && qat && transpose && self.width % 128 == 0
+        let fused_transpose = self.packed_ft.is_none() && ft_qat && transpose && self.width % 128 == 0
             && (std::env::var_os("BULLETOU_SFNN2_FT_FUSED_TRANSPOSE").is_some()
                 || [
                     "BULLETOU_SFNN2_FT_FUSED_TRANSPOSE_REFERENCE",
@@ -717,7 +725,7 @@ impl Runner {
                 ].iter().all(|name| std::env::var_os(name).is_none()));
         let packed_transpose = transpose && self.packed_ft.is_some()
             && std::env::var_os("BULLETOU_PACKED_LAYOUT_REFERENCE").is_none();
-        let direct_rows = packed_transpose && qat && self.width % 128 == 0 && self.batch <= 65536
+        let direct_rows = packed_transpose && ft_qat && self.width % 128 == 0 && self.batch <= 65536
             && self.shared_l1(false).is_none() && std::env::var_os("BULLETOU_QAT_DOT_REFERENCE").is_none();
         // Only pass partial sums produced by this forward. Packed weights
         // stay unchanged until step_with_norm, including across dense updates.
@@ -726,7 +734,7 @@ impl Runner {
         let mut byte_rows = false;
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
-            packed.set_fake_quant(qat)?;
+            packed.set_fake_quant(ft_qat)?;
             // Very narrow matrices lack enough independent columns to
             // hide the latency of walking all rows in the fused kernel.
             if norm_rate != 0.0 && packed.uses_i8_pack() && self.width >= 512
@@ -739,7 +747,7 @@ impl Runner {
             byte_rows = direct_rows && packed.uses_i8_pack() && active <= 257
                 && std::env::var_os("BULLETOU_FT_OUTPUT_REFERENCE").is_none();
             let output = unsafe { packed.forward_validated_packed24(ctx, batch.stm, batch.nstm,
-                active, packed24, staged, norm, byte_rows)? };
+                active, packed24, staged, norm, byte_rows, !self.train_ft_qat.get())? };
             if packed_transpose {
                 if !direct_rows {
                     sfnn2_dense::transpose_ft(ctx, output, &self.ft_upstream, self.batch, self.width)?;
@@ -759,10 +767,10 @@ impl Runner {
             self.active,
             self.rows,
             self.width,
-            if qat { 2 } else { 0 },
+            if ft_qat { 2 } else { 0 },
             self.factorizer,
-            if qat { Some(&self.ft_cache) } else if use_float_cache { float_cache.as_ref() } else { None },
-            qat.then_some(&self.quant_ft),
+            if ft_qat { Some(&self.ft_cache) } else if use_float_cache { float_cache.as_ref() } else { None },
+            ft_qat.then_some(&self.quant_ft),
             false,
             fused_transpose,
         )?; }
@@ -852,7 +860,7 @@ impl Runner {
             &self.nstm,
             &self.weights[0],
             &self.weights[1],
-            if transpose && !qat { &self.ft_upstream } else { &self.ft_out },
+            if transpose && !ft_qat { &self.ft_upstream } else { &self.ft_out },
             Some(sfnn2_ft::Gradients {
                 upstream: ft_gradient,
                 weights: &self.gradients[0],
@@ -862,10 +870,10 @@ impl Runner {
             self.active,
             self.rows,
             self.width,
-            if qat { 2 } else { 0 },
+            if ft_qat { 2 } else { 0 },
             self.factorizer,
             if use_float_cache { float_cache.as_ref() } else { Some(&self.ft_cache) },
-            qat.then_some(&self.quant_ft),
+            ft_qat.then_some(&self.quant_ft),
             self.ft_half_gradients.get(),
         )?; }
         if self.pair_effective_l1.is_some() {

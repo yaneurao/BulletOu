@@ -32,6 +32,12 @@ python .\scripts\grid_search.py `
 
 各条件を1epoch・32SBで学習します。元のJSONは変更しません。優先順位は共通JSON < 上記のCLI上書き < 明示的な `--grid superbatches ...` です。`--max-epochs` と `--epochs` の併用時、前者が学習終了epoch、後者が集計対象です（終了epochを超える指定はエラー）。`--max-epochs` 未指定時の `--epochs` は従来通り最大値まで学習します。`--resume` にも適用され、終了epochの短縮もできます。保存済みのcheckpointや元の設定は保持します。再開時の上書きを維持するには同じ引数を指定してください。
 
+## SFNNv20 QAT
+
+One Cycleの学習率が上がる間だけFT・Denseの両方のQATを止める場合は `"sfnn_qat": true, "sfnn_qat_after_warmup": true` を指定します。既定値は `false` です。全更新数に `lr_warmup_pct` を掛け、最も近い整数に丸めた回数が終わった次の更新からQATを使います。例えば600sbで割合が1/30なら、sb 21の先頭からです。再開時は保存済みの累計更新数を使います。`ft_weight_qat_start_sb` も指定すると、FTは両方の条件を満たした時点で有効になります。
+
+SFNNv20で `"sfnn_qat": true, "ft_weight_qat_start_sb": 10` を指定すると、Denseは最初からQATを使い、FTは累計sb 1〜9で浮動小数点、sb 10からQATを使います。開始番号は1始まりで既定値は1です。epoch 0のwarmupも数え、epoch変更・教師変更・再開で数え直しません。`ft_i8_clamp: true` なら遅延中も合成後のFT重みを±127/256に制限します。`sfnn_qat: false` のepochは両方とも無効です。qvalidは常に整数推論です。
+
 ## 飽和率の詳細表示
 
 通常は学習中の `[qstats]` / `[qstats-unit]` をコンソールに表示しません。表示したいときは `python .\scripts\grid_search.py ... --verbose` を指定してください。子プロセスのBulletOuに `--verbose` を渡します。本体を直接起動するときも `--verbose`、学習JSONでは `"verbose": true` を指定できます。

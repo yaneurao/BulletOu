@@ -294,6 +294,17 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
 
 
 def check_settings(settings: dict) -> None:
+    if type(settings.get("sfnn_qat_after_warmup", False)) is not bool:
+        raise ValueError("sfnn_qat_after_warmup must be true/false")
+    if settings.get("sfnn_qat_after_warmup") and (
+        settings.get("lr_schedule") != "one-cycle"
+        or not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_"))
+    ):
+        raise ValueError("sfnn_qat_after_warmup requires SFNNv20 with one-cycle")
+    if "ft_weight_qat_start_sb" in settings:
+        positive_int(settings, "ft_weight_qat_start_sb")
+        if not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_")):
+            raise ValueError("ft_weight_qat_start_sb requires SFNNv20")
     if type(settings.get("ft_i8_clamp", False)) is not bool:
         raise ValueError("ft_i8_clamp must be true/false")
     if settings.get("ft_i8_clamp") and not (
