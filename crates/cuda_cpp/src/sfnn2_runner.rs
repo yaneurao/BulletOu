@@ -5,7 +5,7 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 unsafe extern "C" {
-    fn bulletou_sfnn2_float_cache_fits(ctx: *mut ffi::BulletOuCudaCppContext, cache_bytes: usize) -> i32;
+    pub(super) fn bulletou_sfnn2_float_cache_fits(ctx: *mut ffi::BulletOuCudaCppContext, cache_bytes: usize) -> i32;
     fn bulletou_sfnn2_loss_sum(ctx: *mut ffi::BulletOuCudaCppContext,
         samples: *mut ffi::BulletOuCudaCppF32Buffer, sum: *mut ffi::BulletOuCudaCppF32Buffer,
         mean: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize) -> i32;
@@ -737,7 +737,7 @@ impl Runner {
             packed.set_fake_quant(ft_qat)?;
             // Very narrow matrices lack enough independent columns to
             // hide the latency of walking all rows in the fused kernel.
-            if norm_rate != 0.0 && packed.uses_i8_pack() && self.width >= 512
+            if norm_rate != 0.0 && (packed.uses_i8_pack() || packed.prepare_float_pack(ctx, !self.train_ft_qat.get())) && self.width >= 512
                 && (self.width >= 1024 || packed.shape().threat_width >= 256)
                 && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none() {
                 if scratch.is_none() { *scratch = Some(F32Buffer::new(ctx, self.width * 256)?); }

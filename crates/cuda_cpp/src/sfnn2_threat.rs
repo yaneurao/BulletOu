@@ -91,12 +91,12 @@ unsafe extern "C" {
     fn bulletou_sfnn2_threat_clip_packed(ctx: *mut ffi::BulletOuCudaCppContext,
         packed: *mut ffi::BulletOuCudaCppF32Buffer, first: usize, rows: usize, width: usize,
         threat_width: usize, physical_offset: usize, shared_offset: usize, has_shared: i32) -> i32;
-    fn bulletou_sfnn2_i8_forward(ctx: *mut ffi::BulletOuCudaCppContext,
+    fn bulletou_sfnn2_clipped_forward(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer, bias: *mut ffi::BulletOuCudaCppF32Buffer,
         out: *mut ffi::BulletOuCudaCppF32Buffer, cache: *mut ffi::BulletOuCudaCppF32Buffer, first: *mut ffi::BulletOuCudaCppI32Buffer,
         second: *mut ffi::BulletOuCudaCppI32Buffer, a: *mut ffi::BulletOuCudaCppF32Buffer, b: *mut ffi::BulletOuCudaCppF32Buffer,
         batch: usize, active: usize, width: usize, tw: usize, pieces: usize, ek: usize, shared: usize, factor: i32, bytes: i32,
-        sums: *mut ffi::BulletOuCudaCppF32Buffer, byte_rows: i32) -> i32;
+        sums: *mut ffi::BulletOuCudaCppF32Buffer, byte_rows: i32, float_bits: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_accumulate(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, weights: *mut ffi::BulletOuCudaCppF32Buffer,
         bias: *mut ffi::BulletOuCudaCppF32Buffer, output: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -207,7 +207,8 @@ pub struct PackedFtRunner {
     byte_pre_enabled: bool,
     // Layout of first/second for the pending backward, fixed at forward.
     byte_pre: bool,
-    i8_cache: Option<F32Buffer>,
+    clipped_cache: Option<F32Buffer>,
+    half_forward: bool,
     sampling: Option<(f32, u64, F32Buffer, I32Buffer)>,
     half_counts: [u64; 2],
     last_active: usize,
@@ -270,6 +271,25 @@ impl PackedFtSnapshot {
 }
 
 impl PackedFtRunner {
+    // Allocate before requesting fused norm sums: the fallback must compute
+    // norms separately when there is insufficient space for a FP32 copy.
+    pub(super) fn prepare_float_pack(&mut self, ctx: &Context, clip_float: bool) -> bool {
+        let s = self.shape;
+        if !clip_float || s.fake_quant || !self.i8_forward_available() || s.width % 128 != 0 || s.batch < 4096 {
+            return false;
+        }
+        let n = (s.piece_rows+s.ek_rows)*s.width + 216720*s.threat_width;
+        let n = if self.half_forward && self.half_gradients { n/2 } else { n };
+        if self.clipped_cache.as_ref().is_some_and(|b| b.len() >= n) { return true; }
+        if std::env::var_os("BULLETOU_PACKED_FORWARD_REFERENCE").is_some() ||
+            unsafe { super::sfnn2_runner::bulletou_sfnn2_float_cache_fits(ctx.as_ptr(), n * 4) } == 0 { return false; }
+        self.clipped_cache = F32Buffer::new(ctx, n).ok();
+        if self.clipped_cache.is_some() && self.half_forward && self.half_gradients {
+            eprintln!("  SFNNv20 FT forward cache=FP16 (FP32 master and accumulation)");
+        }
+        self.clipped_cache.is_some()
+    }
+
     pub(super) fn uses_i8_pack(&self) -> bool {
         self.shape.fake_quant && self.i8_forward_available()
     }
@@ -301,7 +321,7 @@ impl PackedFtRunner {
 
     pub(crate) fn set_i8_clamp(&mut self, enabled: bool) {
         self.i8_clamp = enabled;
-        if !enabled { self.i8_cache = None; }
+        if !enabled { self.clipped_cache = None; }
     }
 
     pub fn set_fake_quant(&mut self, enabled: bool) -> Result<()> {
@@ -334,7 +354,9 @@ impl PackedFtRunner {
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
             half_moments: None, live_moments: None, active_rows: None, half_gradients: false, i8_clamp: false,
             byte_pre_enabled: std::env::var_os("BULLETOU_FT_PRE_REFERENCE").is_none(),
-            byte_pre: false, i8_cache: None, sampling: None, half_counts: [0; 2], last_active: shape.active,
+            byte_pre: false, clipped_cache: None,
+            half_forward: std::env::var("BULLETOU_FT_FORWARD_FP16").as_deref() == Ok("1"),
+            sampling: None, half_counts: [0; 2], last_active: shape.active,
             ready: false, gradient_ready: false, gradients_cleared: false, optimizer_step: 0, optimizer_kind: None,
         })
     }
@@ -556,7 +578,9 @@ impl PackedFtRunner {
         if byte_rows && (!self.uses_i8_pack() || active > 257) {
             return Err(CudaCppError::message("packed FT byte rows require vectorized int8 QAT"));
         }
-        if norm.is_some() && !self.uses_i8_pack() { return Err(CudaCppError::message("FT norm cache requires int8 pack")); }
+        if norm.is_some() && !self.uses_i8_pack() && !self.prepare_float_pack(ctx, clip_float) {
+            return Err(CudaCppError::message("FT norm cache requires packed forward"));
+        }
         if self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT has unapplied gradients"));
         }
@@ -591,22 +615,24 @@ impl PackedFtRunner {
     fn forward_uploaded(&mut self, ctx: &Context, norm: Option<&F32Buffer>, byte_rows: bool, clip_float: bool) -> Result<&F32Buffer> {
         let active = self.last_active;
         let shape = PackedFtShape { active, ..self.shape };
-        if shape.fake_quant && self.i8_clamp {
+        let float_pack = self.prepare_float_pack(ctx, clip_float);
+        let float_bits = if !float_pack { 0 } else if self.half_forward && self.half_gradients { 16 } else { 32 };
+        if float_pack || (shape.fake_quant && self.i8_clamp) {
             if shape.width % 8 == 0 && shape.threat_width % 8 == 0 {
                 let n = (shape.piece_rows + shape.ek_rows) * shape.width + 216720 * shape.threat_width;
-                if self.i8_cache.is_none() { self.i8_cache = Some(F32Buffer::new(ctx, n / 4)?); }
-                self.byte_pre = active <= 257 && self.byte_pre_enabled;
-                check(unsafe { bulletou_sfnn2_i8_forward(ctx.as_ptr(), self.weights.as_ptr(), self.bias.as_ptr(),
-                    self.output.as_ptr(), self.i8_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
+                if self.clipped_cache.is_none() { self.clipped_cache = Some(F32Buffer::new(ctx, n / 4)?); }
+                self.byte_pre = !float_pack && active <= 257 && self.byte_pre_enabled;
+                check(unsafe { bulletou_sfnn2_clipped_forward(ctx.as_ptr(), self.weights.as_ptr(), self.bias.as_ptr(),
+                    self.output.as_ptr(), self.clipped_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
                     self.first.as_ptr(), self.second.as_ptr(), shape.batch, active, shape.width, shape.threat_width,
                     shape.piece_rows, shape.ek_rows, shape.shared_piece_rows, i32::from(shape.threat_factorizer),
-                    i32::from(self.byte_pre), norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), i32::from(byte_rows)) })?;
+                    i32::from(self.byte_pre), norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), i32::from(byte_rows), float_bits) })?;
             } else {
                 // The scalar engine path handles non-vector-aligned Threat widths.
                 ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, 2, true)?;
                 ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, 2, true)?;
             }
-            if shape.width % 8 != 0 || shape.threat_width % 8 != 0 || active > 257 {
+            if shape.width % 8 != 0 || shape.threat_width % 8 != 0 || (!float_pack && active > 257) {
                 activate(ctx, &self.first, &self.second, &self.output, shape.batch, shape.width, true)?;
             }
             self.ready = true;
@@ -1036,6 +1062,74 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn delayed_ft_qat_cached_columns_match_reference() {
+        let ctx = Context::new(0).unwrap();
+        for (width, tw, factor) in [(256, 56, true), (128, 128, false)] {
+            let s = PackedFtShape { batch: 4097, active: 4, width, threat_width: tw, piece_rows: 5,
+                ek_rows: 1, shared_piece_rows: 1, threat_factorizer: factor, fake_quant: false };
+            let w: Vec<_> = (0..s.weight_elements().unwrap()).map(|i| ((i*37 % 101) as f32 - 50.0)*0.0123).collect();
+            let mut r = PackedFtRunner::new(&ctx, s, &w, &vec![0.013; width]).unwrap();
+            r.set_i8_clamp(true);
+            let rows: Vec<_> = (0..s.batch as i32).flat_map(|i| [i%5, 5+i, 216725, if i%2 == 0 { -1 } else { 216724 }]).collect();
+            unsafe { r.forward_validated_packed24(&ctx, &rows, &rows, 4, None, false, None, false, true) }.unwrap();
+            assert!(r.clipped_cache.is_some());
+            let activated = r.output.download(&ctx).unwrap();
+            activate(&ctx, &r.first, &r.second, &r.output, s.batch, width, false).unwrap();
+            assert_eq!(activated, r.output.download(&ctx).unwrap());
+            r.discard_pending();
+            let sums = F32Buffer::new(&ctx, width * 256).unwrap();
+            unsafe { r.forward_validated_packed24(&ctx, &rows, &rows, 4, None, false, Some(&sums), false, true) }.unwrap();
+            assert_eq!(activated, r.output.download(&ctx).unwrap());
+            let reference = F32Buffer::new(&ctx, s.batch * width).unwrap();
+            ft_accumulate_mode(&ctx, &r.first_indices, &r.weights, &r.bias, &reference, s, 3, true).unwrap();
+            let expected = reference.download(&ctx).unwrap();
+            let actual = r.first.download(&ctx).unwrap();
+            assert!(actual.iter().zip(expected).all(|(a,b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn delayed_ft_qat_half_cache_rounds_only_merged_weights() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 4096, active: 2, width: 128, threat_width: 8, piece_rows: 1,
+            ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+        let mut w = vec![0.; s.weight_elements().unwrap()];
+        let shared = 128 + 216720*8;
+        // 0.25 plus 0.625 ulp rounds up after merging. 0.75 is clipped.
+        w[0] = 0.25;
+        w[shared] = 0.625/4096.;
+        w[1] = 0.75;
+        w[128] = -0.125;
+        w[shared+128] = -0.625/8192.;
+        w[128+4] = 0.25;
+        let mut r = PackedFtRunner::new(&ctx, s, &w, &[0.00001;128]).unwrap();
+        r.set_i8_clamp(true);
+        r.half_forward = true;
+        r.set_half_gradients(true);
+        let rows = [0,1].repeat(s.batch);
+        let sums = F32Buffer::new(&ctx, 128*256).unwrap();
+        for norm in [None, Some(&sums)] {
+            unsafe { r.forward_validated_packed24(&ctx,&rows,&rows,2,None,false,norm,false,true) }.unwrap();
+            let pre = r.first.download(&ctx).unwrap();
+            assert_eq!(pre[0], (0.00001f32+(0.25+1./4096.))-(0.125+1./8192.));
+            assert_eq!(pre[1], 0.00001f32+127./256.);
+            assert_eq!(pre[64], 0.00001f32+0.25);
+            assert_eq!(pre[4], 0.00001f32);
+            r.discard_pending();
+        }
+        assert_eq!(r.weights.download(&ctx).unwrap(),w);
+        r.set_half_gradients(false);
+        unsafe { r.forward_validated_packed24(&ctx,&rows,&rows,2,None,false,None,false,true) }.unwrap();
+        assert_eq!(r.first.download(&ctx).unwrap()[0], (0.00001f32+(0.25+0.625/4096.))-(0.125+0.625/8192.));
+        r.discard_pending();
+        r.set_fake_quant(true).unwrap();
+        r.forward(&ctx,&rows,&rows).unwrap();
+        assert!(r.uses_i8_pack());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn delayed_ft_qat_clips_merged_weights_without_rounding() {
         let ctx = Context::new(0).unwrap();
         for tw in [8, 16] {
@@ -1091,8 +1185,8 @@ mod tests {
                     let actual = unsafe { b.forward_validated_packed24(&ctx, &first, &second, 2,
                         None, false, sums.as_ref(), false, false) }.unwrap().download(&ctx).unwrap();
                     assert_eq!(reference, actual);
-                    assert!(a.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())
-                        .eq(b.i8_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())));
+                    assert!(a.clipped_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())
+                        .eq(b.clipped_cache.as_ref().unwrap().download(&ctx).unwrap().iter().map(|v| v.to_bits())));
                     a.discard_pending();
                     b.discard_pending();
                 }

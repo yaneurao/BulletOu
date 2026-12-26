@@ -698,3 +698,15 @@ SFNNv20のpacked Threat経路では、`"ft_grad_keep": 0.5` のように指定�
 乱数は `teacher_shuffle_seed` とoptimizer更新回数から決めます。局面を間引くため、速度と学習結果への影響は実際の設定で確認してください。`all_optim` のtrueとfalseに対応します。Threat部分幅またはThreat factorizerを指定しない経路では、1.0以外は指定できません。
 
 epochごとに変更する場合、例えば `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}` と指定します。epoch 1と2は全局面、epoch 3以降は平均50%を使います。checkpointから再開した場合も、再開するepochの設定が適用されます。
+
+### QAT開始前のFTキャッシュ
+
+SFNNv20のpacked Threatで `ft_i8_clamp` を有効にし、FTのQATを遅らせる場合、学習時に共有成分を合成して範囲を制限した重みをキャッシュします。対象はバッチサイズ4,096以上、FT幅が128の倍数、Threat幅が8の倍数の場合です。GPUメモリに余裕がない場合は従来の加算に戻ります。
+
+既定のキャッシュはFP32です。`all_optim` などでFT勾配をFP16にしている場合、学習開始前にPowerShellで次のように指定すると、キャッシュもFP16になります。
+
+```powershell
+$env:BULLETOU_FT_FORWARD_FP16 = "1"
+```
+
+使用開始時に `FT forward cache=FP16` と表示されます。元の重み、bias、加算はFP32のままです。丸めで学習結果が変わる可能性があります。FTのQAT開始後はint8経路に切り替わります。環境変数はcheckpointに保存されません。再開時にも同じ指定を使ってください。解除するには `Remove-Item Env:BULLETOU_FT_FORWARD_FP16` を実行します。

@@ -683,3 +683,15 @@ For the SFNNv20 packed Threat path, `"ft_grad_keep": 0.5` enables tatara-style s
 The draw is determined by `teacher_shuffle_seed` and the optimizer step. Check both speed and training quality for your settings. Both values of `all_optim` are supported. Values below 1.0 require a Threat width or Threat factorizer.
 
 To change the target at an epoch boundary, use `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}`. The active epoch's value is also applied when resuming a checkpoint.
+
+### FT cache before QAT
+
+When SFNNv20 packed Threat training delays FT QAT with `ft_i8_clamp` enabled, the trainer caches merged, clipped weights for the forward pass. This requires at least 4,096 positions per batch, an FT width divisible by 128 and a Threat width divisible by 8. The trainer falls back to direct accumulation if GPU memory is tight.
+
+The cache defaults to FP32. When FP16 FT gradients are enabled, for example with `all_optim`, you can also enable FP16 caching in PowerShell before starting training.
+
+```powershell
+$env:BULLETOU_FT_FORWARD_FP16 = "1"
+```
+
+Look for `FT forward cache=FP16` at startup. Master weights, biases and accumulation remain FP32. Rounding can change training results. FT QAT switches to the int8 path. Checkpoints do not store the environment variable, so set it again when resuming in another shell. To disable it, run `Remove-Item Env:BULLETOU_FT_FORWARD_FP16`.

@@ -67,11 +67,27 @@ __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
     return value;
 }
 
-// Build a per-update int8 copy after adding the shared rows. The optimizer
+// Build a per-update clipped copy after adding the shared rows. The optimizer
 // continues to own the original FP32 weights and gradients.
 // Widths are multiples of eight. Use four weights per thread and
 // compute the shared-row address only once per vector.
-__global__ void sfnn2_pack_i8(const float4* weights, char4* cache,
+struct alignas(8) Sfnn2ForwardHalf4 { __half2 lo, hi; };
+
+template<typename Output>
+__device__ __forceinline__ Output sfnn2_forward_copy(float4 x) {
+    if constexpr (std::is_same_v<Output,char4>) {
+        const auto q = [](float v) { return static_cast<signed char>(sfnn2_packed_weight(v,2)); };
+        return make_char4(q(x.x), q(x.y), q(x.z), q(x.w));
+    } else {
+        const auto clip = [](float v) { return sfnn2_packed_weight(v,3); };
+        if constexpr (std::is_same_v<Output,float4>)
+            return make_float4(clip(x.x),clip(x.y),clip(x.z),clip(x.w));
+        else return Sfnn2ForwardHalf4{__floats2half2_rn(clip(x.x),clip(x.y)),__floats2half2_rn(clip(x.z),clip(x.w))};
+    }
+}
+
+template<typename Output>
+__global__ void sfnn2_pack_forward(const float4* weights, Output* cache,
     size_t pieces, size_t threats, size_t ek, size_t shared, size_t tw, bool factor) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t physical = pieces + threats + ek;
@@ -83,16 +99,58 @@ __global__ void sfnn2_pack_i8(const float4* weights, char4* cache,
         const float4 y = weights[physical + j];
         x.x += y.x; x.y += y.y; x.z += y.z; x.w += y.w;
     }
-    const auto q = [](float value) { return static_cast<signed char>(sfnn2_packed_weight(value, 2)); };
-    cache[i] = make_char4(q(x.x), q(x.y), q(x.z), q(x.w));
+    cache[i] = sfnn2_forward_copy<Output>(x);
+}
+
+// Each warp visits the same pair of 64-column stripes across the batch.
+// Keep both FP32 sums in feature order and emit the activation directly.
+template<typename Pair>
+__global__ void sfnn2_sum_clipped_pairs(const int* __restrict__ indices, const Pair* __restrict__ cache,
+    const float2* bias, float2* pre, float2* out, unsigned side, unsigned batch, unsigned active,
+    unsigned w, unsigned tw, unsigned pieces, unsigned ek) {
+    const unsigned sample = blockIdx.x * 8 + threadIdx.x / 32;
+    if (sample >= batch) return;
+    const unsigned lane = threadIdx.x % 32, col = blockIdx.y * 32 + lane;
+    const unsigned half = w/2, th = tw/2;
+    float2 x = bias[col], y = bias[col+half];
+    const int* rows = indices + sample * active;
+    int index = -1;
+    #pragma unroll 4
+    for (unsigned j = 0; j < active; ++j) {
+        if (j%32 == 0) index = j+lane<active ? rows[j+lane] : -1;
+        const int id = __shfl_sync(0xffffffffu,index,j%32);
+        if (id < 0) break;
+        const unsigned row = id;
+        unsigned offset, delta = half;
+        if (row < pieces) offset = row * w + col;
+        else if (row < pieces + 216720) {
+            if (col >= th) continue;
+            offset = pieces*w + (row-pieces)*tw + col;
+            delta = th;
+        } else if (row < pieces + 216720 + ek) offset = pieces*w + 216720*tw + (row-pieces-216720)*w + col;
+        else { x = y = make_float2(NAN,NAN); break; }
+        const auto load = [&](unsigned i) {
+            if constexpr (std::is_same_v<Pair,float2>) return cache[i];
+            else return __half22float2(cache[i]);
+        };
+        const float2 a = load(offset), b = load(offset+delta);
+        x.x += a.x; x.y += a.y; y.x += b.x; y.y += b.y;
+    }
+    pre[sample*w+col] = x;
+    pre[sample*w+col+half] = y;
+    const auto act = [](float a, float b) {
+        return isfinite(a) && isfinite(b) ? fminf(255.f/256.f,fmaxf(0.f,a))*fminf(255.f/256.f,fmaxf(0.f,b)) : NAN;
+    };
+    out[sample*w+side*half+col] = make_float2(act(x.x,y.x),act(x.y,y.y));
 }
 
 namespace sfnn2_norm {
 constexpr unsigned Parts = 256;
 
 // Follow Layout::partial's row order exactly. Norms use the original FP32
-// parameters; only the int8 training cache includes the shared row.
-__global__ void pack_reduce(const float4* w, char4* cache, float4* partial,
+// parameters; only the training cache includes the shared row.
+template<typename Output>
+__global__ void pack_reduce(const float4* w, Output* cache, float4* partial,
     unsigned width, unsigned tw, unsigned pieces, unsigned ek, unsigned shared, bool factor) {
     const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= width) return;
@@ -107,8 +165,7 @@ __global__ void pack_reduce(const float4* w, char4* cache, float4* partial,
         sum.z += x.z*x.z; sum.w += x.w*x.w;
     };
     const auto store = [&](size_t i, float4 x, float4 y) {
-        const auto q = [](float v) { return static_cast<signed char>(sfnn2_packed_weight(v,2)); };
-        cache[i] = make_char4(q(x.x+y.x),q(x.y+y.y),q(x.z+y.z),q(x.w+y.w));
+        cache[i] = sfnn2_forward_copy<Output>(make_float4(x.x+y.x,x.y+y.y,x.z+y.z,x.w+y.w));
     };
     #pragma unroll 4
     for (unsigned r=part; r<pieces; r+=Parts) {
@@ -259,35 +316,51 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
     else out[sample*w+side*half+col] = make_float4(result[0]/128.f,result[1]/128.f,result[2]/128.f,result[3]/128.f);
 }
 
-extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
+extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
     BulletOuCudaCppF32Buffer* bias, BulletOuCudaCppF32Buffer* output, BulletOuCudaCppF32Buffer* cache,
     BulletOuCudaCppI32Buffer* first, BulletOuCudaCppI32Buffer* second,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b,
     size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor, int bytes,
-    BulletOuCudaCppF32Buffer* norm, int byte_rows) {
-    if ((byte_rows && active > 257) || !ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
+    BulletOuCudaCppF32Buffer* norm, int byte_rows, int float_bits) {
+    if ((float_bits != 0 && float_bits != 16 && float_bits != 32) || (float_bits && (byte_rows || bytes || width%128)) || (byte_rows && active > 257) || !ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
         width % 8 || !tw || tw > width || tw % 8 || !pieces || pieces > 783280 || ek > 783280 - pieces ||
         shared > 1000000 || (factor != 0 && factor != 1) || set_context_device(ctx)) return fail_message("invalid int8 FT shape");
     const size_t n = (pieces + ek) * width + 216720 * tw;
     if (validate_buffer(ctx, weights, n + shared * width + (factor ? 324 * tw : 0), "int8 FT weights") ||
-        validate_buffer(ctx, bias, width, "int8 FT bias") || validate_buffer(ctx, cache, n/4, "int8 FT cache") ||
+        validate_buffer(ctx, bias, width, "int8 FT bias") || validate_buffer(ctx, cache, float_bits ? n*float_bits/32 : n/4, "clipped FT cache") ||
         validate_i32_buffer(ctx, first, batch*active, "int8 FT first") ||
         validate_i32_buffer(ctx, second, batch*active, "int8 FT second") ||
         validate_buffer(ctx, a, batch*width, "int8 FT output") || validate_buffer(ctx, b, batch*width, "int8 FT output")) return -1;
     if (validate_buffer(ctx, output, batch*width, "int8 FT activation")) return -1;
     if (norm) {
         if (validate_buffer(ctx,norm,width*sfnn2_norm::Parts,"FT pack norm partials")) return -1;
-        sfnn2_norm::pack_reduce<<<dim3((width/4+63)/64,sfnn2_norm::Parts),64,0,ctx->stream>>>(
-            reinterpret_cast<const float4*>(weights->ptr),reinterpret_cast<char4*>(cache->ptr),
-            reinterpret_cast<float4*>(norm->ptr),width/4,tw/4,pieces,ek,shared,factor);
-    } else {
-        sfnn2_pack_i8<<<(n/4+255)/256,256,0,ctx->stream>>>(
-            reinterpret_cast<const float4*>(weights->ptr), reinterpret_cast<char4*>(cache->ptr),
-            pieces*width/4, 216720*tw/4, ek*width/4, shared*width/4, tw/4, factor);
     }
-    if (check_kernel_launch("int8 FT pack")) return -1;
+    const auto pack = [&](auto* dst) {
+        if (norm) {
+            sfnn2_norm::pack_reduce<<<dim3((width/4+63)/64,sfnn2_norm::Parts),64,0,ctx->stream>>>(
+                reinterpret_cast<const float4*>(weights->ptr),dst,
+                reinterpret_cast<float4*>(norm->ptr),width/4,tw/4,pieces,ek,shared,factor);
+        } else {
+            sfnn2_pack_forward<<<(n/4+255)/256,256,0,ctx->stream>>>(
+                reinterpret_cast<const float4*>(weights->ptr),dst,
+                pieces*width/4,216720*tw/4,ek*width/4,shared*width/4,tw/4,factor);
+        }
+    };
+    if (float_bits == 16) pack(reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
+    else if (float_bits) pack(reinterpret_cast<float4*>(cache->ptr));
+    else pack(reinterpret_cast<char4*>(cache->ptr));
+    if (check_kernel_launch("clipped FT pack")) return -1;
     for (int side = 0; side < 2; ++side) {
-        if (active <= 257) {
+        if (float_bits) {
+            const auto launch = [&](auto* source) {
+                sfnn2_sum_clipped_pairs<<<dim3((batch+7)/8,width/128),256,0,ctx->stream>>>(
+                    (side ? second : first)->ptr,source,
+                    reinterpret_cast<const float2*>(bias->ptr),reinterpret_cast<float2*>((side ? b : a)->ptr),
+                    reinterpret_cast<float2*>(output->ptr),side,batch,active,width/2,tw/2,pieces,ek);
+            };
+            if (float_bits == 16) launch(reinterpret_cast<const __half2*>(cache->ptr));
+            else launch(reinterpret_cast<const float2*>(cache->ptr));
+        } else if (active <= 257) {
             const auto launch = [&](auto tiled, dim3 grid, int threads) {
                 sfnn2_sum_i8_pairs<decltype(tiled)::value><<<grid,threads,0,ctx->stream>>>(
                     (side ? second : first)->ptr, reinterpret_cast<const unsigned*>(cache->ptr), bias->ptr,
@@ -300,7 +373,7 @@ extern "C" int bulletou_sfnn2_i8_forward(BulletOuCudaCppContext* ctx, BulletOuCu
         } else sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
             reinterpret_cast<const char4*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),
             batch, active, width/4, tw/4, pieces, ek);
-        if (check_kernel_launch("int8 FT sum")) return -1;
+        if (check_kernel_launch("clipped FT sum")) return -1;
     }
     return 0;
 }
