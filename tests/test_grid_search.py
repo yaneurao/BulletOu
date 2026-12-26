@@ -308,6 +308,24 @@ class GridSearchTests(unittest.TestCase):
             for epoch in (1, 2, 3, 4):
                 self.assertEqual(grid.resolve_epoch_settings(settings, epoch)[key], 2 <= epoch < 4)
 
+    def test_no_axes_runs_one_json_trial_and_resumes(self):
+        multiple = self.plan()
+        self.argv = self.argv[:-3]
+        plan = self.plan()
+        self.assertEqual(plan["axes"], {})
+        trial, = plan["trials"]
+        self.assertEqual(trial["parameters"], {})
+        self.assertTrue(trial["name"].startswith("trial0001-default-"))
+        self.assertEqual(trial["settings"]["lr"], self.common["lr"])
+        with self.assertRaisesRegex(ValueError, "matches 2 existing trials"):
+            grid.plan_resume(self.output, multiple, plan)
+        self.complete_plan(plan)
+        merged, selected = grid.plan_resume(self.output, plan, self.plan(["--resume"]))
+        self.assertEqual(selected, {1})
+        self.assertEqual(merged["trials"][0]["name"], trial["name"])
+        _, rows = grid.summarize(self.output, merged)
+        self.assertEqual(len(rows), self.common["max_epochs"])
+
     def test_resume_removed_lr_axis_preserves_epoch_history(self):
         self.argv = self.argv[:-3]
         self.argv += ["--grid", "loss_bce_with_logits", "true"]

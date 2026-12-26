@@ -1,5 +1,7 @@
 # Compare training conditions with grid search
 
+Omit all grid options, including `--grid` and `--lrs`, to run one trial using the JSON settings. Add `--resume` to continue that trial.
+
 Use underscore JSON keys for every `--grid` axis, e.g. `--grid sfnn_init_ft_glorot true` and `--grid max_epochs 1`. Hyphenated keys remain accepted input aliases. Runner arguments such as `--settings-file` are unchanged.
 
 ### Excluding positions in check

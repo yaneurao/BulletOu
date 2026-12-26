@@ -149,7 +149,7 @@ def parse_args(argv=None):
         p.add_argument("--" + option.replace("_", "-"), nargs="+", metavar="VALUE",
                        help=f"Grid values for BulletOu {PLURAL_OPTIONS[option]} (Cartesian product)")
     p.add_argument("--grid", action="append", nargs="+", default=[], metavar="KEY_OR_VALUE",
-                   help="Repeatable generic axis using underscore JSON keys: --grid sfnn_init_ft_glorot false true (hyphenated keys remain input aliases)")
+                   help="Omit all axes to run the JSON settings as one trial. Repeatable generic axis using underscore JSON keys: --grid sfnn_init_ft_glorot false true (hyphenated keys remain input aliases)")
     p.add_argument("--summary-csv", type=Path)
     p.add_argument("--summary-only", action="store_true", help="Rebuild CSV from the manifest and existing logs; no trainer needed")
     p.add_argument("--dry-run", action="store_true", help="Validate and display the plan without writing files or training")
@@ -201,8 +201,6 @@ def collect_axes(args) -> dict:
         if len(set(encoded)) != len(encoded):
             raise ValueError(f"duplicate value in grid axis {key}")
         axes[key] = values
-    if not axes:
-        raise ValueError("specify at least one grid axis (e.g. --lrs 0.0001 0.0002)")
     return axes
 
 
@@ -465,12 +463,13 @@ def make_plan(args) -> dict:
     if count > 10000:
         raise ValueError(f"grid has {count} conditions; split into grids of at most 10000")
     trials = []
+    # With no axes, product yields one empty tuple and leaves the template intact.
     for index, values in enumerate(itertools.product(*axes.values()), 1):
         params = dict(zip(axes, values))
         settings = {**template, **params}
         check_settings(settings)
         digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
-        label = "_".join(f"{k}={v}" for k, v in params.items())
+        label = "_".join(f"{k}={v}" for k, v in params.items()) or "default"
         label = re.sub(r"[^A-Za-z0-9_.=+-]", "-", label)[:64].rstrip(".")
         name = f"trial{index:04}-{label}-{digest}"
         settings["output"] = str(root / name)
