@@ -398,12 +398,14 @@ def check_settings(settings: dict) -> None:
     if k != 0 and not settings.get("loss_bce_with_logits"):
         raise ValueError("bce_error_weight_k requires loss_bce_with_logits: true")
     if settings.get("loss") is not None:
-        if settings["loss"] != "stockfish-2026":
+        if settings["loss"] not in ("stockfish-2026", "wrm"):
             raise ValueError("unsupported named loss")
         if settings.get("loss_bce_with_logits"):
-            raise ValueError("stockfish-2026 conflicts with loss_bce_with_logits")
-        if settings.get("score_drop_abs", 0):
-            raise ValueError("stockfish-2026 currently requires score_drop_abs: 0")
+            raise ValueError("named loss conflicts with loss_bce_with_logits")
+        if settings["loss"] == "wrm":
+            power = settings.get("loss_pow_exp", 2)
+            if type(power) not in (int, float) or not math.isfinite(power) or power < 1:
+                raise ValueError("wrm requires finite loss_pow_exp >= 1")
     if settings.get("loss_bce_with_logits"):
         if settings.get("loss_sigmoid_mse") or settings.get("win_rate_model"):
             raise ValueError("loss_bce_with_logits conflicts with loss_sigmoid_mse / win_rate_model")

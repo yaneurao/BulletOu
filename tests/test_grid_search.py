@@ -17,6 +17,16 @@ import grid_search as grid
 
 
 class GridSearchTests(unittest.TestCase):
+    def test_sfnnv20_named_loss_with_score_filter(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1536_16_64_k4k4",
+                    "score_drop_abs": 4144, "loss": "wrm"}
+        grid.check_settings(settings)
+        grid.check_settings({**settings, "loss": "stockfish-2026"})
+        grid.check_settings({**settings, "loss_pow_exp": 1.5})
+        for extra in ({"loss_bce_with_logits": True}, {"loss_pow_exp": 0.9}, {"loss_pow_exp": True}):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**settings, **extra})
+
     def test_ft_grad_keep_epoch_schedule(self):
         schedule = {"epoch1": 1.0, "epoch3": 0.5, "epoch5": 1.0}
         for epoch, expected in [(1, 1.0), (2, 1.0), (3, 0.5), (4, 0.5), (5, 1.0)]:

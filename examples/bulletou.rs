@@ -5436,7 +5436,7 @@ struct Args {
     #[arg(long, conflicts_with_all = ["loss_sigmoid_mse", "win_rate_model"])]
     loss_bce_with_logits: bool,
 
-    /// Named SFNN2 loss; stockfish-2026 uses the pinned Stockfish defaults.
+    /// SFNNv20 loss: wrm (1200/600, zero offsets, power 2) or stockfish-2026.
     #[arg(long)]
     loss: Option<String>,
 
@@ -5451,23 +5451,23 @@ struct Args {
     loss_pow_exp: f32,
 
     /// WRM prediction-side output scale: `score_net = network_output * N`.
-    #[arg(long, default_value_t = DEFAULT_WRM_NNUE2SCORE)]
+    #[arg(long, default_value_t = DEFAULT_WRM_NNUE2SCORE, default_value_if("loss", "wrm", "1200"))]
     wrm_nnue2score: f32,
 
     /// WRM prediction-side offset.
-    #[arg(long, default_value_t = DEFAULT_WRM_IN_OFFSET)]
+    #[arg(long, default_value_t = DEFAULT_WRM_IN_OFFSET, default_value_if("loss", "wrm", "0"))]
     wrm_in_offset: f32,
 
     /// WRM prediction-side scaling.
-    #[arg(long, default_value_t = DEFAULT_WRM_IN_SCALING)]
+    #[arg(long, default_value_t = DEFAULT_WRM_IN_SCALING, default_value_if("loss", "wrm", "600"))]
     wrm_in_scaling: f32,
 
     /// WRM target-side offset.
-    #[arg(long, default_value_t = DEFAULT_WRM_TARGET_OFFSET)]
+    #[arg(long, default_value_t = DEFAULT_WRM_TARGET_OFFSET, default_value_if("loss", "wrm", "0"))]
     wrm_target_offset: f32,
 
     /// WRM target-side scaling.
-    #[arg(long, default_value_t = DEFAULT_WRM_TARGET_SCALING)]
+    #[arg(long, default_value_t = DEFAULT_WRM_TARGET_SCALING, default_value_if("loss", "wrm", "600"))]
     wrm_target_scaling: f32,
 
     /// WRM teacher probability compression: epsilon + (1-2*epsilon)*t,
@@ -12473,6 +12473,7 @@ impl WorkerSfnnSession {
         let batch_queue_size = cuda_cpp_effective_batch_queue_size(&trial_args);
         let config = bulletou_lib::value::SfnnTeacherBatchConfig {
             skip_in_check: trial_args.skip_in_check,
+            refill_score_drop_abs: None,
             teacher: &trial_args.teacher,
             batch_size: self.batch_size,
             batch_index: 0,
@@ -18334,6 +18335,7 @@ fn run_bucket_stats(args: &BucketStatsArgs) -> Result<(), String> {
     let loader_threads = if args.loader_threads == 0 { cuda_cpp_default_cpu_threads() } else { args.loader_threads };
     let config = SfnnTeacherBatchConfig {
         skip_in_check: false,
+        refill_score_drop_abs: None,
         teacher: &args.teacher,
         batch_size: args.batch_size,
         batch_index: 0,
@@ -18569,6 +18571,7 @@ fn run_bucket_count(args: &BucketCountArgs) -> Result<(), String> {
     };
     let config = SfnnTeacherBatchConfig {
         skip_in_check: false,
+        refill_score_drop_abs: None,
         teacher: &args.teacher,
         batch_size: args.batch_size,
         batch_index: 0,
@@ -18750,6 +18753,7 @@ fn run_cuda_cpp_sfnn_teacher_prepare_benchmark(args: &Args) -> Result<(), String
 
     let config = SfnnTeacherBatchConfig {
         skip_in_check: args.skip_in_check,
+        refill_score_drop_abs: None,
         teacher: &args.teacher,
         batch_size,
         batch_index: 0,
@@ -19803,6 +19807,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
 
     let config = SfnnTeacherBatchConfig {
         skip_in_check: args.skip_in_check,
+        refill_score_drop_abs: None,
         teacher: &args.teacher,
         batch_size,
         batch_index: 0,
@@ -19880,6 +19885,7 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 let mut chunk_last_pos = None;
                 let chunk_config = SfnnTeacherBatchConfig {
                     skip_in_check: args.skip_in_check,
+                    refill_score_drop_abs: None,
                     teacher: &args.teacher,
                     batch_size,
                     batch_index: 0,
@@ -38270,6 +38276,7 @@ mod tests {
         let teacher_name = args.teacher.clone();
         let config = SfnnTeacherBatchConfig {
             skip_in_check: false,
+            refill_score_drop_abs: None,
             teacher: &teacher_name, batch_size: 1024, batch_index: 0, dataloader_resume_pos: None,
             layerstack_bucket: args.effective_layerstack().unwrap().bucket_kind(),
             buffer_mb: 1, loader_threads: 1, threads: 1, queue_depth: 1,

@@ -461,6 +461,12 @@ fn validate_sfnn2_factorizer_settings(args: &Args) -> Result<(), String> {
 enum ReferenceLoss {
     Legacy,
     Bce { target: bulletou_lib::value::WinRateModelTargetParams, output_inv_scale: f32 },
+    Wrm {
+        target: bulletou_lib::value::WinRateModelTargetParams,
+        output_inv_scale: f32,
+        offset: f32,
+        power: f32,
+    },
     Stockfish2026,
 }
 
@@ -476,29 +482,37 @@ fn stockfish_teacher_target() -> bulletou_lib::value::WinRateModelTargetParams {
 
 fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
     if let Some(name) = args.loss.as_deref() {
-        if name != "stockfish-2026" { return Err(format!("unsupported SFNN2 loss: {name}")); }
         if args.loss_bce_with_logits || args.bce_error_weight_k != 0.0 {
-            return Err("stockfish-2026 conflicts with BCE settings".into());
+            return Err(format!("{name} conflicts with BCE settings"));
         }
-        if args.score_drop_abs != 0 {
-            return Err("stockfish-2026 does not yet support score_drop_abs: masked loss normalization is not implemented".into());
+        match name {
+            "stockfish-2026" => return Ok(ReferenceLoss::Stockfish2026),
+            "wrm" => (),
+            _ => return Err(format!("unsupported SFNN2 loss: {name}")),
         }
-        return Ok(ReferenceLoss::Stockfish2026);
-    }
-    if !args.loss_bce_with_logits {
+    } else if !args.loss_bce_with_logits {
         if args.bce_error_weight_k != 0.0 { return Err("BCE error weighting requires BCE".into()); }
         return Ok(ReferenceLoss::Legacy);
+    } else {
+        validate_bce_options(true, args.wrm_in_offset, args.loss_pow_exp)?;
+        validate_bce_error_weight(args.bce_error_weight_k, true)?;
     }
-    validate_bce_options(true, args.wrm_in_offset, args.loss_pow_exp)?;
-    validate_bce_error_weight(args.bce_error_weight_k, true)?;
     let target = bulletou_lib::value::WinRateModelTargetParams::with_epsilon(
         args.wrm_target_offset, args.wrm_target_scaling, args.wrm_target_epsilon)
-        .ok_or("invalid SFNN2 BCE teacher target parameters")?;
+        .ok_or("invalid SFNN2 teacher target parameters")?;
     let output_inv_scale = args.wrm_nnue2score / args.wrm_in_scaling;
     if !args.wrm_nnue2score.is_finite() || args.wrm_nnue2score <= 0.0
         || !args.wrm_in_scaling.is_finite() || args.wrm_in_scaling <= 0.0
         || !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
-        return Err("invalid SFNN2 BCE output scaling".into());
+        return Err("invalid SFNN2 output scaling".into());
+    }
+    if args.loss.as_deref() == Some("wrm") {
+        let offset = args.wrm_in_offset / args.wrm_in_scaling;
+        let power = args.loss_pow_exp;
+        if !offset.is_finite() || !power.is_finite() || power < 1.0 {
+            return Err("wrm requires a finite input offset and finite loss_pow_exp >= 1".into());
+        }
+        return Ok(ReferenceLoss::Wrm { target, output_inv_scale, offset, power });
     }
     Ok(ReferenceLoss::Bce { target, output_inv_scale })
 }
@@ -566,7 +580,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
         "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep",
-        "loss", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
+        "loss", "loss-pow-exp", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
         "loader-threads", "threads", "batch-queue-size", "score-drop-abs", "skip-in-check", "ft-i8-clamp", "teacher-shuffle-buffer-sbs",
@@ -580,6 +594,9 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         if let Some(flag) = value.strip_prefix("--") {
             let name = flag.split('=').next().unwrap_or(flag);
             if !ALLOWED.contains(&name) { return Err(format!("SFNN2 does not support option --{name} yet")); }
+            if name == "loss-pow-exp" && args.loss.as_deref() != Some("wrm") {
+                return Err("SFNNv20 loss_pow_exp requires loss=wrm".into());
+            }
             if args.loss.as_deref() == Some("stockfish-2026") && name.starts_with("wrm-") {
                 return Err(format!("--{name} is not used by stockfish-2026; remove it"));
             }
@@ -591,6 +608,9 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         for key in value.as_object().ok_or("settings must be an object")?.keys() {
             let name = key.replace('_', "-");
             if !ALLOWED.contains(&name.as_str()) { return Err(format!("SFNN2 does not support setting {key} yet")); }
+            if name == "loss-pow-exp" && args.loss.as_deref() != Some("wrm") {
+                return Err("SFNNv20 loss_pow_exp requires loss=wrm".into());
+            }
             if args.loss.as_deref() == Some("stockfish-2026") && name.starts_with("wrm-") {
                 return Err(format!("{key} is not used by stockfish-2026; remove it"));
             }
@@ -606,9 +626,9 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         }
     }
     if args.backend != BackendKind::CudaCpp || !matches!(args.optimizer, OptimizerKind::Ranger | OptimizerKind::RAdam | OptimizerKind::AdamW)
-        || (!args.loss_bce_with_logits && args.loss.as_deref() != Some("stockfish-2026")) || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
+        || (!args.loss_bce_with_logits && !matches!(args.loss.as_deref(), Some("stockfish-2026" | "wrm"))) || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
         || args.superbatches.is_none() || args.max_epochs.is_none() {
-        return Err("SFNN2 requires cuda-cpp, Ranger, RAdam or AdamW, BCE or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
+        return Err("SFNN2 requires cuda-cpp, Ranger, RAdam or AdamW, BCE, wrm or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
     }
     OneCycle::from_args(args)?;
     Ok(())
@@ -810,6 +830,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     }
     let base_config = SfnnTeacherBatchConfig {
         skip_in_check: args.skip_in_check,
+        refill_score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
         teacher: &identity_args.teacher, batch_size: identity_args.batch_size,
         batch_index: 0,
         dataloader_resume_pos: None, layerstack_bucket: layerstack.bucket_kind(),
@@ -817,8 +838,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         threads: teacher_threads, queue_depth,
         lambda: 1.0, scale: 400.0,
         win_rate_model: !matches!(loss_config, ReferenceLoss::Legacy),
-        wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } => target, ReferenceLoss::Stockfish2026 => stockfish_teacher_target() },
-        hard_progress_params: progress, score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs), teacher_shuffle_buffer_batches: 0,
+        wrm_target: match loss_config { ReferenceLoss::Legacy => Default::default(), ReferenceLoss::Bce { target, .. } | ReferenceLoss::Wrm { target, .. } => target, ReferenceLoss::Stockfish2026 => stockfish_teacher_target() },
+        hard_progress_params: progress, score_drop_abs: None, teacher_shuffle_buffer_batches: 0,
         teacher_shuffle_seed: identity_args.seed, profile_prepare: false, compact_sparse: packed_layout.is_some(),
     };
     let model_active = arch.feature().max_active();
@@ -913,6 +934,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let (loss_kind, output_inv_scale) = match loss_config {
             ReferenceLoss::Legacy => (ScalarLossKind::BceWithLogits, 1.0),
             ReferenceLoss::Bce { output_inv_scale, .. } => (cuda_cpp_scalar_loss_kind(epoch_args), output_inv_scale),
+            ReferenceLoss::Wrm { output_inv_scale, offset, power, .. } => (
+                ScalarLossKind::WinRateModel { pow_exp: power, in_offset_over_scaling: offset },
+                output_inv_scale,
+            ),
             ReferenceLoss::Stockfish2026 => {
                 let p = bulletou_lib::stockfish_2026_loss::Params::default();
                 (ScalarLossKind::Stockfish2026 { pow_exp: p.pow_exp as f32,
@@ -1246,6 +1271,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     };
     let config = SfnnTeacherBatchConfig {
         skip_in_check: false,
+        refill_score_drop_abs: None,
         teacher: &args.teacher,
         batch_size: args.batch_size,
         batch_index: usize::try_from(prior_steps).map_err(|_| "reference batch index overflow")?,
@@ -1932,7 +1958,7 @@ fn reference_metrics(
     let mut agree_count = 0usize;
     let mut disagree_loss = 0.0f64;
     let mut agree_loss = 0.0f64;
-    let collect_diagnostics = collect_diagnostics && !matches!(loss_config, ReferenceLoss::Stockfish2026);
+    let collect_diagnostics = collect_diagnostics && !matches!(loss_config, ReferenceLoss::Stockfish2026 | ReferenceLoss::Wrm { .. });
     // Expensive transcendental functions are independent. Retain the original
     // serial summation order for bit-identical reported losses.
     let samples = if matches!(loss_config, ReferenceLoss::Stockfish2026) && n >= 4096 {
@@ -1950,11 +1976,19 @@ fn reference_metrics(
         }
         let (target, scale) = match loss_config {
             ReferenceLoss::Legacy => (1.0 / (1.0 + (-(f32::from(scores[i]) / 400.0)).exp()), 1.0),
-            ReferenceLoss::Bce { target, output_inv_scale } => (target.probability(f32::from(scores[i])), output_inv_scale),
+            ReferenceLoss::Bce { target, output_inv_scale } | ReferenceLoss::Wrm { target, output_inv_scale, .. } => (target.probability(f32::from(scores[i])), output_inv_scale),
             ReferenceLoss::Stockfish2026 => (stockfish_teacher_target().probability(f32::from(scores[i])), 1.0),
         };
         let (sample_loss, q_sample_loss) = if let Some(values) = &samples {
             values[i]
+        } else if let ReferenceLoss::Wrm { offset, power, .. } = loss_config {
+            let sample = |x: f32| {
+                let p = bulletou_lib::stockfish_2026_loss::Params::probability(
+                    f64::from(x * scale), f64::from(offset), 1.0);
+                let error = (p - f64::from(target)).abs();
+                if power == 2.0 { error * error } else { error.powf(f64::from(power)) }
+            };
+            (sample(float[i]), sample(quantized[i]))
         } else if matches!(loss_config, ReferenceLoss::Stockfish2026) {
             let p = bulletou_lib::stockfish_2026_loss::Params::default();
             (p.sample(f64::from(float[i]) * 600.0, f64::from(scores[i])).0,
@@ -2855,6 +2889,27 @@ mod tests {
         assert!(sfnn2_pair_setting(&scheduled).unwrap_err().contains("changes"));
     }
     #[test]
+    fn wrm_defaults_and_custom_parameters_match_validation() {
+        let mut args = Args::try_parse_from(["bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
+            "--loss", "wrm", "--score-drop-abs", "4144", "--superbatches", "1", "--max-epochs", "1"]).unwrap();
+        let loss = scheduled_loss(&args).unwrap();
+        let ReferenceLoss::Wrm { target, output_inv_scale, offset, power } = loss else { panic!() };
+        assert_eq!((target.offset, target.scaling, output_inv_scale, offset, power), (0., 600., 2., 0., 2.));
+        let v = reference_metrics(&[0.5], &[-0.5], &[600], &[1], loss, true).unwrap();
+        assert!(v.loss < 1e-12);
+        assert!((v.quantized_loss - (0.5_f64.tanh()).powi(2)).abs() < 1e-6);
+        args.wrm_in_offset = 300.;
+        args.loss_pow_exp = 1.5;
+        let v = reference_metrics(&[0.5], &[0.0], &[0], &[1], scheduled_loss(&args).unwrap(), false).unwrap();
+        let expected = (0.5 / (1.0 + (-0.5_f64).exp()) - 0.5 / (1.0 + 1.5_f64.exp())).powf(1.5);
+        assert!((v.loss - expected).abs() < 1e-6);
+        args.loss_pow_exp = 0.0;
+        assert!(scheduled_loss(&args).is_err());
+        args.loss = Some("stockfish-2026".into());
+        assert!(scheduled_loss(&args).is_ok());
+    }
+
+    #[test]
     fn stockfish_2026_selection_and_validation_use_same_loss() {
         let mut args = Args::try_parse_from(["bulletou", "--teacher", "missing.bin", "--arch", sfnn2_file::ARCH,
             "--loss", "stockfish-2026", "--score-drop-abs", "0", "--superbatches", "1", "--max-epochs", "1"]).unwrap();
@@ -2989,6 +3044,7 @@ mod tests {
         let teacher = path.to_str().unwrap();
         let config = SfnnTeacherBatchConfig {
             skip_in_check: false,
+            refill_score_drop_abs: None,
             teacher, batch_size: 16, batch_index: 0, dataloader_resume_pos: None,
             layerstack_bucket: ReferenceArch::Halfka.layerstack().unwrap().bucket_kind(),
             buffer_mb: 16, loader_threads: 1, threads: 1, queue_depth: 1,

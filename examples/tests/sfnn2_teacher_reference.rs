@@ -35,6 +35,7 @@ fn actual_teacher_cursor_resumes_same_next_batch() {
     let params = read_sfnn_progress_params_from_progress_bin(Path::new(&progress)).unwrap();
     let config = SfnnTeacherBatchConfig {
         skip_in_check: false,
+        refill_score_drop_abs: None,
         teacher: &teacher,
         batch_size: 16,
         batch_index: 0,
@@ -129,6 +130,7 @@ fn train_actual_teacher(qat: bool, factorized: bool, stockfish_init: bool) {
     let params = read_sfnn_progress_params_from_progress_bin(Path::new(&progress)).unwrap();
     let config = SfnnTeacherBatchConfig {
         skip_in_check: false,
+        refill_score_drop_abs: None,
         teacher: &teacher,
         batch_size: 16,
         batch_index: 0,

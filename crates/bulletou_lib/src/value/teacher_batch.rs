@@ -150,6 +150,9 @@ pub struct KpptTeacherBatch {
 #[derive(Debug, Clone)]
 pub struct SfnnTeacherBatchConfig<'a> {
     pub skip_in_check: bool,
+    /// Streaming filter before batching. Unlike score_drop_abs (loss mask),
+    /// rejected records advance the source cursor without occupying a batch slot.
+    pub refill_score_drop_abs: Option<u16>,
     pub teacher: &'a str,
     pub batch_size: usize,
     pub batch_index: usize,
@@ -1381,8 +1384,8 @@ where
     F: FnMut(SfnnTeacherBatch) -> Result<(), E>,
     E: fmt::Display,
 {
-    if config.skip_in_check {
-        return Err(TeacherBatchError::invalid_input("skip_in_check requires streaming teachers, disable teacher_memory_cache_sbs"));
+    if config.skip_in_check || config.refill_score_drop_abs.is_some() {
+        return Err(TeacherBatchError::invalid_input("skip_in_check or score filtering requires streaming teachers, disable teacher_memory_cache_sbs"));
     }
     validate_sfnn_config(config)?;
     let required_records = batch_count.checked_mul(config.batch_size).ok_or_else(|| {
@@ -1453,6 +1456,8 @@ impl CheckedBoards {
 #[derive(Clone)]
 struct CheckFilter<D> {
     inner: D,
+    skip_in_check: bool,
+    score_cap: Option<u16>,
     batch_size: usize,
     records: u64,
     consumed: Arc<AtomicUsize>,
@@ -1476,12 +1481,16 @@ impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter
                     let start = boards.reserve_block(self.batch_size, block.len());
                     let dst = &mut boards.storage[start..start + block.len()];
                     pool.install(|| block.par_iter().zip(dst.par_iter_mut()).map(|(pos, slot)| {
+                        if self.score_cap.is_some_and(|c| pos.score().unsigned_abs() >= c) { return false; }
                         *slot = pos.decode();
                         !slot.in_check()
                     }).collect_into_vec(&mut flags));
                     start
                 } else {
-                    pool.install(|| block.par_iter().map(|pos| !pos.decode().in_check()).collect_into_vec(&mut flags));
+                    pool.install(|| block.par_iter().map(|pos| {
+                        self.score_cap.is_none_or(|c| pos.score().unsigned_abs() < c)
+                            && (!self.skip_in_check || !pos.decode().in_check())
+                    }).collect_into_vec(&mut flags));
                     0
                 };
                 for (index, (pos, &keep)) in block.iter().zip(&flags).enumerate() {
@@ -1516,14 +1525,14 @@ impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter
 fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, label: &str, records: u64)
     -> Result<CheckFilter<D>, TeacherBatchError>
 {
-    let pool = if cfg.skip_in_check {
+    let pool = if cfg.skip_in_check || cfg.refill_score_drop_abs.is_some() {
         Some(Arc::new(rayon::ThreadPoolBuilder::new().num_threads(cfg.threads.max(1))
             .build().map_err(|e| TeacherBatchError::invalid_input(e.to_string()))?))
     } else { None };
     let decoded = (cfg!(target_arch = "x86_64") && cfg.skip_in_check && cfg.compact_sparse
         && label.starts_with("halfkahm2_cyf") && cfg.queue_depth > 1 && !cfg.profile_prepare
         && std::env::var_os("BULLETOU_REDECODE_CHECKED").is_none()).then(DecodedBatch::default);
-    Ok(CheckFilter { inner, batch_size: cfg.batch_size, records, decoded,
+    Ok(CheckFilter { inner, skip_in_check: cfg.skip_in_check, score_cap: cfg.refill_score_drop_abs, batch_size: cfg.batch_size, records, decoded,
         consumed: Arc::new(AtomicUsize::new(0)), pool })
 }
 
@@ -1549,8 +1558,11 @@ where
     let data_files_ref: Vec<&str> = data_files_owned.iter().map(String::as_str).collect();
     let format = infer_data_format(&data_files_ref).map_err(TeacherBatchError::invalid_input)?;
 
-    let skip = config.skip_in_check;
-    let accept = move |pos: &PackedSfenValue| !skip || !pos.decode().in_check();
+    let check = config.skip_in_check;
+    let cap = config.refill_score_drop_abs;
+    let skip = check || cap.is_some();
+    let accept = move |pos: &PackedSfenValue| cap.is_none_or(|c| pos.score().unsigned_abs() < c)
+        && (!check || !pos.decode().in_check());
     match format {
         DataFormat::Hcpe => {
             let mut loader = HcpeDataLoader::new_concat_multiple(
@@ -1875,11 +1887,11 @@ fn validate_kppt_config(config: &KpptTeacherBatchConfig<'_>) -> Result<(), Teach
 }
 
 fn validate_sfnn_config(config: &SfnnTeacherBatchConfig<'_>) -> Result<(), TeacherBatchError> {
-    if config.skip_in_check && config.teacher_shuffle_buffer_batches != 0 {
-        return Err(TeacherBatchError::invalid_input("skip_in_check requires teacher_shuffle_buffer_sbs=0 for exact resume"));
+    if (config.skip_in_check || config.refill_score_drop_abs.is_some()) && config.teacher_shuffle_buffer_batches != 0 {
+        return Err(TeacherBatchError::invalid_input("skip_in_check or score filtering requires teacher_shuffle_buffer_sbs=0 for exact resume"));
     }
-    if config.skip_in_check && config.batch_index != 0 && config.dataloader_resume_pos.is_none() {
-        return Err(TeacherBatchError::invalid_input("skip_in_check requires a raw teacher cursor to resume"));
+    if (config.skip_in_check || config.refill_score_drop_abs.is_some()) && config.batch_index != 0 && config.dataloader_resume_pos.is_none() {
+        return Err(TeacherBatchError::invalid_input("skip_in_check or score filtering requires a raw teacher cursor to resume"));
     }
     if config.batch_size == 0 {
         return Err(TeacherBatchError::invalid_input("--batch-size must be greater than zero"));
@@ -4053,6 +4065,7 @@ mod tests {
     fn sfnn_config() -> SfnnTeacherBatchConfig<'static> {
         SfnnTeacherBatchConfig {
             skip_in_check: false,
+            refill_score_drop_abs: None,
             teacher: "missing.hcpe",
             batch_size: 2,
             batch_index: 0,
@@ -4287,6 +4300,22 @@ mod tests {
             cfg.dataloader_resume_pos = Some(TeacherDataloaderPos { byte_offset: 120, plies: 0 });
             assert_eq!(read(&cfg, 2).unwrap(), [280, 80]);
         }
+        let scored = |score: i16| {
+            let mut p = quiet;
+            p.as_bytes_mut()[32..34].copy_from_slice(&score.to_le_bytes());
+            p
+        };
+        write(&[scored(-4144), scored(-4143), check, scored(4144), scored(4143), scored(i16::MIN), quiet, quiet]);
+        cfg.refill_score_drop_abs = Some(4144);
+        cfg.dataloader_resume_pos = None;
+        assert_eq!(read(&cfg, 2).unwrap(), [200, 0]);
+        cfg.dataloader_resume_pos = Some(TeacherDataloaderPos { byte_offset: 200, plies: 0 });
+        assert_eq!(read(&cfg, 2).unwrap(), [0, 200]);
+        cfg.dataloader_resume_pos = None;
+        cfg.skip_in_check = false;
+        assert_eq!(read(&cfg, 2).unwrap(), [120, 280]);
+        cfg.skip_in_check = true;
+        cfg.refill_score_drop_abs = None;
         // Compare the compact producer against an unfiltered stream of exactly
         // the accepted rows. Distinct kings and scores expose stale board order.
         let mut other = quiet;
