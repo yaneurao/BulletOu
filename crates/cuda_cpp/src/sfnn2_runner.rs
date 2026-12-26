@@ -725,7 +725,7 @@ impl Runner {
                 ].iter().all(|name| std::env::var_os(name).is_none()));
         let packed_transpose = transpose && self.packed_ft.is_some()
             && std::env::var_os("BULLETOU_PACKED_LAYOUT_REFERENCE").is_none();
-        let direct_rows = packed_transpose && ft_qat && self.width % 128 == 0 && self.batch <= 65536
+        let direct_rows = packed_transpose && (ft_qat || (!qat && self.batch >= 1024)) && self.width % 128 == 0 && self.batch <= 65536
             && self.shared_l1(false).is_none() && std::env::var_os("BULLETOU_QAT_DOT_REFERENCE").is_none();
         // Only pass partial sums produced by this forward. Packed weights
         // stay unchanged until step_with_norm, including across dense updates.

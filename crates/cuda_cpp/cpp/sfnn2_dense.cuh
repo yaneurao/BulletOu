@@ -285,12 +285,16 @@ __global__ void sfnn2_dense_reference_kernel(
         for (size_t i = 0; i < H2; ++i) h2[i] = c[48+i];
         for (size_t i = 0; i < 2*H2; ++i) a2[i] = c[48+H2+i];
     } else {
-        if (dot_rows && isfinite(cache[sample*cache_stride])) {
+        if (dot_rows && (qat == 0 || isfinite(cache[sample*cache_stride]))) {
             #pragma unroll
             for (unsigned u=0;u<16;++u) {
                 const float v = cache[sample*cache_stride+u];
                 h1[u] = v;
-                if (qat == 1) {
+                if (qat == 0) {
+                    if (!isfinite(v)) { output[sample]=NAN; return; }
+                    a1[u] = sfnn2_s(v);
+                    a1[16+u] = sfnn2_c(v);
+                } else if (qat == 1) {
                     // dot_rows rejects sums beyond exact FP32 integer range.
                     // Recover the exact fixed-point value before either shift.
                     const int64_t sum = __float2int_rn(v * 16384.f);
@@ -511,6 +515,42 @@ __global__ void sfnn2_l2_grad_tiled(const float* cache, const int* offsets, cons
     if (output < h2) atomicAdd(gw + (bucket*h2+output)*32+col, sum);
 }
 
+
+// FP32 L1: reuse each tile of weights across 16 positions from the same
+// bucket. Each lane owns four sums and walks the original input order.
+__global__ void sfnn2_l1_float_rows(const float* x, const float* weights, const float* bias,
+    const int* offsets, const int* positions, const int* tiles, float* cache, unsigned width, unsigned stride) {
+    const int bucket = tiles[2*blockIdx.x];
+    if (bucket < 0) return;
+    const unsigned start = tiles[2*blockIdx.x+1], end = offsets[bucket+1];
+    const unsigned t = threadIdx.x, unit = t%16, row = t/16;
+    __shared__ float xs[16][33], ws[16][33];
+    float sum[4];
+    #pragma unroll
+    for (int i=0;i<4;++i) sum[i] = bias[bucket*16+unit]+0.f;
+    const unsigned col = t%32;
+    for (unsigned base=0; base<width; base+=32) {
+        #pragma unroll
+        for (unsigned r=t/32; r<16; r+=2) {
+            const unsigned j = base+col;
+            xs[r][col] = start+r < end ? x[positions[start+r]*width+j] : 0.f;
+            ws[r][col] = weights[(bucket*16+r)*width+j]+0.f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j=0;j<32;++j) {
+            #pragma unroll
+            for (int i=0;i<4;++i) sum[i] += ws[unit][j]*xs[row+4*i][j];
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i=0;i<4;++i) {
+        const unsigned pos = start+row+4*i;
+        if (pos < end) cache[positions[pos]*stride+unit] = sum[i];
+    }
+}
+
 // Each block computes 16 positions x 128 input channels. Each thread
 // reuses its 16 L1 weights across eight positions in the same bucket.
 __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed char* quant,
@@ -662,6 +702,19 @@ extern "C" int bulletou_sfnn2_dense_reference(
     const bool tiled_l2 = tiled_l1 && batch >= 32 * stacks &&
         std::getenv("BULLETOU_SFNN2_L2_REFERENCE") == nullptr;
     const bool tiled_l3 = tiled_l2 && std::getenv("BULLETOU_SFNN2_L3_REFERENCE") == nullptr;
+    const bool float_rows = !upstream && !qat && rows && rows == x && !transposed && cache &&
+        !shared_w && !shared_b && inputs%32 == 0 && batch <= 65536 && batch >= 1024;
+    if (float_rows) {
+        if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
+        const size_t count = (batch+15)/16 + stacks;
+        if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*count,"SFNN2 FP32 tiles")) return -1;
+        if (cudaMemsetAsync(ctx->dense_qat_bucket_tiles,0xff,2*count*sizeof(int),ctx->stream)!=cudaSuccess)
+            return fail_message("SFNN2 FP32 tile reset failed");
+        dense_qat_make_bucket_tiles<<<1,1,0,ctx->stream>>>(ctx->sfnn_inverse_offsets,ctx->dense_qat_bucket_tiles,stacks);
+        sfnn2_l1_float_rows<<<count,64,0,ctx->stream>>>(x->ptr,w1->ptr,b1->ptr,ctx->sfnn_inverse_offsets,
+            ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,cache->ptr,inputs,cache_stride);
+        if (check_kernel_launch("SFNN2 FP32 L1 rows")) return -1;
+    }
     const bool dot_rows = !upstream && rows && cache && (qat == 2 || (qat == 1 && !transposed && rows == x)) && quant_w1 && !shared_w &&
         inputs % 128 == 0 && batch <= 65536 && stacks <= 4096;
     if (dot_rows) {
@@ -690,7 +743,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
         std::getenv("BULLETOU_SFNN2_L1_REUSE_INPUT") != nullptr || \
         ((qat == 2 || (qat == 0 && batch >= 65536)) && transposed && \
          inputs >= 128 && \
-         std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr),tiled_l2,tiled_l3,dot_rows,byte_rows)
+         std::getenv("BULLETOU_SFNN2_L1_REUSE_REFERENCE") == nullptr),tiled_l2,tiled_l3,dot_rows || float_rows,byte_rows)
     if (tiled_gx && tiled_l3 && !gshared_b && !std::getenv("BULLETOU_SFNN2_BACKWARD_REFERENCE")) {
         const auto launch = [&](auto units) {
             sfnn2_backward_columns<decltype(units)::value><<<(batch+3)/4,128,0,ctx->stream>>>(

@@ -515,6 +515,15 @@ mod tests {
                 batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), !rows, rows.then_some(input), bytes.is_some()).unwrap();
             };
             run(None, Some(&cache));
+            if rows && qat == 0 && inputs % 32 == 0 {
+                let actual = output.download(&ctx).unwrap();
+                run(None, None);
+                let expected = output.download(&ctx).unwrap();
+                for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                    assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                        "FP32 L1 row {i} inputs={inputs} actual={a} expected={b}");
+                }
+            }
             run(Some(&fast), Some(&cache));
             run(Some(&reference), None);
             for (layer, (a,b)) in fast.iter().zip(&reference).enumerate() {
