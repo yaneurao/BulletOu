@@ -46,7 +46,7 @@ unsafe extern "C" {
         cache: *mut ffi::BulletOuCudaCppF32Buffer,
         quant_w1: *mut ffi::BulletOuCudaCppF32Buffer,
         transposed: i32,
-        rows: *mut ffi::BulletOuCudaCppF32Buffer, byte_rows: i32,
+        rows: *mut ffi::BulletOuCudaCppF32Buffer, byte_rows: i32, draw: *mut L1Draw<'_>,
     ) -> i32;
 }
 
@@ -201,6 +201,35 @@ pub(crate) fn forward_backward_with_rows(
     stacks: usize, qat_mode: i32, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
     rows: Option<&F32Buffer>, byte_rows: bool,
 ) -> Result<()> {
+    forward_backward_draw(ctx, input, buckets, weights, output, gradients, batch, inputs, stacks,
+        qat_mode, shared, cache, quant_w1, transposed, rows, byte_rows, None)
+}
+
+// Lifetimes keep the FT runner buffers alive while dense backward selects rows.
+#[repr(C)]
+pub(super) struct L1Draw<'a> {
+    factors: *mut ffi::BulletOuCudaCppF32Buffer,
+    state: *mut ffi::BulletOuCudaCppI32Buffer,
+    scratch: *mut ffi::BulletOuCudaCppF32Buffer,
+    seed: u64, step: u64, keep: f32, selected: i32,
+    _borrow: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> L1Draw<'a> {
+    pub(super) fn new(factors: &'a F32Buffer, state: &'a I32Buffer, scratch: &'a F32Buffer,
+        seed: u64, step: u64, keep: f32) -> Self {
+        Self { factors: factors.as_ptr(), state: state.as_ptr(), scratch: scratch.as_ptr(),
+            seed, step, keep, selected: 0, _borrow: std::marker::PhantomData }
+    }
+    pub(super) fn selected(&self) -> bool { self.selected != 0 }
+}
+
+pub(crate) fn forward_backward_draw(
+    ctx: &Context, input: &F32Buffer, buckets: &I32Buffer, weights: Weights<'_>,
+    output: &F32Buffer, gradients: Option<Gradients<'_>>, batch: usize, inputs: usize,
+    stacks: usize, qat_mode: i32, shared: Option<SharedL1<'_>>, cache: Option<&F32Buffer>, quant_w1: Option<&F32Buffer>, transposed: bool,
+    rows: Option<&F32Buffer>, byte_rows: bool, draw: Option<&mut L1Draw<'_>>,
+) -> Result<()> {
     if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
         return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
     }
@@ -237,7 +266,7 @@ pub(crate) fn forward_backward_with_rows(
             ptr(cache),
             ptr(quant_w1),
             i32::from(transposed),
-            ptr(rows), i32::from(byte_rows),
+            ptr(rows), i32::from(byte_rows), draw.map_or(std::ptr::null_mut(), |d| d),
         )
     })
 }
@@ -505,15 +534,16 @@ mod tests {
                 }
                 f(&words)
             });
-            let run = |grads: Option<&[F32Buffer; 7]>, cached: Option<&F32Buffer>| {
+            let run_draw = |grads: Option<&[F32Buffer; 7]>, cached: Option<&F32Buffer>, draw: Option<&mut L1Draw<'_>>| {
                 let bytes = packed.as_ref().filter(|_| cached.is_some());
                 let input = bytes.unwrap_or(&x);
-                forward_backward_with_rows(
+                forward_backward_draw(
                 &ctx, input, &buckets, Weights { w1: &w1, b1: &b1, w2: &w2, b2: &b2, w3: &w3, b3: &b3 },
                 &output, grads.map(|g| Gradients { upstream: &upstream, input: &g[0], w1: &g[1], b1: &g[2],
                     w2: &g[3], b2: &g[4], w3: &g[5], b3: &g[6] }),
-                batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), !rows, rows.then_some(input), bytes.is_some()).unwrap();
+                batch, inputs, stacks, qat, None, cached, (qat == 2).then_some(&quant), !rows, rows.then_some(input), bytes.is_some(), draw).unwrap();
             };
+            let run = |g: Option<&[F32Buffer;7]>, c: Option<&F32Buffer>| run_draw(g,c,None);
             run(None, Some(&cache));
             if rows && qat == 0 && inputs % 32 == 0 {
                 let actual = output.download(&ctx).unwrap();
@@ -524,7 +554,36 @@ mod tests {
                         "FP32 L1 row {i} inputs={inputs} actual={a} expected={b}");
                 }
             }
-            run(Some(&fast), Some(&cache));
+            if batch >= stacks*128 && std::env::var_os("BULLETOU_L1_NORM_REFERENCE").is_none() {
+                let factors = F32Buffer::new(&ctx,batch).unwrap();
+                let scratch = F32Buffer::new(&ctx,stacks*256).unwrap();
+                let state = I32Buffer::new(&ctx,4*130).unwrap();
+                let mut draw = L1Draw::new(&factors,&state,&scratch,42,1,0.5);
+                fast[0].fill(&ctx,123.).unwrap();
+                run_draw(Some(&fast),Some(&cache),Some(&mut draw));
+                assert!(draw.selected());
+                let kept = fast[0].download(&ctx).unwrap();
+                let factors = factors.download(&ctx).unwrap();
+                run(None, Some(&cache));
+                run(Some(&fast),Some(&cache));
+                let all = fast[0].download(&ctx).unwrap();
+                let mut scales = Vec::new();
+                for (i,&f) in factors.iter().enumerate() {
+                    let row = i*inputs..(i+1)*inputs;
+                    let ref_row = &all[row.clone()];
+                    if f != 0. {
+                        assert!(kept[row] == *ref_row, "retained gradient mismatch: {inputs}, {qat}, {i}");
+                        if f > 1.01 && f < 19.99 {
+                            scales.push(f as f64 * ref_row.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt());
+                        }
+                    } else if ref_row.iter().any(|&x| x != 0.) {
+                        assert!(kept[row].iter().all(|&x| x == 123.), "discarded row overwritten");
+                    }
+                }
+                assert!(scales.len() > batch/10 && factors.contains(&0.));
+                let avg = scales.iter().sum::<f64>() / scales.len() as f64;
+                assert!(scales.iter().all(|&v| (v-avg).abs() < 0.001*avg), "bad Gram norms");
+            } else { run(Some(&fast), Some(&cache)); }
             run(Some(&reference), None);
             for (layer, (a,b)) in fast.iter().zip(&reference).enumerate() {
                 for (i, (x,y)) in a.download(&ctx).unwrap().iter().zip(b.download(&ctx).unwrap()).enumerate() {

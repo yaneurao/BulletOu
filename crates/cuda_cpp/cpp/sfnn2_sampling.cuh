@@ -411,6 +411,18 @@ __global__ void sampled_l1_retained(const float* first, const float* second, con
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, float*, float*, const float*,
     size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool, int2* = nullptr);
 
+int sfnn2_draw_ft(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* factors,
+    BulletOuCudaCppI32Buffer* state, size_t batch, float ratio, unsigned long long seed,
+    unsigned long long step) {
+    for (unsigned pass=0; pass<4; ++pass) {
+        ft_sampling_search<<<127,256,0,ctx->stream>>>(factors->ptr,0,reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,pass);
+        if (check_kernel_launch("sampling search")) return -1;
+    }
+    ft_sampling_draw<<<(batch+255)/256,256,0,ctx->stream>>>(factors->ptr,0,nullptr,0,nullptr,0,
+        reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,seed,step,4);
+    return check_kernel_launch("sampling draw");
+}
+
 extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b, BulletOuCudaCppF32Buffer* bias,
     BulletOuCudaCppF32Buffer* factors, BulletOuCudaCppI32Buffer* state,
@@ -488,7 +500,10 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         const auto launch = [&](auto size) {
             if (bytes) run(size, std::true_type{}); else run(size, std::false_type{});
         };
-        if (from_l1) sampled_l1_norm<<<batch,256,0,ctx->stream>>>(upstream->ptr,factors->ptr,width);
+        if (from_l1) {
+            // Mode 2 already drew factors before materializing retained L1 gradients.
+            if (from_l1 == 1) sampled_l1_norm<<<batch,256,0,ctx->stream>>>(upstream->ptr,factors->ptr,width);
+        }
         else switch (width) {
             case 1024: launch(std::integral_constant<unsigned,1024>{}); break;
             case 1536: launch(std::integral_constant<unsigned,1536>{}); break;
@@ -510,13 +525,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         ft_sampling_norm<<<(batch+7)/8,256,0,ctx->stream>>>(a->ptr,0,b->ptr,0,factors->ptr,0,batch,width,0);
     }
     if (check_kernel_launch("sampling norm")) return -1;
-    for (unsigned pass=0; pass<4; ++pass) {
-        ft_sampling_search<<<127,256,0,ctx->stream>>>(factors->ptr,0,reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,pass);
-        if (check_kernel_launch("sampling search")) return -1;
-    }
-    ft_sampling_draw<<<(batch+255)/256,256,0,ctx->stream>>>(factors->ptr,0,nullptr,0,nullptr,0,
-        reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,seed,step,4);
-    if (check_kernel_launch("sampling draw")) return -1;
+    if (from_l1 != 2 && sfnn2_draw_ft(ctx,factors,state,batch,ratio,seed,step)) return -1;
     if (from_l1) {
         const bool split = gather && batch >= 4096 && ctx->sfnn_inverse_positions_len >= 32*width;
         float* partial = split ? reinterpret_cast<float*>(ctx->sfnn_inverse_positions) : bias->ptr;

@@ -776,8 +776,20 @@ impl PackedFtRunner {
     }
 
 
+    pub(super) fn l1_draw(&self) -> Option<sfnn2_dense::L1Draw<'_>> {
+        if !self.sample_from_l1 { return None; }
+        let (keep,seed,factors,state) = self.sampling.as_ref()?;
+        Some(sfnn2_dense::L1Draw::new(factors,state,&self.first_gradient,*seed,
+            self.optimizer_step.checked_add(1)?,*keep))
+    }
+
     /// Clears and computes packed weight/bias gradients for the latest forward.
     pub fn backward(&mut self, ctx: &Context, upstream: &F32Buffer) -> Result<(&F32Buffer, &F32Buffer)> {
+        self.backward_selected(ctx, upstream, false)
+    }
+
+    pub(super) fn backward_selected(&mut self, ctx: &Context, upstream: &F32Buffer, selected: bool)
+        -> Result<(&F32Buffer, &F32Buffer)> {
         if !self.ready { return Err(CudaCppError::message("packed Threat FT backward requires a forward")); }
         self.ready = false;
         self.gradient_ready = false;
@@ -819,7 +831,7 @@ impl PackedFtRunner {
                 self.second.as_ptr(), upstream.as_ptr(),
                 if gather_samples { self.gradients.as_ptr() } else { std::ptr::null_mut() },
                 shape.piece_rows, shape.threat_width, shape.ek_rows, &mut gathered, i32::from(self.byte_pre),
-                self.active_rows.as_ref().map_or(std::ptr::null_mut(), I32Buffer::as_ptr), i32::from(self.window.steps != 0), i32::from(self.sample_from_l1)) })?;
+                self.active_rows.as_ref().map_or(std::ptr::null_mut(), I32Buffer::as_ptr), i32::from(self.window.steps != 0), if selected { 2 } else { i32::from(self.sample_from_l1) }) })?;
             true
         } else { false };
         if gathered == 0 {

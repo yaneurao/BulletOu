@@ -837,7 +837,8 @@ impl Runner {
             check(unsafe { bulletou_sfnn2_loss_sum(ctx.as_ptr(), self.loss.per_sample.as_ptr(),
                 self.loss.weighted_sum.as_ptr(), self.loss.mean.as_ptr(), self.batch) })?;
         }
-        sfnn2_dense::forward_backward_with_rows(
+        let mut draw = packed_rows.as_ref().and_then(|p| p.l1_draw());
+        sfnn2_dense::forward_backward_draw(
             ctx,
             dense_input,
             &self.buckets,
@@ -861,11 +862,12 @@ impl Runner {
             Some(&self.dense_cache),
             qat.then_some(&self.quant_l1),
             transpose && !direct_rows,
-            row_input, byte_rows,
+            row_input, byte_rows, draw.as_mut(),
         )?;
+        let selected = draw.is_some_and(|d| d.selected());
         drop(packed_rows);
         if let Some(packed) = &self.packed_ft {
-            packed.borrow_mut().backward(ctx, ft_gradient)?;
+            packed.borrow_mut().backward_selected(ctx, ft_gradient, selected)?;
         } else { sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,

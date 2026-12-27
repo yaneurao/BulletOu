@@ -553,6 +553,91 @@ __global__ void sfnn2_l1_float_rows(const float* x, const float* weights, const 
 
 // Each block computes 16 positions x 128 input channels. Each thread
 // reuses its 16 L1 weights across eight positions in the same bucket.
+// Dense and FT backward share a single draw. Its factors live in the
+// packed runner, never in context scratch reused by the next inverse index.
+struct Sfnn2L1Draw {
+    BulletOuCudaCppF32Buffer* factors;
+    BulletOuCudaCppI32Buffer* state;
+    BulletOuCudaCppF32Buffer* scratch;
+    unsigned long long seed, step;
+    float keep;
+    int selected;
+};
+int sfnn2_draw_ft(BulletOuCudaCppContext*, BulletOuCudaCppF32Buffer*, BulletOuCudaCppI32Buffer*,
+    size_t, float, unsigned long long, unsigned long long);
+
+__device__ __forceinline__ float sfnn2_gx_weight(const float* w, const signed char* q, unsigned i) {
+    if (!q) return w[i];
+    return q[i] == -128 ? sfnn2_weight(w[i],128.f,2) : q[i]/128.f;
+}
+
+// The squared input gradient norm is g^T (W W^T) g. Only the upper triangle
+// is read, so double the off-diagonal entries here once per bucket.
+__global__ void sfnn2_l1_gram(const float* w, const signed char* q, float* gram, unsigned width) {
+    const unsigned k = blockIdx.x, row = (k/16)%16, col = k%16;
+    if (col < row) return;
+    const unsigned a = (k/16)*width, b = (k/256*16+col)*width;
+    float sum = 0.f;
+    for (unsigned i=threadIdx.x; i<width; i+=128)
+        sum += sfnn2_gx_weight(w,q,a+i)*sfnn2_gx_weight(w,q,b+i);
+    for (int d=16; d; d/=2) sum += __shfl_down_sync(0xffffffffu,sum,d);
+    __shared__ float partial[4];
+    if (!(threadIdx.x%32)) partial[threadIdx.x/32] = sum;
+    __syncthreads();
+    if (!threadIdx.x) gram[k] = ((partial[0]+partial[1])+(partial[2]+partial[3]))*(row==col ? 1.f : 2.f);
+}
+
+__global__ void sfnn2_l1_scores(const float* cache, unsigned stride, const float* gram,
+    const int* buckets, float* norms, unsigned batch, unsigned stacks) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= batch) return;
+    const unsigned bucket = buckets[i];
+    const float* g = cache+i*stride;
+    if (bucket >= stacks || !isfinite(g[stride-1])) { norms[i] = 0.f; return; }
+    const float* m = gram+bucket*256;
+    float sum = 0.f;
+    #pragma unroll
+    for (unsigned u=0; u<16; ++u) {
+        float dot = 0.f;
+        #pragma unroll
+        for (unsigned v=u; v<16; ++v) dot += m[u*16+v]*g[v];
+        sum += dot*g[u];
+    }
+    norms[i] = sqrtf(fmaxf(sum,0.f));
+}
+
+// After all dense reductions have consumed the original list, compact each
+// bucket in place. A full block reads its chunk before any lane writes back.
+// Extra space of one tile per bucket makes the output intervals disjoint.
+__global__ void sfnn2_kept_gx_tiles(const int* offsets, int* positions, int* tiles, const float* factors) {
+    const unsigned b = blockIdx.x, first = offsets[b], end = offsets[b+1];
+    const unsigned tid = threadIdx.x, warp = tid/32, lane = tid%32;
+    __shared__ unsigned counts[9];
+    unsigned out = first;
+    for (unsigned start=first; start<end; start+=256) {
+        const int id = start+tid < end ? positions[start+tid] : -1;
+        const bool keep = id >= 0 && factors[id] != 0.f;
+        const unsigned mask = __ballot_sync(0xffffffffu,keep);
+        if (!lane) counts[warp+1] = __popc(mask);
+        __syncthreads();
+        if (!tid) {
+            counts[0]=0;
+            #pragma unroll
+            for (unsigned w=1;w<=8;++w) counts[w] += counts[w-1];
+        }
+        __syncthreads();
+        if (keep) positions[out+counts[warp]+__popc(mask & ((1u<<lane)-1))] = id;
+        out += counts[8];
+        __syncthreads();
+    }
+    if (out+tid < end && tid < 15) positions[out+tid] = -1;
+    for (unsigned t=tid; first+16*t<out; t+=256) {
+        const unsigned j = first/16+b+t;
+        tiles[2*j] = b;
+        tiles[2*j+1] = first+16*t;
+    }
+}
+
 __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed char* quant,
     const float* cache, const int* offsets, const int* positions, const int* tiles,
     float* gx, size_t inputs, size_t cache_stride) {
@@ -574,8 +659,7 @@ __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed cha
     #pragma unroll
     for (unsigned i=0; i<16; ++i) {
         const size_t wi = (static_cast<size_t>(bucket)*16+i)*inputs+j;
-        const int q = quant ? quant[wi] : 0;
-        const float w = !quant ? weights[wi] : q == -128 ? sfnn2_weight(weights[wi],128.0f,2) : q/128.0f;
+        const float w = sfnn2_gx_weight(weights,quant,wi);
         #pragma unroll
         for (unsigned r=0; r<8; ++r) sums[r] += ds[first+r][i]*w;
     }
@@ -667,7 +751,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     size_t batch, size_t inputs, size_t stacks, int qat,
     BulletOuCudaCppF32Buffer* shared_w, BulletOuCudaCppF32Buffer* shared_b,
     BulletOuCudaCppF32Buffer* gshared_w, BulletOuCudaCppF32Buffer* gshared_b, BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* quant_w1, int transposed,
-    BulletOuCudaCppF32Buffer* rows, int byte_rows) {
+    BulletOuCudaCppF32Buffer* rows, int byte_rows, Sfnn2L1Draw* draw) {
     if (byte_rows && (!rows || rows != x || transposed || qat != 2))
         return fail_message("invalid packed QAT row layout");
     if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 4096 || !stacks || stacks > 4096)
@@ -800,7 +884,24 @@ extern "C" int bulletou_sfnn2_dense_reference(
             if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*max_tiles,"SFNN2 gx bucket tiles")) return -1;
             if (cudaMemsetAsync(ctx->dense_qat_bucket_tiles,0xff,2*max_tiles*sizeof(int),ctx->stream) != cudaSuccess)
                 return fail_message("SFNN2 gx bucket tiles reset failed");
-            dense_qat_make_bucket_tiles<<<1,1,0,ctx->stream>>>(ctx->sfnn_inverse_offsets,ctx->dense_qat_bucket_tiles,stacks);
+            if (draw && batch <= 65536 && batch >= 128*stacks &&
+                !std::getenv("BULLETOU_L1_NORM_REFERENCE")) {
+                if (!(draw->keep >= .05f && draw->keep < 1.f) ||
+                    validate_buffer(ctx,draw->factors,batch,"L1 draw factors") ||
+                    validate_i32_buffer(ctx,draw->state,4*130,"L1 draw state") ||
+                    validate_buffer(ctx,draw->scratch,256*stacks,"L1 Gram matrix")) return -1;
+                sfnn2_l1_gram<<<256*stacks,128,0,ctx->stream>>>(w1->ptr,
+                    quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr,
+                    draw->scratch->ptr,inputs);
+                sfnn2_l1_scores<<<(batch+127)/128,128,0,ctx->stream>>>(cache->ptr,cache_stride,
+                    draw->scratch->ptr,buckets->ptr,draw->factors->ptr,batch,stacks);
+                if (check_kernel_launch("L1 Gram scores") ||
+                    sfnn2_draw_ft(ctx,draw->factors,draw->state,batch,draw->keep,draw->seed,draw->step)) return -1;
+                sfnn2_kept_gx_tiles<<<stacks,256,0,ctx->stream>>>(ctx->sfnn_inverse_offsets,
+                    ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,draw->factors->ptr);
+                if (check_kernel_launch("compact selected L1 gradients")) return -1;
+                draw->selected = 1;
+            } else dense_qat_make_bucket_tiles<<<1,1,0,ctx->stream>>>(ctx->sfnn_inverse_offsets,ctx->dense_qat_bucket_tiles,stacks);
             const dim3 gx_grid(static_cast<unsigned>((inputs+127)/128),static_cast<unsigned>(max_tiles));
             sfnn2_l1_input_grad_tiled<<<gx_grid,256,0,ctx->stream>>>(w1->ptr,quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr,
                 cache->ptr,ctx->sfnn_inverse_offsets,ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,gx->ptr,inputs,cache_stride);

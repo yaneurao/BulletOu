@@ -697,7 +697,10 @@ The default is false. This example enables sampling only for epochs 3 through 13
 }
 ```
 
-The trainer reads the existing L1 input gradients before backpropagating through the FT activation.
+The trainer estimates retention probabilities before backpropagating through the FT activation.
+The tiled GPU path uses a 16×16 Gram matrix per bucket and computes full L1 input gradients
+only for retained positions. Other paths, including small batches, use the gradients directly.
+Floating-point rounding may change which positions are retained.
 Both FT weights and FT bias use only retained positions, with each contribution divided by the actual
 retention probability. L1 and later layers still use all positions. Sampling ignores FT saturation
 and changes training results. FP16 FT gradient storage is optional.
