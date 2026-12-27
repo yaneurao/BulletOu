@@ -3266,6 +3266,42 @@ fn sparse24_available() -> bool {
         && std::env::var_os("BULLETOU_SFNN2_PACK24_REFERENCE").is_none()
 }
 
+// The transfer buffer is consumed by DMA, not read back by the producer.
+// Stage short runs in L1 and stream complete cache lines to avoid reading
+// old destination contents into the CPU cache on a write miss.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_sparse24(src: &[i32], dst: &mut [u8], stride: usize, width: usize) {
+    use std::arch::x86_64::*;
+    const BLOCK: usize = 16;
+    let mut temp = [0u8; BLOCK*256*3];
+    assert!(width <= stride && stride <= 256 && width > 0);
+    assert_eq!(src.len() % stride, 0);
+    assert_eq!(src.len() / stride * width * 3, dst.len());
+    unsafe {
+        for (input, out) in src.chunks(stride*BLOCK).zip(dst.chunks_mut(width*3*BLOCK)) {
+            let stage = &mut temp[..out.len()];
+            for (row, bytes) in input.chunks_exact(stride).zip(stage.chunks_exact_mut(width*3)) {
+                pack_sparse24_avx2(&row[..width], bytes);
+            }
+            // A worker can start at an arbitrary byte. Keep partial lines
+            // on the ordinary store path, including the final short block.
+            let mut i = out.as_ptr().align_offset(64).min(out.len());
+            out[..i].copy_from_slice(&stage[..i]);
+            while i+64 <= out.len() {
+                let a = _mm256_loadu_si256(stage.as_ptr().add(i).cast());
+                let b = _mm256_loadu_si256(stage.as_ptr().add(i+32).cast());
+                _mm256_stream_si256(out.as_mut_ptr().add(i).cast(),a);
+                _mm256_stream_si256(out.as_mut_ptr().add(i+32).cast(),b);
+                i += 64;
+            }
+            out[i..].copy_from_slice(&stage[i..]);
+        }
+        // Order this worker's streaming stores before publishing the batch.
+        _mm_sfence();
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: &mpsc::Receiver<TransferPair>,
     recycle: &mpsc::SyncSender<TransferPair>, pool: Option<&rayon::ThreadPool>) -> Option<PackedSparse24> {
@@ -3279,10 +3315,15 @@ fn maybe_pack_sparse24(batch: &FastBatchHost, transfer_stride: usize, recycled: 
     b.resize(len);
     // The CYF builder checks every non-padding feature against input_size;
     // the caller requires input_size <= 2^23, so signed 24-bit is lossless.
-    if width < src_width {
+    let stream = pool.is_some() && src_width <= 256 && len >= 1024*1024;
+    if stream || width < src_width {
         // Encode directly from the producer rows. The 32-bit buffers keep
         // their original stride and are immediately reusable next batch.
         let encode = |(src, dst): (&[i32], &mut [u8])| {
+            if stream {
+                // AVX2 was checked at entry. Each worker owns both slices.
+                return unsafe { stream_sparse24(src, dst, src_width, width) };
+            }
             for (row, bytes) in src.chunks_exact(src_width).zip(dst.chunks_exact_mut(width*3)) {
                 unsafe { pack_sparse24_avx2(&row[..width], bytes); }
             }
@@ -3729,6 +3770,29 @@ mod tests {
         assert_eq!(batches[0].batch.weights, [1.0, 0.0]);
         assert_eq!(batches[0].dataloader_pos, Some(TeacherDataloaderPos { byte_offset: 80, plies: 0 }));
         assert_eq!(batches[1].batch.weights, [1.0, 1.0]);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn sparse24_stream_preserves_partial_rows_and_unaligned_boundaries() {
+        if !std::arch::is_x86_feature_detected!("avx2") { return; }
+        // Include a short final staging block and non-padding data in the
+        // discarded columns, so an incorrect source stride cannot go unnoticed.
+        for (stride, width) in [(8, 1), (96, 89), (112, 90), (112, 112), (256, 255), (256, 256)] {
+            let input: Vec<i32> = (0..35*stride).map(|i| match i % 7 {
+                0 => -1, 1 => (1 << 23) - 1, _ => i as i32,
+            }).collect();
+            let expected: Vec<u8> = input.chunks_exact(stride)
+                .flat_map(|row| row[..width].iter().flat_map(|x| x.to_le_bytes().into_iter().take(3)))
+                .collect();
+            for offset in 0..64 {
+                let mut dst = vec![0x55; expected.len() + 64];
+                let end = offset + expected.len();
+                unsafe { stream_sparse24(&input, &mut dst[offset..end], stride, width); }
+                assert_eq!(&dst[offset..end], &expected);
+                assert!(dst[..offset].iter().chain(&dst[end..]).all(|&x| x == 0x55));
+            }
+        }
     }
 
     #[test]
