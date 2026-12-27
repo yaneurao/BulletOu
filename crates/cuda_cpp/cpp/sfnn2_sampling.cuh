@@ -177,9 +177,14 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
     constexpr unsigned Half = Width/2;
     const unsigned lane = threadIdx.x % 32;
     if (split_bias) bias += (sample % 32) * Width;
-    float tail[Half/32];
+    // Each thread keeps its own second-half terms until the first-half
+    // reduction is complete. Interleaving by lane avoids bank conflicts and
+    // limits register pressure without changing the norm's summation order.
+    constexpr bool Shared = HalfGrad && SkipFp32 && !DeferHalf;
+    __shared__ float partial[Shared ? Half/32 : 1][Shared ? 128 : 1];
+    float tail[Shared ? 1 : Half/32];
     float sum = 0.f;
-    #pragma unroll
+    #pragma unroll (Shared ? 4 : Half/32)
     for (unsigned k=0;k<Half/32;++k) {
         const unsigned c = k*32+lane;
         const unsigned i = sample*Width+c;
@@ -211,10 +216,15 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
             }
         }
         sum += dx[0]*dx[0]+dx[1]*dx[1];
-        tail[k] = dy[0]*dy[0]+dy[1]*dy[1];
+        const float term = dy[0]*dy[0]+dy[1]*dy[1];
+        if constexpr (Shared) partial[k][threadIdx.x] = term;
+        else tail[k] = term;
     }
     #pragma unroll
-    for (unsigned k=0;k<Half/32;++k) sum += tail[k];
+    for (unsigned k=0;k<Half/32;++k) {
+        if constexpr (Shared) sum += partial[k][threadIdx.x];
+        else sum += tail[k];
+    }
     sum = ft_sampling::warp_sum(sum);
     if (!lane) norms[sample] = sqrtf(sum);
 }
