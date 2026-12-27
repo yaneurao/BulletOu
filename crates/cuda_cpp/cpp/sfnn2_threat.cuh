@@ -1175,9 +1175,15 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
         dim3 threads(32,tile);
         if constexpr (Sampled && decltype(mode)::value) {
             // Share each sampled row's indices and factors across more warps.
-            // Keep 512 threads and use fewer columns for sparser sections.
+            // Use fewer columns per row for sparser sections.
             if (batch >= 32768 && stride >= 128)
                 threads = rows <= 2*batch && stride >= 256 ? dim3(128,4) : dim3(64,8);
+        }
+        if constexpr (decltype(mode)::value) {
+            // Sparse FP16 sections have uneven row lengths. Smaller blocks
+            // retire sooner instead of waiting for the slowest of 16 warps.
+            if (batch >= 32768 && rows > 2*batch)
+                threads.y = 256 / threads.x;
         }
         const auto dispatch = [&](auto scalar) {
             constexpr bool single = decltype(scalar)::value;
