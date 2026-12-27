@@ -2419,6 +2419,45 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn packed_gather_reuses_ranger_gradients_across_view_changes() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1024, active: 4, width: 1024, threat_width: 8,
+            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+            physical_decay: 0., shared_decay: 0. };
+        let dy = F32Buffer::from_host(&ctx, &vec![1.0 / 65536.0; s.batch * s.width]).unwrap();
+        let a = [0, 1, 16, 17].repeat(s.batch);
+        let b = [1, 2, 17, 216735].repeat(s.batch);
+        let c = [3, 4, 18, 19].repeat(s.batch);
+        for half in [false, true] {
+            for keep in [1., 0.5] {
+                let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.25; 1024]).unwrap();
+                ft.set_half_gradients(half);
+                ft.set_half_moments(&ctx, half).unwrap();
+                ft.set_gradient_sampling(&ctx, keep, 42).unwrap();
+                for (i, (first, second)) in [(&a, &b), (&c, &a), (&b, &c)].into_iter().enumerate() {
+                    ft.forward(&ctx, first, second).unwrap();
+                    let actual = ft.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+                    assert!(actual[..s.width * s.piece_rows].iter().any(|&x| x != 0.));
+                    assert!(actual[s.width * s.piece_rows..s.width * s.piece_rows + 216720 * s.threat_width]
+                        .iter().any(|&x| x != 0.));
+                    // Repeat the same sampling step with an explicit clear. Rows
+                    // switch sides or disappear entirely between optimizer steps.
+                    ft.discard_pending();
+                    ft.forward(&ctx, first, second).unwrap();
+                    let expected = ft.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+                    assert!(actual == expected, "step {} half={half} keep={keep}", i + 1);
+                    let params = RangerUpdateParams { radam: RAdamUpdateParams {
+                        step: (i + 1) as _, learning_rate: 0.0005, ..Default::default() }, ..Default::default() };
+                    ft.step_with_norm(&ctx, params, groups, false, 0.0001, None).unwrap();
+                    assert!(ft.gradients.download(&ctx).unwrap().iter().all(|x| x.to_bits() == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn packed_gather_accumulates_overlapping_views_and_clears_abandoned_gradients() {
         // Cover both a full batch and a partial final bias group.
         check_overlapping_views(65536);
