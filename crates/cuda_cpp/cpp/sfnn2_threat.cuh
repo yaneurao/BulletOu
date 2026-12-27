@@ -1418,10 +1418,18 @@ __global__ void sfnn2_packed_shared_gradient_kernel(float* gradients, size_t wid
         size_t row = side * 108360;
         for (size_t c = 0; c < cls; ++c) row += static_cast<size_t>(counts[c]) * 18;
         row += target * counts[cls];
+        // Index relative to the Threat section: 216720 * 4096 fits in
+        // 32 bits even if the entire packed buffer needs wider offsets.
+        const float* threat = gradients + threat_offset;
+        const unsigned stride = static_cast<unsigned>(threat_width);
+        const unsigned first = static_cast<unsigned>(row * threat_width + col);
+        const unsigned feature = static_cast<unsigned>(piece_rows + row);
         float sum = 0.0f;
+        // Overlap independent row loads while preserving the FP32 sum order.
+        #pragma unroll 16
         for (int k = 0; k < counts[cls]; ++k) {
-            if (!active_rows || active_rows[piece_rows + row + k])
-                sum += gradients[threat_offset + (row + k) * threat_width + col];
+            if (!active_rows || active_rows[feature + k])
+                sum += threat[first + k * stride];
         }
         gradients[shared_piece_offset + piece_n + j] = sum;
     }
