@@ -1156,6 +1156,39 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn tiled_i8_piece_prefix_matches_integer_with_mixed_tails() {
+        let ctx = Context::new(0).unwrap();
+        for width in [1024, 1536, 2048, 2304] {
+            let shape = PackedFtShape { batch: 5, active: 48, width, threat_width: 8,
+                piece_rows: 40, ek_rows: 1, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            let mut weights = vec![0.; shape.weight_elements().unwrap()];
+            for (i, x) in weights.iter_mut().enumerate() {
+                *x = ((i * 37 % 253) as f32 - 126.) / 256.;
+            }
+            let mut rows = vec![-1; shape.batch * shape.active];
+            for (j, row) in rows.chunks_mut(shape.active).enumerate() {
+                for i in 0..[31, 32, 33, 40, 40][j] { row[i] = i as i32; }
+                if j >= 3 { row[40..42].copy_from_slice(&[40, 216760]); }
+                if j == 4 { row.swap(0, 40); }
+            }
+            let mut other = rows.clone();
+            other.rotate_left(shape.active);
+            let mut ft = PackedFtRunner::new(&ctx, shape, &weights, &vec![0.25; width]).unwrap();
+            let expected = ft.forward_integer(&ctx, &rows, &other).unwrap().download(&ctx).unwrap();
+            let pre = ft.first.download(&ctx).unwrap();
+            ft.set_i8_clamp(true);
+            for bytes in [false, true] {
+                ft.byte_pre_enabled = bytes;
+                let actual = ft.forward(&ctx, &rows, &other).unwrap().download(&ctx).unwrap();
+                assert_eq!(actual, expected);
+                if !bytes { assert_eq!(ft.first.download(&ctx).unwrap(), pre); }
+                ft.discard_pending();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn packed_ranger_fused_norm_matches_separate_steps() {
         compare_packed_norm(false, true);
         compare_packed_norm(true, true);

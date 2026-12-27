@@ -250,9 +250,27 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
     unsigned xe = 0, xo = 0, ye = 0, yo = 0;
     int shift = 0;
     int index = 0;
+    // Only skip per-feature dispatch if every lane supplies a valid piece.
+    // Mixed, short and padded lists retain the general scan from index zero.
+    int start = 0;
+    if constexpr (Tiled) {
+        if (active >= 32) {
+            index = indices[sample * active + threadIdx.x % 32];
+            if (__all_sync(0xffffffffu, static_cast<unsigned>(index) < static_cast<unsigned>(pieces))) {
+                #pragma unroll 8
+                for (int j = 0; j < 32; ++j) {
+                    const int offset = __shfl_sync(0xffffffffu, index, j) * w + col;
+                    add_i8x4(cache[offset], xe, xo);
+                    add_i8x4(cache[offset + half], ye, yo);
+                }
+                start = 32;
+                shift = start * 128;
+            }
+        }
+    }
     constexpr int unroll_count = Tiled ? 2 : 1;
     #pragma unroll unroll_count
-    for (int a = 0; a < active; ++a) {
+    for (int a = start; a < active; ++a) {
         int row;
         if constexpr (Tiled) {
             // All lanes see the same terminator, including in the final
