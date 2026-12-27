@@ -699,6 +699,21 @@ SFNNv20のpacked Threat経路では、`"ft_grad_keep": 0.5` のように指定�
 
 epochごとに変更する場合、例えば `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}` と指定します。epoch 1と2は全局面、epoch 3以降は平均50%を使います。checkpointから再開した場合も、再開するepochの設定が適用されます。
 
+### FT重みの更新間隔
+
+`ft_update_interval`（CLIでは `--ft-update-interval`）は既定値1で毎ステップ更新します。2、3、6を使うには、SFNNv20のpacked Threat、Ranger、`ft_grad_keep < 1`、FT幅とThreat幅がともに8の倍数という条件が必要です。`all_optim` はどちらでも使えます。
+
+```json
+{
+  "ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5, "epoch14": 1.0},
+  "ft_update_interval": {"epoch1": 1, "epoch3": 3, "epoch14": 1}
+}
+```
+
+この例ではepoch 3〜13でFT重みとfactorizerの勾配を最大3ステップ分まとめます。FT biasと後段は毎ステップ更新します。RAdamの分母を使わない初期は毎回更新し、Lookahead、FT clip、sb末尾、学習区間の末尾では端数も反映します。更新間隔を変えてもOne Cycleのステップ数は変わりません。
+
+二次モーメントに勾配の合計の二乗を使うため、毎回更新した場合と学習結果が変わります。特にFP16でのモーメントの範囲超過と検証指標を確認してください。
+
 ### QAT開始前のFTキャッシュ
 
 SFNNv20のpacked Threatで `ft_i8_clamp` を有効にし、FTのQATを遅らせる場合、学習時に共有成分を合成して範囲を制限した重みをキャッシュします。対象はバッチサイズ4,096以上、FT幅が128の倍数、Threat幅が8の倍数の場合です。GPUメモリに余裕がない場合は従来の加算に戻ります。

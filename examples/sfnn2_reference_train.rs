@@ -588,7 +588,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "lr-total-steps", "lr-warmup-pct", "lr-div-factor", "lr-final-div-factor", "sfnn-norm-loss-strength",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
-        "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep",
+        "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep", "ft-update-interval",
         "loss", "loss-pow-exp", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
@@ -628,7 +628,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
     if let Some(json) = &args.epoch_settings_json {
         let settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         const EPOCH_ALLOWED: &[&str] = &["teacher", "lr", "lr_min", "save_rate", "superbatches", "warmup", "sfnn_qat", "ft_bucket_lr_mult",
-            "threat_lr_mult", "ft_grad_keep", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
+            "threat_lr_mult", "ft_grad_keep", "ft_update_interval", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
             "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
             return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
@@ -931,6 +931,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 r.set_ft_gradient_sampling(&ctx, at.ft_grad_keep, at.teacher_shuffle_seed).map_err(|e| e.to_string())?;
                 eprintln!("  SFNN2 FT gradient sampling: keep={} seed={}", at.ft_grad_keep, at.teacher_shuffle_seed);
             }
+            if at.ft_update_interval > 1 { eprintln!("  SFNN2 FT update interval={}", at.ft_update_interval); }
             r.set_ft_half_moments(&ctx, at.sfnn_ft_fp16_moments).map_err(|e| e.to_string())?;
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
             eprintln!("  SFNN2 epoch {}: exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
@@ -981,8 +982,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         };
         let global_step = prior_steps + step as u64;
         let clip_due = periodic_ft_clip_due(args.sfnn2_ft_clip_interval, global_step);
-        let flush = clip_due || position.batch_in_superbatch == position.batches_per_superbatch
-            || step == *segment_end || packed24.is_none();
+        // Checkpoints and validation must always see a completed FT update.
+        let boundary = clip_due || position.batch_in_superbatch == position.batches_per_superbatch
+            || step == *segment_end;
+        r.set_ft_update_interval(epoch_args.ft_update_interval, boundary).map_err(|e| e.to_string())?;
+        let flush = boundary || packed24.is_none();
         let bytes = packed24.as_ref().map(|p| p.slices());
         let lrs = scheduled_layer_lrs(epoch_args);
         let adamw = epoch_args.optimizer == OptimizerKind::AdamW;

@@ -684,6 +684,21 @@ The draw is determined by `teacher_shuffle_seed` and the optimizer step. Check b
 
 To change the target at an epoch boundary, use `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}`. The active epoch's value is also applied when resuming a checkpoint.
 
+### FT weight update interval
+
+`ft_update_interval` (CLI `--ft-update-interval`) defaults to 1 for an update on every step. Values 2, 3 and 6 require SFNNv20 packed Threat, Ranger, `ft_grad_keep < 1` and FT and Threat widths divisible by 8. Both values of `all_optim` are supported.
+
+```json
+{
+  "ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5, "epoch14": 1.0},
+  "ft_update_interval": {"epoch1": 1, "epoch3": 3, "epoch14": 1}
+}
+```
+
+This example accumulates up to three steps of gradients for FT weights and their factorizers during epochs 3 through 13. FT bias and later layers update every step. The trainer updates each step during the initial unrectified RAdam phase and completes partial updates at Lookahead, FT clipping, superbatch and training segment boundaries. One Cycle still advances every step.
+
+The second moment uses the square of the summed gradient, so changing the interval changes training. Check FP16 moment clipping warnings and validation metrics.
+
 ### FT cache before QAT
 
 When SFNNv20 packed Threat training delays FT QAT with `ft_i8_clamp` enabled, the trainer caches merged, clipped weights for the forward pass. This requires at least 4,096 positions per batch, an FT width divisible by 128 and a Threat width divisible by 8. The trainer falls back to direct accumulation if GPU memory is tight.

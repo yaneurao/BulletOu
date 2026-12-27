@@ -310,6 +310,12 @@ impl Runner {
         Ok(())
     }
 
+    pub fn set_ft_update_interval(&self, interval: u64, force: bool) -> Result<()> {
+        if let Some(packed) = &self.packed_ft { packed.borrow_mut().set_update_interval(interval, force) }
+        else if interval == 1 { Ok(()) }
+        else { Err(CudaCppError::message("FT interval requires packed FT")) }
+    }
+
     pub fn set_ft_gradient_sampling(&self, ctx: &Context, ratio: f32, seed: u64) -> Result<()> {
         if let Some(packed) = &self.packed_ft { packed.borrow_mut().set_gradient_sampling(ctx, ratio, seed) }
         else if ratio == 1.0 { Ok(()) }

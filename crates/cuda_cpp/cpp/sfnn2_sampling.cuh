@@ -342,7 +342,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
     BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered, int bytes,
-    BulletOuCudaCppI32Buffer* active_rows) {
+    BulletOuCudaCppI32Buffer* active_rows, int accumulate) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -452,7 +452,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
         const float* scale = defer_fp32 ? nullptr : factors->ptr;
         if (check_kernel_launch("mask sampled rows")) return -1;
-        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,true,rows,tiled) ||
+        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,!accumulate,rows,tiled) ||
             gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,false,rows,tiled)) return -1;
         *gathered = 1;
         return ok();

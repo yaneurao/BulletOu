@@ -57,7 +57,7 @@ COMMON_COLUMNS = (
     "sfnn_init_ft_glorot", "sfnn_init_ft_shared_zero", "sfnn_init_l2_glorot", "sfnn_init_l3_glorot",
     "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
-    "sfnn_threat_width", "sfnn_threat_factorizer", "ft_grad_keep",
+    "sfnn_threat_width", "sfnn_threat_factorizer", "ft_grad_keep", "ft_update_interval",
     "score_drop_abs", "validation_score_drop_abs",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
@@ -219,7 +219,7 @@ EPOCH_SETTING_KEYS = {
     "sfnn_l1_revive", "sfnn_l2_revive", "sfnn_ft_revive", "sfnn_ft_revive_contribution_threshold", "sfnn_ft_revive_saturation_threshold", "sfnn_ft_revive_batches",
     "sfnn_l1_revive_contribution_threshold", "sfnn_l2_revive_contribution_threshold",
     "sfnn_ft_factorizer", "all_optim",
-    "ft_bucket_lr_mult", "threat_lr_mult", "ft_grad_keep", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
+    "ft_bucket_lr_mult", "threat_lr_mult", "ft_grad_keep", "ft_update_interval", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_bn_qat", "sfnn_bn_qat_freeze_stats",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
@@ -263,6 +263,9 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
             elif key in ("save_rate", "sfnn_l1_revive_lr_suppress_sb"):
                 if type(item) is not int or item < 0:
                     raise ValueError(f"{key}.{name} must be a nonnegative integer")
+            elif key == "ft_update_interval":
+                if type(item) is not int or item not in (1, 2, 3, 6):
+                    raise ValueError(f"{key}.{name} must be 1, 2, 3 or 6")
             elif key == "ft_grad_keep":
                 if type(item) not in (int, float) or not math.isfinite(item) or not 0.05 <= item <= 1.0:
                     raise ValueError(f"{key}.{name} must be in [0.05, 1.0]")
@@ -402,9 +405,17 @@ def check_settings(settings: dict) -> None:
     for key in ("ft_bucket_lr_mult", "threat_lr_mult"):
         if key in settings and (type(settings[key]) not in (float, int) or not math.isfinite(settings[key]) or settings[key] < 0):
             raise ValueError(f"{key} must be finite and nonnegative")
+    interval = settings.get("ft_update_interval", 1)
+    if type(interval) is not int or interval not in (1, 2, 3, 6):
+        raise ValueError("ft_update_interval must be 1, 2, 3 or 6")
     keep = settings.get("ft_grad_keep", 1.0)
     if type(keep) not in (int, float) or not math.isfinite(keep) or not 0.05 <= keep <= 1.0:
         raise ValueError("ft_grad_keep must be in [0.05, 1.0]")
+    if interval > 1:
+        if settings.get("optimizer", "ranger") != "ranger" or keep >= 1.0:
+            raise ValueError("ft_update_interval > 1 requires Ranger and ft_grad_keep < 1")
+        if not (threat_width or threat_factorizer) or (threat_width or 0) % 8:
+            raise ValueError("ft_update_interval > 1 requires packed Threat with width divisible by 8")
     k = settings.get("bce_error_weight_k", 0)
     if isinstance(k, bool) or not isinstance(k, (int, float)) or not math.isfinite(k) or k < 0:
         raise ValueError("bce_error_weight_k must be finite and >= 0")

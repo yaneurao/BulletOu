@@ -10003,13 +10003,18 @@ fn ranger_update_device_with_half_moments_mode(ctx: &Context, params: RangerUpda
 fn ranger_update_device_range(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool,
     offset: usize, count: usize) -> Result<()> {
-    ranger_update_device_range_norm(ctx, params, state, half, adamw, offset, count, 0, 0, None, None)
+    ranger_update_device_range_norm(ctx, params, state, half, adamw, offset, count, 0, 0, None, None, None)
+}
+
+#[repr(C)]
+pub(crate) struct FtWindowUpdate {
+    keep1: f32, gain1: f32, keep2: f32, prior: f32, gradient: f32, rate: f32, decay: f32,
 }
 
 fn ranger_update_device_range_norm(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool,
     offset: usize, count: usize, norm_stride: usize, norm_width: usize, live_moments: Option<&I32Buffer>,
-    active: Option<(&I32Buffer, usize)>) -> Result<()> {
+    active: Option<(&I32Buffer, usize)>, window: Option<(&FtWindowUpdate, &F32Buffer)>) -> Result<()> {
     params.validate()?;
     if params.norm_loss_strength != 0.0 {
         return Err(CudaCppError::message("per-range FT learning rates do not support norm loss"));
@@ -10040,7 +10045,9 @@ fn ranger_update_device_range_norm(ctx: &Context, params: RangerUpdateParams,
         state.weights.as_ptr(), state.momentum.as_ptr(), state.velocity.as_ptr(), state.slow_params.as_ptr(),
         half.map_or(std::ptr::null_mut(), |h| h.raw.as_ptr()), norm_stride, norm_width,
         live_moments.map_or(std::ptr::null_mut(), I32Buffer::as_ptr),
-        active.map_or(std::ptr::null_mut(), |(rows, _)| rows.as_ptr()), active.map_or(0, |(_, start)| start)) })
+        active.map_or(std::ptr::null_mut(), |(rows, _)| rows.as_ptr()), active.map_or(0, |(_, start)| start),
+        window.map_or(std::ptr::null(), |(w,_)| w),
+        window.map_or(std::ptr::null_mut(), |(_,p)| p.as_ptr())) })
 }
 
 pub fn ranger_update_stacked_dirty_device(
@@ -11131,6 +11138,7 @@ mod ffi {
             half: *mut BulletOuCudaCppHalfMoments, norm_stride: usize, norm_width: usize,
             live_moments: *mut BulletOuCudaCppI32Buffer,
             active_rows: *mut BulletOuCudaCppI32Buffer, row_start: usize,
+            window: *const super::FtWindowUpdate, products: *mut BulletOuCudaCppF32Buffer,
         ) -> i32;
         pub fn bulletou_cuda_cpp_ft_half_moments_create(ctx: *mut BulletOuCudaCppContext,
             momentum: *mut BulletOuCudaCppF32Buffer, velocity: *mut BulletOuCudaCppF32Buffer,

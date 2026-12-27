@@ -32,6 +32,20 @@ class GridSearchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grid.check_settings({**settings, **extra})
 
+    def test_ft_update_interval_epoch_schedule(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_2304_16_64_k4k4",
+                    "sfnn_threat_width": 512, "optimizer": "ranger",
+                    "ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5, "epoch14": 1.0},
+                    "ft_update_interval": {"epoch1": 1, "epoch3": 3, "epoch14": 1}}
+        grid.check_settings(settings)
+        for epoch, expected in [(1, 1), (3, 3), (13, 3), (14, 1)]:
+            self.assertEqual(grid.resolve_epoch_settings(settings, epoch)["ft_update_interval"], expected)
+        for bad in [0, 4, 3.0, True, "2", 6, {"epoch1": 1, "epoch3": 3}]:
+            with self.assertRaises(ValueError):
+                grid.check_settings({**settings, "ft_update_interval": bad})
+        with self.assertRaises(ValueError):
+            grid.check_settings({**settings, "optimizer": "radam"})
+
     def test_ft_grad_keep_epoch_schedule(self):
         schedule = {"epoch1": 1.0, "epoch3": 0.5, "epoch5": 1.0}
         for epoch, expected in [(1, 1.0), (2, 1.0), (3, 0.5), (4, 0.5), (5, 1.0)]:

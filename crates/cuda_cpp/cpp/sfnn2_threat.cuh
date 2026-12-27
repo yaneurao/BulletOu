@@ -376,7 +376,7 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
     BulletOuCudaCppI32Buffer* first, BulletOuCudaCppI32Buffer* second,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b,
     size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, size_t shared, int factor, int bytes,
-    BulletOuCudaCppF32Buffer* norm, int byte_rows, int float_bits) {
+    BulletOuCudaCppF32Buffer* norm, int byte_rows, int float_bits, int reuse) {
     if ((float_bits != 0 && float_bits != 16 && float_bits != 32) || (float_bits && (byte_rows || bytes || width%128)) || (byte_rows && active > 257) || !ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 ||
         width % 8 || !tw || tw > width || tw % 8 || !pieces || pieces > 783280 || ek > 783280 - pieces ||
         shared > 1000000 || (factor != 0 && factor != 1) || set_context_device(ctx)) return fail_message("invalid int8 FT shape");
@@ -401,7 +401,8 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
                 pieces*width/4,216720*tw/4,ek*width/4,shared*width/4,tw/4,factor);
         }
     };
-    if (float_bits == 16) pack(reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
+    if (reuse) { /* The window holds FT weights fixed. Bias is read separately below. */ }
+    else if (float_bits == 16) pack(reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
     else if (float_bits) pack(reinterpret_cast<float4*>(cache->ptr));
     else pack(reinterpret_cast<char4*>(cache->ptr));
     if (check_kernel_launch("clipped FT pack")) return -1;
@@ -1988,6 +1989,22 @@ __global__ void apply(float* w, size_t n, unsigned stride, unsigned width, const
     w[i] *= factors[col];
 }
 } // namespace sfnn2_norm
+
+// Save the product per runner: context scratch is shared with other updates.
+__global__ void sfnn2_accumulate_norm(float* product, const float* scales, unsigned width, bool first) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) product[i] = (first ? 1.f : product[i]) * (scales ? scales[i] : 1.f);
+}
+
+extern "C" int bulletou_sfnn2_window_norm(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* product,
+    size_t width, int first, int enabled) {
+    if (!ctx || !width || width > 4096 || set_context_device(ctx) ||
+        (enabled && !ctx->sfnn2_norm_partials) || validate_buffer(ctx,product,width,"FT window norm"))
+        return fail_message("invalid FT window norm");
+    sfnn2_accumulate_norm<<<(width+127)/128,128,0,ctx->stream>>>(
+        product->ptr, enabled ? ctx->sfnn2_norm_partials : nullptr, width, first);
+    return check_kernel_launch("FT window norm");
+}
 
 extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
     size_t length, size_t width, size_t compact, size_t piece, size_t threat, size_t extra,

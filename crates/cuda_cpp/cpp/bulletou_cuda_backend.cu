@@ -10824,11 +10824,17 @@ __device__ __forceinline__ bool sfnn2_changed(float4 a, float4 b) {
 
 struct alignas(8) Sfnn2Half4 { __half2 lo, hi; };
 
-template<bool Half, bool Masked>
+// Kept in sync with Rust FtWindowUpdate. All rates include RAdam rectification.
+struct FtWindowUpdate {
+    float keep1, gain1, keep2, prior, gradient, rate, decay;
+};
+static_assert(sizeof(FtWindowUpdate) == 7 * sizeof(float));
+
+template<bool Half, bool Masked, bool Windowed>
 __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
     const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
     float lr, float step, int denom, float decay, float beta1, float beta2, float eps,
-    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows) {
+    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows, FtWindowUpdate win) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     unsigned col = i % stride;
@@ -10867,7 +10873,13 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
     if (sfnn2_changed(g, zero)) grad[i] = zero;
     const auto update = [&](float& weight, float factor, float gradient, float& mt, float& vt) {
         weight = __fmul_rn(weight, factor);
-        radam_update_one(gradient_factor*gradient,lr,step,denom,decay,beta1,beta2,eps,lower,upper,&weight,&mt,&vt);
+        if constexpr (Windowed) {
+            const float g = gradient_factor * gradient;
+            const float direction = win.prior * mt + win.gradient * g;
+            mt = win.keep1 * mt + win.gain1 * g;
+            vt = win.keep2 * vt + (1.f-beta2) * g * g;
+            weight = clip_updated_weight(weight * win.decay - win.rate * (direction / (sqrtf(vt)+eps)), lower, upper);
+        } else radam_update_one(gradient_factor*gradient,lr,step,denom,decay,beta1,beta2,eps,lower,upper,&weight,&mt,&vt);
     };
     update(w.x,f.x,g.x,moment.x,velocity.x);
     update(w.y,f.y,g.y,moment.y,velocity.y);
@@ -10927,7 +10939,8 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* momentum,
     BulletOuCudaCppF32Buffer* velocity, BulletOuCudaCppF32Buffer* slow,
     BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width,
-    BulletOuCudaCppI32Buffer* live_moments, BulletOuCudaCppI32Buffer* active_rows, size_t row_start) {
+    BulletOuCudaCppI32Buffer* live_moments, BulletOuCudaCppI32Buffer* active_rows, size_t row_start,
+    const FtWindowUpdate* window, BulletOuCudaCppF32Buffer* products) {
     if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
         return fail_message("invalid optimizer range or unsupported norm loss");
     if (validate_buffer(ctx, gradients, total, "range gradients") ||
@@ -10942,7 +10955,10 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
                  (!sgd && ((offset % 4) != 0 || (count % 4) != 0))))
         return fail_message("invalid FP16 moment optimizer range");
     if (count == 0) return ok();
-    if (learning_rate == 0.0f) {
+    if (window && (!norm_stride || !use_denom || !products ||
+        validate_buffer(ctx,products,norm_width,"FT window scales")))
+        return fail_message("invalid Ranger FT update window");
+    if (learning_rate == 0.0f && !window) {
         const auto err = cudaMemsetAsync(gradients->ptr + offset, 0, count * sizeof(float), ctx->stream);
         return err == cudaSuccess ? ok() : fail("clear frozen optimizer range", err);
     }
@@ -10957,7 +10973,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     }
     if (norm_stride) {
         if (sgd || norm_stride > norm_width || norm_width > 4096 || norm_width % 8 || norm_stride % 8 ||
-            count % norm_stride || !ctx->sfnn2_norm_partials || count/4 > UINT_MAX - 256 ||
+            count % norm_stride || (!window && !ctx->sfnn2_norm_partials) || count/4 > UINT_MAX - 256 ||
             (half && h.momentum_scale != FT_MOMENTUM_SCALE))
             return fail_message("invalid packed FT column norm update");
         if (active_rows && (row_start > active_rows->len || count/norm_stride > active_rows->len - row_start ||
@@ -10966,17 +10982,21 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
         if (live_moments && (offset % 128 || count % 128 ||
             validate_i32_buffer(ctx,live_moments,total/128,"FT moment mask")))
             return fail_message("invalid packed FT moment mask");
-        const auto launch = [&](auto hp, auto masked) {
-            sfnn2_ranger_norm_update<decltype(hp)::value,decltype(masked)::value><<<(count/4+255)/256,256,0,ctx->stream>>>(
+        const auto run = [&](auto hp, auto masked, auto grouped) {
+            sfnn2_ranger_norm_update<decltype(hp)::value,decltype(masked)::value,decltype(grouped)::value><<<(count/4+255)/256,256,0,ctx->stream>>>(
                 reinterpret_cast<float4*>(g.ptr), reinterpret_cast<float4*>(w.ptr),
                 half ? static_cast<void*>(h.momentum) : static_cast<void*>(m.ptr),
                 half ? static_cast<void*>(h.velocity) : static_cast<void*>(v.ptr),
-                reinterpret_cast<float4*>(s.ptr),reinterpret_cast<float4*>(ctx->sfnn2_norm_partials),
+                reinterpret_cast<float4*>(s.ptr),reinterpret_cast<float4*>(window ? products->ptr : ctx->sfnn2_norm_partials),
                 count/4,norm_stride/4,norm_width/4,gradient_factor,learning_rate,step_size,use_denom,decay,
                 beta1,beta2,epsilon,min_weight,max_weight,do_lookahead,lookahead_alpha,clip_after_lookahead,
                 half ? h.clipped : nullptr,
                 live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr,
-                active_rows ? active_rows->ptr + row_start : nullptr);
+                active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{});
+        };
+        const auto launch = [&](auto hp, auto masked) {
+            if (window) run(hp,masked,std::true_type{});
+            else run(hp,masked,std::false_type{});
         };
         if (half && live_moments) launch(std::true_type{},std::true_type{});
         else if (half) launch(std::true_type{},std::false_type{});
