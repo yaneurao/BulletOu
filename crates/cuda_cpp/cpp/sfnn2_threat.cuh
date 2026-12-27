@@ -1055,15 +1055,15 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
 // Each warp covers 32 adjacent columns or pairs in one feature row.
 // Heavy Threat rows can have tens of thousands of positions. Keep the
 // four existing FP32 accumulation chains but give each its own warp.
-// Group nearby feature rows by log2(length) so warps in the same block
+// Group nearby feature rows by length so warps in the same block
 // finish together. Only the row scheduling changes, never the order of
-// positions summed within a row. The final bin also covers empty rows.
+// positions summed within a row. The final bin is reserved for empty rows.
 constexpr unsigned Sfnn2RowGroup = 1024;
 __global__ void sfnn2_order_rows(const int* offsets, int* order, unsigned rows) {
     constexpr int N = Sfnn2RowGroup / 256;
-    __shared__ unsigned bins[32];
+    __shared__ unsigned bins[64];
     const unsigned tid = threadIdx.x;
-    if (tid < 32) bins[tid] = 0;
+    if (tid < 64) bins[tid] = 0;
     __syncthreads();
     unsigned ranks[N], keys[N];
     const unsigned base = blockIdx.x * (N*256);
@@ -1071,20 +1071,33 @@ __global__ void sfnn2_order_rows(const int* offsets, int* order, unsigned rows) 
     for (int j=0;j<N;++j) {
         const unsigned r = base + j*256 + tid;
         if (r < rows) {
-            const unsigned key = __clz(unsigned(offsets[r+1] - offsets[r])) - 1;
+            // Subdivide each power-of-two range into quarters using the
+            // two bits below the leading one. Saturate the longest rows.
+            const unsigned count = offsets[r+1] - offsets[r];
+            unsigned key = 63;
+            if (count) {
+                const unsigned zeros = __clz(count);
+                const unsigned quarter = ((count << zeros) >> 29) & 3u;
+                key = 62u - min(62u, 4u*(31u-zeros) + quarter);
+            }
             keys[j] = key;
             ranks[j] = atomicAdd(bins+key,1u);
         }
     }
     __syncthreads();
     if (tid < 32) {
-        const unsigned count = bins[tid];
-        unsigned sum = count;
-        for (int d=1; d<32; d*=2) {
-            const unsigned value = __shfl_up_sync(0xffffffffu, sum, d);
-            if (tid >= d) sum += value;
+        unsigned prior = 0;
+        #pragma unroll
+        for (unsigned i=0; i<64; i+=32) {
+            const unsigned count = bins[i+tid];
+            unsigned sum = count;
+            for (int d=1; d<32; d*=2) {
+                const unsigned value = __shfl_up_sync(0xffffffffu, sum, d);
+                if (tid >= d) sum += value;
+            }
+            bins[i+tid] = prior + sum - count;
+            prior += __shfl_sync(0xffffffffu, sum, 31);
         }
-        bins[tid] = sum-count;
     }
     __syncthreads();
     #pragma unroll

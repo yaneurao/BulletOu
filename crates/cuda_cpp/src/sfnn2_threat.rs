@@ -2751,14 +2751,20 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         // Two complete groups and a partial group, including empty rows.
         // A long Threat row also reuses the same inverse-count workspace.
-        let s = PackedFtShape { batch: 32768, active: 2, width: 128, threat_width: 64,
+        let s = PackedFtShape { batch: 65536, active: 2, width: 128, threat_width: 64,
             piece_rows: 2051, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
         let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 128]).unwrap();
         let a: Vec<i32> = (0..s.batch).flat_map(|i| {
             let row = if i < 8192 { 1023 } else if i % 3 == 0 { 2050 } else { i % 2049 };
             [row as i32, 2051]
         }).collect();
-        let b: Vec<i32> = (0..s.batch).flat_map(|i| [if i % 2 == 0 { 1024 } else { 2048 }, -1]).collect();
+        // Straddle each quarter boundary in 128..256 and saturate the
+        // top bin. Exercise both halves of the bin scan in the same group.
+        let mut b = Vec::with_capacity(2 * s.batch);
+        for (row, n) in [1, 127, 128, 159, 160, 191, 192, 223, 224, 255, 256].into_iter().enumerate() {
+            for _ in 0..n { b.extend([1024 + row as i32, -1]); }
+        }
+        while b.len() < 2 * s.batch { b.extend([2047, -1]); }
         let g = 1.0 / 65536.0;
         let mut row = [g; 128];
         row[64..].fill(2. * g);
