@@ -321,7 +321,7 @@ __global__ void sample_mask_indices(int* a, int* b, const float* factors, unsign
         a[sample*active+j] = b[sample*active+j] = -1;
 }
 
-int gather_sampled_ft(BulletOuCudaCppContext*, const int*, const float*, float*, const float*,
+int gather_sampled_ft(BulletOuCudaCppContext*, const int*, float*, float*, const float*,
     size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool);
 
 extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,

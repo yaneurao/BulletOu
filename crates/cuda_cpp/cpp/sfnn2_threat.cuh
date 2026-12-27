@@ -1082,7 +1082,7 @@ __global__ void sfnn2_order_rows(const int* offsets, int* order, unsigned rows) 
 
 constexpr unsigned Sfnn2LongRow = 128;
 constexpr unsigned Sfnn2LongGrid = 1024;
-template<bool Half, bool Sampled, bool Scalar, bool Long>
+template<bool Half, bool Sampled, bool Scalar, bool Long, bool Weighted = false>
 __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* input, const __half2* half_input,
     const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
     float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows, const int* order) {
@@ -1107,7 +1107,18 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
     constexpr unsigned tile = 64/lanes;
     const unsigned pitch = tile_batch ? tile : width/lanes;
     const unsigned origin = tile_batch ? (src/tile)*tile_batch*tile + src%tile : src;
-    const auto load = [&](unsigned pos) {
+    static_assert(!Weighted || (Sampled && Half && !Long));
+    const auto load = [&](unsigned index) {
+        unsigned pos;
+        float factor;
+        if constexpr (Weighted) {
+            const int2 pair = reinterpret_cast<const int2*>(positions)[index];
+            pos = pair.x;
+            factor = __int_as_float(pair.y);
+        } else {
+            pos = positions[index];
+            if constexpr (Sampled) factor = factors[pos];
+        }
         const unsigned i = pos*pitch+origin;
         float2 g;
         if constexpr (Scalar) g = make_float2(input[i],0.f);
@@ -1116,7 +1127,7 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         if constexpr (Sampled) {
             // Match the original FP32 scaling before accumulation, including
             // its rounding. The batch-size guard makes scale a power of two.
-            const float f = factors[pos];
+            const float f = factor;
             g.x = __fmul_rn(g.x*scale,f);
             g.y = __fmul_rn(g.y*scale,f);
         }
@@ -1132,18 +1143,18 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         for (; k + 31 < stop; k += 32) {
             #pragma unroll
             for (int j = 0; j < 32; j += 4) {
-                const float2 g = load(positions[k+j]);
+                const float2 g = load(k+j);
                 sum.x += g.x;
                 sum.y += g.y;
             }
         }
         for (; k < stop; k += 4) {
-            const float2 g = load(positions[k]);
+            const float2 g = load(k);
             sum.x += g.x;
             sum.y += g.y;
         }
         if (!chain) for (int j = stop; j < end; ++j) {
-            const float2 g = load(positions[j]);
+            const float2 g = load(j);
             sum.x += g.x;
             sum.y += g.y;
         }
@@ -1157,11 +1168,11 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         int k = begin;
         // Overlap indirect loads on long rows. Narrow loads allow a larger
         // group. Keep the same four accumulation chains and tail order.
-        constexpr int chunk = Scalar ? 32 : (Half ? 16 : 12);
+        constexpr int chunk = Scalar ? 32 : (Weighted ? 8 : (Half ? 16 : 12));
         for (; k + chunk - 1 < end; k += chunk) {
             #pragma unroll
             for (int j = 0; j < chunk; ++j) {
-                const float2 g = load(positions[k+j]);
+                const float2 g = load(k+j);
                 accum[j%4].x += g.x;
                 accum[j%4].y += g.y;
             }
@@ -1169,13 +1180,13 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         for (; k + 3 < end; k += 4) {
             #pragma unroll
             for (int j=0; j<4; ++j) {
-                const float2 g = load(positions[k+j]);
+                const float2 g = load(k+j);
                 accum[j].x += g.x;
                 accum[j].y += g.y;
             }
         }
         for (; k < end; ++k) {
-            const float2 g = load(positions[k]);
+            const float2 g = load(k);
             accum[0].x += g.x;
             accum[0].y += g.y;
         }
@@ -1196,13 +1207,13 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
     }
 }
 
-template<bool Half, bool Sampled, bool Scalar, bool Long>
+template<bool Half, bool Sampled, bool Scalar, bool Long, bool Weighted = false>
 __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
     const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
     float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows, const int* order) {
     if constexpr (!Long) {
         // Keep the common path free of the grid-stride loop and its registers.
-        sfnn2_gather_row<Half,Sampled,Scalar,false>(blockIdx.x, input, half_input, positions, offsets, output,
+        sfnn2_gather_row<Half,Sampled,Scalar,false,Weighted>(blockIdx.x, input, half_input, positions, offsets, output,
             width, tw, rows, scale, factors, first_view, tile_batch, long_rows, order);
     } else {
         // The long-row list is immutable during this kernel. Each block
@@ -1217,12 +1228,22 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
     }
 }
 
+
+// Preserve the inverse index order. A single aligned load now supplies the
+// position and its exact FP32 sampling factor for every pair of columns.
+__global__ void sfnn2_pair_piece_factors(const int* positions, const int* end, const float* factors, int2* pairs) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= *end) return;
+    const int pos = positions[i];
+    pairs[i] = make_int2(pos, __float_as_int(factors[pos]));
+}
+
 // Input rows and weight offsets differ after the partial-width section.
 // Use this same layout for either precision, with or without sampling.
 template<bool Sampled>
 int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __half* rounded,
     float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek,
-    bool first_view, bool tiled = false, bool prescaled = false) {
+    bool first_view, bool tiled = false, bool prescaled = false, const int2* weighted = nullptr) {
     const bool split_threat = batch >= 2048 && tw % 64 == 0 &&
         !std::getenv("BULLETOU_FT_GATHER_REFERENCE");
     if (split_threat && memset_i32_async(ctx, ctx->sfnn_inverse_counts, 1, 0, "clear FT long row count")) return -1;
@@ -1253,6 +1274,16 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             sfnn2_order_rows<<<(rows + Sfnn2RowGroup - 1) / Sfnn2RowGroup,256,0,ctx->stream>>>(
                 ctx->sfnn_inverse_offsets, order, rows);
             threads = Sampled && decltype(mode)::value ? dim3(64,8) : dim3(32,16);
+        }
+        if constexpr (Sampled && decltype(mode)::value) {
+            if (weighted && start == 0) {
+                const dim3 blocks((rows+7)/8, (stride+63)/64);
+                sfnn2_gather_rows<true,true,false,false,true><<<blocks,dim3(32,8),0,ctx->stream>>>(
+                    input,reinterpret_cast<const __half2*>(rounded),
+                    reinterpret_cast<const int*>(weighted),ctx->sfnn_inverse_offsets,
+                    gradients,width,stride,rows,1.f/(16384.f*batch),nullptr,first_view,0,nullptr,order);
+                return;
+            }
         }
         const auto dispatch = [&](auto scalar) {
             constexpr bool single = decltype(scalar)::value;
@@ -1299,14 +1330,23 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
     return check_kernel_launch("packed FT section gather");
 }
 
-int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, const float* input, float* gradients,
+int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* input, float* gradients,
     const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows, bool tiled) {
     if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720+ek,active_rows,!first_view)) return -1;
     // A null factor array means the retained rows were already scaled.
     if (!factors)
         return gather_ft_sections<false>(ctx,input,nullptr,gradients,nullptr,batch,width,tw,pieces,ek,first_view,tiled,true);
+    int2* weighted = nullptr;
+    // The sampled gradient buffer holds batch*width floats. Packed halves
+    // use only the first half, leaving room for batch*width/4 int2 entries.
+    if (half && batch >= 32768 && active <= width/4 && !std::getenv("BULLETOU_FT_GATHER_REFERENCE")) {
+        weighted = reinterpret_cast<int2*>(input + batch*width/2);
+        sfnn2_pair_piece_factors<<<(batch*active+255)/256,256,0,ctx->stream>>>(
+            ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+pieces,factors,weighted);
+        if (check_kernel_launch("pair sampled FT piece factors")) return -1;
+    }
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
-        gradients,factors,batch,width,tw,pieces,ek,first_view);
+        gradients,factors,batch,width,tw,pieces,ek,first_view,false,false,weighted);
 }
 
 // For unsampled batches the inverse gather can consume the derivative

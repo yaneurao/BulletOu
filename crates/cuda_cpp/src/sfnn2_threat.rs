@@ -2719,6 +2719,45 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn sampled_fp16_piece_factors_follow_both_inverse_indices() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 32768, active: 2, width: 1024, threat_width: 8,
+            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+        let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
+        ft.set_i8_clamp(true);
+        ft.set_half_gradients(true);
+        let a: Vec<i32> = (0..s.batch).flat_map(|i| [(i % 1025) as i32, 1025]).collect();
+        let b: Vec<i32> = (0..s.batch).flat_map(|i| [((i * 37 + 3) % 1025) as i32, 1026]).collect();
+        // Exact FP16 derivatives with varying norms and different perspectives.
+        let g = |i: usize| (1 + i % 7) as f32 / 262144.;
+        let mut data = vec![0.; s.batch*s.width];
+        for (i, row) in data.chunks_mut(s.width).enumerate() {
+            row[..512].fill(g(i));
+            row[512..].fill(2. * g(i));
+        }
+        let dy = F32Buffer::from_host(&ctx, &data).unwrap();
+        for keep in [0.25, 0.5] {
+            ft.set_gradient_sampling(&ctx, keep, 42).unwrap();
+            ft.forward(&ctx, &a, &b).unwrap();
+            let actual = ft.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+            let factors = ft.sampling.as_ref().unwrap().2.download(&ctx).unwrap();
+            assert!(factors.contains(&0.) && factors.iter().any(|&x| x > 1.));
+            let mut expected = vec![0_f64; s.piece_rows];
+            for (i, &factor) in factors.iter().enumerate() {
+                let delta = f64::from(g(i)) * f64::from(factor);
+                expected[a[2*i] as usize] += 0.5 * delta;
+                expected[b[2*i] as usize] += delta;
+            }
+            for (i, &value) in expected.iter().enumerate() {
+                assert!(actual[i*s.width..(i+1)*s.width].iter().all(|&x| (f64::from(x)-value).abs() <= 2e-5 * value),
+                    "keep={keep} row={i} expected={value} got={}", actual[i*s.width]);
+            }
+            ft.discard_pending();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn sampled_gather_fp32_prescaled_threat_pairs() {
         // Exercise both sides of the retained-row layout switch.
         for batch in [16384, 32768] {
