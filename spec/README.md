@@ -61,5 +61,7 @@
 
 ## tatara調査
 
+- [tatara v0.10.0以降の学習高速化](tatara/tatara-training-speed-20261228.md) — 追加オプションの条件、FT更新間隔、移植時の注意点。
+
 - [checkpointと保存コスト](tatara/tatara-checkpoint-investigation-20261203.md) — tataraのcheckpointとBulletOuの保存時間。
 - [FT gather prefetch](tatara/tatara-prefetch-investigation-20261203.md) — tataraのprefetchと速度調査。
