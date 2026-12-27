@@ -272,13 +272,13 @@ __device__ __forceinline__ void add_i8x4(unsigned v, unsigned& even, unsigned& o
 
 template<bool Tiled>
 __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
-    const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces, bool bytes, bool byte_rows) {
+    const float* bias, float4* pre, float4* out, int side, int batch, int active, int ek, int w, int tw, int pieces, bool bytes, bool byte_rows, const unsigned* order) {
     const int half = w / 2, th = tw / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     // Each tiled warp visits one sample. Sweep the batch for the same
     // column strip so nearby warps can reuse cached weight rows.
     if (i >= batch * (Tiled ? 32 : half)) return;
-    const int sample = Tiled ? i / 32 : i / half;
+    const int sample = Tiled ? (order ? static_cast<int>(order[i / 32]) : i / 32) : i / half;
     const int col = Tiled ? blockIdx.y * 32 + i % 32 : i % half;
     unsigned xe = 0, xo = 0, ye = 0, yo = 0;
     int shift = 0;
@@ -401,17 +401,24 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
     else if (float_bits) pack(reinterpret_cast<float4*>(cache->ptr));
     else pack(reinterpret_cast<char4*>(cache->ptr));
     if (check_kernel_launch("clipped FT pack")) return -1;
+    // The permutation follows the packed weights and is reused by both views.
+    const size_t cache_words = float_bits ? n * float_bits / 32 : n / 4;
+    const bool grouped = pieces == 73305 && width % 256 == 0 &&
+        (float_bits == 32 || (!float_bits && active <= 257 && batch >= 8192)) &&
+        cache->len >= cache_words + batch + 46 && !std::getenv("BULLETOU_FT_GROUP_REFERENCE");
     for (int side = 0; side < 2; ++side) {
-        if (float_bits == 32 && pieces == 73305 && width % 256 == 0 && cache->len >= n + batch + 46 &&
-            !std::getenv("BULLETOU_FT_GROUP_REFERENCE")) {
-            auto* counts = reinterpret_cast<unsigned*>(cache->ptr + n);
-            auto* order = counts + 46;
-            const auto* rows = (side ? second : first)->ptr;
+        const auto* rows = (side ? second : first)->ptr;
+        unsigned* order = nullptr;
+        if (grouped) {
+            auto* counts = reinterpret_cast<unsigned*>(cache->ptr + cache_words);
+            order = counts + 46;
             const auto status = cudaMemsetAsync(counts, 0, 46 * sizeof(unsigned), ctx->stream);
             if (status != cudaSuccess) return fail("clear FT group counts", status);
             sfnn2_group_pieces<false><<<(batch+255)/256,256,0,ctx->stream>>>(rows,batch,active,counts,order);
             sfnn2_group_offsets<<<1,1,0,ctx->stream>>>(counts);
             sfnn2_group_pieces<true><<<(batch+255)/256,256,0,ctx->stream>>>(rows,batch,active,counts,order);
+        }
+        if (float_bits == 32 && grouped) {
             // Consecutive positions in the permutation share a king bin.
             // Keep more of their piece weight reads on the same SM.
             constexpr unsigned warps = 32;
@@ -433,7 +440,7 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
                 sfnn2_sum_i8_pairs<decltype(tiled)::value><<<grid,threads,0,ctx->stream>>>(
                     (side ? second : first)->ptr, reinterpret_cast<const unsigned*>(cache->ptr), bias->ptr,
                     reinterpret_cast<float4*>((side ? b : a)->ptr), reinterpret_cast<float4*>(output->ptr),
-                    side, batch, active, ek, width/4, tw/4, pieces, bytes, byte_rows);
+                    side, batch, active, ek, width/4, tw/4, pieces, bytes, byte_rows, order);
             };
             // A warp covers 32 pairs of four columns. Only use full warps.
             if (width % 256 == 0) launch(std::true_type{}, dim3((batch+7)/8,width/256), 256);

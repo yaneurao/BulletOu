@@ -624,7 +624,13 @@ impl PackedFtRunner {
         if float_pack || (shape.fake_quant && self.i8_clamp) {
             if shape.width % 8 == 0 && shape.threat_width % 8 == 0 {
                 let n = (shape.piece_rows + shape.ek_rows) * shape.width + 216720 * shape.threat_width;
-                if self.clipped_cache.is_none() { self.clipped_cache = Some(F32Buffer::new(ctx, n / 4)?); }
+                if self.clipped_cache.is_none() {
+                    // Reserve the same king-bin scratch as the FP32 cache, after the int8 rows.
+                    let extra = if shape.piece_rows == 73305 && shape.width % 256 == 0 && shape.batch >= 8192 {
+                        shape.batch + 46
+                    } else { 0 };
+                    self.clipped_cache = Some(F32Buffer::new(ctx, n / 4 + extra)?);
+                }
                 self.byte_pre = !float_pack && active <= 257 && self.byte_pre_enabled;
                 check(unsafe { bulletou_sfnn2_clipped_forward(ctx.as_ptr(), self.weights.as_ptr(), self.bias.as_ptr(),
                     self.output.as_ptr(), self.clipped_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
@@ -1094,9 +1100,9 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
-    fn delayed_ft_qat_king_groups_preserve_both_views() {
+    fn king_groups_preserve_both_views_before_and_during_qat() {
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch: 4097, active: 4, width: 256, threat_width: 56,
+        let s = PackedFtShape { batch: 8193, active: 4, width: 256, threat_width: 56,
             piece_rows: 73305, ek_rows: 1, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: false };
         let weights: Vec<_> = (0..s.weight_elements().unwrap())
             .map(|i| ((i * 37 % 101) as f32 - 50.) * 0.0123).collect();
@@ -1124,6 +1130,26 @@ mod tests {
             activate(&ctx, &r.first, &r.second, &r.output, s.batch, s.width, false).unwrap();
             assert_eq!(output, r.output.download(&ctx).unwrap());
             r.discard_pending();
+        }
+        // Start QAT with a freshly allocated int8 cache. Compare against the
+        // same kernel without permutation scratch, including the final partial block.
+        r.set_fake_quant(true).unwrap();
+        let words = ((s.piece_rows + s.ek_rows) * s.width + 216720 * s.threat_width) / 4;
+        for bytes in [false, true] {
+            r.byte_pre_enabled = bytes;
+            let mut snapshot = |grouped: bool| {
+                r.clipped_cache = if grouped { None } else { Some(F32Buffer::new(&ctx, words).unwrap()) };
+                unsafe { r.forward_validated_packed24(&ctx, &first, &second, 4, None, false, Some(&sums), bytes, false) }.unwrap();
+                assert_eq!(r.clipped_cache.as_ref().unwrap().len(), if grouped { words + s.batch + 46 } else { words });
+                let result = [&r.first, &r.second, &r.output].map(|buf| {
+                    let mut host = vec![0.0f32; s.batch * s.width / if bytes { 4 } else { 1 }];
+                    buf.download_prefix(&ctx, &mut host).unwrap();
+                    host.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                });
+                r.discard_pending();
+                result
+            };
+            assert!(snapshot(true) == snapshot(false));
         }
     }
 
