@@ -2636,6 +2636,49 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn packed_gather_preserves_rows_across_length_groups() {
+        let ctx = Context::new(0).unwrap();
+        // Two complete groups and a partial group, including empty rows.
+        // A long Threat row also reuses the same inverse-count workspace.
+        let s = PackedFtShape { batch: 32768, active: 2, width: 128, threat_width: 64,
+            piece_rows: 2051, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 128]).unwrap();
+        let a: Vec<i32> = (0..s.batch).flat_map(|i| {
+            let row = if i < 8192 { 1023 } else if i % 3 == 0 { 2050 } else { i % 2049 };
+            [row as i32, 2051]
+        }).collect();
+        let b: Vec<i32> = (0..s.batch).flat_map(|i| [if i % 2 == 0 { 1024 } else { 2048 }, -1]).collect();
+        let g = 1.0 / 65536.0;
+        let mut row = [g; 128];
+        row[64..].fill(2. * g);
+        let dy = F32Buffer::from_host(&ctx, &row.repeat(s.batch)).unwrap();
+        for half in [false, true] {
+            ft.set_half_gradients(half);
+            for keep in [1., 0.5] {
+                ft.set_gradient_sampling(&ctx, keep, 42).unwrap();
+                ft.forward(&ctx, &a, &b).unwrap();
+                let actual = ft.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+                let factors = ft.sampling.as_ref().map(|x| x.2.download(&ctx).unwrap()).unwrap_or_else(|| vec![1.; s.batch]);
+                let mut expected = vec![0_f64; s.piece_rows + 1];
+                for (i, f) in factors.iter().enumerate() {
+                    let delta = f64::from(g) * f64::from(*f);
+                    expected[a[2*i] as usize] += 0.5 * delta;
+                    expected[b[2*i] as usize] += delta;
+                    expected[s.piece_rows] += 0.5 * delta;
+                }
+                for (i, value) in expected.into_iter().enumerate() {
+                    let n = if i == s.piece_rows { s.threat_width } else { s.width };
+                    let start = i * s.width;
+                    assert!(actual[start..start+n].iter().all(|&x| (f64::from(x)-value).abs() <= 2e-5 * value),
+                        "row={i} half={half} keep={keep} got={} expected={value}", actual[start]);
+                }
+                ft.discard_pending();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn sampled_gather_fp32_row_major_threat_pairs() {
         // The retained-row producer prescales FP32 gradients and stores them
         // row-major. Cover a long row and a sparse row at opposite ends of

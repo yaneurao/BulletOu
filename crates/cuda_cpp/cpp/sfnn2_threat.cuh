@@ -1041,21 +1041,61 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
 // Each warp covers 32 adjacent columns or pairs in one feature row.
 // Heavy Threat rows can have tens of thousands of positions. Keep the
 // four existing FP32 accumulation chains but give each its own warp.
+// Group nearby feature rows by log2(length) so warps in the same block
+// finish together. Only the row scheduling changes, never the order of
+// positions summed within a row. The final bin also covers empty rows.
+constexpr unsigned Sfnn2RowGroup = 1024;
+__global__ void sfnn2_order_rows(const int* offsets, int* order, unsigned rows) {
+    constexpr int N = Sfnn2RowGroup / 256;
+    __shared__ unsigned bins[32];
+    const unsigned tid = threadIdx.x;
+    if (tid < 32) bins[tid] = 0;
+    __syncthreads();
+    unsigned ranks[N], keys[N];
+    const unsigned base = blockIdx.x * (N*256);
+    #pragma unroll
+    for (int j=0;j<N;++j) {
+        const unsigned r = base + j*256 + tid;
+        if (r < rows) {
+            const unsigned key = __clz(unsigned(offsets[r+1] - offsets[r])) - 1;
+            keys[j] = key;
+            ranks[j] = atomicAdd(bins+key,1u);
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const unsigned count = bins[tid];
+        unsigned sum = count;
+        for (int d=1; d<32; d*=2) {
+            const unsigned value = __shfl_up_sync(0xffffffffu, sum, d);
+            if (tid >= d) sum += value;
+        }
+        bins[tid] = sum-count;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j=0;j<N;++j) {
+        const unsigned r = base + j*256 + tid;
+        if (r < rows) order[base + bins[keys[j]] + ranks[j]] = r;
+    }
+}
+
 constexpr unsigned Sfnn2LongRow = 2048;
 template<bool Half, bool Sampled, bool Scalar, bool Long>
 __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
     const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
-    float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows) {
+    float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows, const int* order) {
     // Traverse a narrow slice of the batch across many feature rows. This
     // reuses activation gradients in L2 without changing the reduction order.
     if constexpr (Long) {
         if (blockIdx.x >= long_rows[0]) return;
     }
-    const unsigned row = Long ? long_rows[1 + blockIdx.x] : blockIdx.x * blockDim.y + threadIdx.y;
+    unsigned row = Long ? long_rows[1 + blockIdx.x] : blockIdx.x * blockDim.y + threadIdx.y;
     const unsigned col = blockIdx.y * blockDim.x + threadIdx.x;
     static_assert(!Scalar || !Half);
     constexpr unsigned lanes = Scalar ? 1 : 2;
     if (row >= rows || col >= tw / lanes) return;
+    if (!Long && order) row = order[row];
     const int begin = offsets[row], end = offsets[row+1];
     if (begin == end) return;
     if constexpr (!Long) {
@@ -1185,6 +1225,16 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             if (batch >= 32768 && rows > 2*batch)
                 threads.y = 256 / threads.x;
         }
+        // Reuse the consumed counts until the next section builds its long
+        // row list. Leave the list length in slot zero undisturbed.
+        int* order = nullptr;
+        if (start == 0 && batch >= 32768 && rows >= Sfnn2RowGroup && stride >= 128 &&
+            ctx->sfnn_inverse_counts_len > rows && !std::getenv("BULLETOU_FT_GATHER_REFERENCE")) {
+            order = ctx->sfnn_inverse_counts + 1;
+            sfnn2_order_rows<<<(rows + Sfnn2RowGroup - 1) / Sfnn2RowGroup,256,0,ctx->stream>>>(
+                ctx->sfnn_inverse_offsets, order, rows);
+            threads = Sampled && decltype(mode)::value ? dim3(64,8) : dim3(32,16);
+        }
         const auto dispatch = [&](auto scalar) {
             constexpr bool single = decltype(scalar)::value;
             const size_t cols = single ? stride : stride/2;
@@ -1198,13 +1248,13 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             sfnn2_gather_rows<decltype(mode)::value,Sampled,single,false><<<blocks,threads,0,ctx->stream>>>(
                 input,reinterpret_cast<const __half2*>(rounded),
                 ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-                gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list);
+                gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list,order);
             if (split) {
                 const dim3 groups(static_cast<unsigned>(limit),static_cast<unsigned>(cols/32));
                 sfnn2_gather_rows<decltype(mode)::value,Sampled,single,true><<<groups,dim3(32,4),0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-                    gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list);
+                    gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list,nullptr);
             }
         };
         // For tiled FP32 gradients, narrow the working set on dense piece
