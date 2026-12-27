@@ -279,7 +279,11 @@ impl PackedFtRunner {
             return false;
         }
         let n = (s.piece_rows+s.ek_rows)*s.width + 216720*s.threat_width;
-        let n = if self.half_forward && self.half_gradients { n/2 } else { n };
+        let n = if self.half_forward && self.half_gradients { n/2 }
+            else if s.piece_rows == 73305 && s.width % 256 == 0 {
+                // Reuse this space for both perspectives: king bins, fallback bin, permutation.
+                n + 46 + s.batch
+            } else { n };
         if self.clipped_cache.as_ref().is_some_and(|b| b.len() >= n) { return true; }
         if std::env::var_os("BULLETOU_PACKED_FORWARD_REFERENCE").is_some() ||
             unsafe { super::sfnn2_runner::bulletou_sfnn2_float_cache_fits(ctx.as_ptr(), n * 4) } == 0 { return false; }
@@ -1085,6 +1089,41 @@ mod tests {
             let expected = reference.download(&ctx).unwrap();
             let actual = r.first.download(&ctx).unwrap();
             assert!(actual.iter().zip(expected).all(|(a,b)| a.to_bits() == b.to_bits()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn delayed_ft_qat_king_groups_preserve_both_views() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 4097, active: 4, width: 256, threat_width: 56,
+            piece_rows: 73305, ek_rows: 1, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: false };
+        let weights: Vec<_> = (0..s.weight_elements().unwrap())
+            .map(|i| ((i * 37 % 101) as f32 - 50.) * 0.0123).collect();
+        let mut r = PackedFtRunner::new(&ctx, s, &weights, &[0.013; 256]).unwrap();
+        r.set_i8_clamp(true);
+        let first: Vec<_> = (0..s.batch as i32).flat_map(|i| {
+            let piece = (i % 45) * 1629 + i % 1629;
+            match i % 7 {
+                0 => [73305 + i, piece, 290025, -1],
+                1 => [-1; 4],
+                _ => [piece, 73305 + i, 290025, 73304],
+            }
+        }).collect();
+        let mut second = first.clone();
+        second.rotate_left(4);
+        let sums = F32Buffer::new(&ctx, s.width * 256).unwrap();
+        for norm in [None, Some(&sums)] {
+            unsafe { r.forward_validated_packed24(&ctx, &first, &second, 4, None, false, norm, false, true) }.unwrap();
+            let reference = F32Buffer::new(&ctx, s.batch * s.width).unwrap();
+            for (ids, pre) in [(&r.first_indices, &r.first), (&r.second_indices, &r.second)] {
+                ft_accumulate_mode(&ctx, ids, &r.weights, &r.bias, &reference, s, 3, true).unwrap();
+                assert_eq!(pre.download(&ctx).unwrap(), reference.download(&ctx).unwrap());
+            }
+            let output = r.output.download(&ctx).unwrap();
+            activate(&ctx, &r.first, &r.second, &r.output, s.batch, s.width, false).unwrap();
+            assert_eq!(output, r.output.download(&ctx).unwrap());
+            r.discard_pending();
         }
     }
 

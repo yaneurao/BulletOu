@@ -102,17 +102,43 @@ __global__ void sfnn2_pack_forward(const float4* weights, Output* cache,
     cache[i] = sfnn2_forward_copy<Output>(x);
 }
 
+// Group samples by HalfKA king for the FP32 gather only. The order is
+// scratch: write all activations at the original sample address, leaving
+// the feature order, targets and backward pass untouched.
+template<bool Scatter>
+__global__ void sfnn2_group_pieces(const int* rows, unsigned batch, unsigned active,
+    unsigned* counts, unsigned* order) {
+    const unsigned sample = blockIdx.x * blockDim.x + threadIdx.x;
+    if (sample >= batch) return;
+    const unsigned first = rows[sample * active];
+    // Non-piece and padding indices use a separate bin.
+    const unsigned key = min(first / 1629u, 45u);
+    const unsigned slot = atomicAdd(counts + key, 1u);
+    if constexpr (Scatter) order[slot] = sample;
+}
+
+__global__ void sfnn2_group_offsets(unsigned* counts) {
+    unsigned offset = 0;
+    for (unsigned i = 0; i < 46; ++i) {
+        const unsigned count = counts[i];
+        counts[i] = offset;
+        offset += count;
+    }
+}
+
 // Each warp visits the same pair of 64-column stripes across the batch.
 // Keep both FP32 sums in feature order and emit the activation directly.
-template<typename Pair>
+template<typename Pair, typename Vec = float2>
 __global__ void sfnn2_sum_clipped_pairs(const int* __restrict__ indices, const Pair* __restrict__ cache,
-    const float2* bias, float2* pre, float2* out, unsigned side, unsigned batch, unsigned active,
-    unsigned w, unsigned tw, unsigned pieces, unsigned ek) {
-    const unsigned sample = blockIdx.x * 8 + threadIdx.x / 32;
-    if (sample >= batch) return;
+    const Vec* bias, Vec* pre, Vec* out, unsigned side, unsigned batch, unsigned active,
+    unsigned w, unsigned tw, unsigned pieces, unsigned ek, const unsigned* order = nullptr) {
+    const unsigned idx = blockIdx.x * 8 + threadIdx.x / 32;
+    if (idx >= batch) return;
+    constexpr bool wide = std::is_same_v<Vec,float4>;
+    const unsigned sample = wide ? order[idx] : idx;
     const unsigned lane = threadIdx.x % 32, col = blockIdx.y * 32 + lane;
     const unsigned half = w/2, th = tw/2;
-    float2 x = bias[col], y = bias[col+half];
+    Vec x = bias[col], y = bias[col+half];
     const int* rows = indices + sample * active;
     int index = -1;
     #pragma unroll 4
@@ -128,20 +154,27 @@ __global__ void sfnn2_sum_clipped_pairs(const int* __restrict__ indices, const P
             offset = pieces*w + (row-pieces)*tw + col;
             delta = th;
         } else if (row < pieces + 216720 + ek) offset = pieces*w + 216720*tw + (row-pieces-216720)*w + col;
-        else { x = y = make_float2(NAN,NAN); break; }
+        else {
+            if constexpr (wide) x = y = make_float4(NAN,NAN,NAN,NAN);
+            else x = y = make_float2(NAN,NAN);
+            break;
+        }
         const auto load = [&](unsigned i) {
-            if constexpr (std::is_same_v<Pair,float2>) return cache[i];
+            if constexpr (std::is_same_v<Pair,Vec>) return cache[i];
             else return __half22float2(cache[i]);
         };
-        const float2 a = load(offset), b = load(offset+delta);
+        const Vec a = load(offset), b = load(offset+delta);
         x.x += a.x; x.y += a.y; y.x += b.x; y.y += b.y;
+        if constexpr (wide) { x.z += a.z; x.w += a.w; y.z += b.z; y.w += b.w; }
     }
     pre[sample*w+col] = x;
     pre[sample*w+col+half] = y;
     const auto act = [](float a, float b) {
         return isfinite(a) && isfinite(b) ? fminf(255.f/256.f,fmaxf(0.f,a))*fminf(255.f/256.f,fmaxf(0.f,b)) : NAN;
     };
-    out[sample*w+side*half+col] = make_float2(act(x.x,y.x),act(x.y,y.y));
+    if constexpr (wide)
+        out[sample*w+side*half+col] = make_float4(act(x.x,y.x),act(x.y,y.y),act(x.z,y.z),act(x.w,y.w));
+    else out[sample*w+side*half+col] = make_float2(act(x.x,y.x),act(x.y,y.y));
 }
 
 namespace sfnn2_norm {
@@ -369,7 +402,21 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
     else pack(reinterpret_cast<char4*>(cache->ptr));
     if (check_kernel_launch("clipped FT pack")) return -1;
     for (int side = 0; side < 2; ++side) {
-        if (float_bits) {
+        if (float_bits == 32 && pieces == 73305 && width % 256 == 0 && cache->len >= n + batch + 46 &&
+            !std::getenv("BULLETOU_FT_GROUP_REFERENCE")) {
+            auto* counts = reinterpret_cast<unsigned*>(cache->ptr + n);
+            auto* order = counts + 46;
+            const auto* rows = (side ? second : first)->ptr;
+            const auto status = cudaMemsetAsync(counts, 0, 46 * sizeof(unsigned), ctx->stream);
+            if (status != cudaSuccess) return fail("clear FT group counts", status);
+            sfnn2_group_pieces<false><<<(batch+255)/256,256,0,ctx->stream>>>(rows,batch,active,counts,order);
+            sfnn2_group_offsets<<<1,1,0,ctx->stream>>>(counts);
+            sfnn2_group_pieces<true><<<(batch+255)/256,256,0,ctx->stream>>>(rows,batch,active,counts,order);
+            sfnn2_sum_clipped_pairs<<<dim3((batch+7)/8,width/256),256,0,ctx->stream>>>(
+                rows,reinterpret_cast<const float4*>(cache->ptr),reinterpret_cast<const float4*>(bias->ptr),
+                reinterpret_cast<float4*>((side ? b : a)->ptr),reinterpret_cast<float4*>(output->ptr),
+                side,batch,active,width/4,tw/4,pieces,ek,order);
+        } else if (float_bits) {
             const auto launch = [&](auto* source) {
                 sfnn2_sum_clipped_pairs<<<dim3((batch+7)/8,width/128),256,0,ctx->stream>>>(
                     (side ? second : first)->ptr,source,
