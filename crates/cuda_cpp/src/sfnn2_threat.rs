@@ -2943,11 +2943,12 @@ mod tests {
         let a: Vec<i32> = (0..s.batch).flat_map(|i| [(i % 1025) as i32, 1025]).collect();
         let b: Vec<i32> = (0..s.batch).flat_map(|i| [((i * 37 + 3) % 1025) as i32, 1026]).collect();
         // Exact FP16 derivatives with varying norms and different perspectives.
-        let g = |i: usize| (1 + i % 7) as f32 / 262144.;
+        let g = |i: usize| (1 + i % 7) as f32 / 1048576.;
         let mut data = vec![0.; s.batch*s.width];
         for (i, row) in data.chunks_mut(s.width).enumerate() {
-            row[..512].fill(g(i));
-            row[512..].fill(2. * g(i));
+            for (col, x) in row.iter_mut().enumerate() {
+                *x = g(i) * (1 + col / 64) as f32;
+            }
         }
         let dy = F32Buffer::from_host(&ctx, &data).unwrap();
         for keep in [0.25, 0.5] {
@@ -2956,15 +2957,30 @@ mod tests {
             let actual = ft.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
             let factors = ft.sampling.as_ref().unwrap().2.download(&ctx).unwrap();
             assert!(factors.contains(&0.) && factors.iter().any(|&x| x > 1.));
-            let mut expected = vec![0_f64; s.piece_rows];
+            // Check the view, tile and sampling-factor offsets independently.
+            let mut expected = vec![[0_f64; 8]; s.piece_rows];
+            let mut threat = [0_f64; 2];
             for (i, &factor) in factors.iter().enumerate() {
-                let delta = f64::from(g(i)) * f64::from(factor);
-                expected[a[2*i] as usize] += 0.5 * delta;
-                expected[b[2*i] as usize] += delta;
+                let delta = 0.5 * f64::from(g(i)) * f64::from(factor);
+                for tile in 0..8 {
+                    expected[a[2*i] as usize][tile] += delta * (1 + tile) as f64;
+                    expected[b[2*i] as usize][tile] += delta * (9 + tile) as f64;
+                }
+                threat[0] += delta;
+                threat[1] += 9. * delta;
             }
-            for (i, &value) in expected.iter().enumerate() {
-                assert!(actual[i*s.width..(i+1)*s.width].iter().all(|&x| (f64::from(x)-value).abs() <= 2e-5 * value),
-                    "keep={keep} row={i} expected={value} got={}", actual[i*s.width]);
+            for (i, values) in expected.iter().enumerate() {
+                for (col, &x) in actual[i*s.width..(i+1)*s.width].iter().enumerate() {
+                    let value = values[col % 512 / 64];
+                    assert!((f64::from(x)-value).abs() <= 2e-5 * value,
+                        "keep={keep} row={i} col={col} expected={value} got={x}");
+                }
+            }
+            for (row, value) in threat.into_iter().enumerate() {
+                let start = s.piece_rows*s.width + row*s.threat_width;
+                for &x in &actual[start..start+s.threat_width] {
+                    assert!((f64::from(x)-value).abs() <= 5e-5*value, "threat {row} expected={value} got={x}");
+                }
             }
             ft.discard_pending();
         }

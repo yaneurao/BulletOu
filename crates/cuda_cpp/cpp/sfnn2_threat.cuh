@@ -1294,9 +1294,10 @@ __global__ void sfnn2_pair_piece_factors(const int* positions, const int* end, c
 template<bool Sampled>
 int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __half* rounded,
     float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek,
-    bool first_view, bool tiled = false, bool prescaled = false, const int2* weighted = nullptr) {
+    bool first_view, bool tiled = false, bool prescaled = false, const int2* weighted = nullptr, size_t paired_rows = 0) {
     const bool split_threat = batch >= 2048 && tw % 64 == 0 &&
         !std::getenv("BULLETOU_FT_GATHER_REFERENCE");
+    const size_t tile_rows = paired_rows ? paired_rows : (tiled ? batch : 0);
     const auto launch = [&](auto mode, size_t start, size_t offset, size_t rows, size_t stride) {
         if (!rows) return;
         // Amortize scheduling on large batches. Dense FP32 sections
@@ -1330,7 +1331,7 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
                 sfnn2_gather_rows<true,true,false,false,true><<<blocks,dim3(32,8),0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     reinterpret_cast<const int*>(weighted),ctx->sfnn_inverse_offsets,
-                    gradients,width,stride,rows,1.f/(16384.f*batch),nullptr,first_view,0,nullptr,order);
+                    gradients,width,stride,rows,1.f/(16384.f*batch),nullptr,first_view,tile_rows,nullptr,order);
                 return;
             }
         }
@@ -1351,18 +1352,18 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
                 sfnn2_gather_short_rows<decltype(mode)::value,Sampled><<<groups,threads,0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-                    gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list);
+                    gradients+offset,width,stride,rows,scale,factors,first_view,tile_rows,list);
                 ++list;
             } else sfnn2_gather_rows<decltype(mode)::value,Sampled,single,false><<<blocks,threads,0,ctx->stream>>>(
                 input,reinterpret_cast<const __half2*>(rounded),
                 ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-                gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list,order);
+                gradients+offset,width,stride,rows,scale,factors,first_view,tile_rows,list,order);
             if (split) {
                 const dim3 groups(std::min(Sfnn2LongGrid, static_cast<unsigned>(limit)), static_cast<unsigned>(cols/32));
                 sfnn2_gather_rows<decltype(mode)::value,Sampled,single,true><<<groups,dim3(32,4),0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-                    gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list,nullptr);
+                    gradients+offset,width,stride,rows,scale,factors,first_view,tile_rows,list,nullptr);
             }
         };
         // For tiled FP32 gradients, narrow the working set on dense piece
@@ -1391,8 +1392,9 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* input, float* gradients,
-    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows, bool tiled) {
-    if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720+ek,active_rows,!first_view)) return -1;
+    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows, bool tiled, int2* pairs) {
+    const size_t index_rows = pairs ? 2*batch : batch;
+    if (launch_sfnn_build_inverse_index(ctx,indices,index_rows,active,pieces+216720+ek,active_rows,!first_view)) return -1;
     // A null factor array means the retained rows were already scaled.
     if (!factors)
         return gather_ft_sections<false>(ctx,input,nullptr,gradients,nullptr,batch,width,tw,pieces,ek,first_view,tiled,true);
@@ -1400,13 +1402,13 @@ int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* in
     // The sampled gradient buffer holds batch*width floats. Packed halves
     // use only the first half, leaving room for batch*width/4 int2 entries.
     if (half && batch >= 32768 && active <= width/4 && !std::getenv("BULLETOU_FT_GATHER_REFERENCE")) {
-        weighted = reinterpret_cast<int2*>(input + batch*width/2);
-        sfnn2_pair_piece_factors<<<(batch*active+255)/256,256,0,ctx->stream>>>(
+        weighted = pairs ? pairs : reinterpret_cast<int2*>(input + batch*width/2);
+        sfnn2_pair_piece_factors<<<(index_rows*active+255)/256,256,0,ctx->stream>>>(
             ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+pieces,factors,weighted);
         if (check_kernel_launch("pair sampled FT piece factors")) return -1;
     }
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
-        gradients,factors,batch,width,tw,pieces,ek,first_view,false,false,weighted);
+        gradients,factors,batch,width,tw,pieces,ek,first_view,false,false,weighted,pairs ? index_rows : 0);
 }
 
 // For unsampled batches the inverse gather can consume the derivative

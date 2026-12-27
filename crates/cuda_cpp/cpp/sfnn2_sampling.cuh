@@ -171,7 +171,7 @@ __device__ __forceinline__ float2 sampled_derivative(float x, float y, float g) 
 // so the norm uses the same addition order as ft_sampling::norm.
 template<unsigned Width, bool HalfGrad, bool SkipFp32, bool Bytes, bool DeferHalf = false>
 __global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
-    float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts, bool split_bias) {
+    float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts, bool split_bias, bool paired = false) {
     const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (sample >= batch) return;
     constexpr unsigned Half = Width/2;
@@ -206,8 +206,12 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
                 dx[p] = __half2float(hx) / scale;
                 dy[p] = __half2float(hy) / scale;
                 if constexpr (SkipFp32 && !DeferHalf) {
-                    reinterpret_cast<__half*>(dst)[i] = hx;
-                    reinterpret_cast<__half*>(dst)[i+Half] = hy;
+                    // Two half rows fit in one float row. Group 64 columns across
+                    // both views so the inverse gather reuses a narrow cache slice.
+                    const unsigned j = paired ? ((c/64)*(2*batch)+2*sample+p)*64+c%64 : i;
+                    auto* row = reinterpret_cast<__half*>(paired ? a : dst);
+                    row[j] = hx;
+                    row[j+ (paired ? 2*batch*Half : Half)] = hy;
                 }
             }
             if constexpr (!SkipFp32) {
@@ -331,8 +335,19 @@ __global__ void sample_mask_indices(int* a, int* b, const float* factors, unsign
         a[sample*active+j] = b[sample*active+j] = -1;
 }
 
+__global__ void sample_pair_indices(const int* a, const int* b, const float* factors,
+    int* indices, float* paired_factors, unsigned active) {
+    const unsigned sample = blockIdx.x;
+    const float factor = factors[sample];
+    if (threadIdx.x < 2) paired_factors[2*sample+threadIdx.x] = factor;
+    for (unsigned i = threadIdx.x; i < active; i += blockDim.x) {
+        indices[2*sample*active+i] = factor ? a[sample*active+i] : -1;
+        indices[(2*sample+1)*active+i] = factor ? b[sample*active+i] : -1;
+    }
+}
+
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, float*, float*, const float*,
-    size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool);
+    size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool, int2* = nullptr);
 
 extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* a, BulletOuCudaCppF32Buffer* b, BulletOuCudaCppF32Buffer* bias,
@@ -357,15 +372,19 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     bool gather = gradients && gathered && pieces && pieces<=783280 && ek<=783280-pieces &&
         width<=4096 && width%4==0 && tw && tw<=width && tw%4==0 && active<=256 && batch<=65536;
     const bool pack_half = half_grad && first && (batch & (batch-1))==0;
+    bool paired = gather && pack_half && batch >= 32768 && active*4+2 <= width &&
+        width%128 == 0 && !(bytes && ratio <= 0.25f) &&
+        !std::getenv("BULLETOU_FT_GATHER_REFERENCE") && !std::getenv("BULLETOU_FT_SEPARATE_VIEWS");
     if (gather) {
         if (validate_buffer(ctx,gradients,(pieces+ek)*width+216720*tw,"sampled FT gradients")) return -1;
-        if (ctx->sfnn_inverse_positions_len < batch*active || ctx->sfnn_inverse_counts_len < rows) {
+        if (ctx->sfnn_inverse_positions_len < (paired ? 2 : 1)*batch*active || ctx->sfnn_inverse_counts_len < rows) {
             size_t available=0,total=0;
             const auto status = cudaMemGetInfo(&available,&total);
             if (status != cudaSuccess) return fail("sampled FT workspace memory query",status);
+            if (available < (2*batch*active+4*rows)*sizeof(int)+512ULL*1024*1024) paired=false;
             if (available < (batch*active+4*rows)*sizeof(int)+512ULL*1024*1024) gather=false;
         }
-        if (gather && ensure_sfnn_inverse_index_scratch(ctx,rows,batch*active,(rows+1023)/1024)) return -1;
+        if (gather && ensure_sfnn_inverse_index_scratch(ctx,rows,(paired ? 2 : 1)*batch*active,(rows+1023)/1024)) return -1;
     }
     const bool defer_half = gather && pack_half && bytes && ratio <= 0.25f;
     const bool defer_fp32 = gather && first && bytes && !half_grad && ratio <= 0.5f;
@@ -392,7 +411,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
                     upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
             else if (pack_half && gather)
                 sampled_activation_norm<W,true,true,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
-                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
+                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias,paired);
             else if (half_grad)
                 sampled_activation_norm<W,true,false,Bytes><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
@@ -439,6 +458,19 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         int* rows = active_rows ? active_rows->ptr : nullptr;
         const bool tiled = defer_fp32 && batch >= 32768 && width%128 == 0 &&
             !std::getenv("BULLETOU_FT_ROW_MAJOR");
+        if (paired) {
+            // b is free until the next batch. Reuse its indices as int2
+            // (position, factor) entries after the inverse index is built.
+            auto* indices = reinterpret_cast<int*>(b->ptr);
+            float* paired_factors = b->ptr+4*batch*active;
+            sample_pair_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,
+                indices,paired_factors,active);
+            if (check_kernel_launch("pair sampled FT indices") ||
+                gather_sampled_ft(ctx,indices,a->ptr,gradients->ptr,paired_factors,batch,active,width,tw,pieces,ek,
+                    true,!accumulate,rows,true,reinterpret_cast<int2*>(indices))) return -1;
+            *gathered = 1;
+            return ok();
+        }
         if (defer_half)
             sampled_retained_rows<true><<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
