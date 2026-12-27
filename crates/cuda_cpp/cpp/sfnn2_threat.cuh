@@ -1222,7 +1222,7 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
 template<bool Sampled>
 int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __half* rounded,
     float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek,
-    bool first_view, bool tiled = false) {
+    bool first_view, bool tiled = false, bool prescaled = false) {
     const bool split_threat = batch >= 2048 && tw % 64 == 0 &&
         !std::getenv("BULLETOU_FT_GATHER_REFERENCE");
     if (split_threat && memset_i32_async(ctx, ctx->sfnn_inverse_counts, 1, 0, "clear FT long row count")) return -1;
@@ -1281,7 +1281,9 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
         // use pairs to amortize index loads and smaller blocks for the tail.
         if constexpr (!Sampled && !decltype(mode)::value) {
             if (batch >= 32768 && stride >= 128) {
-                if (tiled && start == 0) return dispatch(std::true_type{});
+                // Prescaled samples have shorter rows. Keep paired loads
+                // for those rows even when the input is tiled.
+                if (tiled && !prescaled && start == 0) return dispatch(std::true_type{});
                 if (split_threat && start == pieces) threads.y = 8;
                 else if (rows > 2*batch) return dispatch(std::true_type{});
             }
@@ -1298,11 +1300,11 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, const float* input, float* gradients,
-    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows) {
+    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows, bool tiled) {
     if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,pieces+216720+ek,active_rows,!first_view)) return -1;
     // A null factor array means the retained rows were already scaled.
     if (!factors)
-        return gather_ft_sections<false>(ctx,input,nullptr,gradients,nullptr,batch,width,tw,pieces,ek,first_view);
+        return gather_ft_sections<false>(ctx,input,nullptr,gradients,nullptr,batch,width,tw,pieces,ek,first_view,tiled,true);
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
         gradients,factors,batch,width,tw,pieces,ek,first_view);
 }

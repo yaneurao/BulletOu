@@ -2719,12 +2719,18 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
-    fn sampled_gather_fp32_row_major_threat_pairs() {
-        // The retained-row producer prescales FP32 gradients and stores them
-        // row-major. Cover a long row and a sparse row at opposite ends of
-        // the Threat section, with different gradients in adjacent columns.
+    fn sampled_gather_fp32_prescaled_threat_pairs() {
+        // Exercise both sides of the retained-row layout switch.
+        for batch in [16384, 32768] {
+            check_prescaled_pairs(batch);
+        }
+    }
+
+    fn check_prescaled_pairs(batch: usize) {
+        // Distinct upstream derivatives for each tile and perspective.
+        // Include both a long row and a sparse row in the Threat section.
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch: 32768, active: 2, width: 1024, threat_width: 128,
+        let s = PackedFtShape { batch, active: 2, width: 1024, threat_width: 256,
             piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         r.set_i8_clamp(true);
@@ -2732,17 +2738,24 @@ mod tests {
         r.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
         let a = [0, 1].repeat(s.batch);
         let b: Vec<_> = (0..s.batch).flat_map(|i| [0, if i < 257 { 216720 } else { -1 }]).collect();
-        let row: Vec<f32> = (0..s.width).map(|i| (1 << (i % 4)) as f32 / 65536.).collect();
+        let row: Vec<f32> = (0..s.width).map(|i| (1 + i / 64 + i % 4) as f32 / 65536.).collect();
         let dy = F32Buffer::from_host(&ctx, &row.repeat(s.batch)).unwrap();
         r.forward(&ctx, &a, &b).unwrap();
         let grad = r.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
         let factors = r.sampling.as_ref().unwrap().2.download(&ctx).unwrap();
-        for (index, count) in [(1, s.batch), (216720, 257)] {
+        let half = s.width / 2;
+        let total: f64 = factors.iter().map(|&x| f64::from(x)).sum();
+        for col in 0..s.width {
+            let x = col % half;
+            let expected = 0.5 * total * f64::from(row[x] + row[x + half]);
+            assert!((f64::from(grad[col]) - expected).abs() <= expected * 2e-5, "piece col={col}");
+        }
+        for (index, count, view) in [(1, s.batch, 0), (216720, 257, half)] {
             let sum: f64 = factors[..count].iter().map(|&x| f64::from(x)).sum();
             assert!(sum > 0.);
             let start = s.width + (index - 1) * s.threat_width;
             for col in 0..s.threat_width {
-                let expected = 0.5 * sum * f64::from(row[col]);
+                let expected = 0.5 * sum * f64::from(row[view + col % (s.threat_width / 2)]);
                 let actual = f64::from(grad[start + col]);
                 assert!((actual - expected).abs() <= expected * 2e-5, "row={index} col={col}: {actual} != {expected}");
             }
