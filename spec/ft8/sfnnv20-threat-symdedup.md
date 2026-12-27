@@ -2,6 +2,12 @@
 
 ## 学習用arch
 
+`ThreatFull` と `ThreatFullSD` では、FT幅を 1024、1536、2048、2304 から選び、
+後段に `16_64_k4k4` または `16_32_Progress8` を指定できる。
+例として `SFNNv20_halfkahm2_ThreatFullSD_2304_16_64_k4k4` に
+`"sfnn_threat_width": 512` を指定すると、FT の各半分1152列の先頭256列に
+Threat が加算される。従来の NEE + CYF_EK の k4k4 は FT1536 のみ対応する。
+
 | arch | 各視点で使う利き |
 |---|---|
 | `SFNNv20_halfkahm2_ThreatFull_1536_16_64_k4k4` | 全方向 |

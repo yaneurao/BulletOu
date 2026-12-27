@@ -690,7 +690,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         return Err("ft_i8_clamp requires sfnn_threat_width or sfnn_threat_factorizer".into());
     }
     if arch.is_k4() && (packed_layout.is_none() || !sfnn2_pair_setting(args)?) {
-        return Err("SFNNv20 1536-16-64 k4k4 requires packed Threat and pair L1 factorizer".into());
+        return Err("SFNNv20 k4k4 requires packed Threat and pair L1 factorizer".into());
     }
     if let Some((width, factorizer)) = packed_layout {
         let export = if width == arch.width() { "full-width nn.bin" } else { "partial-width nn.bin requires engine support" };
@@ -2434,7 +2434,11 @@ mod tests {
             ("_NEE", 2, "halfkahm2_cyf"),
         ] {
             for tail in ["1024_16_32_Progress8", "1536_16_32_Progress8", "2048_16_32_Progress8",
-                "2304_16_32_Progress8", "1536_16_64_k4k4"] {
+                "2304_16_32_Progress8", "1024_16_64_k4k4", "1536_16_64_k4k4",
+                "2048_16_64_k4k4", "2304_16_64_k4k4"] {
+                if profile == "_NEE" && tail.ends_with("k4k4") && !tail.starts_with("1536_") {
+                    continue;
+                }
                 let name = if profile == "_NEE" {
                     format!("SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_{tail}")
                 } else {

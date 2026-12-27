@@ -1177,12 +1177,17 @@ impl FullThreatArch {
         let tail = name.strip_prefix("SFNNV20_HALFKAHM2_THREATFULL")?;
         let symdedup = tail.starts_with("SD_");
         let shape = tail.strip_prefix("SD_").or_else(|| tail.strip_prefix('_'))?;
-        let (width, k4) = match shape {
-            "1536_16_64_K4K4" => (1536, true),
-            "1024_16_32_PROGRESS8" => (1024, false),
-            "1536_16_32_PROGRESS8" => (1536, false),
-            "2048_16_32_PROGRESS8" => (2048, false),
-            "2304_16_32_PROGRESS8" => (2304, false),
+        let (width, head) = shape.split_once('_')?;
+        let width = match width {
+            "1024" => 1024,
+            "1536" => 1536,
+            "2048" => 2048,
+            "2304" => 2304,
+            _ => return None,
+        };
+        let k4 = match head {
+            "16_64_K4K4" => true,
+            "16_32_PROGRESS8" => false,
             _ => return None,
         };
         Some(Self { width, k4, symdedup })
