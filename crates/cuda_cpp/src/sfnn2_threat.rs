@@ -2474,6 +2474,57 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn packed_gather_handles_long_threat_tails_in_both_views() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 8192, active: 7, width: 1024, threat_width: 64,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
+        let mut a = vec![-1; s.batch * s.active];
+        // The first row stays on the ordinary path. The remaining four
+        // exercise all tail lengths after groups of four contributions.
+        for (i, row) in a.chunks_mut(s.active).enumerate() {
+            row[0] = 0;
+            row[1] = 6;
+            for j in 0..5 {
+                if i < 2051 - j { row[j+2] = 1 + j as i32; }
+            }
+        }
+        let mut b = a.clone();
+        b.rotate_left(s.active * 7);
+        let g = 1.0 / 65536.0;
+        let mut data = vec![g; s.batch * s.width];
+        for row in data.chunks_mut(s.width) { row[s.width/2..].fill(2. * g); }
+        let dy = F32Buffer::from_host(&ctx, &data).unwrap();
+        for half in [true, false] {
+            r.set_gradient_sampling(&ctx, 1., 42).unwrap();
+            r.set_half_gradients(half);
+            r.forward(&ctx, &a, &b).unwrap();
+            let (grad, _) = r.backward(&ctx, &dy).unwrap();
+            let values = grad.download(&ctx).unwrap();
+            for (j, row) in values[s.width..].chunks_exact(64).take(5).enumerate() {
+                let expected = (2051 - j) as f32 * 1.5 * g;
+                assert!(row.iter().all(|&x| x == expected), "half={half} row={j}");
+            }
+            r.discard_pending();
+
+            // Feature 6 occurs once per view on every sample. Compute its
+            // expected gradient from the actual draw in double precision.
+            r.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
+            r.forward(&ctx, &a, &b).unwrap();
+            let (grad, _) = r.backward(&ctx, &dy).unwrap();
+            let values = grad.download(&ctx).unwrap();
+            let factors = r.sampling.as_ref().unwrap().2.download(&ctx).unwrap();
+            assert!(factors.iter().filter(|&&x| x > 0.).count() >= 2048);
+            let expected = factors.iter().map(|&x| f64::from(x)).sum::<f64>() * 1.5 * f64::from(g);
+            for &value in &values[s.width+5*64..s.width+6*64] {
+                assert!((f64::from(value) - expected).abs() < 2e-7, "half={half} {value} != {expected}");
+            }
+            r.discard_pending();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn sampled_gather_matches_materialized_gradients() {
         let ctx = Context::new(0).unwrap();
         // Cover multiple 64-column tiles and a partial final bias group.

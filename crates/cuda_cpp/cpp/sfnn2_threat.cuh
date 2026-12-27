@@ -1039,19 +1039,31 @@ __global__ void sfnn2_packed_ft_backward_kernel(const int* indices, const float*
 }
 
 // Each warp covers 32 adjacent columns or pairs in one feature row.
-template<bool Half, bool Sampled, bool Scalar>
+// Heavy Threat rows can have tens of thousands of positions. Keep the
+// four existing FP32 accumulation chains but give each its own warp.
+constexpr unsigned Sfnn2LongRow = 2048;
+template<bool Half, bool Sampled, bool Scalar, bool Long>
 __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
     const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
-    float scale, const float* factors, bool first_view, unsigned tile_batch) {
+    float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows) {
     // Traverse a narrow slice of the batch across many feature rows. This
     // reuses activation gradients in L2 without changing the reduction order.
-    const unsigned row = blockIdx.x * blockDim.y + threadIdx.y;
+    if constexpr (Long) {
+        if (blockIdx.x >= long_rows[0]) return;
+    }
+    const unsigned row = Long ? long_rows[1 + blockIdx.x] : blockIdx.x * blockDim.y + threadIdx.y;
     const unsigned col = blockIdx.y * blockDim.x + threadIdx.x;
     static_assert(!Scalar || !Half);
     constexpr unsigned lanes = Scalar ? 1 : 2;
     if (row >= rows || col >= tw / lanes) return;
     const int begin = offsets[row], end = offsets[row+1];
     if (begin == end) return;
+    if constexpr (!Long) {
+        if (long_rows && end - begin >= Sfnn2LongRow) {
+            if (!col) long_rows[1 + atomicAdd(long_rows, 1)] = row;
+            return;
+        }
+    }
     const unsigned src = col < tw/(2*lanes) ? col : col + (width-tw)/(2*lanes);
     // The activation producer always tiles 64 floats, independent of load width.
     constexpr unsigned tile = 64/lanes;
@@ -1073,30 +1085,62 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
         return g;
     };
     float2 accum[4] = {};
-    int k = begin;
-    // Overlap indirect loads on long rows. Narrow loads allow a larger
-    // group. Keep the same four accumulation chains and tail order.
-    constexpr int chunk = Half || Scalar ? 16 : 12;
-    for (; k + chunk - 1 < end; k += chunk) {
-        #pragma unroll
-        for (int j = 0; j < chunk; ++j) {
-            const float2 g = load(positions[k+j]);
-            accum[j%4].x += g.x;
-            accum[j%4].y += g.y;
+    if constexpr (Long) {
+        const unsigned chain = threadIdx.y;
+        // One warp per original chain, including the sequential tail on chain zero.
+        const int stop = end - (end - begin) % 4;
+        float2 sum = {};
+        int k = begin + chain;
+        for (; k + 31 < stop; k += 32) {
+            #pragma unroll
+            for (int j = 0; j < 32; j += 4) {
+                const float2 g = load(positions[k+j]);
+                sum.x += g.x;
+                sum.y += g.y;
+            }
         }
-    }
-    for (; k + 3 < end; k += 4) {
-        #pragma unroll
-        for (int j=0; j<4; ++j) {
-            const float2 g = load(positions[k+j]);
-            accum[j].x += g.x;
-            accum[j].y += g.y;
+        for (; k < stop; k += 4) {
+            const float2 g = load(positions[k]);
+            sum.x += g.x;
+            sum.y += g.y;
         }
-    }
-    for (; k < end; ++k) {
-        const float2 g = load(positions[k]);
-        accum[0].x += g.x;
-        accum[0].y += g.y;
+        if (!chain) for (int j = stop; j < end; ++j) {
+            const float2 g = load(positions[j]);
+            sum.x += g.x;
+            sum.y += g.y;
+        }
+        __shared__ float2 partial[4][32];
+        partial[chain][threadIdx.x] = sum;
+        __syncthreads();
+        if (chain) return;
+        #pragma unroll
+        for (int j=0; j<4; ++j) accum[j] = partial[j][threadIdx.x];
+    } else {
+        int k = begin;
+        // Overlap indirect loads on long rows. Narrow loads allow a larger
+        // group. Keep the same four accumulation chains and tail order.
+        constexpr int chunk = Half || Scalar ? 16 : 12;
+        for (; k + chunk - 1 < end; k += chunk) {
+            #pragma unroll
+            for (int j = 0; j < chunk; ++j) {
+                const float2 g = load(positions[k+j]);
+                accum[j%4].x += g.x;
+                accum[j%4].y += g.y;
+            }
+        }
+        for (; k + 3 < end; k += 4) {
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                const float2 g = load(positions[k+j]);
+                accum[j].x += g.x;
+                accum[j].y += g.y;
+            }
+        }
+        for (; k < end; ++k) {
+            const float2 g = load(positions[k]);
+            accum[0].x += g.x;
+            accum[0].y += g.y;
+        }
     }
     if constexpr (Sampled) scale = 1.f;
     float* out = output + row*tw + col*lanes;
@@ -1120,6 +1164,9 @@ template<bool Sampled>
 int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __half* rounded,
     float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek,
     bool first_view, bool tiled = false) {
+    const bool split_threat = batch >= Sfnn2LongRow && tw % 64 == 0 &&
+        !std::getenv("BULLETOU_FT_GATHER_REFERENCE");
+    if (split_threat && memset_i32_async(ctx, ctx->sfnn_inverse_counts, 1, 0, "clear FT long row count")) return -1;
     const auto launch = [&](auto mode, size_t start, size_t offset, size_t rows, size_t stride) {
         if (!rows) return;
         // Amortize scheduling on large batches. Dense FP32 sections
@@ -1136,10 +1183,23 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             constexpr bool single = decltype(scalar)::value;
             const size_t cols = single ? stride : stride/2;
             const dim3 blocks((rows + threads.y - 1) / threads.y, (cols + threads.x - 1) / threads.x);
-            sfnn2_gather_rows<decltype(mode)::value,Sampled,single><<<blocks,threads,0,ctx->stream>>>(
+            // Scatter has consumed the inverse counts. The next index build
+            // clears them again. Each listed row owns >= Sfnn2LongRow slots.
+            const size_t limit = std::min(rows, ctx->sfnn_inverse_positions_len / Sfnn2LongRow);
+            const bool split = split_threat && start == pieces && limit && ctx->sfnn_inverse_counts_len > rows;
+            int* list = split ? ctx->sfnn_inverse_counts : nullptr;
+            const float scale = rounded ? 1.f/(16384.f*batch) : 1.f;
+            sfnn2_gather_rows<decltype(mode)::value,Sampled,single,false><<<blocks,threads,0,ctx->stream>>>(
                 input,reinterpret_cast<const __half2*>(rounded),
                 ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
-                gradients+offset,width,stride,rows,rounded ? 1.f/(16384.f*batch) : 1.f,factors,first_view,tiled ? batch : 0);
+                gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list);
+            if (split) {
+                const dim3 groups(static_cast<unsigned>(limit),static_cast<unsigned>(cols/32));
+                sfnn2_gather_rows<decltype(mode)::value,Sampled,single,true><<<groups,dim3(32,4),0,ctx->stream>>>(
+                    input,reinterpret_cast<const __half2*>(rounded),
+                    ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
+                    gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list);
+            }
         };
         // Narrow the working set for sparse FP32 sections. Sampled rows
         // already have fewer inputs and benefit from sharing factor loads.
