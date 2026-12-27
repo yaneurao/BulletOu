@@ -1853,11 +1853,22 @@ mod tests {
             .map(|v| v.parse().unwrap()).unwrap_or(256);
         let pieces = std::env::var("BULLETOU_PACKED_PROFILE_PIECES").ok().map(|v| v.parse().unwrap()).unwrap_or(40);
         let threats = std::env::var("BULLETOU_PACKED_PROFILE_THREATS").ok().map(|v| v.parse().unwrap()).unwrap_or(40);
-        assert!(pieces + threats > 0 && pieces + threats <= input_active && input_active <= s.active);
+        assert!((1..=s.active).contains(&input_active));
         let mut indices = vec![-1; batch * input_active];
-        for (sample, row) in indices.chunks_exact_mut(input_active).enumerate() {
-            for (i, entry) in row[..pieces].iter_mut().enumerate() { *entry = ((sample*37 + i*97) % s.piece_rows) as i32; }
-            for (i, entry) in row[pieces..pieces+threats].iter_mut().enumerate() { *entry = (s.piece_rows + (sample*43 + i*113) % 216720) as i32; }
+        // Optional one-view capture: batch x input_active little-endian i32
+        // indices, padded with -1. Use the same input for both perspectives.
+        if let Some(path) = std::env::var_os("BULLETOU_PACKED_PROFILE_INDICES") {
+            let raw = std::fs::read(path).unwrap();
+            assert_eq!(raw.len(), indices.len() * 4);
+            for (dst, bytes) in indices.iter_mut().zip(raw.chunks_exact(4)) {
+                *dst = i32::from_le_bytes(bytes.try_into().unwrap());
+            }
+        } else {
+            assert!(pieces + threats > 0 && pieces + threats <= input_active);
+            for (sample, row) in indices.chunks_exact_mut(input_active).enumerate() {
+                for (i, entry) in row[..pieces].iter_mut().enumerate() { *entry = ((sample*37 + i*97) % s.piece_rows) as i32; }
+                for (i, entry) in row[pieces..pieces+threats].iter_mut().enumerate() { *entry = (s.piece_rows + (sample*43 + i*113) % 216720) as i32; }
+            }
         }
         let weights = vec![0.001; s.weight_elements().unwrap()];
         let mixed_bias = std::env::var("BULLETOU_PACKED_PROFILE_MIXED_BIAS").is_ok();
@@ -1877,6 +1888,37 @@ mod tests {
         }
         uploads.sort_unstable();
         eprintln!("packed FT indices: validation={validation:?}, compact+upload median={:?}, active={active}", uploads[4]);
+        // Isolate the training kernels with the uploaded indices held fixed.
+        // Warm up allocations and the moment mask before reporting step times.
+        if let Ok(keep) = std::env::var("BULLETOU_PACKED_PROFILE_KEEP") {
+            runner.set_i8_clamp(true);
+            assert!(runner.uses_i8_pack(), "Ranger timing requires an int8-compatible FT and Threat width");
+            runner.set_gradient_sampling(&ctx, keep.parse().unwrap(), 42).unwrap();
+            let norm = F32Buffer::new(&ctx, width * 256).unwrap();
+            let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+                physical_decay: 0., shared_decay: 0. };
+            for step in 1..=12 {
+                // Sampling masks both index buffers in place during backward.
+                runner.upload_indices(&ctx, &indices, &indices, active).unwrap();
+                let start = std::time::Instant::now();
+                runner.forward_uploaded(&ctx, Some(&norm), active <= 257, false).unwrap();
+                ctx.synchronize().unwrap();
+                let forward = start.elapsed();
+                let start = std::time::Instant::now();
+                runner.backward(&ctx, &upstream).unwrap();
+                ctx.synchronize().unwrap();
+                let backward = start.elapsed();
+                let start = std::time::Instant::now();
+                let params = RangerUpdateParams { radam: RAdamUpdateParams {
+                    step, learning_rate: 0.0005, ..Default::default() }, ..Default::default() };
+                runner.step_with_norm(&ctx, params, groups, false, 0.0001, Some(&norm)).unwrap();
+                ctx.synchronize().unwrap();
+                if step > 6 {
+                    eprintln!("packed FT {width}/{threat_width} half={half} keep={keep} step={step} forward={forward:?} backward={backward:?} ranger={:?}", start.elapsed());
+                }
+            }
+            return;
+        }
         let start = std::time::Instant::now();
         runner.forward(&ctx, &indices, &indices).unwrap(); ctx.synchronize().unwrap();
         let forward = start.elapsed();

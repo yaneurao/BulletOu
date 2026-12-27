@@ -122,6 +122,33 @@ ThreatFullSD、k4k4、Ranger、WRM、QAT有効、all_optim=true、ft_grad_keep=0
 4sb目（39,976,960局面）のwallとtrainはともに13.8秒から13.7秒になった。
 各1回の計測なので、学習全体での速度差は参考値とする。
 
+## FTの順伝播・逆伝播・Ranger更新の単体計測
+
+CUDAの無視テスト `packed_ft_phase_timing` は、環境変数 `BULLETOU_PACKED_PROFILE_KEEP` を
+指定すると、int8 QAT・FTのint8 clip・norm loss・Rangerを使った計測に切り替わる。
+値は `1` で間引きなし、`0.5` で勾配の保持率を半分にする。
+PowerShellの実行例を示す。
+
+```powershell
+$env:BULLETOU_PACKED_PROFILE_FT = "2304"
+$env:BULLETOU_PACKED_PROFILE_THREAT = "512"
+$env:BULLETOU_PACKED_PROFILE_HALF = "true"
+$env:BULLETOU_PACKED_PROFILE_KEEP = "0.5"
+cargo test --release -p bulletou-cuda-cpp --lib packed_ft_phase_timing -- --ignored --nocapture
+```
+
+- `HALF` はFT勾配とモーメントの精度を選ぶ。`false` はFP32。
+- 既定は合成した特徴番号。実局面から採取した特徴番号を使う場合は
+  `BULLETOU_PACKED_PROFILE_INDICES` にファイルパスを、
+  `BULLETOU_PACKED_PROFILE_INPUT_ACTIVE` に1局面の要素数を指定する。
+  ファイルは1視点分のlittle-endian i32を局面ごとに並べ、各局面の末尾を-1で埋める。
+  局面数は `BULLETOU_PACKED_PROFILE_BATCH`（既定65536）と一致させる。
+- 両視点に同じ特徴番号を使い、重みの初期値と上流勾配は合成する。
+  間引きでGPU内の特徴番号が書き換わるため、毎回転送し直す。
+  転送を除き、各処理の後でGPUを同期して第7～12更新を個別に出力する。
+  Lookaheadが入る更新は通常の更新と区別して比較する。
+  後段の層や教師読み込みを含む1sbの時間は実学習で別途計測する。
+
 ## 特徴数の確認
 
 2026-12-25、sojoteam の split_000.bin から65,536局面単位で第1・100・300・600バッチを取り出した。
