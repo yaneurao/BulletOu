@@ -2629,6 +2629,43 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn packed_threat_lists_cover_short_long_and_empty_rows() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 32768, active: 4, width: 256, threat_width: 256,
+            piece_rows: 1024, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 256]).unwrap();
+        let g = 1. / 65536.;
+        let dy = F32Buffer::from_host(&ctx, &vec![g; s.batch*s.width]).unwrap();
+        let mut a = vec![-1; s.batch*s.active];
+        // More short rows than the compact grid covers in a single pass.
+        // Also fill the piece ordering scratch before both counters are reset.
+        for (i, row) in a.chunks_exact_mut(s.active).enumerate() {
+            row[0] = (i % s.piece_rows) as i32;
+            row[1] = (s.piece_rows + 2*i) as i32;
+            row[2] = row[1]+1;
+            row[3] = (s.piece_rows + 216719) as i32;
+        }
+        let mut b = a.clone();
+        for row in b.chunks_exact_mut(s.active) { row[1] += 1; row[2] += 1; }
+        for half in [true, false] {
+            r.set_half_gradients(half);
+            r.forward(&ctx, &a, &b).unwrap();
+            let values = r.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+            for (i, row) in values[s.width*s.piece_rows..].chunks_exact(s.width).enumerate() {
+                let expected = match i {
+                    0 | 65536 => 0.5*g,
+                    1..=65535 => g,
+                    216719 => s.batch as f32*g,
+                    _ => 0.,
+                };
+                assert!(row.iter().all(|&x| x == expected), "half={half} row={i}");
+            }
+            r.discard_pending();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn packed_gather_handles_long_threat_tails_in_both_views() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 8192, active: 7, width: 1024, threat_width: 64,

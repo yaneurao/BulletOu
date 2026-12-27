@@ -1243,6 +1243,29 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
 }
 
 
+// After scattering, the inverse counts are scratch. Two counters precede
+// a single array: frequent rows grow from the front, short rows from the
+// back. Each nonempty row occupies exactly one slot, regardless of width.
+__global__ void sfnn2_partition_threat_rows(const int* offsets, int* lists, unsigned rows) {
+    const unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const unsigned n = offsets[row+1] - offsets[row];
+    if (n >= Sfnn2LongRow) lists[2 + atomicAdd(lists+1,1)] = row;
+    else if (n) lists[rows+1 - atomicAdd(lists,1)] = row;
+}
+
+template<bool Half, bool Sampled>
+__global__ void sfnn2_gather_short_rows(const float* input, const __half2* half_input,
+    const int* positions, const int* offsets, float* output, unsigned width, unsigned tw,
+    unsigned rows, float scale, const float* factors, bool first_view, unsigned tile_batch,
+    const int* lists) {
+    const unsigned count = lists[0];
+    const int* order = lists + 2 + rows - count;
+    for (unsigned block = blockIdx.x; block * blockDim.y < count; block += gridDim.x)
+        sfnn2_gather_row<Half,Sampled,false,false>(block, input, half_input, positions, offsets,
+            output, width, tw, count, scale, factors, first_view, tile_batch, nullptr, order);
+}
+
 // Preserve the inverse index order. A single aligned load now supplies the
 // position and its exact FP32 sampling factor for every pair of columns.
 __global__ void sfnn2_pair_piece_factors(const int* positions, const int* end, const float* factors, int2* pairs) {
@@ -1260,7 +1283,6 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
     bool first_view, bool tiled = false, bool prescaled = false, const int2* weighted = nullptr) {
     const bool split_threat = batch >= 2048 && tw % 64 == 0 &&
         !std::getenv("BULLETOU_FT_GATHER_REFERENCE");
-    if (split_threat && memset_i32_async(ctx, ctx->sfnn_inverse_counts, 1, 0, "clear FT long row count")) return -1;
     const auto launch = [&](auto mode, size_t start, size_t offset, size_t rows, size_t stride) {
         if (!rows) return;
         // Amortize scheduling on large batches. Dense FP32 sections
@@ -1279,8 +1301,7 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             if (batch >= 32768 && rows > 2*batch)
                 threads.y = 256 / threads.x;
         }
-        // Reuse the consumed counts until the next section builds its long
-        // row list. Leave the list length in slot zero undisturbed.
+        // Reuse the consumed counts before building the Threat row lists.
         int* order = nullptr;
         if (start == 0 && batch >= 32768 && rows >= Sfnn2RowGroup && stride >= 128 &&
             ctx->sfnn_inverse_counts_len > rows && !std::getenv("BULLETOU_FT_GATHER_REFERENCE")) {
@@ -1309,7 +1330,16 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             const bool split = split_threat && start == pieces && limit && ctx->sfnn_inverse_counts_len > rows;
             int* list = split ? ctx->sfnn_inverse_counts : nullptr;
             const float scale = rounded ? 1.f/(16384.f*batch) : 1.f;
-            sfnn2_gather_rows<decltype(mode)::value,Sampled,single,false><<<blocks,threads,0,ctx->stream>>>(
+            if (split && !single && batch >= 8192 && stride >= 256 && ctx->sfnn_inverse_counts_len >= rows + 2) {
+                sfnn2_partition_threat_rows<<<(rows+255)/256,256,0,ctx->stream>>>(
+                    ctx->sfnn_inverse_offsets+start,list,rows);
+                const dim3 groups(std::min(4096u,blocks.x),blocks.y);
+                sfnn2_gather_short_rows<decltype(mode)::value,Sampled><<<groups,threads,0,ctx->stream>>>(
+                    input,reinterpret_cast<const __half2*>(rounded),
+                    ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
+                    gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list);
+                ++list;
+            } else sfnn2_gather_rows<decltype(mode)::value,Sampled,single,false><<<blocks,threads,0,ctx->stream>>>(
                 input,reinterpret_cast<const __half2*>(rounded),
                 ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
                 gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list,order);
@@ -1335,13 +1365,15 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
         }
         dispatch(std::false_type{});
     };
-    auto run = [&](auto mode) {
+    auto run = [&](auto mode) -> int {
         launch(mode,0,0,pieces,width);
+        // The piece ordering scratch is now free for both list counters.
+        if (split_threat && memset_i32_async(ctx, ctx->sfnn_inverse_counts, 2, 0, "clear FT row counts")) return -1;
         launch(mode,pieces,pieces*width,216720,tw);
         launch(mode,pieces+216720,pieces*width+216720*tw,ek,width);
+        return check_kernel_launch("packed FT section gather");
     };
-    if (rounded) run(std::true_type{}); else run(std::false_type{});
-    return check_kernel_launch("packed FT section gather");
+    return rounded ? run(std::true_type{}) : run(std::false_type{});
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* input, float* gradients,
