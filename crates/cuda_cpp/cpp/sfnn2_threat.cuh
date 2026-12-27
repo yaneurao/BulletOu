@@ -1119,7 +1119,7 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
         int k = begin;
         // Overlap indirect loads on long rows. Narrow loads allow a larger
         // group. Keep the same four accumulation chains and tail order.
-        constexpr int chunk = Half || Scalar ? 16 : 12;
+        constexpr int chunk = Scalar ? 32 : (Half ? 16 : 12);
         for (; k + chunk - 1 < end; k += chunk) {
             #pragma unroll
             for (int j = 0; j < chunk; ++j) {
@@ -1201,11 +1201,15 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
                     gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list);
             }
         };
-        // Narrow the working set for sparse FP32 sections. Sampled rows
-        // already have fewer inputs and benefit from sharing factor loads.
+        // For tiled FP32 gradients, narrow the working set on dense piece
+        // rows. Sparse Threat rows now offload long reductions separately;
+        // use pairs to amortize index loads and smaller blocks for the tail.
         if constexpr (!Sampled && !decltype(mode)::value) {
-            if (batch >= 32768 && rows > 2*batch && stride >= 128)
-                return dispatch(std::true_type{});
+            if (batch >= 32768 && stride >= 128) {
+                if (tiled && start == 0) return dispatch(std::true_type{});
+                if (tiled && split_threat && start == pieces) threads.y = 8;
+                else if (rows > 2*batch) return dispatch(std::true_type{});
+            }
         }
         dispatch(std::false_type{});
     };
