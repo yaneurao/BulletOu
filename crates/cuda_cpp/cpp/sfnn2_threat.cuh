@@ -267,7 +267,8 @@ __global__ void sfnn2_sum_i8(const int* indices, const char4* cache, const float
 __device__ __forceinline__ void add_i8x4(unsigned v, unsigned& even, unsigned& odd) {
     v ^= 0x80808080u;
     even += v & 0x00ff00ffu;
-    odd += (v >> 8) & 0x00ff00ffu;
+    // Select bytes 1 and 3, zero-extending both with a single PRMT.
+    odd += __byte_perm(v, 0u, 0x4341);
 }
 
 template<bool Tiled>
@@ -301,6 +302,9 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
             }
         }
     }
+    // With full-width Threat, piece, Threat and EK rows are contiguous
+    // and use one stride. Still reject indices past the final row.
+    const int full_rows = w == tw ? pieces + 216720 + ek : pieces;
     constexpr int unroll_count = Tiled ? 2 : 1;
     #pragma unroll unroll_count
     for (int a = start; a < active; ++a) {
@@ -318,7 +322,7 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
         }
         if (row < 0) break;
         int x, y;
-        if (row < pieces) { x = row * w + col; y = x + half; }
+        if (row < full_rows) { x = row * w + col; y = x + half; }
         else if (row < pieces + 216720) {
             if (col >= th) continue;
             x = pieces * w + (row - pieces) * tw + col; y = x + th;
