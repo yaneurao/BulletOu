@@ -1405,6 +1405,7 @@ where
         input_getter,
         input_label,
         None,
+        None,
         loader,
         DataFormat::Psv,
         config,
@@ -1522,11 +1523,12 @@ impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter
     }
 }
 
-fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, label: &str, records: u64)
+fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, label: &'static str, records: u64)
     -> Result<CheckFilter<D>, TeacherBatchError>
 {
     let pool = if cfg.skip_in_check || cfg.refill_score_drop_abs.is_some() {
         Some(Arc::new(rayon::ThreadPoolBuilder::new().num_threads(cfg.threads.max(1))
+            .thread_name(move |index| format!("bulletou-sfnn-{label}-prepare-{index}"))
             .build().map_err(|e| TeacherBatchError::invalid_input(e.to_string()))?))
     } else { None };
     let decoded = (cfg!(target_arch = "x86_64") && cfg.skip_in_check && cfg.compact_sparse
@@ -1608,6 +1610,7 @@ where
                 input_getter,
                 input_label,
                 loader.decoded.clone(),
+                loader.pool.clone(),
                 loader,
                 format,
                 config,
@@ -1640,6 +1643,7 @@ where
                 input_getter,
                 input_label,
                 None,
+                None,
                 loader,
                 format,
                 config,
@@ -1670,6 +1674,7 @@ where
             visit_sfnn_batches(
                 input_getter,
                 input_label,
+                None,
                 None,
                 loader,
                 format,
@@ -1710,6 +1715,7 @@ where
                 input_getter,
                 input_label,
                 loader.decoded.clone(),
+                loader.pool.clone(),
                 loader,
                 format,
                 config,
@@ -2893,6 +2899,7 @@ fn visit_sfnn_batches<I, D, P, F, E>(
     input_getter: I,
     input_label: &'static str,
     decoded: Option<DecodedBatch>,
+    filter_pool: Option<Arc<rayon::ThreadPool>>,
     loader: D,
     format: DataFormat,
     config: &SfnnTeacherBatchConfig<'_>,
@@ -2912,8 +2919,14 @@ where
     let threads = config.threads.max(1);
     let input_size = input_getter.num_inputs();
     let max_active = input_getter.max_active();
-    let rayon_pool = if threads > 1 {
-        Some(
+    // CheckFilter finishes its parallel work before emitting each batch.
+    // Reuse those workers to avoid waking a second pool on every handoff.
+    let rayon_pool = if threads <= 1 {
+        None
+    } else if let Some(pool) = filter_pool {
+        Some(pool)
+    } else {
+        Some(Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(move |index| format!("bulletou-sfnn-{input_label}-prepare-{index}"))
@@ -2923,9 +2936,7 @@ where
                         "failed to create SFNN/{input_label} teacher prepare thread pool with {threads} threads: {err}"
                     ))
                 })?,
-        )
-    } else {
-        None
+        ))
     };
     let dataloader = DefaultDataLoader::new(
         input_getter,
@@ -2964,7 +2975,7 @@ where
                         label if config.compact_sparse && label.starts_with("halfkahm2_cyf") => {
                             let boards = decoded.as_ref().map(|slot| slot.lock().unwrap());
                             let prepared = prepare_sfnn_fast_batch_with_compact_bound(
-                                label, batch, boards.as_deref(), config, rayon_pool.as_ref(), cyf_variant_filler(label),
+                                label, batch, boards.as_deref(), config, rayon_pool.as_deref(), cyf_variant_filler(label),
                                 input_size, max_active, compact_bound, sparse_rx.try_recv().unwrap_or_default(),
                                 (input_size <= (1 << 23) && sparse24_available()
                                     && std::env::var_os("BULLETOU_SEPARATE_ROW_COMPACTION").is_none())
@@ -2981,31 +2992,31 @@ where
                             input_label,
                             batch,
                             config,
-                            rayon_pool.as_ref(),
+                            rayon_pool.as_deref(),
                             fill_halfka2_feature_indices_from_board,
                             input_size,
                             max_active,
                         ),
                         "halfkahm1" | "halfkahm2" => prepare_sfnn_fast_batch_from_board_features(
-                            input_label, batch, config, rayon_pool.as_ref(),
+                            input_label, batch, config, rayon_pool.as_deref(),
                             if input_label == "halfkahm1" { fill_halfka_hm1_feature_indices_from_board }
                             else { fill_halfka_hm2_feature_indices_from_board }, input_size, max_active,
                         ),
                         "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_symdedup" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
-                            input_label, batch, config, rayon_pool.as_ref(),
+                            input_label, batch, config, rayon_pool.as_deref(),
                             cyf_variant_filler(input_label), input_size, max_active,
                         ),
                         "ka2" => prepare_sfnn_fast_batch_from_board_features(
                             input_label,
                             batch,
                             config,
-                            rayon_pool.as_ref(),
+                            rayon_pool.as_deref(),
                             fill_ka2_feature_indices_from_board,
                             input_size,
                             max_active,
                         ),
                         _ => {
-                            let prepared = match rayon_pool.as_ref() {
+                            let prepared = match rayon_pool.as_deref() {
                                 Some(pool) => dataloader.prepare_with_pool(batch, pool, threads, 1.0 - config.lambda),
                                 None => dataloader.prepare(batch, threads, 1.0 - config.lambda),
                             };
@@ -3015,7 +3026,7 @@ where
                     #[cfg(target_arch = "x86_64")]
                     let packed24 = if config.compact_sparse && input_label.starts_with("halfkahm2_cyf")
                         && input_size <= (1 << 23) && batch.layout.max_active <= 256 {
-                        maybe_pack_sparse24(&batch, transfer_stride, &packed_recycle_rx, &packed_recycle_tx, rayon_pool.as_ref())
+                        maybe_pack_sparse24(&batch, transfer_stride, &packed_recycle_rx, &packed_recycle_tx, rayon_pool.as_deref())
                             .map(|mut packed| {
                                 packed.sparse_recycle = Some(sparse_tx.clone());
                                 packed
@@ -3117,31 +3128,31 @@ where
                 input_label,
                 batch,
                 config,
-                rayon_pool.as_ref(),
+                rayon_pool.as_deref(),
                 fill_halfka2_feature_indices_from_board,
                 input_size,
                 max_active,
             ),
             "halfkahm1" | "halfkahm2" => prepare_sfnn_fast_batch_from_board_features(
-                input_label, batch, config, rayon_pool.as_ref(),
+                input_label, batch, config, rayon_pool.as_deref(),
                 if input_label == "halfkahm1" { fill_halfka_hm1_feature_indices_from_board }
                 else { fill_halfka_hm2_feature_indices_from_board }, input_size, max_active,
             ),
             "halfkahm2_cyf" | "halfkahm2_cyf_base" | "halfkahm2_cyf_ek" | "halfkahm2_cyf_threat" | "halfkahm2_cyf_threat_ek" | "halfkahm2_cyf_threat_symdedup" | "halfkahm2_cyf_threat_nee" => prepare_sfnn_fast_batch_from_board_features(
-                input_label, batch, config, rayon_pool.as_ref(),
+                input_label, batch, config, rayon_pool.as_deref(),
                 cyf_variant_filler(input_label), input_size, max_active,
             ),
             "ka2" => prepare_sfnn_fast_batch_from_board_features(
                 input_label,
                 batch,
                 config,
-                rayon_pool.as_ref(),
+                rayon_pool.as_deref(),
                 fill_ka2_feature_indices_from_board,
                 input_size,
                 max_active,
             ),
             _ => {
-                let prepared = match rayon_pool.as_ref() {
+                let prepared = match rayon_pool.as_deref() {
                     Some(pool) => dataloader.prepare_with_pool(batch, pool, threads, 1.0 - config.lambda),
                     None => dataloader.prepare(batch, threads, 1.0 - config.lambda),
                 };
