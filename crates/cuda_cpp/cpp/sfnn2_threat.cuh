@@ -128,11 +128,11 @@ __global__ void sfnn2_group_offsets(unsigned* counts) {
 
 // Each warp visits the same pair of 64-column stripes across the batch.
 // Keep both FP32 sums in feature order and emit the activation directly.
-template<typename Pair, typename Vec = float2>
-__global__ void sfnn2_sum_clipped_pairs(const int* __restrict__ indices, const Pair* __restrict__ cache,
+template<unsigned Warps = 8, typename Pair, typename Vec = float2>
+__global__ void __launch_bounds__(Warps * 32) sfnn2_sum_clipped_pairs(const int* __restrict__ indices, const Pair* __restrict__ cache,
     const Vec* bias, Vec* pre, Vec* out, unsigned side, unsigned batch, unsigned active,
     unsigned w, unsigned tw, unsigned pieces, unsigned ek, const unsigned* order = nullptr) {
-    const unsigned idx = blockIdx.x * 8 + threadIdx.x / 32;
+    const unsigned idx = blockIdx.x * Warps + threadIdx.x / 32;
     if (idx >= batch) return;
     constexpr bool wide = std::is_same_v<Vec,float4>;
     const unsigned sample = wide ? order[idx] : idx;
@@ -412,7 +412,10 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
             sfnn2_group_pieces<false><<<(batch+255)/256,256,0,ctx->stream>>>(rows,batch,active,counts,order);
             sfnn2_group_offsets<<<1,1,0,ctx->stream>>>(counts);
             sfnn2_group_pieces<true><<<(batch+255)/256,256,0,ctx->stream>>>(rows,batch,active,counts,order);
-            sfnn2_sum_clipped_pairs<<<dim3((batch+7)/8,width/256),256,0,ctx->stream>>>(
+            // Consecutive positions in the permutation share a king bin.
+            // Keep more of their piece weight reads on the same SM.
+            constexpr unsigned warps = 32;
+            sfnn2_sum_clipped_pairs<warps><<<dim3((batch+warps-1)/warps,width/256),warps*32,0,ctx->stream>>>(
                 rows,reinterpret_cast<const float4*>(cache->ptr),reinterpret_cast<const float4*>(bias->ptr),
                 reinterpret_cast<float4*>((side ? b : a)->ptr),reinterpret_cast<float4*>(output->ptr),
                 side,batch,active,width/4,tw/4,pieces,ek,order);
