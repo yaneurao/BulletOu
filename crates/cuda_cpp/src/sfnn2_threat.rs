@@ -1892,16 +1892,24 @@ mod tests {
         // Warm up allocations and the moment mask before reporting step times.
         if let Ok(keep) = std::env::var("BULLETOU_PACKED_PROFILE_KEEP") {
             runner.set_i8_clamp(true);
-            assert!(runner.uses_i8_pack(), "Ranger timing requires an int8-compatible FT and Threat width");
+            let warmup = std::env::var_os("BULLETOU_PACKED_PROFILE_WARMUP").is_some();
+            runner.set_fake_quant(!warmup).unwrap();
+            assert!(runner.i8_forward_available(), "Ranger timing requires an int8-compatible FT and Threat width");
+            let packed = runner.uses_i8_pack() || runner.prepare_float_pack(&ctx, warmup);
+            let fused_norm = packed && width >= 512 && (width >= 1024 || threat_width >= 256)
+                && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none();
+            let byte_rows = runner.uses_i8_pack() && active <= 257
+                && std::env::var_os("BULLETOU_FT_OUTPUT_REFERENCE").is_none();
+            eprintln!("packed FT profile: warmup={warmup} packed={packed} fused_norm={fused_norm} byte_rows={byte_rows}");
             runner.set_gradient_sampling(&ctx, keep.parse().unwrap(), 42).unwrap();
-            let norm = F32Buffer::new(&ctx, width * 256).unwrap();
+            let norm = fused_norm.then(|| F32Buffer::new(&ctx, width * 256).unwrap());
             let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
                 physical_decay: 0., shared_decay: 0. };
             for step in 1..=12 {
                 // Sampling masks both index buffers in place during backward.
                 runner.upload_indices(&ctx, &indices, &indices, active).unwrap();
                 let start = std::time::Instant::now();
-                runner.forward_uploaded(&ctx, Some(&norm), active <= 257, false).unwrap();
+                runner.forward_uploaded(&ctx, norm.as_ref(), byte_rows, warmup).unwrap();
                 ctx.synchronize().unwrap();
                 let forward = start.elapsed();
                 let start = std::time::Instant::now();
@@ -1911,7 +1919,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 let params = RangerUpdateParams { radam: RAdamUpdateParams {
                     step, learning_rate: 0.0005, ..Default::default() }, ..Default::default() };
-                runner.step_with_norm(&ctx, params, groups, false, 0.0001, Some(&norm)).unwrap();
+                runner.step_with_norm(&ctx, params, groups, false, 0.0001, norm.as_ref()).unwrap();
                 ctx.synchronize().unwrap();
                 if step > 6 {
                     eprintln!("packed FT {width}/{threat_width} half={half} keep={keep} step={step} forward={forward:?} backward={backward:?} ranger={:?}", start.elapsed());

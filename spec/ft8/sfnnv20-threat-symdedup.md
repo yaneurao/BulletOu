@@ -282,6 +282,14 @@ $env:BULLETOU_PACKED_PROFILE_KEEP = "0.5"
 cargo test --release -p bulletou-cuda-cpp --lib packed_ft_phase_timing -- --ignored --nocapture
 ```
 
+- `BULLETOU_PACKED_PROFILE_KEEP` と一緒に `BULLETOU_PACKED_PROFILE_WARMUP=1` を指定すると、
+  FTのint8 clipを維持しながらQAT開始前の順伝播を計測する。この指定はFTの計測専用で、
+  学習率スケジュールは動かさない。QAT有効時の計測に戻すには環境変数を削除する。
+  例としてPowerShellでは `Remove-Item Env:BULLETOU_PACKED_PROFILE_WARMUP` を使う。
+- 出力の `packed` はclip済み重みのキャッシュ、`fused_norm` はキャッシュ作成と
+  ノルム集計の同時実行、`byte_rows` は後段に渡す1バイトの活性値を表す。
+  ウォームアップ時にキャッシュ用の空きメモリが足りない場合は、通常の学習と同様に
+  `packed=false` となりノルムも別に集計する。
 - `HALF` はFT勾配とモーメントの精度を選ぶ。`false` はFP32。
 - 既定は合成した特徴番号。実局面から採取した特徴番号を使う場合は
   `BULLETOU_PACKED_PROFILE_INDICES` にファイルパスを、
