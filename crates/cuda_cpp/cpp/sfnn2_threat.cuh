@@ -1208,12 +1208,12 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             }
         };
         // For tiled FP32 gradients, narrow the working set on dense piece
-        // rows. Sparse Threat rows now offload long reductions separately;
+        // rows. Both tiled and row-major Threat inputs split long rows;
         // use pairs to amortize index loads and smaller blocks for the tail.
         if constexpr (!Sampled && !decltype(mode)::value) {
             if (batch >= 32768 && stride >= 128) {
                 if (tiled && start == 0) return dispatch(std::true_type{});
-                if (tiled && split_threat && start == pieces) threads.y = 8;
+                if (split_threat && start == pieces) threads.y = 8;
                 else if (rows > 2*batch) return dispatch(std::true_type{});
             }
         }

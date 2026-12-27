@@ -2636,6 +2636,38 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn sampled_gather_fp32_row_major_threat_pairs() {
+        // The retained-row producer prescales FP32 gradients and stores them
+        // row-major. Cover a long row and a sparse row at opposite ends of
+        // the Threat section, with different gradients in adjacent columns.
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 32768, active: 2, width: 1024, threat_width: 128,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+        let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
+        r.set_i8_clamp(true);
+        r.set_half_gradients(false);
+        r.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
+        let a = [0, 1].repeat(s.batch);
+        let b: Vec<_> = (0..s.batch).flat_map(|i| [0, if i < 257 { 216720 } else { -1 }]).collect();
+        let row: Vec<f32> = (0..s.width).map(|i| (1 << (i % 4)) as f32 / 65536.).collect();
+        let dy = F32Buffer::from_host(&ctx, &row.repeat(s.batch)).unwrap();
+        r.forward(&ctx, &a, &b).unwrap();
+        let grad = r.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+        let factors = r.sampling.as_ref().unwrap().2.download(&ctx).unwrap();
+        for (index, count) in [(1, s.batch), (216720, 257)] {
+            let sum: f64 = factors[..count].iter().map(|&x| f64::from(x)).sum();
+            assert!(sum > 0.);
+            let start = s.width + (index - 1) * s.threat_width;
+            for col in 0..s.threat_width {
+                let expected = 0.5 * sum * f64::from(row[col]);
+                let actual = f64::from(grad[start + col]);
+                assert!((actual - expected).abs() <= expected * 2e-5, "row={index} col={col}: {actual} != {expected}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn sampled_gather_matches_materialized_gradients() {
         let ctx = Context::new(0).unwrap();
         // Cover multiple 64-column tiles and a partial final bias group.
