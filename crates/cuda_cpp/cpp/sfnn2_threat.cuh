@@ -1080,17 +1080,15 @@ __global__ void sfnn2_order_rows(const int* offsets, int* order, unsigned rows) 
     }
 }
 
-constexpr unsigned Sfnn2LongRow = 2048;
+constexpr unsigned Sfnn2LongRow = 128;
+constexpr unsigned Sfnn2LongGrid = 1024;
 template<bool Half, bool Sampled, bool Scalar, bool Long>
-__global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
+__device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* input, const __half2* half_input,
     const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
     float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows, const int* order) {
     // Traverse a narrow slice of the batch across many feature rows. This
     // reuses activation gradients in L2 without changing the reduction order.
-    if constexpr (Long) {
-        if (blockIdx.x >= long_rows[0]) return;
-    }
-    unsigned row = Long ? long_rows[1 + blockIdx.x] : blockIdx.x * blockDim.y + threadIdx.y;
+    unsigned row = Long ? long_rows[1 + block] : block * blockDim.y + threadIdx.y;
     const unsigned col = blockIdx.y * blockDim.x + threadIdx.x;
     static_assert(!Scalar || !Half);
     constexpr unsigned lanes = Scalar ? 1 : 2;
@@ -1198,13 +1196,34 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
     }
 }
 
+template<bool Half, bool Sampled, bool Scalar, bool Long>
+__global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
+    const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
+    float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows, const int* order) {
+    if constexpr (!Long) {
+        // Keep the common path free of the grid-stride loop and its registers.
+        sfnn2_gather_row<Half,Sampled,Scalar,false>(blockIdx.x, input, half_input, positions, offsets, output,
+            width, tw, rows, scale, factors, first_view, tile_batch, long_rows, order);
+    } else {
+        // The long-row list is immutable during this kernel. Each block
+        // handles another row only when the list exceeds the grid limit.
+        const unsigned count = static_cast<unsigned>(long_rows[0]);
+        for (unsigned block = blockIdx.x; block < count; block += gridDim.x) {
+            sfnn2_gather_row<Half,Sampled,Scalar,true>(block, input, half_input, positions, offsets, output,
+                width, tw, rows, scale, factors, first_view, tile_batch, long_rows, order);
+            // All four warps must finish reading partial sums before reuse.
+            if (block + gridDim.x < count) __syncthreads();
+        }
+    }
+}
+
 // Input rows and weight offsets differ after the partial-width section.
 // Use this same layout for either precision, with or without sampling.
 template<bool Sampled>
 int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __half* rounded,
     float* gradients, const float* factors, size_t batch, size_t width, size_t tw, size_t pieces, size_t ek,
     bool first_view, bool tiled = false) {
-    const bool split_threat = batch >= Sfnn2LongRow && tw % 64 == 0 &&
+    const bool split_threat = batch >= 2048 && tw % 64 == 0 &&
         !std::getenv("BULLETOU_FT_GATHER_REFERENCE");
     if (split_threat && memset_i32_async(ctx, ctx->sfnn_inverse_counts, 1, 0, "clear FT long row count")) return -1;
     const auto launch = [&](auto mode, size_t start, size_t offset, size_t rows, size_t stride) {
@@ -1250,7 +1269,7 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
                 ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
                 gradients+offset,width,stride,rows,scale,factors,first_view,tiled ? batch : 0,list,order);
             if (split) {
-                const dim3 groups(static_cast<unsigned>(limit),static_cast<unsigned>(cols/32));
+                const dim3 groups(std::min(Sfnn2LongGrid, static_cast<unsigned>(limit)), static_cast<unsigned>(cols/32));
                 sfnn2_gather_rows<decltype(mode)::value,Sampled,single,true><<<groups,dim3(32,4),0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,

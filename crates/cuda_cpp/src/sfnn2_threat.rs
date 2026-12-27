@@ -2555,6 +2555,46 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn packed_gather_reuses_blocks_for_long_threat_rows() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 32768, active: 6, width: 128, threat_width: 64,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 128]).unwrap();
+        // Five groups of 256 rows with 128 hits each exceed the 1024-block
+        // launch cap. The last slot exercises both sides of the threshold.
+        let mut a = vec![-1; s.batch * s.active];
+        let mut hits = vec![0; 1285];
+        for (i, row) in a.chunks_exact_mut(s.active).enumerate() {
+            for j in 0..5 {
+                let id = 256*j + i%256;
+                row[j] = (1 + id) as i32;
+                hits[id] += 1;
+            }
+            let tail = i / 256;
+            if tail < 5 && i%256 < 127 + tail {
+                row[5] = (1 + 1280 + tail) as i32;
+                hits[1280 + tail] += 1;
+            }
+        }
+        let mut b = a.clone();
+        b.rotate_left(s.active * 7);
+        let g = 1. / 65536.;
+        let dy = F32Buffer::from_host(&ctx, &vec![g; s.batch*s.width]).unwrap();
+        for half in [false, true] {
+            r.set_half_gradients(half);
+            r.forward(&ctx, &a, &b).unwrap();
+            let values = r.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+            for (i, &n) in hits.iter().enumerate() {
+                let start = s.width + i*s.threat_width;
+                assert!(values[start..start+s.threat_width].iter().all(|&x| x == n as f32 * g),
+                    "half={half} row={i} hits={n}");
+            }
+            r.discard_pending();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn packed_gather_handles_long_threat_tails_in_both_views() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 8192, active: 7, width: 1024, threat_width: 64,
