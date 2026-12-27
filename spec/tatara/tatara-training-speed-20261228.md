@@ -90,3 +90,43 @@ Ranger、WRM、One Cycle、norm loss 0.0001、FT clip周期610、FT int8 clamp�
 
 別途1sbを11バッチ、clip周期を8としてepoch 1を間隔3で2sb学習し、保存後に別プロセスで再開。
 epoch 2は間隔1、ft_grad_keep=1.0に切り替えて2sb学習し、両epochのnn.bin出力を確認した。
+
+## RTX 4090でのtataraとの比較（2026-12-28）
+
+BulletOu 90d2dd3d と [tatara 82007f7](https://github.com/SH11235/tatara/commit/82007f7a72508a180ed777deeb9970dc7bd76fd1)。
+後者は #582 と #583 を含む。WindowsのCUDA 13.1でリンクするため、一時コピーだけでcuda.libをstatic指定した。
+同じGPUで個別に実行。上表と同じ教師ファイルとバッチ構成で各条件の4sb目のみを使い、BulletOuのwallとtataraのsb時間を比較。
+tataraは5sbを指定し、4sbのログ出力後に試験プロセスを終了。全行で4sb目のloader_waitは0.01秒。
+
+- 共通条件はFT2304、ThreatFullSD幅512、16-64、16 bucket、Ranger、One Cycle、WRM、王手除外、score_drop_abs 4144、FTとdenseのQAT有効、ft_grad_keep 0.5。
+- tataraはhalfka-hm-merged、dense-concat、full-symdedup、threat-square-factorize、gpu-fast-paths。玉は自陣最深部から1〜9と数え、指定値以上で区切るため、ownking:2/3/7+oppking:2/3/7がk4k4と同じ分割。bucket番号の順は異なる。
+- FT倍率はBulletOu 256、tatara 255。FP16を使う対象、初期化、後段の計算も異なる。学習結果や棋力の比較には使わない。1条件1回なので小差の再現性は未確認。
+- tataraはFTの重みをsb末尾にclamp（interval 0）。BulletOuは610ステップ周期でこの試験では同じ境界。両方とも下表のall_optim=trueでは順伝播時のft_i8_clampも有効。
+
+| 更新間隔 | BulletOu wall（秒） | tatara sb（秒） | tatara 局面/秒 |
+|---|---:|---:|---:|
+| 1 | 13.5 | 13.8 | 2,906,977 |
+| 2 | 11.4 | 11.4 | 3,501,088 |
+| 3 | 10.4 | 10.6 | 3,767,444 |
+| 6 | 10.1 | 9.6 | 4,151,043 |
+
+### tataraの追加オプション（上から累積）
+
+| 追加設定 | 更新間隔 | sb（秒） | 局面/秒 |
+|---|---:|---:|---:|
+| --gpu-fast-paths まで | 3 | 10.6 | 3,767,444 |
+| --ft-u8-activation | 3 | 10.2 | 3,926,235 |
+| --ft-grad-keep-from-l1 | 3 | 9.8 | 4,061,789 |
+| TATARA_PARTIAL_GATHER=interleaved-tile | 3 | 9.1 | 4,391,144 |
+| --ft-grad-gather-i8 | 3 | 9.0 | 4,436,179 |
+| 上記すべてで更新間隔を6に変更 | 6 | 8.0 | 4,983,363 |
+
+このGPUでの自動選択はRow。int8集計には両視点をまとめる設定が必要。
+まず両視点の読み出しを共通化する候補を検証する。加算順序による丸め差も確認する。
+L1からの選別やint8集計は学習が変わるため個別に評価する。
+
+### all_optim=false
+
+tataraはFTのFP16を無効にするとft_i8_clampが使えず、更新間隔も1に限られる。
+両者とも順伝播のft_i8_clampを外し、更新間隔1で測るとBulletOuが32.6秒（1,225,179局面/秒）、tataraが28.1秒（1,425,069局面/秒）。
+BulletOuではこの場合もft_i8_clampを有効にでき、上表の15.5秒になる。clampの有無で計算が変わる点に注意。
