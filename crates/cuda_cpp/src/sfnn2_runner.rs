@@ -316,6 +316,12 @@ impl Runner {
         else { Err(CudaCppError::message("FT interval requires packed FT")) }
     }
 
+    pub fn set_ft_grad_keep_from_l1(&self, enabled: bool) -> Result<()> {
+        if let Some(packed) = &self.packed_ft { packed.borrow_mut().sample_from_l1 = enabled; }
+        else if enabled { return Err(CudaCppError::message("L1 sampling requires packed FT")); }
+        Ok(())
+    }
+
     pub fn set_ft_gradient_sampling(&self, ctx: &Context, ratio: f32, seed: u64) -> Result<()> {
         if let Some(packed) = &self.packed_ft { packed.borrow_mut().set_gradient_sampling(ctx, ratio, seed) }
         else if ratio == 1.0 { Ok(()) }

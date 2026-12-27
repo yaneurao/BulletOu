@@ -699,6 +699,24 @@ SFNNv20のpacked Threat経路では、`"ft_grad_keep": 0.5` のように指定�
 
 epochごとに変更する場合、例えば `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}` と指定します。epoch 1と2は全局面、epoch 3以降は平均50%を使います。checkpointから再開した場合も、再開するepochの設定が適用されます。
 
+### L1入力勾配での局面選別
+
+SFNNv20のpacked Threatで `"ft_grad_keep_from_l1": true`（CLIは `--ft-grad-keep-from-l1`）を指定すると、
+`ft_grad_keep` が1未満のepochで、L1入力勾配のL2ノルムを使って局面を抽出します。既定値はfalseです。
+例えば次の指定なら、epoch 3〜13だけ有効です。
+
+```json
+{
+  "ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5, "epoch14": 1.0},
+  "ft_grad_keep_from_l1": true
+}
+```
+
+FTの活性化関数を逆伝播する前に、計算済みのL1入力勾配から抽出確率を求めます。
+FT重みとFT biasの両方に採用局面を使い、各局面の寄与を採用確率の逆数で補正します。
+L1以降は引き続き全局面を使います。FTの飽和状態を抽出確率に反映しないため、
+従来の方式と学習結果が変わります。FT勾配のFP16保存は必須ではありません。
+
 ### FT重みの更新間隔
 
 `ft_update_interval`（CLIでは `--ft-update-interval`）は既定値1で毎ステップ更新します。2、3、6を使うには、SFNNv20のpacked Threat、Ranger、`ft_grad_keep < 1`、FT幅とThreat幅がともに8の倍数という条件が必要です。`all_optim` はどちらでも使えます。

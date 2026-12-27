@@ -346,6 +346,68 @@ __global__ void sample_pair_indices(const int* a, const int* b, const float* fac
     }
 }
 
+// The dense backward pass has already materialized W^T g for each position.
+// Use its norm directly, before applying the FT activation derivative.
+__global__ void sampled_l1_norm(const float* gx, float* norms, unsigned width) {
+    const unsigned sample = blockIdx.x;
+    const unsigned lane = threadIdx.x % 32;
+    float sum = 0.f;
+    for (unsigned i=threadIdx.x; i<width; i+=blockDim.x) {
+        const float x = gx[sample*width+i];
+        sum += x*x;
+    }
+    __shared__ float partial[8];
+    sum = ft_sampling::warp_sum(sum);
+    if (!lane) partial[threadIdx.x/32] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        sum = ft_sampling::warp_sum(lane < 8 ? partial[lane] : 0.f);
+        if (!lane) norms[sample] = sqrtf(sum);
+    }
+}
+
+// Weight gradients are importance-corrected later in gather/apply. The bias
+// has no gather, so correct its two contributions here before reduction.
+template<bool Packed, bool Paired>
+__global__ void sampled_l1_retained(const float* first, const float* second, const float* gx,
+    float* a, float* b, float* bias, const float* factors, unsigned width, bool bytes,
+    bool split_bias, bool half_grad, unsigned long long* counts) {
+    const unsigned sample = blockIdx.x, half_width = width/2;
+    const float factor = factors[sample];
+    if (factor == 0.f) return;
+    if (split_bias) bias += (sample % 32)*width;
+    const float scale = 16384.f*gridDim.x;
+    for (unsigned c=threadIdx.x; c<half_width; c+=blockDim.x) {
+        const unsigned i = sample*width+c;
+        float2 db = {};
+        #pragma unroll
+        for (unsigned side=0;side<2;++side) {
+            const float* src = side ? second : first;
+            float* dst = side ? b : a;
+            float2 d = sampled_derivative(ft_pre_value(src,i,bytes),ft_pre_value(src,i+half_width,bytes),
+                                          gx[i+side*half_width]);
+            db.x += d.x;
+            db.y += d.y;
+            if (half_grad) {
+                const __half x = sfnn_scaled_half_gradient(d.x,scale,counts);
+                const __half y = sfnn_scaled_half_gradient(d.y,scale,counts);
+                if constexpr (Packed) {
+                    const unsigned j = Paired ? ((c/64)*(2*gridDim.x)+2*sample+side)*64+c%64 : i;
+                    auto* row = reinterpret_cast<__half*>(Paired ? a : dst);
+                    row[j] = x;
+                    row[j+(Paired ? 2*gridDim.x*half_width : half_width)] = y;
+                } else d = make_float2(__half2float(x)/scale,__half2float(y)/scale);
+            }
+            if constexpr (!Packed) {
+                dst[i] = d.x;
+                dst[i+half_width] = d.y;
+            }
+        }
+        atomicAdd(bias+c,db.x*factor);
+        atomicAdd(bias+c+half_width,db.y*factor);
+    }
+}
+
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, float*, float*, const float*,
     size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool, int2* = nullptr);
 
@@ -357,7 +419,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
     BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered, int bytes,
-    BulletOuCudaCppI32Buffer* active_rows, int accumulate) {
+    BulletOuCudaCppI32Buffer* active_rows, int accumulate, int from_l1) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -386,11 +448,12 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         }
         if (gather && ensure_sfnn_inverse_index_scratch(ctx,rows,(paired ? 2 : 1)*batch*active,(rows+1023)/1024)) return -1;
     }
-    const bool defer_half = gather && pack_half && bytes && ratio <= 0.25f;
-    const bool defer_fp32 = gather && first && bytes && !half_grad && ratio <= 0.5f;
+    const bool defer_half = !from_l1 && gather && pack_half && bytes && ratio <= 0.25f;
+    const bool defer_fp32 = !from_l1 && gather && first && bytes && !half_grad && ratio <= 0.5f;
     if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
     int blocks = 0;
     if (block_count_1d(batch*width,256,&blocks,"sampling prepare")) return -1;
+    if (from_l1 && (!first || width%4)) return fail_message("L1 sampling requires FT activations");
     if (first) {
         if (batch > 65536 ||
             validate_buffer(ctx,first,batch*width,"sampling activation first") ||
@@ -425,14 +488,15 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         const auto launch = [&](auto size) {
             if (bytes) run(size, std::true_type{}); else run(size, std::false_type{});
         };
-        switch (width) {
+        if (from_l1) sampled_l1_norm<<<batch,256,0,ctx->stream>>>(upstream->ptr,factors->ptr,width);
+        else switch (width) {
             case 1024: launch(std::integral_constant<unsigned,1024>{}); break;
             case 1536: launch(std::integral_constant<unsigned,1536>{}); break;
             case 2048: launch(std::integral_constant<unsigned,2048>{}); break;
             case 2304: launch(std::integral_constant<unsigned,2304>{}); break;
             default: return fail_message("unsupported fused sampling width");
         }
-        if (split_bias) {
+        if (split_bias && !from_l1) {
             if (check_kernel_launch("sampling partial bias")) return -1;
             sampled_merge_bias<<<(width+127)/128,128,0,ctx->stream>>>(bias->ptr,partial,static_cast<unsigned>(width));
         }
@@ -453,6 +517,20 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     ft_sampling_draw<<<(batch+255)/256,256,0,ctx->stream>>>(factors->ptr,0,nullptr,0,nullptr,0,
         reinterpret_cast<unsigned*>(state->ptr),0,batch,ratio,seed,step,4);
     if (check_kernel_launch("sampling draw")) return -1;
+    if (from_l1) {
+        const bool split = gather && batch >= 4096 && ctx->sfnn_inverse_positions_len >= 32*width;
+        float* partial = split ? reinterpret_cast<float*>(ctx->sfnn_inverse_positions) : bias->ptr;
+        const auto launch = [&](auto packed, auto both) {
+            sampled_l1_retained<decltype(packed)::value,decltype(both)::value><<<batch,256,0,ctx->stream>>>(
+                first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,width,bytes,split,half_grad,
+                ctx->sfnn_ft_half_grad_clipped);
+        };
+        if (paired) launch(std::true_type{},std::true_type{});
+        else if (gather && pack_half) launch(std::true_type{},std::false_type{});
+        else launch(std::false_type{},std::false_type{});
+        if (check_kernel_launch("L1 sampled FT backward")) return -1;
+        if (split) sampled_merge_bias<<<(width+127)/128,128,0,ctx->stream>>>(bias->ptr,partial,width);
+    }
     if (gather) {
         if (active_rows && validate_i32_buffer(ctx,active_rows,pieces+216720+ek,"sampled FT active rows")) return -1;
         int* rows = active_rows ? active_rows->ptr : nullptr;

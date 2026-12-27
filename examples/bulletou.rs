@@ -4309,6 +4309,9 @@ fn bulletou_settings_json_value_to_args(
     value: &serde_json::Value,
     out: &mut Vec<std::ffi::OsString>,
 ) -> Result<(), String> {
+    if matches!(key, "ft_grad_keep_from_l1" | "ft-grad-keep-from-l1") && !value.is_boolean() {
+        return Err("ft_grad_keep_from_l1 must be a boolean".into());
+    }
     if matches!(key, "skip_in_check" | "skip-in-check") && !value.is_boolean() {
         return Err("skip_in_check must be a boolean".into());
     }
@@ -5091,6 +5094,9 @@ struct Args {
     /// Expected fraction of positions retained for FT weight gradients (tatara-style).
     #[arg(long, default_value_t = 1.0)]
     ft_grad_keep: f32,
+    /// Sample FT weights and bias using the L1 input gradient norm when ft_grad_keep < 1.
+    #[arg(long)]
+    ft_grad_keep_from_l1: bool,
     /// Combine sampled FT weight gradients across Ranger steps (1, 2, 3 or 6).
     #[arg(long, default_value_t = 1)]
     ft_update_interval: u64,
@@ -6612,9 +6618,9 @@ impl Args {
             self.ft_update_interval > 1 && (self.optimizer != OptimizerKind::Ranger || self.ft_grad_keep >= 1.0) {
             return Err("--ft-update-interval must be 1, or 2/3/6 with Ranger and --ft-grad-keep < 1".into());
         }
-        if self.ft_grad_keep < 1.0 && (!matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) ||
+        if (self.ft_grad_keep < 1.0 || self.ft_grad_keep_from_l1) && (!matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) ||
             !(self.sfnn_threat_width.is_some() || self.sfnn_threat_factorizer)) {
-            return Err("--ft-grad-keep requires SFNNv20 packed Threat FT".into());
+            return Err("FT gradient sampling requires SFNNv20 packed Threat FT".into());
         }
         if (self.sfnn_threat_width.is_some() || self.sfnn_threat_factorizer)
             && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {

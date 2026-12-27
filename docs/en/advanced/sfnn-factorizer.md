@@ -684,6 +684,24 @@ The draw is determined by `teacher_shuffle_seed` and the optimizer step. Check b
 
 To change the target at an epoch boundary, use `"ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}`. The active epoch's value is also applied when resuming a checkpoint.
 
+### Sampling positions by L1 input gradient
+
+For SFNNv20 packed Threat, set `"ft_grad_keep_from_l1": true` (CLI `--ft-grad-keep-from-l1`)
+to sample by the L2 norm of each position's L1 input gradient in epochs where `ft_grad_keep` is below 1.
+The default is false. This example enables sampling only for epochs 3 through 13.
+
+```json
+{
+  "ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5, "epoch14": 1.0},
+  "ft_grad_keep_from_l1": true
+}
+```
+
+The trainer reads the existing L1 input gradients before backpropagating through the FT activation.
+Both FT weights and FT bias use only retained positions, with each contribution divided by the actual
+retention probability. L1 and later layers still use all positions. Sampling ignores FT saturation
+and changes training results. FP16 FT gradient storage is optional.
+
 ### FT weight update interval
 
 `ft_update_interval` (CLI `--ft-update-interval`) defaults to 1 for an update on every step. Values 2, 3 and 6 require SFNNv20 packed Threat, Ranger, `ft_grad_keep < 1` and FT and Threat widths divisible by 8. Both values of `all_optim` are supported.

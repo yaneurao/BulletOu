@@ -32,6 +32,17 @@ class GridSearchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grid.check_settings({**settings, **extra})
 
+    def test_ft_grad_keep_from_l1_requires_packed_threat(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_2304_16_64_k4k4",
+                    "ft_grad_keep_from_l1": True, "ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}}
+        with self.assertRaisesRegex(ValueError, "packed Threat"):
+            grid.check_settings(settings)
+        settings["sfnn_threat_width"] = 512
+        grid.check_settings(settings)
+        for bad in ("true", 1, None):
+            with self.assertRaisesRegex(ValueError, "true/false"):
+                grid.check_settings({**settings, "ft_grad_keep_from_l1": bad})
+
     def test_ft_update_interval_epoch_schedule(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_2304_16_64_k4k4",
                     "sfnn_threat_width": 512, "optimizer": "ranger",

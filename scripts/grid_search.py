@@ -57,7 +57,7 @@ COMMON_COLUMNS = (
     "sfnn_init_ft_glorot", "sfnn_init_ft_shared_zero", "sfnn_init_l2_glorot", "sfnn_init_l3_glorot",
     "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
-    "sfnn_threat_width", "sfnn_threat_factorizer", "ft_grad_keep", "ft_update_interval",
+    "sfnn_threat_width", "sfnn_threat_factorizer", "ft_grad_keep", "ft_grad_keep_from_l1", "ft_update_interval",
     "score_drop_abs", "validation_score_drop_abs",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
@@ -309,6 +309,13 @@ def check_settings(settings: dict) -> None:
         positive_int(settings, "ft_weight_qat_start_sb")
         if not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_")):
             raise ValueError("ft_weight_qat_start_sb requires SFNNv20")
+    if type(settings.get("ft_grad_keep_from_l1", False)) is not bool:
+        raise ValueError("ft_grad_keep_from_l1 must be true/false")
+    if settings.get("ft_grad_keep_from_l1") and not (
+        str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_"))
+        and (settings.get("sfnn_threat_width") or settings.get("sfnn_threat_factorizer"))
+    ):
+        raise ValueError("ft_grad_keep_from_l1 requires SFNNv20 with packed Threat")
     if type(settings.get("ft_i8_clamp", False)) is not bool:
         raise ValueError("ft_i8_clamp must be true/false")
     if settings.get("ft_i8_clamp") and not (

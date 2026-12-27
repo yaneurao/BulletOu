@@ -588,7 +588,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "lr-total-steps", "lr-warmup-pct", "lr-div-factor", "lr-final-div-factor", "sfnn-norm-loss-strength",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
-        "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep", "ft-update-interval",
+        "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep", "ft-grad-keep-from-l1", "ft-update-interval",
         "loss", "loss-pow-exp", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
@@ -928,6 +928,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 preceding_sb = preceding_superbatches(args, position.epoch);
             }
             if cached_epoch_args.as_ref().is_none_or(|(_, previous)| previous.ft_grad_keep != at.ft_grad_keep) {
+                r.set_ft_grad_keep_from_l1(at.ft_grad_keep_from_l1).map_err(|e| e.to_string())?;
+                if at.ft_grad_keep_from_l1 && at.ft_grad_keep < 1.0 {
+                    eprintln!("  FT sampling uses L1 input gradient norms for both weights and bias");
+                }
                 r.set_ft_gradient_sampling(&ctx, at.ft_grad_keep, at.teacher_shuffle_seed).map_err(|e| e.to_string())?;
                 eprintln!("  SFNN2 FT gradient sampling: keep={} seed={}", at.ft_grad_keep, at.teacher_shuffle_seed);
             }
