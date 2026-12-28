@@ -16912,7 +16912,7 @@ fn for_each_cuda_cpp_sfnn_teacher_batch_with_epoch_mode<F>(
 where
     F: FnMut(bulletou_lib::value::SfnnTeacherBatch) -> Result<(), String>,
 {
-    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch;
+    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_packed as for_each_sfnn_teacher_fast_batch;
     use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_single_epoch;
 
     match (feature_kind, single_epoch) {

@@ -184,6 +184,7 @@ pub struct SfnnTeacherBatch {
     pub batch: FastBatchHost,
     /// Signed 24-bit rows for both views. Only trailing -1 padding may be
     /// omitted, using the same transfer stride for every row in both views.
+    /// The packed-only visitor may omit both i32 views (max_active = 0).
     pub packed24: Option<PackedSparse24>,
     pub source: String,
     pub dataloader_pos: Option<TeacherDataloaderPos>,
@@ -261,10 +262,11 @@ pub struct PackedSparse24 {
 
 // The exact maximum row length is known only after all workers finish.
 // A prediction only controls how much padding is transferred. If it is
-// too narrow, discard the partial copy and repack from the full host rows.
+// too narrow, repack from the host rows or rebuild them if not retained.
 #[derive(Default)]
 struct SparseTransfer {
     used: usize,
+    packed_only: bool,
     early: Option<PackedSparse24>,
 }
 
@@ -1313,7 +1315,25 @@ where
     F: FnMut(SfnnTeacherBatch) -> Result<(), E>,
     E: fmt::Display,
 {
-    for_each_sfnn_teacher_fast_batch_with_epoch_mode(input_getter, input_label, config, batch_count, false, visitor)
+    for_each_sfnn_teacher_fast_batch_with_epoch_mode(input_getter, input_label, config, batch_count, false, false, visitor)
+}
+
+/// Like for_each_sfnn_teacher_fast_batch, but the consumer accepts packed24
+/// instead of duplicate i32 sparse arrays. When batch.layout.max_active is
+/// zero, use packed24. Other batches keep the standard representation.
+pub fn for_each_sfnn_teacher_fast_batch_packed<I, F, E>(
+    input_getter: I,
+    input_label: &'static str,
+    config: &SfnnTeacherBatchConfig<'_>,
+    batch_count: usize,
+    visitor: F,
+) -> Result<usize, TeacherBatchError>
+where
+    I: SparseInputType<RequiredDataType = PackedSfenValue> + Send,
+    F: FnMut(SfnnTeacherBatch) -> Result<(), E>,
+    E: fmt::Display,
+{
+    for_each_sfnn_teacher_fast_batch_with_epoch_mode(input_getter, input_label, config, batch_count, false, true, visitor)
 }
 
 pub fn for_each_sfnn_teacher_fast_batch_single_epoch<I, F, E>(
@@ -1328,7 +1348,7 @@ where
     F: FnMut(SfnnTeacherBatch) -> Result<(), E>,
     E: fmt::Display,
 {
-    for_each_sfnn_teacher_fast_batch_with_epoch_mode(input_getter, input_label, config, batch_count, true, visitor)
+    for_each_sfnn_teacher_fast_batch_with_epoch_mode(input_getter, input_label, config, batch_count, true, false, visitor)
 }
 
 pub fn load_packed_sfen_memory_teacher_cache(
@@ -1428,6 +1448,7 @@ where
         DataFormat::Psv,
         config,
         batch_count,
+        false,
         false,
         0,
         move |visited_batches| cache.dataloader_pos_after_batch(config.batch_size, visited_batches),
@@ -1562,6 +1583,7 @@ fn for_each_sfnn_teacher_fast_batch_with_epoch_mode<I, F, E>(
     config: &SfnnTeacherBatchConfig<'_>,
     batch_count: usize,
     single_epoch: bool,
+    packed_only: bool,
     visitor: F,
 ) -> Result<usize, TeacherBatchError>
 where
@@ -1634,6 +1656,7 @@ where
                 config,
                 batch_count,
                 single_epoch,
+                packed_only,
                 loader_start_position,
                 move |visited_batches| {
                     if skip {
@@ -1667,6 +1690,7 @@ where
                 config,
                 batch_count,
                 single_epoch,
+                packed_only,
                 loader_start_position,
                 |_| {
                     Some(TeacherDataloaderPos {
@@ -1699,6 +1723,7 @@ where
                 config,
                 batch_count,
                 single_epoch,
+                packed_only,
                 loader_start_position,
                 |_| {
                     Some(TeacherDataloaderPos {
@@ -1739,6 +1764,7 @@ where
                 config,
                 batch_count,
                 single_epoch,
+                packed_only,
                 loader_start_position,
                 move |visited_batches| {
                     fixed_record_dataloader_pos_after_batch(
@@ -2923,6 +2949,7 @@ fn visit_sfnn_batches<I, D, P, F, E>(
     config: &SfnnTeacherBatchConfig<'_>,
     batch_count: usize,
     single_epoch: bool,
+    packed_only: bool,
     loader_start_position: usize,
     mut dataloader_pos: P,
     mut visitor: F,
@@ -2984,12 +3011,13 @@ where
                 let mut compact_bound = 96;
                 #[cfg(target_arch = "x86_64")]
                 let mut predicted_width = 96usize;
+                let packed_only = packed_only && std::env::var_os("BULLETOU_KEEP_WIDE_SPARSE").is_none();
                 dataloader.load_and_map_batches_from_position(loader_start_position, config.batch_size, |batch| {
                     let producer_load_sec = producer_ready.elapsed().as_secs_f64();
                     let batch_index = config.batch_index + produced_batches;
                     let prepare_started = std::time::Instant::now();
                     #[cfg(target_arch = "x86_64")]
-                    let mut transfer = SparseTransfer::default();
+                    let mut transfer = SparseTransfer { packed_only, ..Default::default() };
                     let batch = match input_label {
                         #[cfg(target_arch = "x86_64")]
                         label if config.compact_sparse && label.starts_with("halfkahm2_cyf") => {
@@ -3059,7 +3087,7 @@ where
                         transfer.early.or_else(|| maybe_pack_sparse24(
                             &batch, transfer.used, &packed_recycle_rx, &packed_recycle_tx, rayon_pool.as_deref()))
                             .map(|mut packed| {
-                                packed.sparse_recycle = Some(sparse_tx.clone());
+                                if !batch.stm.is_empty() { packed.sparse_recycle = Some(sparse_tx.clone()); }
                                 packed
                             })
                     } else { None };
@@ -3415,8 +3443,14 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
     let compact = config.compact_sparse && input_label.starts_with("halfkahm2_cyf") && max_active > 256;
     // A batch exceeding the provisional bound is rebuilt with a larger bound.
     let max_active = if compact { compact_bound } else { max_active };
-    let sparse_len = max_active * batch_size;
-    let reused = !stm.is_empty() || !nstm.is_empty();
+    // Retain only the packed rows when the caller supports them. The
+    // worker overwrites its scratch, so even the first batch must pad tails.
+    let local = cfg!(target_arch = "x86_64") && compact && batch_size > 1
+        && pool.is_some() && config.threads > 1
+        && (config.layerstack_bucket.progress_bucket_count() <= 1 || config.hard_progress_params.is_some())
+        && transfer.as_ref().is_some_and(|t| t.packed_only && t.early.is_some());
+    let sparse_len = if local { 0 } else { max_active * batch_size };
+    let reused = local || !stm.is_empty() || !nstm.is_empty();
     stm.resize(sparse_len, -1);
     nstm.resize(sparse_len, -1);
     let progress_bucket_count = config.layerstack_bucket.progress_bucket_count();
@@ -3582,6 +3616,39 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
         && batch_size > 1
     {
         pool.install(|| {
+            #[cfg(target_arch = "x86_64")]
+            if local {
+                let packed = transfer.as_mut().unwrap().early.as_mut().unwrap();
+                let width = packed.first.len() / (batch_size * 3);
+                assert!(width <= max_active && max_active <= 256 && sparse24_available());
+                let bytes = 3 * width * chunk_size;
+                // Rayon owns the workers for this producer. Keep at most
+                // two 128 x 256 i32 arrays per worker, never per queued batch.
+                thread_local! {
+                    static SCRATCH: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                data.par_chunks(chunk_size).enumerate()
+                    .zip_eq(batch.buckets.par_chunks_mut(chunk_size))
+                    .zip_eq(batch.targets.par_chunks_mut(chunk_size))
+                    .zip_eq(batch.weights.par_chunks_mut(chunk_size))
+                    .zip_eq(packed.first.par_chunks_mut(bytes))
+                    .zip_eq(packed.second.par_chunks_mut(bytes))
+                    .for_each(|((((((i, positions), buckets), targets), weights), first), second)| {
+                        SCRATCH.with_borrow_mut(|scratch| {
+                            let n = positions.len() * max_active;
+                            if scratch.len() < 2 * n { scratch.resize(2 * n, -1); }
+                            let (a, b) = scratch[..2 * n].split_at_mut(n);
+                            fill_chunk(i, positions, a, b, buckets, targets, weights, None, None);
+                            // AVX2 checked above. Both byte slices are disjoint
+                            // complete rows, including a possible short final chunk.
+                            unsafe {
+                                stream_sparse24(a, first, max_active, width);
+                                stream_sparse24(b, second, max_active, width);
+                            }
+                        });
+                    });
+                return;
+            }
             let rows = data.par_chunks(chunk_size)
                 .enumerate()
                 .zip(batch.stm.par_chunks_mut(sparse_chunk_size))
@@ -3709,6 +3776,15 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
         let stride = largest_row.load(Ordering::Relaxed).max(1);
         if let Some(t) = transfer {
             t.finish(stride, batch_size);
+            if local {
+                if t.early.is_none() {
+                    // An underestimated width needs the same input batch again,
+                    // this time with ordinary i32 rows for exact repacking.
+                    return prepare_sfnn_fast_batch_with_compact_bound(input_label, data, decoded, config, pool,
+                        fill_features, input_size, full_max_active, compact_bound, (batch.stm, batch.nstm), Some(t));
+                }
+                batch.layout.max_active = 0;
+            }
         } else if stride < max_active {
             let compact_rows = |values: &mut [i32]| {
                 for row in 1..batch_size {
@@ -4050,7 +4126,7 @@ mod tests {
             first: vec![42; n*width*3].into(), second: vec![42; n*width*3].into(),
             sparse_recycle: None, recycle: None,
         };
-        let mut transfer = SparseTransfer { used: 0, early: Some(packed) };
+        let mut transfer = SparseTransfer { used: 0, packed_only: false, early: Some(packed) };
         let batch = prepare_sfnn_fast_batch_with_compact_bound(label, &data, Some(&cache), &cfg,
             Some(&pool), cyf_variant_filler(label), CYF_INPUTS, CYF_MAX_ACTIVE, 96,
             (vec![7; n*96], vec![9; n*96]), Some(&mut transfer));
@@ -4061,6 +4137,30 @@ mod tests {
         assert_eq!(batch.targets, expected.targets);
         assert_eq!(batch.weights, expected.weights);
         assert_eq!(batch.buckets, expected.buckets);
+        for predicted in [width, 16] {
+            let candidate = PackedSparse24 {
+                first: vec![42; n*predicted*3].into(), second: vec![42; n*predicted*3].into(),
+                sparse_recycle: None, recycle: None,
+            };
+            let mut transfer = SparseTransfer { packed_only: true, used: 0, early: Some(candidate) };
+            let actual = prepare_sfnn_fast_batch_with_compact_bound(label, &data, Some(&cache), &cfg,
+                Some(&pool), cyf_variant_filler(label), CYF_INPUTS, CYF_MAX_ACTIVE, 96,
+                Default::default(), Some(&mut transfer));
+            actual.validate().unwrap();
+            assert_eq!(actual.targets, expected.targets);
+            assert_eq!(actual.weights, expected.weights);
+            assert_eq!(actual.buckets, expected.buckets);
+            assert_eq!(transfer.used, used);
+            if predicted >= used {
+                assert!(actual.stm.is_empty() && actual.nstm.is_empty());
+                assert_eq!(actual.layout.max_active, 0);
+                assert_eq!(transfer.early.unwrap().slices(), packed.slices());
+            } else {
+                assert!(transfer.early.is_none());
+                assert_eq!(actual.stm, batch.stm);
+                assert_eq!(actual.nstm, batch.nstm);
+            }
+        }
         for (bytes, indices) in [(&packed.first, expected.stm), (&packed.second, expected.nstm)] {
             for (row, values) in bytes.chunks_exact(width*3).zip(indices.chunks_exact(used)) {
                 for (i, triple) in row.chunks_exact(3).enumerate() {
@@ -4072,7 +4172,7 @@ mod tests {
 
     #[test]
     fn narrow_prediction_discards_partial_transfer() {
-        let mut transfer = SparseTransfer { used: 0, early: Some(PackedSparse24 {
+        let mut transfer = SparseTransfer { used: 0, packed_only: false, early: Some(PackedSparse24 {
             first: vec![0; 128 * 96 * 3].into(), second: vec![0; 128 * 96 * 3].into(),
             recycle: None, sparse_recycle: None,
         }) };

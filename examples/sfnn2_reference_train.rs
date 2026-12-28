@@ -980,7 +980,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         };
         let train_started = std::time::Instant::now();
         // The producer validates each emitted feature, fills trailing padding
-        // with -1, and packs these exact arrays after constructing them.
+        // with -1 and may retain just the packed representation.
+        if b.stm.is_empty() && packed24.is_none() {
+            return Err("missing SFNN2 sparse training inputs".into());
+        }
         let input = sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
         };
