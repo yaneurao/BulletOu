@@ -691,6 +691,32 @@ fn preceding_superbatches(args: &Args, epoch: usize) -> u64 {
     (0..epoch).fold(0u64, |n, e| n.saturating_add(configured_epoch_superbatches(args, e) as u64))
 }
 
+const CHECKPOINT_COMPLETED_SB: &str = "sfnn2-completed-superbatches.txt";
+
+// Epoch lengths may change on resume. A local SB and the new schedule do
+// not tell us how many superbatches the optimizer has actually seen.
+fn restored_superbatches(dir: &Path, steps: u64, local: u64, fallback: impl FnOnce() -> u64) -> Result<u64, String> {
+    let path = dir.join(CHECKPOINT_COMPLETED_SB);
+    let count = match std::fs::read_to_string(&path) {
+        Ok(text) => text.trim().parse::<u64>().map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Legacy saves have one optimizer step per batch. This recovers
+            // the exact count for fixed-size SBs, including a short last epoch.
+            let batches = std::fs::read_to_string(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH))
+                .map_err(|e| format!("missing SFNN2 superbatch length: {e}"))?
+                .trim().parse::<u64>().map_err(|e| e.to_string())?;
+            if batches == 0 { return Err("zero SFNN2 superbatch length".into()); }
+            if steps % batches == 0 && steps / batches >= local { steps / batches }
+            else { fallback() }
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if count < local || count > steps {
+        return Err(format!("invalid SFNN2 completed superbatches {count} at local sb {local}, update {steps}"));
+    }
+    Ok(count)
+}
+
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
     let cycle = OneCycle::from_args(args)?;
     if let Some(c) = cycle {
@@ -890,7 +916,12 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut losses = Vec::new();
     let mut last_saved = previous;
     let mut cached_epoch_args: Option<(usize, Args)> = None;
-    let mut preceding_sb = 0u64;
+    let mut global_sb = match (&last_saved, &restored) {
+        (Some(path), Some(state)) => restored_superbatches(path, prior_steps, state.superbatch, || {
+            preceding_superbatches(args, state.epoch as usize).saturating_add(state.superbatch)
+        })?,
+        _ => 0,
+    };
     let mut last_qat = None;
     let qat_warmup = if args.sfnn_qat_after_warmup {
         cycle.ok_or("sfnn_qat_after_warmup requires one-cycle")?.warmup_updates()
@@ -960,9 +991,6 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             let at = args_at_epoch(args, position.epoch)?;
             let r = runner.as_ref().unwrap();
             r.set_ft_i8_clamp(args.ft_i8_clamp).map_err(|e| e.to_string())?;
-            if args.ft_weight_qat_start_sb > 1 {
-                preceding_sb = preceding_superbatches(args, position.epoch);
-            }
             if cached_epoch_args.as_ref().is_none_or(|(_, previous)| previous.ft_grad_keep != at.ft_grad_keep) {
                 r.set_ft_grad_keep_from_l1(at.ft_grad_keep_from_l1).map_err(|e| e.to_string())?;
                 if at.ft_grad_keep_from_l1 && at.ft_grad_keep < 1.0 {
@@ -983,7 +1011,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let epoch_args = &cached_epoch_args.as_ref().unwrap().1;
         let completed = prior_steps + step as u64 - 1;
         let dense_qat = epoch_args.sfnn_qat && completed >= qat_warmup;
-        let global_sb = preceding_sb.saturating_add(position.superbatch as u64);
+        if position.batch_in_superbatch == 1 {
+            global_sb += 1;
+        }
         let ft_qat = dense_qat && global_sb >= args.ft_weight_qat_start_sb;
         let delay_ft = epoch_args.sfnn_qat && !ft_qat;
         if last_qat != Some((dense_qat, ft_qat, delay_ft)) {
@@ -1162,7 +1192,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     // The snapshot owns all host tensors. Keep CUDA on this
                     // thread and join the writer even on validation failure.
                     let save = move || write_numbered_checkpoint_impl(epoch_args, segment_args,
-                        &state.dense, Some(&state), log, None, |path| export_packed_nn_bin(path, &state, arch));
+                        &state.dense, Some(&state), global_sb, log, None, |path| export_packed_nn_bin(path, &state, arch));
                     if validate && !args.verbose {
                         std::thread::scope(|scope| {
                             let writer = scope.spawn(save);
@@ -1175,7 +1205,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                 } else {
                     let state = make_checkpoint(segment_args, arch, identity, r, &ctx, model_active, cursor,
                         chunk.epoch as u64, chunk.superbatch as u64, prior_steps + step as u64)?;
-                    write_numbered_checkpoint(epoch_args, segment_args, &state, log, None, |path| {
+                    write_numbered_checkpoint_impl(epoch_args, segment_args, &state, None, global_sb, log, None, |path| {
                         let mut weights = state.snapshot.weights.clone();
                         clip_export_ft(&mut weights[0], arch.rows(), 1629, arch.width(),
                             if arch.is_cyf() { sfnn2_file::FT_ROWS } else { arch.rows() })?;
@@ -1658,7 +1688,8 @@ fn write_numbered_checkpoint(
     quantized_metrics: Option<TestMetrics>,
     export: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
-    write_numbered_checkpoint_impl(args, identity_args, state, None, log, quantized_metrics, export)
+    let completed = preceding_superbatches(args, log.epoch) + log.superbatch as u64;
+    write_numbered_checkpoint_impl(args, identity_args, state, None, completed, log, quantized_metrics, export)
 }
 
 fn write_numbered_checkpoint_impl(
@@ -1666,6 +1697,7 @@ fn write_numbered_checkpoint_impl(
     identity_args: &ReferenceArgs,
     state: &sfnn2_checkpoint::Checkpoint,
     packed: Option<&bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>,
+    completed_sb: u64,
     log: CudaCppCheckpointLog,
     quantized_metrics: Option<TestMetrics>,
     export: impl FnOnce(&Path) -> Result<(), String>,
@@ -1759,6 +1791,8 @@ fn write_numbered_checkpoint_impl(
         std::fs::write(tmp.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME),
             format!("{}\n", configured_epoch_superbatches(args, log.epoch)))
             .map_err(|e| format!("failed to save SFNN2 epoch length: {e}"))?;
+        std::fs::write(tmp.join(CHECKPOINT_COMPLETED_SB), format!("{completed_sb}\n"))
+            .map_err(|e| format!("failed to save SFNN2 cumulative superbatch count: {e}"))?;
         std::fs::write(tmp.join(CHECKPOINT_BATCHES_PER_SUPERBATCH), format!("{}\n", log.curr_batch))
             .map_err(|e| format!("failed to save SFNN2 superbatch length: {e}"))?;
         std::fs::write(tmp.join("learn.log"), format!("{LEARN_LOG_HEADER}\n{}", sfnn2_learn_log_row(args, log, quantized_metrics)))
@@ -2806,6 +2840,27 @@ mod tests {
         assert_eq!(preceding_superbatches(&args, 1), 0);
         assert_eq!(preceding_superbatches(&args, 2) + 5, 9);
         assert_eq!(preceding_superbatches(&args, 3) + 1, args.ft_weight_qat_start_sb);
+    }
+
+    #[test]
+    fn ft_qat_resume_keeps_completed_count_when_epoch_lengths_change() {
+        let dir = std::env::temp_dir().join(format!("bulletou-qat-count-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH), "6104").unwrap();
+        // Epoch 1 ended at 4 SB. The edited schedule would now count 8.
+        assert_eq!(restored_superbatches(&dir, 4 * 6104, 4, || 8).unwrap() + 1, 5);
+        // Older mixed-size runs can lack an integral quotient.
+        assert_eq!(restored_superbatches(&dir, 4 * 6104 + 1, 1, || 5).unwrap(), 5);
+        let count = dir.join(CHECKPOINT_COMPLETED_SB);
+        std::fs::write(&count, "6\n").unwrap();
+        assert_eq!(restored_superbatches(&dir, 8 * 6104, 2, || 10).unwrap() + 1, 7);
+        for bad in ["", "x", "1", "999999"] {
+            std::fs::write(&count, bad).unwrap();
+            assert!(restored_superbatches(&dir, 100, 2, || 10).is_err());
+        }
+        std::fs::remove_file(count).unwrap();
+        std::fs::remove_file(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

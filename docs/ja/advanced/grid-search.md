@@ -38,6 +38,8 @@ One Cycleの学習率が上がる間だけFT・Denseの両方のQATを止める�
 
 SFNNv20で `"sfnn_qat": true, "ft_weight_qat_start_sb": 10` を指定すると、Denseは最初からQATを使い、FTは累計sb 1〜9で浮動小数点、sb 10からQATを使います。開始番号は1始まりで既定値は1です。epoch 0のwarmupも数え、epoch変更・教師変更・再開で数え直しません。`ft_i8_clamp: true` なら遅延中も合成後のFT重みを±127/256に制限します。`sfnn_qat: false` のepochは両方とも無効です。qvalidは常に整数推論です。
 
+SFNNv20のcheckpointには、完了した累計sb数を `sfnn2-completed-superbatches.txt` に保存します。たとえばepoch 1を4sbで完了し、再開時に1epochを8sbに変更しても、epoch 2の先頭は累計5sbです。旧checkpointでは、1sbのバッチ数が一定なら保存済みの更新回数から復元できます。過去に1sbのバッチ数を変更していた場合、旧形式では累計sb数を正確に復元できないことがあります。
+
 ## 飽和率の詳細表示
 
 通常は学習中の `[qstats]` / `[qstats-unit]` をコンソールに表示しません。表示したいときは `python .\scripts\grid_search.py ... --verbose` を指定してください。子プロセスのBulletOuに `--verbose` を渡します。本体を直接起動するときも `--verbose`、学習JSONでは `"verbose": true` を指定できます。

@@ -36,6 +36,8 @@ Set `"sfnn_qat": true, "sfnn_qat_after_warmup": true` to suspend both dense and 
 
 For SFNNv20, `"sfnn_qat": true, "ft_weight_qat_start_sb": 10` starts dense QAT immediately and FT QAT at global superbatch 10. The index starts at 1 (the default), includes epoch 0 warmup and continues across epochs, teacher changes and resume. With `ft_i8_clamp: true`, floating-point training still clips merged FT weights to ±127/256 before FT QAT starts. Setting `sfnn_qat: false` disables both for that epoch. Quantized validation always uses integer inference.
 
+SFNNv20 checkpoints store the number of completed superbatches in `sfnn2-completed-superbatches.txt`. If epoch 1 ended after four superbatches and you change the epoch length to eight on resume, epoch 2 still starts at global superbatch 5. For older checkpoints, the trainer can recover the count from optimizer updates if the number of batches per superbatch stayed constant. If it changed, the recovered count may be inaccurate.
+
 ## Verbose saturation diagnostics
 
 Training hides `[qstats]` / `[qstats-unit]` console lines by default. Use `python .\scripts\grid_search.py ... --verbose` to pass `--verbose` to BulletOu. Direct training also accepts `--verbose`, or `"verbose": true` in its settings JSON.

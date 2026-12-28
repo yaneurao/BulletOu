@@ -1375,6 +1375,20 @@ class GridSearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             grid.check_sfnnv20_resume(self.output, settings)
 
+    def test_sfnnv20_resume_checks_saved_global_count_independent_of_epoch_schedule(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+                    "optimizer": "radam", "batch_size": 8, "superbatches": 12}
+        cp = self.sfnnv20_checkpoint(self.output, "0002-0002sb")
+        log = cp / "learn.log"
+        log.write_text(log.read_text().replace(",1,1,teacher", ",1,48,teacher"))
+        count = cp / "sfnn2-completed-superbatches.txt"
+        count.write_text("6")
+        grid.check_sfnnv20_resume(self.output, settings)
+        for value in ("1", "7", "truncated"):
+            count.write_text(value)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "cumulative"):
+                grid.check_sfnnv20_resume(self.output, settings)
+
     def test_grid_reports_qat_gates_and_sampling_seed(self):
         plan = self.plan()
         keys = {"sfnn_qat_after_warmup": True, "ft_weight_qat_start_sb": 21,

@@ -1015,6 +1015,19 @@ def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
             or not re.fullmatch(r"[+]?[0-9]+", recorded) or int(recorded) != int(batches)):
         raise ValueError(f"{path}: invalid or inconsistent saved batches per superbatch")
 
+    # New SFNNv20 checkpoints persist the actual number of completed SBs.
+    # Older checkpoints reconstruct it in the trainer.
+    try:
+        completed = (path / "sfnn2-completed-superbatches.txt").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        pass
+    else:
+        positions = last.split(",", 12)[11]
+        batch_size = settings.get("batch_size", 65536)
+        if (not re.fullmatch(r"[+]?[0-9]+", completed) or not re.fullmatch(r"[+]?[0-9]+", positions)
+                or not sb <= int(completed) <= int(positions) // batch_size):
+            raise ValueError(f"{path}: invalid SFNNv20 cumulative superbatch count")
+
     for key, legacy, default in (("optimizer", "radam", "ranger"), ("loss", "bce", "bce")):
         try:
             saved = (path / f"sfnn2-{key}.txt").read_text(encoding="utf-8").strip()
