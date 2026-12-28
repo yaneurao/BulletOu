@@ -1183,21 +1183,32 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn delayed_ft_qat_cached_columns_match_reference() {
         let ctx = Context::new(0).unwrap();
-        for (width, tw, factor) in [(256, 56, true), (128, 128, false)] {
-            let s = PackedFtShape { batch: 4097, active: 4, width, threat_width: tw, piece_rows: 5,
+        for (width, tw, factor, active) in [(256, 56, true, 4), (128, 128, false, 4), (384, 136, true, 67)] {
+            let s = PackedFtShape { batch: 4097, active, width, threat_width: tw, piece_rows: 5,
                 ek_rows: 1, shared_piece_rows: 1, threat_factorizer: factor, fake_quant: false };
             let w: Vec<_> = (0..s.weight_elements().unwrap()).map(|i| ((i*37 % 101) as f32 - 50.0)*0.0123).collect();
             let mut r = PackedFtRunner::new(&ctx, s, &w, &vec![0.013; width]).unwrap();
             r.set_i8_clamp(true);
-            let rows: Vec<_> = (0..s.batch as i32).flat_map(|i| [i%5, 5+i, 216725, if i%2 == 0 { -1 } else { 216724 }]).collect();
-            unsafe { r.forward_validated_packed24(&ctx, &rows, &rows, 4, None, false, None, false, true) }.unwrap();
+            // Exercise every possible terminator lane, an entire group of
+            // Threat rows, and an EK row after that group in the short tail.
+            let rows: Vec<_> = (0..s.batch).flat_map(|i| {
+                let len = if active == 4 { 3 + i%2 } else { i%(active+1) };
+                (0..active).map(move |j| match j {
+                    _ if j >= len => -1,
+                    0 => (i%5) as i32,
+                    2 | 64 => 216725,
+                    3 => 216724,
+                    _ => (5+i+j) as i32,
+                })
+            }).collect();
+            unsafe { r.forward_validated_packed24(&ctx, &rows, &rows, active, None, false, None, false, true) }.unwrap();
             assert!(r.clipped_cache.is_some());
             let activated = r.output.download(&ctx).unwrap();
             activate(&ctx, &r.first, &r.second, &r.output, s.batch, width, false).unwrap();
             assert_eq!(activated, r.output.download(&ctx).unwrap());
             r.discard_pending();
             let sums = F32Buffer::new(&ctx, width * 256).unwrap();
-            unsafe { r.forward_validated_packed24(&ctx, &rows, &rows, 4, None, false, Some(&sums), false, true) }.unwrap();
+            unsafe { r.forward_validated_packed24(&ctx, &rows, &rows, active, None, false, Some(&sums), false, true) }.unwrap();
             assert_eq!(activated, r.output.download(&ctx).unwrap());
             let reference = F32Buffer::new(&ctx, s.batch * width).unwrap();
             ft_accumulate_mode(&ctx, &r.first_indices, &r.weights, &r.bias, &reference, s, 3, true).unwrap();

@@ -140,32 +140,39 @@ __global__ void __launch_bounds__(Warps * 32) sfnn2_sum_clipped_pairs(const int*
     const unsigned half = w/2, th = tw/2;
     Vec x = bias[col], y = bias[col+half];
     const int* rows = indices + sample * active;
-    int index = -1;
-    #pragma unroll 4
-    for (unsigned j = 0; j < active; ++j) {
-        if (j%32 == 0) index = j+lane<active ? rows[j+lane] : -1;
-        const int id = __shfl_sync(0xffffffffu,index,j%32);
-        if (id < 0) break;
+    // Decode 32 feature offsets in parallel. Every lane visits the same
+    // mask in feature order, including warps straddling the Threat width.
+    for (unsigned j = 0; j < active; j += 32) {
+        const int id = j + lane < active ? rows[j + lane] : -1;
         const unsigned row = id;
-        unsigned offset, delta = half;
-        if (row < pieces) offset = row * w + col;
-        else if (row < pieces + 216720) {
-            if (col >= th) continue;
-            offset = pieces*w + (row-pieces)*tw + col;
-            delta = th;
-        } else if (row < pieces + 216720 + ek) offset = pieces*w + 216720*tw + (row-pieces-216720)*w + col;
-        else {
+        const unsigned ends = __ballot_sync(0xffffffffu, id < 0);
+        const unsigned live = ends ? (ends & -ends) - 1u : ~0u;
+        const unsigned invalid = __ballot_sync(0xffffffffu, row >= pieces + 216720 + ek);
+        if (invalid & live) {
             if constexpr (wide) x = y = make_float4(NAN,NAN,NAN,NAN);
             else x = y = make_float2(NAN,NAN);
             break;
         }
-        const auto load = [&](unsigned i) {
-            if constexpr (std::is_same_v<Pair,Vec>) return cache[i];
-            else return __half22float2(cache[i]);
-        };
-        const Vec a = load(offset), b = load(offset+delta);
-        x.x += a.x; x.y += a.y; y.x += b.x; y.y += b.y;
-        if constexpr (wide) { x.z += a.z; x.w += a.w; y.z += b.z; y.w += b.w; }
+        const bool threat = row >= pieces && row < pieces + 216720;
+        const unsigned offset = row < pieces ? row * w : threat ? pieces * w + (row - pieces) * tw :
+            pieces * w + 216720 * tw + (row - pieces - 216720) * w;
+        const unsigned other = offset + (threat ? th : half);
+        const unsigned mask = __ballot_sync(0xffffffffu, threat);
+        const unsigned keep = blockIdx.y * 32 >= th ? live & ~mask : live;
+        for (unsigned bits = keep; bits; bits &= bits - 1) {
+            const unsigned k = __ffs(bits) - 1;
+            const unsigned a0 = __shfl_sync(0xffffffffu, offset, k) + col;
+            const unsigned b0 = __shfl_sync(0xffffffffu, other, k) + col;
+            if (col >= th && (mask & (1u << k))) continue;
+            const auto load = [&](unsigned i) {
+                if constexpr (std::is_same_v<Pair,Vec>) return cache[i];
+                else return __half22float2(cache[i]);
+            };
+            const Vec a = load(a0), b = load(b0);
+            x.x += a.x; x.y += a.y; y.x += b.x; y.y += b.y;
+            if constexpr (wide) { x.z += a.z; x.w += a.w; y.z += b.z; y.w += b.w; }
+        }
+        if (ends) break;
     }
     pre[sample*w+col] = x;
     pre[sample*w+col+half] = y;
