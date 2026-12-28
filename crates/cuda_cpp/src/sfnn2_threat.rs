@@ -597,13 +597,17 @@ impl PackedFtRunner {
 
     // Derive the same transfer length for asynchronous staging and unpacking.
     // Existing full-width callers may include tail bytes for SIMD stores.
-    fn sparse24_count(&self, host_count: usize, a: &[u8], b: &[u8]) -> Result<usize> {
+    pub(super) fn sparse24_count(&self, host_count: usize, a: &[u8], b: &[u8]) -> Result<usize> {
         let full = host_count.checked_mul(3).ok_or_else(|| CudaCppError::message("packed24 overflow"))?;
-        if a.len() >= full && b.len() >= full { return Ok(host_count); }
+        if host_count != 0 && a.len() >= full && b.len() >= full { return Ok(host_count); }
         if a.is_empty() || a.len() != b.len() || a.len() % (self.shape.batch * 3) != 0 {
             return Err(CudaCppError::message("invalid compact packed24 row lengths"));
         }
-        Ok(a.len()/3)
+        let count = a.len()/3;
+        if count / self.shape.batch > self.shape.active {
+            return Err(CudaCppError::message("packed24 row exceeds FT capacity"));
+        }
+        Ok(count)
     }
 
     pub(crate) fn stage_sparse24(&mut self, ctx: &Context, count: usize, (a,b): (&[u8], &[u8])) -> Result<()> {
@@ -625,7 +629,8 @@ impl PackedFtRunner {
         Ok(())
     }
 
-    /// Packed bytes must encode each validated row, optionally omitting a
+    /// Empty host views require complete validated packed rows of stride active.
+    /// Otherwise packed bytes must encode each validated row, optionally omitting a
     /// uniform number of trailing -1 entries in both views. If byte_rows is
     /// enabled, only a byte-aware dense consumer may read the output buffer.
     pub(crate) unsafe fn forward_validated_packed24(&mut self, ctx: &Context, first: &[i32], second: &[i32], active: usize, packed: Option<(&[u8], &[u8])>, staged: bool,
@@ -642,8 +647,11 @@ impl PackedFtRunner {
         self.ready = false;
         self.byte_pre = false;
         let mut active = active;
-        if let Some((a, b)) = packed.filter(|_| active == first.len() / self.shape.batch) {
+        if let Some((a, b)) = packed.filter(|_| first.is_empty() || active == first.len() / self.shape.batch) {
             let count = self.sparse24_count(first.len(), a, b)?;
+            if first.is_empty() && count / self.shape.batch != active {
+                return Err(CudaCppError::message("packed24 input stride mismatch"));
+            }
             active = count / self.shape.batch;
             if !staged { self.stage_sparse24(ctx, first.len(), (a, b))?; }
             // The staging slots are not used by backward. Finish decoding
@@ -3069,6 +3077,13 @@ mod tests {
         let s = PackedFtShape { batch, active: 2, width: 1024, threat_width: 256,
             piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
+        let bytes = vec![0; batch*3];
+        assert_eq!(r.sparse24_count(0, &bytes, &bytes).unwrap(), batch);
+        assert!(r.sparse24_count(0, &[], &[]).is_err());
+        assert!(r.sparse24_count(0, &bytes, &bytes[1..]).is_err());
+        assert!(r.sparse24_count(0, &bytes[1..], &bytes[1..]).is_err());
+        let oversized = vec![0; batch*9];
+        assert!(r.sparse24_count(0, &oversized, &oversized).is_err());
         r.set_i8_clamp(true);
         r.set_half_gradients(false);
         r.sample_from_l1 = from_l1;

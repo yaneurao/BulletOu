@@ -344,11 +344,13 @@ impl Runner {
         let physical_rows = self.factorizer.map_or(self.rows, |f| f.base);
         let packed_active = if let Some(packed) = &self.packed_ft {
             if trusted_packed {
-                if b.stm.len() != b.nstm.len() || b.stm.is_empty() || b.stm.len() % self.batch != 0 {
+                if b.stm.len() != b.nstm.len() || b.stm.len() % self.batch != 0 {
                     return Err(CudaCppError::message("invalid packed Threat FT input length"));
                 }
                 let active = b.stm.len() / self.batch;
-                if active == 0 || active > packed.borrow().shape().active {
+                // Empty host views select the packed-only path. The byte
+                // buffers supply the actual stride, checked by sparse24_count.
+                if active > packed.borrow().shape().active {
                     return Err(CudaCppError::message("invalid packed Threat FT input stride"));
                 }
                 Some(active)
@@ -572,7 +574,9 @@ impl Runner {
     }
 
     /// # Safety
-    /// When packed indices are provided, both sparse arrays must already be
+    /// With packed indices, both i32 slices may be empty. In that case the
+    /// packed slices must contain complete, validated rows of the same stride.
+    /// Otherwise, when packed indices are provided, both sparse arrays must be
     /// validated: each row must contain only in-range feature indices followed
     /// by -1 padding. The packed rows must match exactly except that both
     /// views may omit the same number of trailing -1 entries from every row.
@@ -756,6 +760,12 @@ impl Runner {
                 norm = scratch.as_ref();
             }
             let active = packed_active.expect("packed batch active width");
+            // With no i32 mirror the packed stride controls the 257-row
+            // limit for byte output, not the empty host slice.
+            let active = if active == 0 {
+                let (a, b) = packed24.ok_or_else(|| CudaCppError::message("missing packed24 rows"))?;
+                packed.sparse24_count(0, a, b)? / self.batch
+            } else { active };
             byte_rows = direct_rows && packed.uses_i8_pack() && active <= 257
                 && std::env::var_os("BULLETOU_FT_OUTPUT_REFERENCE").is_none();
             let output = unsafe { packed.forward_validated_packed24(ctx, batch.stm, batch.nstm,
@@ -1384,7 +1394,11 @@ mod tests {
                     norm_loss_strength: if adamw { 0.0 } else { 0.001 }, ..Default::default() };
             runner.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
                 1.0, true, lrs, adamw).unwrap();
-            unsafe { restored.step_with_qat_lrs_optimizer_packed24(&ctx, batch(), params,
+            // Exercise both the original mirrored representation and the
+            // compact representation with no host i32 copy.
+            let mut compact = batch();
+            if !half { compact.stm = &[]; compact.nstm = &[]; }
+            unsafe { restored.step_with_qat_lrs_optimizer_packed24(&ctx, compact, params,
                 ScalarLossKind::BceWithLogits, 1.0, true, lrs, adamw,
                 Some((&[0,0,0,1,0,0], &[0,0,0,255,255,255]))) }.unwrap();
             if !adamw {
