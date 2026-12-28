@@ -878,6 +878,12 @@ class GridSearchTests(unittest.TestCase):
             f"SFNN,{epoch},{sb},1,-,-,-,-,0,0,1,1,teacher\n", encoding="utf-8")
         return cp
 
+    def sfnnv20_checkpoint(self, directory, number):
+        cp = self.checkpoint(directory, number)
+        (cp / "sfnn2-batches-per-superbatch.txt").write_text("1")
+        (cp / "epoch_superbatches.txt").write_text("4")
+        return cp
+
     def metrics(self, epoch=1, sb=4, checkpoint="-"):
         return dict(epoch=epoch, superbatch=sb, test_value_accuracy="0.63", test_value_loss="0.12",
                     quantized_value_accuracy="0.62", quantized_value_loss="0.13", checkpoint=checkpoint)
@@ -1315,7 +1321,7 @@ class GridSearchTests(unittest.TestCase):
         plan = self.plan()
         trial = plan["trials"][0]
         directory = grid.trial_dir(self.output, trial)
-        cp = self.checkpoint(directory, "0001-0004sb")
+        cp = self.sfnnv20_checkpoint(directory, "0001-0004sb")
         (cp / "sfnn2-optimizer.txt").write_text("ranger\n")
         (cp / "sfnn2-loss.txt").write_text("wrm")
         grid.atomic_json(cp / "one-cycle.json", {"steps": 12, "peak": 0.0001, "warmup": 0.033333335,
@@ -1344,10 +1350,45 @@ class GridSearchTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 grid.check_sfnnv20_resume(directory, {**explicit, key: value})
 
+    def test_sfnnv20_resume_uses_saved_input_identity_and_optional_epoch_fallback(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+                    "optimizer": "radam", "score_drop_abs": 4144, "lr": {"epoch1": .001, "epoch2": .0005}}
+        cp = self.sfnnv20_checkpoint(self.output, "0001-0004sb")
+        saved = {**settings, "superbatches": {"epoch1": 4}}
+        saved["score-drop-abs"] = saved.pop("score_drop_abs")
+        grid.atomic_json(cp / "bulletou-settings.json", saved)
+        (cp / "epoch_superbatches.txt").unlink()
+        changed = {**settings, "teacher": {"epoch1": settings["teacher"], "epoch2": ["A", "B"]},
+                   "validation_score_drop_abs": 500, "lr": {"epoch1": .00100000001, "epoch2": .0003}}
+        grid.check_sfnnv20_resume(self.output, changed)
+        for key, value in (("batch_size", 8192), ("lr", .002), ("score_drop_abs", 0)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                grid.check_sfnnv20_resume(self.output, {**changed, key: value})
+        (cp / "epoch_superbatches.txt").write_text("3")
+        with self.assertRaisesRegex(ValueError, "epoch length"):
+            grid.check_sfnnv20_resume(self.output, settings)
+        (cp / "epoch_superbatches.txt").write_text("4")
+        (cp / "sfnn2-batches-per-superbatch.txt").write_text("2")
+        with self.assertRaisesRegex(ValueError, "batches per superbatch"):
+            grid.check_sfnnv20_resume(self.output, settings)
+        (cp / "sfnn2-batches-per-superbatch.txt").unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            grid.check_sfnnv20_resume(self.output, settings)
+
+    def test_grid_reports_qat_gates_and_sampling_seed(self):
+        plan = self.plan()
+        keys = {"sfnn_qat_after_warmup": True, "ft_weight_qat_start_sb": 21,
+                "ft_i8_clamp": False, "teacher_shuffle_seed": 42}
+        plan["trials"][0]["settings"].update(keys)
+        fields, rows = grid.summarize(self.output, plan)
+        for key, value in keys.items():
+            self.assertIn(key, fields)
+            self.assertEqual(rows[0][key], value)
+
     def test_sfnnv20_resume_without_cycle_or_identity_files(self):
         settings = {**self.common, "arch": "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
                     "optimizer": "radam"}
-        self.checkpoint(self.output, "0001-0004sb")
+        self.sfnnv20_checkpoint(self.output, "0001-0004sb")
         grid.check_sfnnv20_resume(self.output, settings)
         with self.assertRaisesRegex(ValueError, "one-cycle"):
             grid.check_sfnnv20_resume(self.output, {**settings, "lr_schedule": "one-cycle"})
@@ -1557,7 +1598,7 @@ class GridSearchTests(unittest.TestCase):
         for t in plan["trials"]:
             directory = grid.trial_dir(self.output, t)
             is_v20 = t["settings"]["arch"].startswith("SFNNv20_")
-            cp = self.checkpoint(directory, "0002-0004sb" if is_v20 else "0002")
+            cp = self.sfnnv20_checkpoint(directory, "0002-0004sb") if is_v20 else self.checkpoint(directory, "0002")
             if is_v20:
                 (cp / "sfnn2-optimizer.txt").write_text(t["settings"].get("optimizer", "ranger"))
                 (cp / "sfnn2-loss.txt").write_text(t["settings"].get("loss", "bce"))

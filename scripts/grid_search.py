@@ -68,7 +68,8 @@ COMMON_COLUMNS = (
     "sfnn_bn_l2_effective_weight_clip",
     "nnue_bn_ft", "nnue_bn_l1", "nnue_bn_l2", "nnue_bn_gamma", "nnue_bn_beta", "nnue_bn_momentum", "nnue_bn_epsilon",
     "sfnn_bn_ft", "sfnn_bn_l1", "sfnn_bn_l2", "sfnn_bn_qat", "sfnn_bn_gamma", "sfnn_bn_beta", "sfnn_bn_momentum", "sfnn_bn_epsilon",
-    "arch", "optimizer", "optimizer_momentum", "lr", "lr_min", "lr_schedule", "lr_total_steps", "lr_warmup_pct", "lr_div_factor", "lr_final_div_factor", "warmup_sb", "warmup", "warmup_start_lr", "sfnn_qat", "batch_size", "batches_per_update",
+    "arch", "optimizer", "optimizer_momentum", "lr", "lr_min", "lr_schedule", "lr_total_steps", "lr_warmup_pct", "lr_div_factor", "lr_final_div_factor", "sfnn_qat_after_warmup", "ft_weight_qat_start_sb", "ft_i8_clamp", "teacher_shuffle_seed",
+    "warmup_sb", "warmup", "warmup_start_lr", "sfnn_qat", "batch_size", "batches_per_update",
     "positions_per_superbatch", "superbatches", "sfnn_l1_factorizer", "sfnn2_ft_clip_interval",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
     "sfnn_factorizer_alpha", "sfnn_norm_loss_strength", "sfnn_l2_l3_center", "sfnn_l1_center", "sfnn_l1_effective_weight_clip", "loss", "loss_bce_with_logits", "bce_error_weight_k", "wrm_nnue2score", "wrm_in_scaling",
@@ -962,9 +963,58 @@ def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
     checkpoint = latest_resume_checkpoint(directory)
     if checkpoint is None:
         return
-    path, _ = checkpoint
+    path, (epoch, sb) = checkpoint
     if path.name.isdigit():
         raise ValueError(f"{path}: SFNNv20 requires an epoch-superbatch checkpoint directory")
+
+    # Check f32 values, not the spelling of Rust's shortest decimal serialization.
+    def f32(value):
+        if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 3.4028235e38:
+            raise ValueError(f"{path}: invalid float value {value!r}")
+        return struct.unpack("f", struct.pack("f", value))[0]
+
+    # The native checkpoint embeds these in ReferenceIdentity, even outside
+    # one-cycle. Use the immutable copy in the selected checkpoint, never the
+    # mutable grid manifest. Older saves may lack the settings copy.
+    settings_path = path / "bulletou-settings.json"
+    if settings_path.is_file():
+        saved_settings = {k.replace("-", "_"): v for k, v in read_json(settings_path).items() if v is not None}
+        for key, default in (("batch_size", 65536), ("score_drop_abs", 0), ("lr", 0.000875)):
+            saved = saved_settings.get(key, default)
+            requested = settings.get(key, default)
+            if key == "lr":
+                # The trainer builds the input identity from the initial LR.
+                saved = f32(saved.get("epoch1") if isinstance(saved, dict) else saved)
+                requested = f32(requested.get("epoch1") if isinstance(requested, dict) else requested)
+            if saved != requested:
+                raise ValueError(f"{path}: checkpoint {key} is {saved}, requested {requested}")
+    else:
+        saved_settings = {}
+    try:
+        length = (path / "epoch_superbatches.txt").read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[+]?[0-9]+", length) or int(length) > 2**64 - 1:
+            raise ValueError("invalid saved epoch length")
+        length = int(length)
+    except (OSError, ValueError):
+        length = saved_settings.get("superbatches") if epoch else saved_settings.get("warmup_sb")
+        if isinstance(length, dict):
+            length = resolve_epoch_settings({"superbatches": length}, epoch)["superbatches"]
+    if type(length) is not int or not 0 < sb <= length:
+        raise ValueError(f"{path}: invalid saved epoch length for sb {sb}")
+
+    batches_path = path / "sfnn2-batches-per-superbatch.txt"
+    try:
+        batches = batches_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        raise ValueError(f"{path}: missing {batches_path.name}") from None
+    lines = (path / "learn.log").read_text(encoding="utf-8").splitlines()
+    last = next((line for line in reversed(lines[1:]) if line.strip()), "")
+    fields = last.split(",", 4)
+    recorded = fields[3] if len(fields) > 3 else ""
+    if (not re.fullmatch(r"[+]?[0-9]+", batches) or not 0 < int(batches) < 2**64
+            or not re.fullmatch(r"[+]?[0-9]+", recorded) or int(recorded) != int(batches)):
+        raise ValueError(f"{path}: invalid or inconsistent saved batches per superbatch")
+
     for key, legacy, default in (("optimizer", "radam", "ranger"), ("loss", "bce", "bce")):
         try:
             saved = (path / f"sfnn2-{key}.txt").read_text(encoding="utf-8").strip()
@@ -996,12 +1046,6 @@ def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
     if type(steps) is not int or type(cycle.get("steps")) is not int or steps != cycle["steps"]:
         raise ValueError(f"{path}: one-cycle steps differ: saved={cycle.get('steps')}, requested={steps}. "
                          "Check lr_total_steps and the epoch lengths.")
-    # Check f32 values, not the spelling of Rust's shortest decimal serialization.
-    def f32(value):
-        if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 3.4028235e38:
-            raise ValueError(f"{path}: invalid one-cycle value {value!r}")
-        return struct.unpack("f", struct.pack("f", value))[0]
-
     for field, key, default in (("peak", "lr", 0.000875), ("warmup", "lr_warmup_pct", 0.2),
                                 ("div", "lr_div_factor", 25), ("final_div", "lr_final_div_factor", 10000)):
         requested = settings.get(key, default)
