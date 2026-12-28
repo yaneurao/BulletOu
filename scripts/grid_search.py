@@ -19,6 +19,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -310,11 +311,38 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
     return resolved
 
 
+def uses_one_cycle(settings: dict) -> bool:
+    return settings.get("lr_schedule") in ("one-cycle", "one_cycle")
+
+
+def check_cycle_options(settings: dict) -> None:
+    # Validate the final trial, since --grid can supply the schedule itself.
+    if not uses_one_cycle(settings):
+        if any(settings.get(k) is not None for k in (
+                "lr_total_steps", "lr_warmup_pct", "lr_div_factor", "lr_final_div_factor")):
+            raise ValueError("one-cycle options require lr_schedule=one-cycle")
+        return
+    if not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_")):
+        raise ValueError("one-cycle requires SFNNv20")
+    if (any(isinstance(settings.get(k), dict) for k in ("lr", "lr_min", "warmup"))
+            or any(settings.get(k) for k in ("warmup", "warmup_sb", "warmup_start_lr"))
+            or any(settings.get(k) is not None for k in ("lr_step_gamma", "lr_step_positions"))):
+        raise ValueError("one-cycle requires a single peak lr and its own warmup and decay")
+    if "lr_total_steps" in settings and positive_int(settings, "lr_total_steps") < 2:
+        raise ValueError("lr_total_steps must be at least 2")
+    for key in ("lr_warmup_pct", "lr_div_factor", "lr_final_div_factor"):
+        if key in settings:
+            value = settings[key]
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or (not 0 <= value <= 1 if key == "lr_warmup_pct" else value < 1)):
+                raise ValueError(f"invalid one-cycle {key}")
+
+
 def check_settings(settings: dict) -> None:
     if type(settings.get("sfnn_qat_after_warmup", False)) is not bool:
         raise ValueError("sfnn_qat_after_warmup must be true/false")
     if settings.get("sfnn_qat_after_warmup") and (
-        settings.get("lr_schedule") != "one-cycle"
+        not uses_one_cycle(settings)
         or not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_"))
     ):
         raise ValueError("sfnn_qat_after_warmup requires SFNNv20 with one-cycle")
@@ -522,6 +550,7 @@ def make_plan(args) -> dict:
         params = dict(zip(axes, values))
         settings = {**template, **params}
         check_settings(settings)
+        check_cycle_options(settings)
         digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
         label = "_".join(f"{k}={v}" for k, v in params.items()) or "default"
         label = re.sub(r"[^A-Za-z0-9_.=+-]", "-", label)[:64].rstrip(".")
@@ -936,6 +965,58 @@ def latest_resume_checkpoint(directory: Path):
     return path, position
 
 
+def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
+    """Mirror the trainer's checkpoint checks before updating grid history."""
+    if not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_")):
+        return
+    checkpoint = latest_resume_checkpoint(directory)
+    if checkpoint is None:
+        return
+    path, _ = checkpoint
+    for key, legacy, default in (("optimizer", "radam", "ranger"), ("loss", "bce", "bce")):
+        try:
+            saved = (path / f"sfnn2-{key}.txt").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            saved = legacy
+        requested = settings.get(key, default)
+        if saved != requested:
+            raise ValueError(f"{path}: checkpoint {key} is {saved}, requested {requested}")
+
+    try:
+        cycle = read_json(path / "one-cycle.json")
+    except FileNotFoundError:
+        cycle = None
+    if (cycle is not None) != uses_one_cycle(settings):
+        raise ValueError(f"{path}: cannot switch to or from one-cycle on resume")
+    if cycle is None:
+        return
+
+    steps = settings.get("lr_total_steps")
+    if steps is None:
+        # SFNNv20 uses one update per batch and drops incomplete batches.
+        batch = settings.get("batch_size", 65536)
+        positions = settings.get("positions_per_superbatch", 100_000_000)
+        if type(batch) is not int or batch <= 0 or type(positions) is not int or positions < batch:
+            raise ValueError("invalid batch_size or positions_per_superbatch for one-cycle")
+        total_sb = sum(resolve_epoch_settings(settings, epoch)["superbatches"]
+                       for epoch in range(1, settings["max_epochs"] + 1))
+        steps = total_sb * (positions // batch)
+    if type(steps) is not int or type(cycle.get("steps")) is not int or steps != cycle["steps"]:
+        raise ValueError(f"{path}: one-cycle steps differ: saved={cycle.get('steps')}, requested={steps}. "
+                         "Check lr_total_steps and the epoch lengths.")
+    # Check f32 values, not the spelling of Rust's shortest decimal serialization.
+    def f32(value):
+        if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 3.4028235e38:
+            raise ValueError(f"{path}: invalid one-cycle value {value!r}")
+        return struct.unpack("f", struct.pack("f", value))[0]
+
+    for field, key, default in (("peak", "lr", 0.000875), ("warmup", "lr_warmup_pct", 0.2),
+                                ("div", "lr_div_factor", 25), ("final_div", "lr_final_div_factor", 10000)):
+        requested = settings.get(key, default)
+        if f32(cycle.get(field)) != f32(requested):
+            raise ValueError(f"{path}: one-cycle {key} differs: saved={cycle[field]}, requested={requested}")
+
+
 def ft_factorizer_schedule_compatible(directory: Path, requested: dict) -> bool:
     """A retained ON checkpoint may stay ON or fold OFF; OFF cannot become ON."""
     checkpoint = latest_resume_checkpoint(directory)
@@ -1030,6 +1111,7 @@ def plan_resume(root: Path, stored: dict, requested: dict) -> tuple[dict, set[in
                                 {k: candidate["settings"].get(k, defaults.get(k)) for k in incompatible})
                 + "\nUse a new grid root for a different network layout. Nothing was overwritten.")
         check_trial_settings_file(directory, trial)
+        check_sfnnv20_resume(directory, candidate["settings"])
         updated = {**candidate["settings"], "output": trial["settings"]["output"], "tag": trial["settings"]["tag"]}
         if trial["settings"] != updated:
             merged["changed_setting_columns"] = list(dict.fromkeys([
@@ -1344,6 +1426,7 @@ def main(argv=None) -> int:
             for trial in plan["trials"]:
                 if trial["id"] in selected:
                     reject_interrupted_checkpoint_export(trial_dir(root, trial))
+                    check_sfnnv20_resume(trial_dir(root, trial), trial["settings"])
         if manifest_path.is_file():
             if read_json(manifest_path) != stored:
                 raise ValueError("grid manifest changed before lock acquisition")

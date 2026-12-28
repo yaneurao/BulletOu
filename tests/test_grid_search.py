@@ -1285,6 +1285,52 @@ class GridSearchTests(unittest.TestCase):
         code, calls = self.run_grid([*extra, "--resume"], resumed)
         self.assertEqual((code, calls.call_count), (0, 2))
 
+    def test_sfnnv20_resume_checks_actual_cycle_before_grid_writes(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+                    "loss": "wrm", "lr_schedule": "one-cycle", "lr_warmup_pct": 1 / 30,
+                    "batch_size": 8, "positions_per_superbatch": 17,
+                    "superbatches": {"epoch1": 4, "epoch2": 2}}
+        grid.atomic_json(self.settings_path, settings)
+        plan = self.plan()
+        trial = plan["trials"][0]
+        directory = grid.trial_dir(self.output, trial)
+        cp = self.checkpoint(directory, "0001-0004sb")
+        (cp / "sfnn2-optimizer.txt").write_text("ranger\n")
+        (cp / "sfnn2-loss.txt").write_text("wrm")
+        grid.atomic_json(cp / "one-cycle.json", {"steps": 12, "peak": 0.0001, "warmup": 0.033333335,
+                                                 "div": 25, "final_div": 10000})
+        self.summary(directory, [self.metrics()])
+        manifest = self.output / "grid-manifest.json"
+        grid.atomic_json(manifest, plan)
+        before = {p: p.read_bytes() for p in self.output.rglob("*") if p.is_file()}
+        grid.atomic_json(self.settings_path, {**settings, "max_epochs": 3})
+        with self.assertRaisesRegex(ValueError, "saved=12, requested=16"):
+            self.run_grid(["--resume"])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.output.rglob("*") if p.is_file()})
+        explicit = {**trial["settings"], "max_epochs": 3, "lr_total_steps": 12}
+        grid.check_sfnnv20_resume(directory, explicit)
+        alias = {**explicit, "lr_schedule": "one_cycle", "sfnn_qat_after_warmup": True}
+        grid.check_settings(alias)
+        grid.check_sfnnv20_resume(directory, alias)
+        grid.check_cycle_options(alias)
+        for invalid in ({"lr_total_steps": 1}, {"lr_div_factor": 0}, {"lr_warmup_pct": 1.1},
+                        {"lr_schedule": "step"}, {"warmup_sb": 1}, {"lr": {"epoch1": 0.01}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                grid.check_cycle_options({**explicit, **invalid})
+        for key, value in (("lr", 0.0002), ("lr_warmup_pct", 0.05), ("lr_div_factor", 20),
+                           ("lr_final_div_factor", 40), ("loss", "stockfish-2026"), ("optimizer", "adamw"),
+                           ("lr_schedule", "step")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                grid.check_sfnnv20_resume(directory, {**explicit, key: value})
+
+    def test_sfnnv20_resume_without_cycle_or_identity_files(self):
+        settings = {**self.common, "arch": "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
+                    "optimizer": "radam"}
+        self.checkpoint(self.output)
+        grid.check_sfnnv20_resume(self.output, settings)
+        with self.assertRaisesRegex(ValueError, "one-cycle"):
+            grid.check_sfnnv20_resume(self.output, {**settings, "lr_schedule": "one-cycle"})
+
     def test_resume_refuses_interrupted_checkpoint_before_archive_or_launch(self):
         def interrupted(command, directory, cwd, trial_id):
             self.summary(directory, [self.metrics(sb=2)])
@@ -1466,7 +1512,10 @@ class GridSearchTests(unittest.TestCase):
         grid.atomic_json(self.output / grid.MANIFEST, plan)
         for t in plan["trials"]:
             directory = grid.trial_dir(self.output, t)
-            self.checkpoint(directory, "0002")
+            cp = self.checkpoint(directory, "0002")
+            if t["settings"]["arch"].startswith("SFNNv20_"):
+                (cp / "sfnn2-optimizer.txt").write_text(t["settings"].get("optimizer", "ranger"))
+                (cp / "sfnn2-loss.txt").write_text(t["settings"].get("loss", "bce"))
             self.summary(directory, [self.metrics(epoch=1), self.metrics(epoch=2, checkpoint="0002")])
             grid.atomic_json(directory / "bulletou-settings.json", t["settings"])
             grid.atomic_json(directory / "grid-state.json", {"status": "done", "elapsed_seconds": 3.0})
