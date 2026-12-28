@@ -685,17 +685,10 @@ def checkpoint_path(directory: Path, row: dict) -> str:
     path = (directory / value).resolve()
     if not path.is_relative_to(directory.resolve()):
         raise ValueError("checkpoint in summary must be inside its trial directory")
-    if path.parent != directory.resolve() or (path / "nn-export-pending-or-invalid.txt").exists():
+    if path.parent != directory.resolve() or not re.fullmatch(r"[0-9]{4,}-[0-9]{4,}sb|[0-9]+", path.name):
         return ""
     target = (int(row["epoch"]), int(row["superbatch"]))
-    named = re.fullmatch(r"([0-9]{4,})-([0-9]{4,})sb", path.name)
-    if named:
-        if (int(named[1]), int(named[2])) != target:
-            return ""
-    elif not re.fullmatch(r"[0-9]+", path.name) or checkpoint_metadata_position(path) != target:
-        return ""
-    state = path / "state.bin"
-    return str(path) if state.is_file() and state.stat().st_size > 0 else ""
+    return str(path) if checkpoint_metadata_position(path) == target else ""
 
 
 def gptq_checkpoint_metrics(directory: Path, row: dict) -> dict:
@@ -748,17 +741,11 @@ def is_complete(directory: Path, trial: dict, state: dict, rows=None) -> bool:
         return False
     if state.get("status") == "done":
         return True  # Completed runs may intentionally omit a final save.
-    checkpoint = checkpoint_path(directory, last)
-    if not checkpoint:
-        return False
-    return checkpoint_metadata_position(Path(checkpoint)) == target
+    return bool(checkpoint_path(directory, last))
 
 
 def has_resume_checkpoint(directory: Path) -> bool:
-    return any((p.parent.name.isdigit() or re.fullmatch(r"[0-9]{4,}-[0-9]{4,}sb", p.parent.name)) and p.stat().st_size > 0
-               and (p.parent / "dataloader_pos.txt").is_file()
-               and (p.parent / "dataloader_pos.txt").stat().st_size > 0
-               for p in directory.glob("*/state.bin"))
+    return latest_resume_checkpoint(directory) is not None
 
 
 def checkpoint_metadata_position(path: Path) -> tuple[int, int] | None:
@@ -813,6 +800,8 @@ def reject_interrupted_checkpoint_export(directory: Path) -> None:
         if not path.is_dir():
             continue
         numbered = re.fullmatch(r"(?:[0-9]{4,}-[0-9]{4,}sb|[0-9]+)", path.name)
+        if numbered and path.name.isdigit() and int(path.name) > 2**64 - 1:
+            raise ValueError(f"checkpoint number out of range: {path}")
         if numbered and (path / "nn-export-pending-or-invalid.txt").exists():
             raise ValueError(f"checkpoint export is pending or invalid: {path}; inspect and preserve it before resuming")
         if (numbered and any((path / name).exists() for name in
@@ -941,28 +930,27 @@ def remember_completed_epoch_settings(directory: Path, trial: dict) -> None:
 
 def latest_resume_checkpoint(directory: Path):
     """Follow the trainer's checkpoint ordering and read its actual position."""
-    named, legacy = [], []
+    named = legacy = None
     if not directory.is_dir():
         return None
     for path in directory.iterdir():
-        if not path.is_dir() or (path / "nn-export-pending-or-invalid.txt").exists():
+        numbered = re.fullmatch(r"[0-9]+", path.name)
+        if not numbered and not re.fullmatch(r"[0-9]{4,}-[0-9]{4,}sb", path.name):
             continue
         position = checkpoint_metadata_position(path)
         if position is None:
             continue
-        match = re.fullmatch(r"([0-9]{4,})-([0-9]{4,})sb", path.name)
-        if match:
-            named.append((position, path))
-        elif path.name.isdigit():
-            legacy.append((int(path.name), position, path))
-    candidates = [max(named, default=(None, None))] if named else []
-    if legacy:
-        _, position, path = max(legacy)
-        candidates.append((position, path))
-    if not candidates:
-        return None
-    position, path = max(candidates, key=lambda item: item[0])
-    return path, position
+        # Rust max_by_key keeps the last equal item. It selects the highest
+        # legacy sequence number first, then compares its log to named saves.
+        if numbered:
+            number = int(path.name)
+            if number <= 2**64 - 1 and (legacy is None or number >= legacy[0]):
+                legacy = number, path, position
+        elif named is None or position >= named[1]:
+            named = path, position
+    if legacy is not None and (named is None or legacy[2] >= named[1]):
+        return legacy[1], legacy[2]
+    return named
 
 
 def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
@@ -973,6 +961,8 @@ def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
     if checkpoint is None:
         return
     path, _ = checkpoint
+    if path.name.isdigit():
+        raise ValueError(f"{path}: SFNNv20 requires an epoch-superbatch checkpoint directory")
     for key, legacy, default in (("optimizer", "radam", "ranger"), ("loss", "bce", "bce")):
         try:
             saved = (path / f"sfnn2-{key}.txt").read_text(encoding="utf-8").strip()

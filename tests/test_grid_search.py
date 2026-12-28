@@ -1326,7 +1326,7 @@ class GridSearchTests(unittest.TestCase):
     def test_sfnnv20_resume_without_cycle_or_identity_files(self):
         settings = {**self.common, "arch": "SFNN2_halfkahm2_1024_16_32_k3k3_progress8",
                     "optimizer": "radam"}
-        self.checkpoint(self.output)
+        self.checkpoint(self.output, "0001-0004sb")
         grid.check_sfnnv20_resume(self.output, settings)
         with self.assertRaisesRegex(ValueError, "one-cycle"):
             grid.check_sfnnv20_resume(self.output, {**settings, "lr_schedule": "one-cycle"})
@@ -1446,6 +1446,29 @@ class GridSearchTests(unittest.TestCase):
         (cp / "dataloader_pos.txt").write_text("invalid")
         self.assertFalse(grid.is_complete(directory, trial, state))
 
+    def test_named_checkpoint_requires_matching_teacher_cursor_and_log(self):
+        cp = self.checkpoint(self.output, "0002-0004sb")
+        row = self.metrics(epoch=2, checkpoint=cp.name)
+        for name, bad in (("dataloader_pos.txt", "123,bad"), ("learn.log", "truncated")):
+            with self.subTest(file=name):
+                original = (cp / name).read_bytes()
+                (cp / name).write_text(bad)
+                self.assertFalse(grid.checkpoint_path(self.output, row))
+                self.assertFalse(grid.has_resume_checkpoint(self.output))
+                with self.assertRaisesRegex(ValueError, "invalid metadata"):
+                    grid.reject_interrupted_checkpoint_export(self.output)
+                (cp / name).write_bytes(original)
+        self.assertTrue(grid.has_resume_checkpoint(self.output))
+
+    def test_native_checkpoint_tie_prefers_last_legacy_candidate(self):
+        self.checkpoint(self.output, "0002-0004sb")
+        legacy = self.checkpoint(self.output, "0002")
+        self.assertEqual(grid.latest_resume_checkpoint(self.output), (legacy, (2, 4)))
+        with self.assertRaisesRegex(ValueError, "epoch-superbatch"):
+            grid.check_sfnnv20_resume(self.output, {"arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"})
+        later = self.checkpoint(self.output, "0003-0001sb")
+        self.assertEqual(grid.latest_resume_checkpoint(self.output), (later, (3, 1)))
+
     def test_failed_run_even_with_final_save_not_skipped(self):
         plan = self.plan()
         trial = plan["trials"][0]
@@ -1512,11 +1535,12 @@ class GridSearchTests(unittest.TestCase):
         grid.atomic_json(self.output / grid.MANIFEST, plan)
         for t in plan["trials"]:
             directory = grid.trial_dir(self.output, t)
-            cp = self.checkpoint(directory, "0002")
-            if t["settings"]["arch"].startswith("SFNNv20_"):
+            is_v20 = t["settings"]["arch"].startswith("SFNNv20_")
+            cp = self.checkpoint(directory, "0002-0004sb" if is_v20 else "0002")
+            if is_v20:
                 (cp / "sfnn2-optimizer.txt").write_text(t["settings"].get("optimizer", "ranger"))
                 (cp / "sfnn2-loss.txt").write_text(t["settings"].get("loss", "bce"))
-            self.summary(directory, [self.metrics(epoch=1), self.metrics(epoch=2, checkpoint="0002")])
+            self.summary(directory, [self.metrics(epoch=1), self.metrics(epoch=2, checkpoint=cp.name)])
             grid.atomic_json(directory / "bulletou-settings.json", t["settings"])
             grid.atomic_json(directory / "grid-state.json", {"status": "done", "elapsed_seconds": 3.0})
         return argv, plan
