@@ -4605,8 +4605,12 @@ fn production_resume_start(args: &Args) -> (usize, usize, bool) {
         .and_then(|settings| settings.get("teacher").and_then(|v| epoch_setting_value(v, epoch.max(1)).ok())
             .and_then(|v| v.as_str()).map(str::to_owned))
         .unwrap_or_else(|| args.teacher.clone());
-    let teacher_changed = read_latest_saved_teacher(&output)
-        .is_some_and(|prev| prev.trim() != resolve_teacher_for_log(&saved_epoch_teacher).trim());
+    // SFNNv20 checks canonical files, sizes, timestamps and grouping against
+    // the saved cursor before training. An equivalent spelling in learn.log
+    // must not skip the rest of the epoch or reset its LR position.
+    let teacher_changed = !matches!(args.train_arch(), Some(TrainArch::Sfnn2(_)))
+        && read_latest_saved_teacher(&output)
+            .is_some_and(|prev| prev.trim() != resolve_teacher_for_log(&saved_epoch_teacher).trim());
     let epoch_sbs = configured_epoch_superbatches(args, epoch);
     let saved_sbs = latest_complete_checkpoint_dir_raw(&output)
         .and_then(|dir| saved_epoch_superbatches(&dir, epoch)).unwrap_or(epoch_sbs);
@@ -33190,6 +33194,44 @@ mod tests {
         for step in 0..8 {
             assert_eq!(resumed.progress_for_step(step + 1), full.progress_for_step(22 + step + 1));
             assert_eq!(resumed.lr_for_step(&active, step, 64), full.lr_for_step(&active, 22 + step, 64));
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnnv20_teacher_alias_resumes_inside_epoch_before_switch() {
+        let tmp = std::env::temp_dir().join(format!("bulletou-alias-{}", std::process::id()));
+        let dir = tmp.join("0002-0003sb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = tmp.join("a.bin");
+        let b = tmp.join("b.bin");
+        for path in [&a, &b] { std::fs::write(path, [0u8; 40]).unwrap(); }
+        let alias = tmp.join(".").join("a.bin");
+        for (old, new) in [
+            (a.display().to_string(), alias.display().to_string()),
+            (serde_json::json!([a, b]).to_string(), serde_json::json!([alias, b]).to_string()),
+        ] {
+            assert_ne!(old, new);
+            assert_eq!(std::fs::canonicalize(&a).unwrap(), std::fs::canonicalize(&alias).unwrap());
+            std::fs::write(dir.join("state.bin"), b"state").unwrap();
+            std::fs::write(dir.join("dataloader_pos.txt"), "40,0").unwrap();
+            std::fs::write(dir.join("learn.log"), format!(
+                "{LEARN_LOG_HEADER}\nSFNN,2,3,2,-,-,-,-,0.1,0.01,1,640,{}\n", csv_escape(&old))).unwrap();
+            let mut args = Args::try_parse_from([
+                "bulletou", "--arch", "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+                "--teacher", &new, "--batch-size", "16", "--positions-per-superbatch", "32",
+                "--superbatches", "8", "--max-epochs", "3", "--resume", "--output", tmp.to_str().unwrap(),
+            ]).unwrap();
+            args.epoch_settings_json = Some(serde_json::json!({
+                "teacher": {"epoch1":new, "epoch3":"next.bin"}
+            }).to_string());
+            assert_eq!(read_latest_saved_teacher(&tmp), Some(old));
+            assert_eq!(production_resume_start(&args), (2, 4, true));
+            let schedule = cuda_cpp_run_schedule(&args).unwrap();
+            assert_eq!(schedule.lr_position_offset, 96);
+            assert_eq!(schedule.total_steps, 26);
+            assert_eq!(schedule.chunks[0].epoch, 2);
         }
         std::fs::remove_dir_all(tmp).unwrap();
     }
