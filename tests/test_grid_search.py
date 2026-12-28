@@ -722,6 +722,23 @@ class GridSearchTests(unittest.TestCase):
         # No monitor remains to race the final writer after leaving the context.
         self.assertEqual(self.csv_rows(path)[0]["test_value_accuracy"], "0.63")
 
+    def test_live_summary_clears_historical_epoch_after_rollback(self):
+        plan = self.plan()
+        trial = plan["trials"][0]
+        directory = grid.trial_dir(self.output, trial)
+        self.summary(directory, [self.metrics(epoch=1)])
+        grid.remember_completed_epoch_settings(directory, trial)
+        trial["settings"]["superbatches"] = 8
+        path = self.output / "grid_summary.csv"
+        grid.write_summary(self.output, plan, path)
+        self.assertEqual(self.csv_rows(path)[0]["test_value_accuracy"], "0.63")
+        with redirect_stdout(io.StringIO()):
+            with grid.live_summary_updates(self.output, plan, path, trial, interval=.01):
+                self.summary(directory, [self.metrics(epoch=1, sb=2)])
+                self.wait_until(lambda: self.csv_rows(path)[0]["test_value_accuracy"] == "")
+                self.summary(directory, [self.metrics(epoch=1, sb=8)])
+                self.wait_until(lambda: self.csv_rows(path)[0]["status"] == "done")
+
     def test_gptq_metrics_follow_exact_checkpoint_and_update_live(self):
         plan = self.plan()
         trial = plan["trials"][0]
@@ -741,6 +758,10 @@ class GridSearchTests(unittest.TestCase):
                 row = self.csv_rows(path)[0]
                 self.assertEqual((row["gptq_qloss"], row["gptq_mode"], row["gptq_positions"]),
                                  ("0.667", "cpu-exact", "1000"))
+                (cp / "nn-gptq.bin").unlink()
+                self.wait_until(lambda: self.csv_rows(path)[0]["gptq_qacc"] == "")
+                (cp / "nn-gptq.bin").write_bytes(b"network")
+                self.wait_until(lambda: self.csv_rows(path)[0]["gptq_qacc"] == "0.645")
                 grid.atomic_json(cp / "gptq-validation.json", {**data, "superbatch": 3})
                 self.wait_until(lambda: self.csv_rows(path)[0]["gptq_qacc"] == "")
                 grid.atomic_json(cp / "gptq-validation.json", {**data, "gptq_qacc": "nan"})

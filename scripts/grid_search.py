@@ -719,12 +719,14 @@ def gptq_summary_signature(directory: Path, rows: list[dict]) -> tuple:
     for row in rows:
         checkpoint = checkpoint_path(directory, row)
         if checkpoint:
-            path = Path(checkpoint) / "gptq-validation.json"
-            try:
-                info = path.stat()
-                values.append((str(path), info.st_mtime_ns, info.st_size))
-            except FileNotFoundError:
-                pass
+            values.append(checkpoint)
+            for name in ("gptq-validation.json", "nn-gptq.bin"):
+                path = Path(checkpoint) / name
+                try:
+                    info = path.stat()
+                    values.append((str(path), info.st_mtime_ns, info.st_size))
+                except FileNotFoundError:
+                    pass
     return tuple(values)
 
 
@@ -1228,9 +1230,16 @@ def live_summary_updates(root: Path, plan: dict, path: Path, trial: dict, *, int
     directory = trial_dir(root, trial)
 
     def closed_rows(rows):
-        return [r for r in rows if int(r["superbatch"]) == (
-            trial["settings"].get("warmup_sb", 0) if int(r["epoch"]) == 0 else
-            resolve_epoch_settings(trial["settings"], int(r["epoch"]))["superbatches"])]
+        closed = []
+        # log_rows sorts by epoch and SB. Match summarize's historical settings
+        # and final-row check, even after the run changes its epoch lengths.
+        for epoch, epoch_rows in itertools.groupby(rows, key=lambda r: int(r["epoch"])):
+            group = list(epoch_rows)
+            settings = resolve_epoch_settings(epoch_settings(trial, epoch, group), epoch, historical=True)
+            end = settings.get("warmup_sb", 0) if epoch == 0 else settings["superbatches"]
+            if int(group[-1]["superbatch"]) == end:
+                closed.append(group[-1])
+        return closed
 
     initial_closed = closed_rows(log_rows(directory))
     previous = (initial_closed, gptq_summary_signature(directory, initial_closed))
@@ -1243,13 +1252,14 @@ def live_summary_updates(root: Path, plan: dict, path: Path, trial: dict, *, int
                 rows = log_rows(directory, live=True)
                 closed = closed_rows(rows)
                 signature = (closed, gptq_summary_signature(directory, closed))
-                if not closed or signature == previous:
+                if signature == previous:
                     continue
                 # Use the same complete snapshot for detection and aggregation.
                 write_summary(root, plan, path, trial_rows={trial["id"]: rows})
                 previous = signature
                 warned = None
-                print(f"[SUMMARY] trial={trial['id']} completed_epoch={closed[-1]['epoch']} updated: {path}", flush=True)
+                completed = closed[-1]["epoch"] if closed else "none"
+                print(f"[SUMMARY] trial={trial['id']} completed_epoch={completed} updated: {path}", flush=True)
             except (OSError, ValueError, csv.Error) as exc:
                 message = str(exc)
                 if message != warned:
