@@ -2883,25 +2883,33 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
-    fn packed_gather_fp32_tiles_preserve_piece_and_partial_threat_columns() {
+    fn packed_gather_preserves_piece_and_partial_threat_columns_in_both_precisions() {
+        for half_gradients in [false, true] {
+            check_gather_columns(half_gradients);
+        }
+    }
+
+    fn check_gather_columns(half_gradients: bool) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 2, width: 384, threat_width: 128,
             piece_rows: 2, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 384]).unwrap();
-        r.set_half_gradients(false);
+        r.set_half_gradients(half_gradients);
         let first = [0, 2].repeat(s.batch);
         let second = [1, 2].repeat(s.batch);
         // Exact binary fractions give a distinct sum for each column, even
         // across the 64-column tile boundaries and between perspectives.
-        let row: Vec<_> = (1..=s.width).map(|i| i as f32 / 65536.).collect();
+        // Keep scaled gradients below the FP16 limit (384 * 4096 / 32).
+        let divisor = if half_gradients { 32. } else { 1. };
+        let row: Vec<_> = (1..=s.width).map(|i| i as f32 / (65536. * divisor)).collect();
         let dy = F32Buffer::from_host(&ctx, &row.repeat(s.batch)).unwrap();
         r.forward(&ctx, &first, &second).unwrap();
         let (grad, _) = r.backward(&ctx, &dy).unwrap();
         let values = grad.download(&ctx).unwrap();
         let half = s.width / 2;
         for i in 0..s.width {
-            let first_sum = (1 + i % half) as f32 * 0.25;
-            let second_sum = (1 + i % half + half) as f32 * 0.25;
+            let first_sum = (1 + i % half) as f32 * 0.25 / divisor;
+            let second_sum = (1 + i % half + half) as f32 * 0.25 / divisor;
             assert_eq!(values[i], first_sum);
             assert_eq!(values[s.width + i], second_sum);
             if i % half < s.threat_width / 2 {
