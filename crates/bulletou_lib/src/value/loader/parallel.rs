@@ -8,7 +8,9 @@ const BLOCK: usize = 524288; // 20 MiB, eight batches at 65536 records
 
 #[derive(Clone)]
 pub(crate) struct PsvStream {
-    single: RawPrefetchDataLoader<Direct>,
+    files: Vec<String>,
+    prefetch: bool,
+    total: usize,
     lanes: Vec<Direct>,
     layout: Vec<Lane>,
     // DataLoader::map_chunks has no error return. Publish the error before
@@ -23,21 +25,23 @@ fn direct(files: &[String], once: bool) -> Direct {
 
 impl PsvStream {
     pub(crate) fn new(groups: Vec<Vec<String>>, once: bool, prefetch: bool) -> Result<Self, String> {
-        let lanes = if groups.len() > 1 { groups.iter().map(|g| direct(g, once)).collect() } else { Vec::new() };
-        let files = groups.into_iter().flatten().collect::<Vec<_>>();
-        let single = RawPrefetchDataLoader::new(direct(&files, once), prefetch).with_slots(5);
+        let lanes: Vec<_> = groups.iter().map(|g| direct(g, once)).collect();
+        let files = groups.into_iter().flatten().collect();
         let layout = lanes.iter().map(Lane::new).collect::<Result<Vec<_>, _>>()?;
-        Ok(Self { single, lanes, layout, error: Arc::default(), once })
+        let total = layout.iter().try_fold(0usize, |n, lane| n.checked_add(lane.total))
+            .filter(|n| n.checked_mul(size_of::<Record>()).is_some())
+            .ok_or("PSV teacher byte count overflow")?;
+        if total == 0 { return Err("PSV teacher contains no records".into()); }
+        Ok(Self { files, prefetch, total, lanes, layout, error: Arc::default(), once })
     }
 
-    pub(crate) fn parallel_records(&self) -> Option<u64> {
-        (!self.layout.is_empty()).then(|| self.layout.iter().map(|l| l.total as u64).sum())
+    pub(crate) fn records(&self) -> u64 {
+        self.total as u64
     }
 
     fn parallel(&self, start: usize, block: usize, mut emit: impl FnMut(&[Record]) -> bool) -> Result<(), String> {
         let mut lanes = self.layout.clone();
-        let total: usize = lanes.iter().map(|l| l.total).sum();
-        let mut skip = start % total;
+        let mut skip = start % self.total;
         // Replay only block lengths, never the preceding records. Re-read the
         // partial block so the next boundary stays identical after resume.
         while skip > 0 {
@@ -123,14 +127,16 @@ struct Lane {
 impl Lane {
     fn new(source: &Direct) -> Result<Self, String> {
         let mut ends = Vec::new();
-        let mut total = 0;
+        let mut total = 0usize;
         for path in DataLoader::<Record>::data_file_paths(source) {
             let bytes = std::fs::metadata(path).map_err(|e| format!("failed to stat {path}: {e}"))?.len();
             if bytes % size_of::<Record>() as u64 != 0 { return Err(format!("partial record in {path}")); }
-            total += bytes as usize / size_of::<Record>();
+            let count = usize::try_from(bytes / size_of::<Record>() as u64)
+                .map_err(|_| format!("PSV record count overflow in {path}"))?;
+            total = total.checked_add(count).ok_or("PSV teacher record count overflow")?;
             ends.push(total);
         }
-        if total == 0 { return Err("empty parallel teacher stream".into()); }
+        if total == 0 { return Err("PSV teacher contains no records".into()); }
         Ok(Self { ends, total, used: 0 })
     }
 
@@ -150,16 +156,47 @@ fn next(lanes: &[Lane]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+// Keep the single-source read sizes, buffer recycling and ordering. Use the
+// same file boundaries for cursor arithmetic and I/O even after a wrap.
+#[derive(Clone)]
+struct SinglePsv {
+    source: Direct,
+    ends: Vec<usize>,
+    error: Arc<OnceLock<String>>,
+}
+
+impl DataLoader<Record> for SinglePsv {
+    fn data_file_paths(&self) -> &[String] {
+        DataLoader::<Record>::data_file_paths(&self.source)
+    }
+
+    fn map_chunks<F: FnMut(&[Record]) -> bool>(&self, start: usize, mut emit: F) {
+        let result = self.source.read_chunks(start, super::direct::DIRECT_BLOCK_BYTES, Some(&self.ends),
+            |buf, range| emit(&buf[range]));
+        if let Err(e) = result { let _ = self.error.set(e); }
+    }
+
+    fn map_recycled_chunks<F: FnMut(&mut Vec<Record>, std::ops::Range<usize>) -> bool>(&self, start: usize, emit: F) {
+        let result = self.source.read_chunks(start, super::direct::PREFETCH_BLOCK_BYTES, Some(&self.ends), emit);
+        if let Err(e) = result { let _ = self.error.set(e); }
+    }
+}
+
 impl DataLoader<Record> for PsvStream {
     fn data_file_paths(&self) -> &[String] {
-        DataLoader::<Record>::data_file_paths(&self.single)
+        &self.files
     }
     fn count_positions(&self) -> Option<u64> {
-        self.parallel_records().or_else(|| DataLoader::<Record>::count_positions(&self.single))
+        Some(self.records())
     }
     fn map_chunks<F: FnMut(&[Record]) -> bool>(&self, start: usize, emit: F) {
-        if self.lanes.is_empty() {
-            self.single.map_chunks(start, emit);
+        if self.lanes.len() == 1 {
+            let single = SinglePsv {
+                source: self.lanes[0].clone(),
+                ends: self.layout[0].ends.clone(),
+                error: self.error.clone(),
+            };
+            RawPrefetchDataLoader::new(single, self.prefetch).with_slots(5).map_chunks(start, emit);
         } else if let Err(e) = self.parallel(start, BLOCK, emit) {
             let _ = self.error.set(e);
         }
@@ -170,6 +207,61 @@ impl DataLoader<Record> for PsvStream {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn single_source_checks_boundaries_and_propagates_read_errors() {
+        let root = std::env::temp_dir().join(format!("single-check-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("first.psv");
+        let b = root.join("second.psv");
+        let groups = vec![vec![a.display().to_string(), b.display().to_string()]];
+        for prefetch in [false, true] {
+            fs::write(&a, [0u8; 80]).unwrap();
+            fs::write(&b, [0u8; 160]).unwrap();
+            let loader = PsvStream::new(groups.clone(), true, prefetch).unwrap();
+            fs::write(&a, [0u8; 160]).unwrap();
+            fs::write(&b, [0u8; 80]).unwrap();
+            loader.map_chunks(3, |_| panic!("changed cursor layout must not emit"));
+            let error = loader.error.get().unwrap();
+            assert!(error.contains("size changed") && error.contains("first.psv"), "{error}");
+
+            let loader = PsvStream::new(groups.clone(), true, prefetch).unwrap();
+            fs::remove_file(&b).unwrap();
+            loader.map_chunks(4, |_| panic!("missing second file must not emit"));
+            let error = loader.error.get().unwrap();
+            assert!(error.contains("failed to stat") && error.contains("second.psv"), "{error}");
+        }
+        fs::remove_file(a).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn single_source_resume_preserves_order_with_and_without_prefetch() {
+        let root = std::env::temp_dir().join(format!("single-cursor-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("first.psv");
+        let b = root.join("second.psv");
+        let groups = vec![vec![a.display().to_string(), b.display().to_string()]];
+        let rows: Vec<_> = (0..521).map(|n| [n as u8; size_of::<Record>()]).collect();
+        fs::write(&a, rows[..517].concat()).unwrap();
+        fs::write(&b, rows[517..].concat()).unwrap();
+        for prefetch in [false, true] {
+            for start in [0, 1, 511, 512, 513, 517, 520, 521, 1045] {
+                let loader = PsvStream::new(groups.clone(), false, prefetch).unwrap();
+                assert_eq!(loader.records(), 521);
+                let mut got = Vec::new();
+                loader.map_chunks(start, |chunk| {
+                    got.extend(chunk.iter().map(|row| row.as_bytes()[0]));
+                    got.len() >= 530
+                });
+                assert_eq!(loader.error.get(), None);
+                let expected: Vec<_> = rows.iter().cycle().skip(start).take(got.len()).map(|r| r[0]).collect();
+                assert_eq!(got, expected, "prefetch={prefetch} start={start}");
+            }
+        }
+        for path in [a, b] { fs::remove_file(path).unwrap(); }
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn missing_file_stops_parallel_readers_with_original_path() {

@@ -1750,10 +1750,7 @@ where
             let loader = PsvStream::new(groups, single_epoch, config.teacher_shuffle_buffer_batches == 0)
                 .map_err(TeacherBatchError::invalid_input)?;
             let record_size = std::mem::size_of::<PackedSfenValue>();
-            let total_records = match loader.parallel_records() {
-                Some(total) => total,
-                None => total_fixed_record_teacher_records("PSV", &data_files_owned, record_size)?,
-            };
+            let total_records = loader.records();
             let read_error = loader.error.clone();
             let (loader_start_position, base_record_index) = match config.dataloader_resume_pos {
                 Some(pos) => {

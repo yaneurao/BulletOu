@@ -135,7 +135,7 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
     }
 
     fn map_chunks<F: FnMut(&[T]) -> bool>(&self, start_position: usize, mut f: F) {
-        self.read_chunks(start_position, 256 << 20, None, |buf, range| f(&buf[range])).unwrap();
+        self.read_chunks(start_position, DIRECT_BLOCK_BYTES, None, |buf, range| f(&buf[range])).unwrap();
     }
 
     fn map_recycled_chunks<F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(&self, start: usize, f: F) {
@@ -143,9 +143,11 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
     }
 }
 
+pub(super) const DIRECT_BLOCK_BYTES: usize = 256 << 20;
+
 // Preserve large, sequential OS requests. 160 MiB holds exactly 64
 // batches of 65536 PSV records and is a multiple of 2 MiB.
-const PREFETCH_BLOCK_BYTES: usize = 160 << 20;
+pub(super) const PREFETCH_BLOCK_BYTES: usize = 160 << 20;
 
 impl DirectSequentialDataLoader {
     pub(super) fn read_chunks<T: CanBeDirectlySequentiallyLoaded, F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(
