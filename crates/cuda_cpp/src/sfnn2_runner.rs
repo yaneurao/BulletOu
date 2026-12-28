@@ -877,7 +877,9 @@ impl Runner {
         let selected = draw.is_some_and(|d| d.selected());
         drop(packed_rows);
         if let Some(packed) = &self.packed_ft {
-            packed.borrow_mut().backward_selected(ctx, ft_gradient, selected)?;
+            let mut ft = packed.borrow_mut();
+            let masked = packed_update.is_some_and(|(p, groups)| ft.fused_norm(p, groups, adamw, norm_rate));
+            ft.backward_selected(ctx, ft_gradient, selected, masked)?;
         } else { sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,

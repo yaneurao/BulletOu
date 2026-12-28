@@ -10834,7 +10834,7 @@ template<bool Half, bool Masked, bool Windowed>
 __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
     const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
     float lr, float step, int denom, float decay, float beta1, float beta2, float eps,
-    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows, FtWindowUpdate win) {
+    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows, FtWindowUpdate win, bool retain_grad) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     unsigned col = i % stride;
@@ -10870,7 +10870,7 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
     }
     const float4 old_m = moment, old_v = velocity;
     const float4 zero = make_float4(0.f,0.f,0.f,0.f);
-    if (sfnn2_changed(g, zero)) grad[i] = zero;
+    if (!retain_grad && sfnn2_changed(g, zero)) grad[i] = zero;
     const auto update = [&](float& weight, float factor, float gradient, float& mt, float& vt) {
         weight = __fmul_rn(weight, factor);
         if constexpr (Windowed) {
@@ -10942,7 +10942,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     BulletOuCudaCppF32Buffer* velocity, BulletOuCudaCppF32Buffer* slow,
     BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width,
     BulletOuCudaCppI32Buffer* live_moments, BulletOuCudaCppI32Buffer* active_rows, size_t row_start,
-    const FtWindowUpdate* window, BulletOuCudaCppF32Buffer* products) {
+    const FtWindowUpdate* window, BulletOuCudaCppF32Buffer* products, int retain_grad) {
     if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
         return fail_message("invalid optimizer range or unsupported norm loss");
     if (validate_buffer(ctx, gradients, total, "range gradients") ||
@@ -10994,7 +10994,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
                 beta1,beta2,epsilon,min_weight,max_weight,do_lookahead,lookahead_alpha,clip_after_lookahead,
                 half ? h.clipped : nullptr,
                 live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr,
-                active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{});
+                active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{}, retain_grad && active_rows && !window);
         };
         const auto launch = [&](auto hp, auto masked) {
             if (window) run(hp,masked,std::true_type{});

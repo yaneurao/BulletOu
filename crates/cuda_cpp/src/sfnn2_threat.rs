@@ -120,7 +120,7 @@ unsafe extern "C" {
         ratio: f32, seed: u64, step: u64, half_grad: i32, first: *mut ffi::BulletOuCudaCppF32Buffer,
         second: *mut ffi::BulletOuCudaCppF32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, pieces: usize, tw: usize, ek: usize, gathered: *mut i32, bytes: i32,
-        active_rows: *mut ffi::BulletOuCudaCppI32Buffer, accumulate: i32, from_l1: i32) -> i32;
+        active_rows: *mut ffi::BulletOuCudaCppI32Buffer, accumulate: i32, from_l1: i32, clear_if_unpaired: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -219,6 +219,7 @@ pub struct PackedFtRunner {
     pub(super) sample_from_l1: bool,
     window: FtWindow,
     gradients_cleared: bool,
+    masked_gradients: bool,
     optimizer_step: u64,
     optimizer_kind: Option<PackedFtOptimizerKind>,
 }
@@ -408,7 +409,7 @@ impl PackedFtRunner {
             byte_pre: false, clipped_cache: None,
             half_forward: std::env::var("BULLETOU_FT_FORWARD_FP16").as_deref() == Ok("1"),
             sampling: None, half_counts: [0; 2], last_active: shape.active,
-            ready: false, gradient_ready: false, gradients_cleared: false, sample_from_l1: false, window: FtWindow { interval: 1, ..Default::default() }, optimizer_step: 0, optimizer_kind: None,
+            ready: false, gradient_ready: false, gradients_cleared: false, masked_gradients: false, sample_from_l1: false, window: FtWindow { interval: 1, ..Default::default() }, optimizer_step: 0, optimizer_kind: None,
         })
     }
 
@@ -793,19 +794,26 @@ impl PackedFtRunner {
 
     /// Clears and computes packed weight/bias gradients for the latest forward.
     pub fn backward(&mut self, ctx: &Context, upstream: &F32Buffer) -> Result<(&F32Buffer, &F32Buffer)> {
-        self.backward_selected(ctx, upstream, false)
+        self.backward_selected(ctx, upstream, false, false)?;
+        Ok((&self.gradients, &self.bias_gradient))
     }
 
-    pub(super) fn backward_selected(&mut self, ctx: &Context, upstream: &F32Buffer, selected: bool)
-        -> Result<(&F32Buffer, &F32Buffer)> {
+    pub(super) fn fused_norm(&self, params: RangerUpdateParams, groups: PackedFtOptimizerGroups, adamw: bool, rate: f32) -> bool {
+        rate != 0.0 && self.shape.width % 8 == 0 && self.shape.threat_width % 8 == 0
+            && !adamw && params.sgd_momentum.is_none()
+            && [groups.piece_lr_mult, groups.threat_lr_mult, 1.0].iter().all(|m| params.radam.learning_rate * m > 0.0)
+            && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none()
+    }
+
+    pub(super) fn backward_selected(&mut self, ctx: &Context, upstream: &F32Buffer, selected: bool,
+        masked_update: bool) -> Result<()> {
         if !self.ready { return Err(CudaCppError::message("packed Threat FT backward requires a forward")); }
         self.ready = false;
         self.gradient_ready = false;
         // The optimizer zeros each updated range. A failed or abandoned
         // backward must still clear the buffer on its next use.
-        if !std::mem::take(&mut self.gradients_cleared) {
-            self.gradients.fill(ctx, 0.0)?;
-        }
+        let dirty = !std::mem::take(&mut self.gradients_cleared);
+        self.masked_gradients = false;
         self.bias_gradient.fill(ctx, 0.0)?;
         let fused = self.sampling.is_some() && (self.sample_from_l1 ||
             matches!(self.shape.width, 1024 | 1536 | 2048 | 2304)
@@ -829,6 +837,11 @@ impl PackedFtRunner {
                 self.active_rows = Some(I32Buffer::new(ctx, shape.piece_rows + 216720 + shape.ek_rows)?);
             }
         } else { self.active_rows = None; }
+        // Private training only: paired gather overwrites every active row.
+        // Both the shared reduction and the optimizer must ignore inactive rows.
+        let reuse = masked_update && self.window.interval == 1 && gather_samples && self.active_rows.is_some()
+            && self.half_gradients && fused && std::env::var_os("BULLETOU_FT_CLEAR_REFERENCE").is_none();
+        if dirty && !reuse { self.gradients.fill(ctx, 0.0)?; }
         let sampled = if let Some((ratio, seed, factors, search)) = &self.sampling {
             let step = self.optimizer_step.checked_add(1).ok_or_else(|| CudaCppError::message("FT sampling step overflow"))?;
             check(unsafe { bulletou_sfnn2_sample_ft_gradients(ctx.as_ptr(), self.first_gradient.as_ptr(),
@@ -839,7 +852,8 @@ impl PackedFtRunner {
                 self.second.as_ptr(), upstream.as_ptr(),
                 if gather_samples { self.gradients.as_ptr() } else { std::ptr::null_mut() },
                 shape.piece_rows, shape.threat_width, shape.ek_rows, &mut gathered, i32::from(self.byte_pre),
-                self.active_rows.as_ref().map_or(std::ptr::null_mut(), I32Buffer::as_ptr), i32::from(self.window.steps != 0), if selected { 2 } else { i32::from(self.sample_from_l1) }) })?;
+                self.active_rows.as_ref().map_or(std::ptr::null_mut(), I32Buffer::as_ptr), i32::from(self.window.steps != 0), if selected { 2 } else { i32::from(self.sample_from_l1) },
+                i32::from(dirty && reuse)) })?;
             true
         } else { false };
         if gathered == 0 {
@@ -850,8 +864,9 @@ impl PackedFtRunner {
                 shape, self.half_gradients && !sampled, true, true, !sampled, self.active_rows.as_ref(), direct.then_some((&self.second, upstream, 1, self.byte_pre)))?;
         }
         if self.window.interval == 1 { self.reduce_shared(ctx)?; }
+        self.masked_gradients = reuse && gathered == 2;
         self.gradient_ready = true;
-        Ok((&self.gradients, &self.bias_gradient))
+        Ok(())
     }
 
     fn reduce_shared(&self, ctx: &Context) -> Result<()> {
@@ -952,10 +967,10 @@ impl PackedFtRunner {
             || params.should_lookahead()? || params.radam.step % self.window.interval == 0;
         let windowed = self.window.steps != 0 || !close;
         if self.window.interval > 1 && close { self.reduce_shared(ctx)?; }
-        let fused = windowed || rate != 0.0 && s.width % 8 == 0 && s.threat_width % 8 == 0
-            && !adamw && params.sgd_momentum.is_none()
-            && ranges.iter().all(|&(_, _, mult, _)| params.radam.learning_rate * mult > 0.0)
-            && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none();
+        let fused = windowed || self.fused_norm(params, groups, adamw, rate);
+        if self.masked_gradients && (!fused || self.active_rows.is_none() || self.window.interval != 1) {
+            return Err(CudaCppError::message("masked FT gradients require a masked update"));
+        }
         // A dropped or partially failed update must not leave stale bits.
         // Unaligned ranges always take the ordinary path for this fixed shape.
         let mut live = self.live_moments.take();
@@ -1000,7 +1015,7 @@ impl PackedFtRunner {
                 slow_params: &self.weight_optimizer.slow_params,
             }, self.half_moments.as_ref(), adamw, start, end - start, stride, s.width,
                 live.as_ref().filter(|_| start % 128 == 0 && end % 128 == 0), active,
-                coefficients.as_ref().zip(self.window.products.as_ref()))?;
+                coefficients.as_ref().zip(self.window.products.as_ref()), self.masked_gradients)?;
         }
         let mut bias_params = params;
         bias_params.radam.decay = 0.0;
@@ -1011,7 +1026,7 @@ impl PackedFtRunner {
         }, None, adamw)?;
         if close { self.window.steps = 0; }
         self.live_moments = live;
-        self.gradients_cleared = true;
+        self.gradients_cleared = !self.masked_gradients;
         self.optimizer_step = params.radam.step;
         self.optimizer_kind = Some(kind);
         Ok(())
@@ -1601,7 +1616,7 @@ mod tests {
             let ib = I32Buffer::from_host(&ctx,&vec![0;batch]).unwrap();
             check(unsafe { bulletou_sfnn2_sample_ft_gradients(ctx.as_ptr(),a.as_ptr(),b.as_ptr(),
                 bias.as_ptr(),factors.as_ptr(),state.as_ptr(),ia.as_ptr(),ib.as_ptr(),batch,width,1,0.5,42,3,half,
-                if fused { first.as_ptr() } else { std::ptr::null_mut() },second.as_ptr(),upstream.as_ptr(), std::ptr::null_mut(), 0, 0, 0, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0) }).unwrap();
+                if fused { first.as_ptr() } else { std::ptr::null_mut() },second.as_ptr(),upstream.as_ptr(), std::ptr::null_mut(), 0, 0, 0, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0, 0) }).unwrap();
             (factors.download(&ctx).unwrap(),a.download(&ctx).unwrap(),b.download(&ctx).unwrap(),bias.download(&ctx).unwrap())
         };
         for half in [0,1] {
@@ -2599,7 +2614,7 @@ mod tests {
                 let ib = I32Buffer::from_host(&ctx, &vec![0; batch * active]).unwrap();
                 check(unsafe { bulletou_sfnn2_sample_ft_gradients(ctx.as_ptr(), a.as_ptr(), b.as_ptr(),
                     bias.as_ptr(), factors.as_ptr(), state.as_ptr(), ia.as_ptr(), ib.as_ptr(),
-                    batch, width, active, 0.5, 42, step, i32::from(half), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0) }).unwrap();
+                    batch, width, active, 0.5, 42, step, i32::from(half), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0, 0) }).unwrap();
                 let factors = factors.download(&ctx).unwrap();
                 let indices = ia.download(&ctx).unwrap();
                 assert_eq!(indices, ib.download(&ctx).unwrap());
@@ -2667,6 +2682,51 @@ mod tests {
                 }
                 old = weights;
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn paired_gradient_reuse_is_safe_across_inactive_rows_and_unpaired_fallback() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 32768, active: 256, width: 1024, threat_width: 8,
+            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+            physical_decay: 0., shared_decay: 0. };
+        let dy = F32Buffer::from_host(&ctx, &vec![1.0 / 65536.0; s.batch * s.width]).unwrap();
+        let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.25; 1024]).unwrap();
+        let mut reference = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.25; 1024]).unwrap();
+        for runner in [&mut ft, &mut reference] {
+            runner.set_half_gradients(true);
+            runner.set_half_moments(&ctx, true).unwrap();
+            runner.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
+        }
+        ft.gradients.fill(&ctx, f32::NAN).unwrap();
+        for (index, active) in [2, 2, 256, 2, 2, 2, 2].into_iter().enumerate() {
+            let piece = index % 2;
+            let mut row = vec![-1; active];
+            row[..2].copy_from_slice(&[piece as i32, (16+piece) as i32]);
+            let rows = row.repeat(s.batch);
+            unsafe { ft.forward_validated_packed24(&ctx,&rows,&rows,active,None,false,None,false,false) }.unwrap();
+            // A stride of 256 no longer leaves enough space to pair the views.
+            // The last iteration returns gradients through the public API.
+            if index == 6 { ft.backward(&ctx, &dy).unwrap(); }
+            else { ft.backward_selected(&ctx, &dy, false, true).unwrap(); }
+            let grad = ft.gradients.download(&ctx).unwrap();
+            assert!(grad[piece*s.width] > 0.);
+            if active == 256 || index == 6 {
+                assert!(!ft.masked_gradients);
+                assert_eq!(grad[(1-piece)*s.width], 0.);
+                assert!(grad.iter().all(|x| x.is_finite()));
+            }
+            if index == 0 && ft.masked_gradients { assert!(grad[s.width].is_nan()); }
+            let params = RangerUpdateParams { radam: RAdamUpdateParams {
+                step: (index+1) as _, learning_rate: 0.0005, ..Default::default() }, ..Default::default() };
+            ft.step_with_norm(&ctx, params, groups, false, 0.0001, None).unwrap();
+            unsafe { reference.forward_validated_packed24(&ctx,&rows,&rows,active,None,false,None,false,false) }.unwrap();
+            reference.backward(&ctx, &dy).unwrap();
+            reference.step_with_norm(&ctx, params, groups, false, 0.0001, None).unwrap();
+            assert!(ft.snapshot(&ctx).unwrap() == reference.snapshot(&ctx).unwrap(), "update {}", index + 1);
         }
     }
 
@@ -3274,7 +3334,7 @@ mod tests {
         let ib = I32Buffer::from_host(&ctx, &vec![0; batch]).unwrap();
         check(unsafe { bulletou_sfnn2_sample_ft_gradients(ctx.as_ptr(), a.as_ptr(), b.as_ptr(),
             bias.as_ptr(), factors.as_ptr(), state.as_ptr(), ia.as_ptr(), ib.as_ptr(),
-            batch, width, 1, 0.5, 42, 1, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0) }).unwrap();
+            batch, width, 1, 0.5, 42, 1, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0, 0) }).unwrap();
         let factors = factors.download(&ctx).unwrap();
         let low: Vec<_> = factors[..batch/2].iter().copied().filter(|&v| v != 0.0).collect();
         let high: Vec<_> = factors[batch/2..].iter().copied().filter(|&v| v != 0.0).collect();

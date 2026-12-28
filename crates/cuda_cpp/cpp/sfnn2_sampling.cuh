@@ -439,7 +439,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
     BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered, int bytes,
-    BulletOuCudaCppI32Buffer* active_rows, int accumulate, int from_l1) {
+    BulletOuCudaCppI32Buffer* active_rows, int accumulate, int from_l1, int clear_if_unpaired) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -467,6 +467,14 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             if (available < (batch*active+4*rows)*sizeof(int)+512ULL*1024*1024) gather=false;
         }
         if (gather && ensure_sfnn_inverse_index_scratch(ctx,rows,(paired ? 2 : 1)*batch*active,(rows+1023)/1024)) return -1;
+    }
+    // Paired gather overwrites the union of both views. Separate views
+    // or scatter can read the previous contents, including on OOM fallback.
+    if (clear_if_unpaired && !paired) {
+        if (!gradients || accumulate || validate_buffer(ctx,gradients,1,"FT gradient fallback"))
+            return fail_message("invalid FT gradient fallback");
+        const auto err = cudaMemsetAsync(gradients->ptr, 0, gradients->len*sizeof(float), ctx->stream);
+        if (err != cudaSuccess) return fail("clear FT gradients before unpaired fallback",err);
     }
     const bool defer_half = !from_l1 && gather && pack_half && bytes && ratio <= 0.25f;
     const bool defer_fp32 = !from_l1 && gather && first && bytes && !half_grad && ratio <= 0.5f;
@@ -564,7 +572,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             if (check_kernel_launch("pair sampled FT indices") ||
                 gather_sampled_ft(ctx,indices,a->ptr,gradients->ptr,paired_factors,batch,active,width,tw,pieces,ek,
                     true,!accumulate,rows,true,reinterpret_cast<int2*>(indices))) return -1;
-            *gathered = 1;
+            *gathered = 2; // Paired: all active rows were written in one pass.
             return ok();
         }
         if (defer_half)
