@@ -159,9 +159,14 @@ __device__ __forceinline__ float ft_pre_value(const float* storage, size_t i, bo
     return bytes ? reinterpret_cast<const unsigned char*>(storage)[i] / 256.f : storage[i];
 }
 
-// Use the same derivative and rounding in the norm pass and the retained-row pass.
-__device__ __forceinline__ float2 sampled_derivative(float x, float y, float g) {
+// Share the derivative between norm, retained-row and full-batch passes.
+__device__ __forceinline__ float2 ft_pre_derivative(const float* src, unsigned i, unsigned half, float g, bool bytes) {
     constexpr float cap = 255.f/256.f;
+    const float x = ft_pre_value(src,i,bytes), y = ft_pre_value(src,i+half,bytes);
+    // Bytes decode exactly into [0, cap]. Only the differentiated input
+    // needs the strict interior test; its partner is already clamped.
+    if (bytes) return make_float2(x > 0.f && x < cap ? g*y : 0.f,
+                                  y > 0.f && y < cap ? g*x : 0.f);
     if (!isfinite(x) || !isfinite(y)) return make_float2(NAN,NAN);
     return make_float2((x > 0.f && x < cap) ? g*fminf(cap,fmaxf(0.f,y)) : 0.f,
                        (y > 0.f && y < cap) ? g*fminf(cap,fmaxf(0.f,x)) : 0.f);
@@ -193,8 +198,7 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
         for (unsigned p=0;p<2;++p) {
             const float* src = p ? second : first;
             float* dst = p ? b : a;
-            const float x=ft_pre_value(src,i,Bytes), y=ft_pre_value(src,i+Half,Bytes), g=upstream[i+p*Half];
-            const float2 d = sampled_derivative(x,y,g);
+            const float2 d = ft_pre_derivative(src,i,Half,upstream[i+p*Half],Bytes);
             dx[p] = d.x;
             dy[p] = d.y;
             atomicAdd(bias+c,dx[p]);
@@ -308,8 +312,7 @@ __global__ void sampled_retained_rows(int* ia, int* ib, const float* factors, un
         for (unsigned p=0; p<2; ++p) {
             const float* src = p ? second : first;
             float* dst = p ? b : a;
-            const float2 d = sampled_derivative(ft_pre_value(src,i,true),ft_pre_value(src,i+half,true),
-                                                upstream[i+p*half]);
+            const float2 d = ft_pre_derivative(src,i,half,upstream[i+p*half],true);
             if constexpr (HalfGrad) {
                 // Count clipping only in the norm pass. As in the direct packed
                 // path, apply the sampling factor after unpacking in gather.
@@ -384,8 +387,7 @@ __global__ void sampled_l1_retained(const float* first, const float* second, con
         for (unsigned side=0;side<2;++side) {
             const float* src = side ? second : first;
             float* dst = side ? b : a;
-            float2 d = sampled_derivative(ft_pre_value(src,i,bytes),ft_pre_value(src,i+half_width,bytes),
-                                          gx[i+side*half_width]);
+            float2 d = ft_pre_derivative(src,i,half_width,gx[i+side*half_width],bytes);
             db.x += d.x;
             db.y += d.y;
             if (half_grad) {
