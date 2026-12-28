@@ -1747,9 +1747,14 @@ where
             )
         }
         DataFormat::Psv => {
-            let loader = PsvStream::new(groups, single_epoch, config.teacher_shuffle_buffer_batches == 0);
+            let loader = PsvStream::new(groups, single_epoch, config.teacher_shuffle_buffer_batches == 0)
+                .map_err(TeacherBatchError::invalid_input)?;
             let record_size = std::mem::size_of::<PackedSfenValue>();
-            let total_records = total_fixed_record_teacher_records("PSV", &data_files_owned, record_size)?;
+            let total_records = match loader.parallel_records() {
+                Some(total) => total,
+                None => total_fixed_record_teacher_records("PSV", &data_files_owned, record_size)?,
+            };
+            let read_error = loader.error.clone();
             let (loader_start_position, base_record_index) = match config.dataloader_resume_pos {
                 Some(pos) => {
                     let record_index = fixed_record_resume_start_position("PSV", pos, record_size)?;
@@ -1762,7 +1767,8 @@ where
             };
             let loader = check_filter(loader, config, input_label, total_records, single_epoch)?;
             let consumed = loader.consumed.clone();
-            visit_sfnn_batches(
+            let mut visitor = visitor;
+            let result = visit_sfnn_batches(
                 input_getter,
                 input_label,
                 loader.decoded.clone(),
@@ -1783,8 +1789,15 @@ where
                         if skip { 0 } else { visited_batches },
                     )
                 },
-                visitor,
-            )
+                |sample| {
+                    if let Some(message) = read_error.get() { return Err(message.clone()); }
+                    visitor(sample).map_err(|e| e.to_string())
+                },
+            );
+            if let Some(message) = read_error.get() {
+                return Err(TeacherBatchError::invalid_input(message.clone()));
+            }
+            result
         }
     }
 }
@@ -4716,6 +4729,32 @@ mod tests {
             panic!("all records must be rejected")
         }).is_err());
         for path in paths { fs::remove_file(path).unwrap(); }
+    }
+
+    #[test]
+    fn parallel_reader_failure_does_not_emit_an_incomplete_training_batch() {
+        let (_, quiet) = check_filter_positions();
+        for depth in [1, 4] {
+            let a = tmp_teacher_path("parallel_active", "bin");
+            let b = tmp_teacher_path("parallel_interrupted", "psv");
+            for path in [&a, &b] { fs::write(path, quiet.as_bytes()).unwrap(); }
+            let name = serde_json::json!([a, b]).to_string();
+            let mut cfg = sfnn_config();
+            cfg.teacher = &name;
+            cfg.queue_depth = depth;
+            cfg.batch_size = 3;
+            let mut count = 0;
+            let result = for_each_sfnn_halfka2_teacher_fast_batch(&cfg, 100, |sample| {
+                assert_eq!(sample.batch.layout.batch_size, 3);
+                if count == 0 { fs::remove_file(&b).unwrap(); }
+                count += 1;
+                Ok::<(), String>(())
+            });
+            assert!((1..100).contains(&count));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("parallel_interrupted"), "{error}");
+            fs::remove_file(a).unwrap();
+        }
     }
 
     #[test]

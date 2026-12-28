@@ -30,6 +30,10 @@ impl DirectSequentialDataLoader {
             assert!(path_buf.exists(), "File not found: {path}");
         }
 
+        Self::from_paths(file_paths)
+    }
+
+    pub(super) fn from_paths(file_paths: Vec<String>) -> Self {
         Self { file_paths, shuffle_each_epoch: false, shuffle_seed: 0, single_epoch: false }
     }
 
@@ -131,11 +135,11 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
     }
 
     fn map_chunks<F: FnMut(&[T]) -> bool>(&self, start_position: usize, mut f: F) {
-        self.read_chunks(start_position, 256 << 20, None, |buf, range| f(&buf[range]));
+        self.read_chunks(start_position, 256 << 20, None, |buf, range| f(&buf[range])).unwrap();
     }
 
     fn map_recycled_chunks<F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(&self, start: usize, f: F) {
-        self.read_chunks(start, PREFETCH_BLOCK_BYTES, None, f);
+        self.read_chunks(start, PREFETCH_BLOCK_BYTES, None, f).unwrap();
     }
 }
 
@@ -146,23 +150,24 @@ const PREFETCH_BLOCK_BYTES: usize = 160 << 20;
 impl DirectSequentialDataLoader {
     pub(super) fn read_chunks<T: CanBeDirectlySequentiallyLoaded, F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(
         &self, start_position: usize, buffer_size: usize, expected_ends: Option<&[usize]>, mut f: F,
-    ) {
+    ) -> Result<(), String> {
         let data_size = std::mem::size_of::<T>() as u64;
         let cap = (buffer_size / data_size as usize).max(1);
 
         // 1 epoch = 全 file の records 合計
-        let mut positions_per_epoch: u64 = 0;
-        self.map_file_sizes(|path, this_size| {
-            assert_eq!(this_size % data_size, 0, "partial record in {path}");
-            positions_per_epoch += this_size / data_size;
-        });
-        let positions_per_epoch = positions_per_epoch as usize;
-        assert!(positions_per_epoch > 0, "No readable records in data files.");
+        let positions_per_epoch = if let Some(ends) = expected_ends {
+            // Use the same snapshot for seeking, merging and cursor arithmetic.
+            ends.last().copied().unwrap_or(0)
+        } else {
+            let mut total = 0u64;
+            self.map_file_sizes(|path, bytes| {
+                assert_eq!(bytes % data_size, 0, "partial record in {path}");
+                total += bytes / data_size;
+            });
+            total as usize
+        };
+        if positions_per_epoch == 0 { return Err("No readable records in data files.".into()); }
 
-        // start_position から (epoch_idx, in-epoch offset) を導出
-        if let Some(ends) = expected_ends {
-            assert_eq!(ends.last(), Some(&positions_per_epoch), "parallel teacher size changed before reading");
-        }
         let mut epoch_idx = start_position / positions_per_epoch;
         let mut start_in_epoch = start_position % positions_per_epoch;
 
@@ -184,22 +189,25 @@ impl DirectSequentialDataLoader {
 
             for &file_idx in &order {
                 let file_path = &self.file_paths[file_idx];
-                let this_size = std::fs::metadata(file_path).unwrap().len();
-                assert_eq!(this_size % data_size, 0, "partial record in {file_path}");
+                let this_size = std::fs::metadata(file_path)
+                    .map_err(|e| format!("failed to stat {file_path}: {e}"))?.len();
+                if this_size % data_size != 0 { return Err(format!("partial record in {file_path}")); }
                 let this_positions = (this_size / data_size) as usize;
 
                 // An integral number of lost blocks cannot be detected by checking
                 // individual chunk lengths. Do not wrap early into the next pass.
                 if let Some(ends) = expected_ends {
                     let previous = if file_idx == 0 { 0 } else { ends[file_idx - 1] };
-                    assert_eq!(this_positions, ends[file_idx] - previous, "teacher size changed: {file_path}");
+                    if this_positions != ends[file_idx] - previous {
+                        return Err(format!("teacher size changed: {file_path}"));
+                    }
                 }
                 if to_skip >= this_positions {
                     to_skip -= this_positions;
                     continue;
                 }
 
-                let mut loader_file = File::open(file_path).unwrap();
+                let mut loader_file = File::open(file_path).map_err(|e| format!("failed to open {file_path}: {e}"))?;
                 // For prefetched PSV reads, round down to a whole group of
                 // records ending at a 4 KiB boundary (512 records for PSV).
                 // Exclude the prefix from the consumer and its resume cursor.
@@ -210,7 +218,8 @@ impl DirectSequentialDataLoader {
                 let start = to_skip - prefix;
                 let mut remaining = this_positions - start;
                 if start != 0 {
-                    loader_file.seek(SeekFrom::Start(start as u64 * data_size)).unwrap();
+                    loader_file.seek(SeekFrom::Start(start as u64 * data_size))
+                        .map_err(|e| format!("failed seeking {file_path}: {e}"))?;
                 }
                 to_skip = 0;
                 while remaining != 0 {
@@ -221,7 +230,7 @@ impl DirectSequentialDataLoader {
                     // SAFETY: len initialized elements, and any bit pattern
                     // is valid under CanBeDirectlySequentiallyLoaded.
                     let bytes = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), len * size_of::<T>()) };
-                    loader_file.read_exact(bytes).unwrap_or_else(|e| panic!("failed reading {file_path}: {e}"));
+                    loader_file.read_exact(bytes).map_err(|e| format!("failed reading {file_path}: {e}"))?;
                     remaining -= len;
                     let range = prefix..len;
                     prefix = 0;
@@ -236,6 +245,7 @@ impl DirectSequentialDataLoader {
                 break 'dataloading;
             }
         }
+        Ok(())
     }
 }
 
