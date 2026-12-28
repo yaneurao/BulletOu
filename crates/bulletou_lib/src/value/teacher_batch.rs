@@ -1500,6 +1500,7 @@ struct CheckFilter<D> {
     score_cap: Option<u16>,
     batch_size: usize,
     records: u64,
+    single_epoch: bool,
     consumed: Arc<AtomicUsize>,
     decoded: Option<DecodedBatch>,
     pool: Option<Arc<rayon::ThreadPool>>,
@@ -1559,10 +1560,20 @@ impl<D: DataLoader<PackedSfenValue>> DataLoader<PackedSfenValue> for CheckFilter
             }
             false
         });
+        // A finite scan can end between accepted records. Keep the decoded
+        // rows available until the outer batcher emits its final short batch.
+        // A full buffer here means the consumer already asked us to stop.
+        if self.single_epoch && !kept.is_empty() && kept.len() < self.batch_size {
+            self.consumed.store(consumed, Ordering::Release);
+            if let Some(slot) = &self.decoded {
+                *slot.lock().unwrap() = boards;
+            }
+            let _ = emit(&kept);
+        }
     }
 }
 
-fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, label: &'static str, records: u64)
+fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, label: &'static str, records: u64, single_epoch: bool)
     -> Result<CheckFilter<D>, TeacherBatchError>
 {
     let pool = if cfg.skip_in_check || cfg.refill_score_drop_abs.is_some() {
@@ -1573,7 +1584,7 @@ fn check_filter<D>(inner: D, cfg: &SfnnTeacherBatchConfig<'_>, label: &'static s
     let decoded = (cfg!(target_arch = "x86_64") && cfg.skip_in_check && cfg.compact_sparse
         && label.starts_with("halfkahm2_cyf") && cfg.queue_depth > 1 && !cfg.profile_prepare
         && std::env::var_os("BULLETOU_REDECODE_CHECKED").is_none()).then(DecodedBatch::default);
-    Ok(CheckFilter { inner, skip_in_check: cfg.skip_in_check, score_cap: cfg.refill_score_drop_abs, batch_size: cfg.batch_size, records, decoded,
+    Ok(CheckFilter { inner, skip_in_check: cfg.skip_in_check, score_cap: cfg.refill_score_drop_abs, batch_size: cfg.batch_size, records, single_epoch, decoded,
         consumed: Arc::new(AtomicUsize::new(0)), pool })
 }
 
@@ -1645,7 +1656,7 @@ where
                     })?;
                 (config.batch_index, base_byte_offset % total_bytes)
             };
-            let loader = check_filter(loader, config, input_label, total_bytes / crate::value::loader::hcpe::HCPE_RECORD_SIZE as u64)?;
+            let loader = check_filter(loader, config, input_label, total_bytes / crate::value::loader::hcpe::HCPE_RECORD_SIZE as u64, single_epoch)?;
             let consumed = loader.consumed.clone();
             visit_sfnn_batches(
                 input_getter,
@@ -1749,7 +1760,7 @@ where
                     (record_index, (record_index as u64) % total_records)
                 }
             };
-            let loader = check_filter(loader, config, input_label, total_records)?;
+            let loader = check_filter(loader, config, input_label, total_records, single_epoch)?;
             let consumed = loader.consumed.clone();
             visit_sfnn_batches(
                 input_getter,
@@ -2961,6 +2972,15 @@ where
     let threads = config.threads.max(1);
     let input_size = input_getter.num_inputs();
     let max_active = input_getter.max_active();
+    // A short fixed-record batch can only be emitted at the end of a
+    // finite scan. The next raw record is the first one of the next pass.
+    let mut batch_cursor = move |index, actual| {
+        if single_epoch && actual < config.batch_size && matches!(format, DataFormat::Psv | DataFormat::Hcpe) {
+            Some(TeacherDataloaderPos { byte_offset: 0, plies: 0 })
+        } else {
+            dataloader_pos(index)
+        }
+    };
     // CheckFilter finishes its parallel work before emitting each batch.
     // Reuse those workers to avoid waking a second pool on every handoff.
     let rayon_pool = if threads <= 1 {
@@ -3098,7 +3118,7 @@ where
 
                     let source =
                         format!("{format:?} SFNN/{input_label} teacher batch {batch_index}: {}", config.teacher);
-                    let dataloader_pos = dataloader_pos(produced_batches);
+                    let dataloader_pos = batch_cursor(produced_batches, batch.layout.batch_size);
                     let timing = TeacherBatchTiming {
                         producer_load_sec,
                         producer_prepare_sec,
@@ -3228,7 +3248,7 @@ where
         }
 
         let source = format!("{format:?} SFNN/{input_label} teacher batch {batch_index}: {}", config.teacher);
-        let dataloader_pos = dataloader_pos(visited_batches);
+        let dataloader_pos = batch_cursor(visited_batches, batch.layout.batch_size);
         let timing = TeacherBatchTiming { producer_load_sec, producer_prepare_sec, consumer_queue_wait_sec: 0.0 };
         if let Err(err) = visitor(SfnnTeacherBatch { batch, packed24: None, source, dataloader_pos, timing }) {
             visit_error = Some(TeacherBatchError::invalid_input(format!(
@@ -4582,7 +4602,7 @@ mod tests {
             cfg.queue_depth = 2;
             cfg.threads = 2;
             let loader = check_filter(MemoryDataLoader::new(rows.clone(), chunk_size, "fixture"),
-                &cfg, "halfkahm2_cyf_threat_symdedup", rows.len() as u64).unwrap();
+                &cfg, "halfkahm2_cyf_threat_symdedup", rows.len() as u64, false).unwrap();
             let mut batches = expected.chunks_exact(batch_size);
             loader.map_chunks(0, |batch| {
                 let want = batches.next().unwrap();
@@ -4596,6 +4616,106 @@ mod tests {
             });
             assert_eq!(batches.len(), 0);
         }
+    }
+
+    #[test]
+    fn parallel_single_pass_retains_tail_and_reports_raw_end() {
+        let (check, quiet) = check_filter_positions();
+        let a = tmp_teacher_path("parallel_tail_a", "bin");
+        let b = tmp_teacher_path("parallel_tail_b", "psv");
+        let rows = [quiet, check, quiet, quiet, check, quiet, quiet];
+        for (path, slice) in [(&a, &rows[..3]), (&b, &rows[3..])] {
+            fs::write(path, slice.iter().flat_map(|p| p.as_bytes().iter().copied()).collect::<Vec<_>>()).unwrap();
+        }
+        let name = serde_json::json!([a, b]).to_string();
+        let mut cfg = sfnn_config();
+        cfg.teacher = &name;
+        let read = |cfg: &SfnnTeacherBatchConfig, count| {
+            let mut got = Vec::new();
+            for_each_sfnn_teacher_fast_batch_single_epoch(ShogiHalfKa2, "halfka2", cfg, count, |sample| {
+                got.push((sample.batch.layout.batch_size, sample.dataloader_pos.unwrap().byte_offset));
+                Ok::<(), String>(())
+            }).unwrap();
+            got
+        };
+        for depth in [1, 3] {
+            cfg.queue_depth = depth;
+            cfg.dataloader_resume_pos = None;
+            cfg.skip_in_check = false;
+            let unfiltered = read(&cfg, 10);
+            cfg.skip_in_check = true;
+            let filtered = read(&cfg, 10);
+            assert_eq!((unfiltered, filtered), (
+                vec![(2, 80), (2, 160), (2, 240), (1, 0)],
+                vec![(2, 120), (2, 240), (1, 0)],
+            ));
+            assert_eq!(read(&cfg, 1), [(2, 120)]);
+            cfg.dataloader_resume_pos = Some(TeacherDataloaderPos { byte_offset: 120, plies: 0 });
+            assert_eq!(read(&cfg, 10), [(2, 240), (1, 0)]);
+        }
+        fs::remove_file(a).unwrap();
+        fs::remove_file(b).unwrap();
+    }
+
+    #[test]
+    fn parallel_compact_teacher_stop_resume_matches_continuous_batches() {
+        let (check, quiet) = check_filter_positions();
+        let paths = ["a", "b", "c"].map(|id| tmp_teacher_path(&format!("compact_{id}"), "psv"));
+        let name = serde_json::json!(paths).to_string();
+        let mut cfg = sfnn_config();
+        cfg.teacher = &name;
+        cfg.skip_in_check = true;
+        cfg.refill_score_drop_abs = Some(4144);
+        cfg.compact_sparse = true;
+        cfg.batch_size = 3;
+        cfg.threads = 2;
+        cfg.queue_depth = 4;
+        let input = crate::game::inputs::ShogiHalfKaHm2CyfOptions::full_threat(true);
+        let label = "halfkahm2_cyf_threat_symdedup";
+        let write = |path: &std::path::Path, rows: &[PackedSfenValue]| {
+            fs::write(path, rows.iter().flat_map(|p| p.as_bytes().iter().copied()).collect::<Vec<_>>()).unwrap();
+        };
+        let mut dropped = quiet;
+        dropped.as_bytes_mut()[32..34].copy_from_slice(&(-4144i16).to_le_bytes());
+        let mut other = quiet;
+        other.as_bytes_mut()[0] = 43;
+        other.as_bytes_mut()[32] = 99;
+        write(&paths[0], &[quiet, check, other]);
+        write(&paths[1], &[dropped, check]);
+        write(&paths[2], &[other, quiet, dropped, other, check]);
+        let collect = |cfg: &SfnnTeacherBatchConfig, limit: usize, interrupt: bool| {
+            let mut out = Vec::new();
+            let result = for_each_sfnn_teacher_fast_batch(input, label, cfg, limit, |s| {
+                out.push((s.batch.stm.clone(), s.batch.nstm.clone(), s.batch.targets.clone(),
+                    s.batch.weights.clone(), s.dataloader_pos.unwrap().byte_offset));
+                if interrupt && out.len() == 2 { return Err("stop test"); }
+                Ok(())
+            });
+            if interrupt {
+                assert!(result.unwrap_err().to_string().contains("stop test"));
+            } else {
+                assert_eq!(result.unwrap(), limit);
+            }
+            out
+        };
+        let full = collect(&cfg, 9, false);
+        assert_eq!(full.iter().take(5).map(|b| b.4).collect::<Vec<_>>(), [240, 40, 280, 120, 360]);
+        let first = collect(&cfg, 100, true);
+        assert_eq!(first, full[..2]);
+        cfg.dataloader_resume_pos = Some(TeacherDataloaderPos { byte_offset: first[1].4, plies: 0 });
+        assert_eq!(collect(&cfg, 7, false), full[2..]);
+        cfg.dataloader_resume_pos = None;
+        let mut sizes = Vec::new();
+        for_each_sfnn_teacher_fast_batch_single_epoch(input, label, &cfg, 10, |s| {
+            sizes.push((s.batch.layout.batch_size, s.dataloader_pos.unwrap().byte_offset));
+            Ok::<(), String>(())
+        }).unwrap();
+        assert_eq!(sizes, [(3, 240), (2, 0)]);
+        for path in &paths { write(path, &[check, dropped]); }
+        assert!(for_each_sfnn_teacher_fast_batch(input, label, &cfg, 1, |_| -> Result<(), String> {
+            panic!("all records must be rejected")
+        }).is_err());
+        for path in paths { fs::remove_file(path).unwrap(); }
     }
 
     #[test]
