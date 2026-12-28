@@ -3060,14 +3060,16 @@ mod tests {
         // Include both a long row and a sparse row in the Threat section.
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch, active: 2, width: 1024, threat_width: 256,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         r.set_i8_clamp(true);
         r.set_half_gradients(false);
         r.sample_from_l1 = from_l1;
         r.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
-        let a = [0, 1].repeat(s.batch);
-        let b: Vec<_> = (0..s.batch).flat_map(|i| [0, if i < 257 { 216720 } else { -1 }]).collect();
+        // Place the piece in a partial final block after a full row-order group.
+        let last = (s.piece_rows - 1) as i32;
+        let a = [last, last + 1].repeat(s.batch);
+        let b: Vec<_> = (0..s.batch).flat_map(|i| [last, if i < 257 { last + 216720 } else { -1 }]).collect();
         let row: Vec<f32> = (0..s.width).map(|i| (1 + i / 64 + i % 4) as f32 / 65536.).collect();
         let dy = F32Buffer::from_host(&ctx, &row.repeat(s.batch)).unwrap();
         r.forward(&ctx, &a, &b).unwrap();
@@ -3078,12 +3080,12 @@ mod tests {
         for col in 0..s.width {
             let x = col % half;
             let expected = 0.5 * total * f64::from(row[x] + row[x + half]);
-            assert!((f64::from(grad[col]) - expected).abs() <= expected * 2e-5, "piece col={col}");
+            assert!((f64::from(grad[last as usize * s.width + col]) - expected).abs() <= expected * 2e-5, "piece col={col}");
         }
         for (index, count, view) in [(1, s.batch, 0), (216720, 257, half)] {
             let sum: f64 = factors[..count].iter().map(|&x| f64::from(x)).sum();
             assert!(sum > 0.);
-            let start = s.width + (index - 1) * s.threat_width;
+            let start = s.piece_rows * s.width + (index - 1) * s.threat_width;
             for col in 0..s.threat_width {
                 let expected = 0.5 * sum * f64::from(row[view + col % (s.threat_width / 2)]);
                 let actual = f64::from(grad[start + col]);

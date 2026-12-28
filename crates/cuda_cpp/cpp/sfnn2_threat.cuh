@@ -1110,7 +1110,7 @@ __global__ void sfnn2_order_rows(const int* offsets, int* order, unsigned rows) 
 
 constexpr unsigned Sfnn2LongRow = 128;
 constexpr unsigned Sfnn2LongGrid = 1024;
-template<bool Half, bool Sampled, bool Scalar, bool Long, bool Weighted = false>
+template<bool Half, bool Sampled, bool Scalar, bool Long, bool Weighted = false, bool DenseTiled = false>
 __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* input, const __half2* half_input,
     const int* positions, const int* offsets, float* output, unsigned width, unsigned tw, unsigned rows,
     float scale, const float* factors, bool first_view, unsigned tile_batch, int* long_rows, const int* order) {
@@ -1200,7 +1200,7 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         int k = begin;
         // Overlap indirect loads on long rows. Narrow loads allow a larger
         // group. Keep the same four accumulation chains and tail order.
-        constexpr int chunk = Scalar ? 32 : (Weighted ? 8 : (Half ? 16 : 12));
+        constexpr int chunk = DenseTiled ? 24 : (Scalar ? 32 : (Weighted ? 8 : (Half ? 16 : 12)));
         for (; k + chunk - 1 < end; k += chunk) {
             #pragma unroll
             for (int j = 0; j < chunk; ++j) {
@@ -1260,6 +1260,16 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
     }
 }
 
+
+// A larger block reuses each 64-column gradient tile across nearby
+// feature rows. The unroll is a multiple of the four reduction chains.
+constexpr unsigned Sfnn2DenseWarps = 24;
+__global__ __launch_bounds__(32 * Sfnn2DenseWarps)
+void sfnn2_gather_tiled_pieces(const float* input, const int* positions, const int* offsets,
+    float* output, unsigned width, unsigned rows, bool first_view, unsigned batch, const int* order) {
+    sfnn2_gather_row<false,false,false,false,false,true>(blockIdx.x,input,nullptr,positions,offsets,
+        output,width,width,rows,1.f,nullptr,first_view,batch,nullptr,order);
+}
 
 // After scattering, the inverse counts are scratch. Two counters precede
 // a single array: frequent rows grow from the front, short rows from the
@@ -1333,6 +1343,15 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             sfnn2_order_rows<<<(rows + Sfnn2RowGroup - 1) / Sfnn2RowGroup,256,0,ctx->stream>>>(
                 ctx->sfnn_inverse_offsets, order, rows);
             threads = Sampled && decltype(mode)::value ? dim3(64,8) : dim3(32,16);
+        }
+        if constexpr (!Sampled && !decltype(mode)::value) {
+            if (order && tiled && prescaled && rows <= 2*batch) {
+                const dim3 blocks((rows+Sfnn2DenseWarps-1)/Sfnn2DenseWarps, (width+63)/64);
+                sfnn2_gather_tiled_pieces<<<blocks,dim3(32,Sfnn2DenseWarps),0,ctx->stream>>>(
+                    input,ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets,
+                    gradients,width,rows,first_view,batch,order);
+                return;
+            }
         }
         if constexpr (Sampled && decltype(mode)::value) {
             if (weighted && start == 0) {
