@@ -10923,7 +10923,9 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
             return clip_updated_weight(alpha*x+(1.f-alpha)*y, post_clip?lower:-FLT_MAX, post_clip?upper:FLT_MAX);
         };
         w = make_float4(mix(w.x,prev.x),mix(w.y,prev.y),mix(w.z,prev.z),mix(w.w,prev.w));
-        slow[i] = w;
+        // The fast and slow weights can change independently. Compare against
+        // the previous slow value, including the sign of zero, before storing.
+        if (sfnn2_changed(prev, w)) slow[i] = w;
     }
     // Even inactive rows can change through normalization, clipping or Lookahead.
     // Compare the final bits so signed zero and nonfinite values are preserved.
