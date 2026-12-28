@@ -144,7 +144,9 @@ L1のshared・axis/pairには、それぞれの係数とconfidenceを掛けた**
 lr = lr * gamma
 ```
 
-`--lr-step-positions` を省略すると、1 sbごとに学習率が下がります。`--lr-step-gamma` を省略して `--superbatches` を指定すると、BulletOu は epoch の最後の sb 開始時に `--lr-min` へ到達するように gamma を計算します。次の epoch では `--lr` に戻ります。
+`--lr-step-positions` を省略すると、1 sb ごとに学習率が下がります。`--superbatches` を指定し、`--lr-step-gamma` を省略すると、各 epoch の sb 数、開始学習率、`--lr-min` に合わせて減衰率を自動計算します。通常は最後の sb の開始時に `--lr-min` に到達します。次の epoch ではその epoch の開始学習率に戻ります。
+
+減衰間隔を局面数で指定した場合、最後の重み更新に使える減衰回数を数えます。複数バッチの勾配をまとめる場合、更新に使う学習率はグループの先頭バッチで決まります。最後の更新までに一度も減衰できないときは開始学習率を維持します。
 
 `bulletou-settings.json` で明示的に `gamma=0.992` を指定する例:
 

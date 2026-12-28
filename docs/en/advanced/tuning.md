@@ -144,7 +144,9 @@ The setting applies to both standalone and worker training. Startup logs show `o
 lr = lr * gamma
 ```
 
-If `--lr-step-positions` is omitted, the interval is one sb. If `--lr-step-gamma` is omitted and `--superbatches` is set, BulletOu computes gamma so the last sb in the epoch starts at `--lr-min`. At the next epoch, LR returns to `--lr`.
+The default decay interval is one sb. With `--superbatches` set and `--lr-step-gamma` omitted, BulletOu computes gamma separately for each epoch using its sb count, starting LR and `--lr-min`. Normally the last sb starts at `--lr-min`. The next epoch resets to its own starting LR.
+
+With a custom interval in positions, only decay steps reached by the final optimizer update count. When accumulating gradients, the first batch in each group determines the update LR. If no decay step is reachable, LR stays at its starting value.
 
 Example with `gamma=0.992` in `bulletou-settings.json`:
 

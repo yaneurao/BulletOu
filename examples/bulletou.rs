@@ -5007,7 +5007,10 @@ fn effective_lr_step_gamma(args: &Args, batches_per_superbatch: usize) -> Result
     let total_positions = (superbatches as u128)
         .saturating_mul(batches_per_superbatch as u128)
         .saturating_mul(effective_batch_size(args) as u128);
-    let reachable_steps = total_positions.saturating_sub(1) / (step_positions as u128);
+    // Optimizer updates use the first batch of each accumulation group.
+    // A decay boundary inside the final group cannot affect any update.
+    let update_positions = (args.batches_per_update.max(1) as u128) * (effective_batch_size(args) as u128);
+    let reachable_steps = total_positions.saturating_sub(update_positions) / (step_positions as u128);
     if reachable_steps == 0 {
         return Ok((1.0, true));
     }
@@ -20443,7 +20446,6 @@ fn run_cuda_cpp_sfnn_direct_steps(args: &Args, feature_kind: CudaCppSfnnFeatureK
                 epoch_args = next_args;
                 schedule.batches_per_superbatch = progress.batches_per_superbatch;
                 schedule.batches_per_update = epoch_args.batches_per_update;
-                schedule.lr_step_gamma = effective_lr_step_gamma(&epoch_args, schedule.batches_per_superbatch)?.0;
                 let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_str(base_args.epoch_settings_json.as_ref().unwrap()).map_err(|e| e.to_string())?;
                 let resolved: serde_json::Map<String, serde_json::Value> = changes.iter()
                     .map(|(key, value)| Ok((key.clone(), epoch_setting_value_for(key, value, progress.epoch.max(1))?.clone())))
@@ -28155,6 +28157,8 @@ fn print_cuda_cpp_no_remaining_work(args: &Args) {
 #[derive(Clone, Debug)]
 struct CudaCppScheduleChunk {
     epoch: usize,
+    // Derived once from this epoch's LR endpoints and superbatch count.
+    lr_step_gamma: f32,
     superbatch: usize,
     batches_per_superbatch: usize,
     batches_per_update: usize,
@@ -28201,12 +28205,12 @@ impl CudaCppRunSchedule {
             return cycle.lr((self.prior_positions / batch_size) as u64 + step_index as u64);
         }
         if self.production && (args.epoch_settings_json.is_some() || args.warmup_sb > 0 || args.warmup) {
-            if let Some(progress) = self.progress_for_step(step_index.saturating_add(1)) {
+            if let Some((progress, chunk)) = self.progress_and_chunk(step_index.saturating_add(1)) {
                 let epoch_step = (progress.superbatch - 1) * progress.batches_per_superbatch
                     + progress.batch_in_superbatch - 1;
                 return cuda_cpp_epoch_lr(args, progress.epoch, epoch_step, batch_size,
                     (progress.superbatches_per_epoch as u64) * progress.batches_per_superbatch as u64 * batch_size as u64,
-                    self.lr_step_gamma, effective_lr_step_positions(args, progress.batches_per_superbatch),
+                    chunk.lr_step_gamma, effective_lr_step_positions(args, progress.batches_per_superbatch),
                     progress.batches_per_superbatch);
             }
         }
@@ -28226,6 +28230,10 @@ impl CudaCppRunSchedule {
     }
 
     fn progress_for_step(&self, seen_steps: usize) -> Option<CudaCppScheduleProgress> {
+        self.progress_and_chunk(seen_steps).map(|(progress, _)| progress)
+    }
+
+    fn progress_and_chunk(&self, seen_steps: usize) -> Option<(CudaCppScheduleProgress, &CudaCppScheduleChunk)> {
         if seen_steps == 0 {
             return None;
         }
@@ -28237,14 +28245,14 @@ impl CudaCppRunSchedule {
         let offset = seen_steps - chunk_start - 1;
         let superbatch_count = chunk.steps.div_ceil(batches_per_superbatch);
         let first_superbatch = chunk.superbatch.saturating_sub(superbatch_count).saturating_add(1);
-        Some(CudaCppScheduleProgress {
+        Some((CudaCppScheduleProgress {
             epoch: chunk.epoch,
             superbatch: first_superbatch + offset / batches_per_superbatch,
             superbatches_per_epoch: self.epoch_superbatches(chunk.epoch),
             batch_in_superbatch: offset % batches_per_superbatch + 1,
             batches_per_superbatch,
             batches_per_update: chunk.batches_per_update.max(1),
-        })
+        }, chunk))
     }
 }
 
@@ -28743,6 +28751,7 @@ fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
             lr_step_positions: default_lr_step_positions,
             chunks: vec![CudaCppScheduleChunk {
                 epoch: 1,
+                lr_step_gamma: DEFAULT_LR_STEP_GAMMA,
                 superbatch: 1,
                 batches_per_superbatch: train_steps,
                 batches_per_update,
@@ -28885,6 +28894,7 @@ fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
             };
             chunks.push(CudaCppScheduleChunk {
                 epoch,
+                lr_step_gamma,
                 superbatch: last_superbatch,
                 batches_per_superbatch,
                 batches_per_update: args.batches_per_update,
@@ -33177,25 +33187,86 @@ mod tests {
             "lr_min": {"epoch1": 0.0001, "epoch2": 0.00001},
             "batches_per_update": {"epoch1": 1, "epoch2": 4}
         }).to_string());
-        let mut full = cuda_cpp_run_schedule(&args).unwrap();
+        let full = cuda_cpp_run_schedule(&args).unwrap();
         std::fs::create_dir_all(tmp.join("0001")).unwrap();
         write_resume_config(&tmp, &args).unwrap();
         std::fs::write(tmp.join("0001/state.bin"), b"state").unwrap();
         std::fs::write(tmp.join("0001/dataloader_pos.txt"), "1408,0\n").unwrap();
         std::fs::write(tmp.join("0001/learn.log"), format!(
             "{LEARN_LOG_HEADER}\nSFNN_HALFKA2-SFNN_halfka2_1024_8_64_k3k3,2,1,1,-,-,-,-,0.0001,0.0001,1.0,1408,/dev/null\n")).unwrap();
-        let mut resumed = cuda_cpp_run_schedule(&args).unwrap();
+        let resumed = cuda_cpp_run_schedule(&args).unwrap();
         assert_eq!(resumed.batches_per_superbatch, 4);
         assert_eq!(resumed.batches_per_update, 4);
         assert_eq!(resumed.total_steps, 8);
         let active = args_at_epoch(&args, 2).unwrap();
-        full.lr_step_gamma = effective_lr_step_gamma(&active, 4).unwrap().0;
-        resumed.lr_step_gamma = full.lr_step_gamma;
         for step in 0..8 {
             assert_eq!(resumed.progress_for_step(step + 1), full.progress_for_step(22 + step + 1));
             assert_eq!(resumed.lr_for_step(&active, step, 64), full.lr_for_step(&active, 22 + step, 64));
         }
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn schedule_step_gamma_uses_last_reachable_optimizer_update() {
+        let mut args = Args::try_parse_from([
+            "bulletou", "--arch", "SFNN_halfka2_1024_8_64_k3k3", "--teacher", "unused.bin",
+            "--batch-size", "64", "--positions-per-superbatch", "256", "--batches-per-update", "2",
+            "--superbatches", "2", "--max-epochs", "1", "--lr-schedule", "step",
+            "--lr-step-positions", "64", "--lr", "0.0016", "--lr-min", "0.0001", "--resume", "false",
+        ]).unwrap();
+        for bpu in [1, 2, 4] {
+            args.batches_per_update = bpu;
+            let schedule = cuda_cpp_run_schedule(&args).unwrap();
+            let used = schedule.lr_for_step(&args, 8 - bpu, 64);
+            assert!((used - args.lr_min).abs() < 1e-9, "bpu {bpu}: {used}");
+            assert_eq!(used, schedule.chunks.last().unwrap().lr_end);
+        }
+        args.lr_step_gamma = Some(0.9);
+        assert_eq!(effective_lr_step_gamma(&args, 4).unwrap(), (0.9, false));
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
+    #[test]
+    fn sfnnv20_schedule_automatic_step_gamma_matches_mid_epoch_resume() {
+        let tmp = std::env::temp_dir().join(format!("bulletou-epoch-gamma-{}", std::process::id()));
+        let mut args = Args::try_parse_from([
+            "bulletou", "--arch", "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+            "--teacher", "first.bin", "--batch-size", "16", "--positions-per-superbatch", "32",
+            "--superbatches", "2", "--max-epochs", "3", "--lr-schedule", "step",
+            "--lr", "0.0016", "--lr-min", "0.0001", "--resume", "false",
+            "--output", tmp.to_str().unwrap(),
+        ]).unwrap();
+        args.epoch_settings_json = Some(serde_json::json!({
+            "superbatches": {"epoch1":2, "epoch2":5},
+            "teacher": {"epoch1":"first.bin", "epoch2":"second.bin"},
+            "lr_min": {"epoch1":0.0001, "epoch3":0.0004}
+        }).to_string());
+        let full = cuda_cpp_run_schedule(&args).unwrap();
+        let dir = tmp.join("0002-0001sb");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.bin"), b"state").unwrap();
+        std::fs::write(dir.join("dataloader_pos.txt"), "40,0").unwrap();
+        std::fs::write(dir.join("learn.log"), format!(
+            "{LEARN_LOG_HEADER}\nSFNN,2,1,2,-,-,-,-,0.0016,0.0016,1,96,second.bin\n")).unwrap();
+        args.resume = Some(true);
+        let resumed = cuda_cpp_run_schedule(&args).unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(resumed.total_steps + 6, full.total_steps);
+        for step in 0..full.total_steps {
+            let p = full.progress_for_step(step + 1).unwrap();
+            let at = args_at_epoch(&args, p.epoch).unwrap();
+            let rate = full.lr_for_step(&at, step, 16);
+            if step >= 6 {
+                assert_eq!(rate, resumed.lr_for_step(&at, step - 6, 16), "step {step}");
+            }
+            if p.epoch == 2 && p.superbatch == 2 {
+                assert!((rate - 0.0008).abs() < 1e-9);
+            }
+            let gamma = effective_lr_step_gamma(&at, 2).unwrap().0;
+            let expected = (at.lr * gamma.powi((p.superbatch - 1) as i32)).max(at.lr_min);
+            assert!((rate - expected).abs() < 1e-9, "step {step}: {rate} != {expected}");
+        }
     }
 
     #[cfg(feature = "cuda-cpp-backend")]
@@ -41006,6 +41077,7 @@ mod tests {
         args.lr_schedule = LrScheduleKind::Step;
         let mut schedule = cuda_cpp_run_schedule(&args).unwrap();
         schedule.chunks = vec![CudaCppScheduleChunk {
+            lr_step_gamma: schedule.lr_step_gamma,
             epoch: 0, superbatch: 2, batches_per_superbatch: 8, batches_per_update: 1,
             steps: 8, cumulative_steps: 8, save_checkpoint: false, run_validation: false,
             run_quantized_validation: false, lr_start: 0.0, lr_end: 0.0,
