@@ -4448,8 +4448,7 @@ mod tests {
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    #[test]
-    fn skip_in_check_refills_and_resumes_at_raw_record() {
+    fn check_filter_positions() -> (PackedSfenValue, PackedSfenValue) {
         let mut check = PackedSfenValue::default();
         // Black king 17, white king 76, white pawn 16. Rest in the piece box.
         check.as_bytes_mut()[0] = 34;
@@ -4461,6 +4460,50 @@ mod tests {
         quiet.as_bytes_mut()[0] |= 1;
         assert!(check.decode().in_check());
         assert!(!quiet.decode().in_check());
+        (check, quiet)
+    }
+
+    #[test]
+    fn filter_preserves_order_and_cursor_across_batch_and_chunk_boundaries() {
+        use crate::value::loader::MemoryDataLoader;
+        let (check, quiet) = check_filter_positions();
+        let rows: Arc<[PackedSfenValue]> = (0..2049).map(|i| {
+            let mut p = if (60..200).contains(&i) || i % 5 == 0 { check } else { quiet };
+            let score = if i % 13 == 0 { -4144 } else if i % 17 == 0 { 4144 } else { i as i16 };
+            p.as_bytes_mut()[32..34].copy_from_slice(&score.to_le_bytes());
+            p
+        }).collect();
+        let expected: Vec<_> = rows.iter().enumerate()
+            .filter(|(_, p)| p.score().unsigned_abs() < 4144 && !p.decode().in_check())
+            .map(|(i, p)| (i + 1, p.score())).collect();
+        for (batch_size, chunk_size) in [(63, 137), (64, 64), (65, 61), (193, 512)] {
+            let mut cfg = sfnn_config();
+            cfg.batch_size = batch_size;
+            cfg.skip_in_check = true;
+            cfg.refill_score_drop_abs = Some(4144);
+            cfg.compact_sparse = true;
+            cfg.queue_depth = 2;
+            cfg.threads = 2;
+            let loader = check_filter(MemoryDataLoader::new(rows.clone(), chunk_size, "fixture"),
+                &cfg, "halfkahm2_cyf_threat_symdedup", rows.len() as u64).unwrap();
+            let mut batches = expected.chunks_exact(batch_size);
+            loader.map_chunks(0, |batch| {
+                let want = batches.next().unwrap();
+                assert!(batch.iter().map(|p| p.score()).eq(want.iter().map(|r| r.1)));
+                assert_eq!(loader.consumed.load(Ordering::Acquire), want.last().unwrap().0);
+                if let Some(slot) = &loader.decoded {
+                    let cache = slot.lock().unwrap();
+                    assert!(cache.rows.iter().map(|&i| cache.storage[i].score).eq(want.iter().map(|r| r.1)));
+                }
+                false
+            });
+            assert_eq!(batches.len(), 0);
+        }
+    }
+
+    #[test]
+    fn skip_in_check_refills_and_resumes_at_raw_record() {
+        let (check, quiet) = check_filter_positions();
         let path = tmp_teacher_path("skip_check", "bin");
         let write = |rows: &[PackedSfenValue]| {
             let bytes: Vec<_> = rows.iter().flat_map(|p| p.as_bytes().iter().copied()).collect();
