@@ -302,6 +302,34 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
             }
         }
     }
+    if constexpr (Tiled) {
+        // Whole warps outside the Threat prefix only need piece and EK
+        // rows. Inspect 32 indices at once, preserving their original order.
+        // A warp straddling the boundary still uses the per-column scan.
+        if (blockIdx.y * 32 >= th) {
+            for (; start < active; start += 32) {
+                const int j = start + threadIdx.x % 32;
+                const int v = j < active ? indices[sample * active + j] : -1;
+                const unsigned ends = __ballot_sync(0xffffffffu, v < 0);
+                const unsigned live = ends ? (ends & -ends) - 1u : ~0u;
+                // Restart this group in the general scan for invalid rows
+                // so its error sentinel is identical in both output formats.
+                if (__ballot_sync(0xffffffffu, v >= pieces + 216720 + ek) & live) break;
+                const unsigned keep = __ballot_sync(0xffffffffu, v < pieces || v >= pieces + 216720) & live;
+                // Inactive lanes may contain arbitrary padding after a terminator.
+                const unsigned row = static_cast<unsigned>(v);
+                const unsigned base = v < pieces ? row * w :
+                    pieces * w + 216720 * tw + (row - pieces - 216720u) * w;
+                for (unsigned bits = keep; bits; bits &= bits - 1) {
+                    const unsigned x = __shfl_sync(0xffffffffu, base, __ffs(bits) - 1) + col;
+                    add_i8x4(cache[x], xe, xo);
+                    add_i8x4(cache[x + half], ye, yo);
+                }
+                shift += __popc(keep) * 128;
+                if (ends) { start = active; break; }
+            }
+        }
+    }
     // With full-width Threat, piece, Threat and EK rows are contiguous
     // and use one stride. Still reject indices past the final row.
     const int full_rows = w == tw ? pieces + 216720 + ek : pieces;

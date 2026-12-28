@@ -1325,7 +1325,7 @@ mod tests {
     fn tiled_i8_piece_prefix_matches_integer_with_mixed_tails() {
         let ctx = Context::new(0).unwrap();
         for width in [1024, 1536, 2048, 2304] {
-            let shape = PackedFtShape { batch: 5, active: 48, width, threat_width: 8,
+            let shape = PackedFtShape { batch: 8, active: 97, width, threat_width: 8,
                 piece_rows: 40, ek_rows: 1, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
             let mut weights = vec![0.; shape.weight_elements().unwrap()];
             for (i, x) in weights.iter_mut().enumerate() {
@@ -1333,9 +1333,16 @@ mod tests {
             }
             let mut rows = vec![-1; shape.batch * shape.active];
             for (j, row) in rows.chunks_mut(shape.active).enumerate() {
-                for i in 0..[31, 32, 33, 40, 40][j] { row[i] = i as i32; }
+                for i in 0..[31, 32, 33, 40, 40, 40, 40, 40][j] { row[i] = i as i32; }
                 if j >= 3 { row[40..42].copy_from_slice(&[40, 216760]); }
                 if j == 4 { row.swap(0, 40); }
+                if j >= 5 {
+                    // A Threat-only group followed by EK and piece rows.
+                    // Cover a terminator at lane 0 and a final one-lane group.
+                    row[40..96].fill(40);
+                    if j >= 6 { row[96] = 216760; }
+                    if j == 7 { row.swap(0, 65); }
+                }
             }
             let mut other = rows.clone();
             other.rotate_left(shape.active);
