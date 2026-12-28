@@ -547,7 +547,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             !std::getenv("BULLETOU_FT_ROW_MAJOR");
         if (paired) {
             // b is free until the next batch. Reuse its indices as int2
-            // (position, factor) entries after the inverse index is built.
+            // (half2 offset, scaled factor) entries after building the inverse index.
             auto* indices = reinterpret_cast<int*>(b->ptr);
             float* paired_factors = b->ptr+4*batch*active;
             sample_pair_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,

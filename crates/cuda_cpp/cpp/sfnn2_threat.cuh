@@ -1147,12 +1147,16 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
             pos = positions[index];
             if constexpr (Sampled) factor = factors[pos];
         }
-        const unsigned i = pos*pitch+origin;
+        const unsigned i = (Weighted ? pos : pos*pitch) + origin;
         float2 g;
         if constexpr (Scalar) g = make_float2(input[i],0.f);
         else if constexpr (Half) g = __half22float2(half_input[i]);
         else g = reinterpret_cast<const float2*>(input)[i];
-        if constexpr (Sampled) {
+        if constexpr (Weighted) {
+            // The pair already includes the exact power-of-two loss scale.
+            g.x = __fmul_rn(g.x, factor);
+            g.y = __fmul_rn(g.y, factor);
+        } else if constexpr (Sampled) {
             // Match the original FP32 scaling before accumulation, including
             // its rounding. The batch-size guard makes scale a power of two.
             const float f = factor;
@@ -1282,11 +1286,16 @@ __global__ void sfnn2_gather_short_rows(const float* input, const __half2* half_
 
 // Preserve the inverse index order. A single aligned load now supplies the
 // position and its exact FP32 sampling factor for every pair of columns.
-__global__ void sfnn2_pair_piece_factors(const int* positions, const int* end, const float* factors, int2* pairs) {
+__global__ void sfnn2_pair_piece_factors(const int* positions, const int* end, const float* factors,
+    int2* pairs, unsigned pitch, float scale) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= *end) return;
     const int pos = positions[i];
-    pairs[i] = make_int2(pos, __float_as_int(factors[pos]));
+    // Reuse the half2 offset and corrected scale for all FT columns.
+    // Packed half gradients require a power-of-two batch. Scaling either
+    // operand is exact here: retained factors are >= 1, and even the
+    // smallest nonzero half remains normal in FP32 after unscaling.
+    pairs[i] = make_int2(pos * pitch, __float_as_int(factors[pos] * scale));
 }
 
 // Input rows and weight offsets differ after the partial-width section.
@@ -1327,11 +1336,12 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
         }
         if constexpr (Sampled && decltype(mode)::value) {
             if (weighted && start == 0) {
-                const dim3 blocks((rows+7)/8, (stride+63)/64);
-                sfnn2_gather_rows<true,true,false,false,true><<<blocks,dim3(32,8),0,ctx->stream>>>(
+                const unsigned warps = paired_rows ? 16 : 8;
+                const dim3 blocks((rows+warps-1)/warps, (stride+63)/64);
+                sfnn2_gather_rows<true,true,false,false,true><<<blocks,dim3(32,warps),0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     reinterpret_cast<const int*>(weighted),ctx->sfnn_inverse_offsets,
-                    gradients,width,stride,rows,1.f/(16384.f*batch),nullptr,first_view,tile_rows,nullptr,order);
+                    gradients,width,stride,rows,1.f,nullptr,first_view,tile_rows,nullptr,order);
                 return;
             }
         }
@@ -1404,7 +1414,8 @@ int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* in
     if (half && batch >= 32768 && active <= width/4 && !std::getenv("BULLETOU_FT_GATHER_REFERENCE")) {
         weighted = pairs ? pairs : reinterpret_cast<int2*>(input + batch*width/2);
         sfnn2_pair_piece_factors<<<(index_rows*active+255)/256,256,0,ctx->stream>>>(
-            ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+pieces,factors,weighted);
+            ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+pieces,factors,weighted,
+            pairs ? 32 : width/2, 1.f/(16384.f*batch));
         if (check_kernel_launch("pair sampled FT piece factors")) return -1;
     }
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
