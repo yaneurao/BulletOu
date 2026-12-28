@@ -1643,7 +1643,11 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
 // without reordering any of the contributing FP32 terms.
 __global__ void sfnn2_packed_shared_gradient_kernel(float* gradients, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, const int* active_rows) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    // Schedule the longer Threat reductions before the short piece rows.
+    // Only permute whole blocks, keeping the sum order within each row.
+    const unsigned block = active_rows && has_threat_shared && shared_piece_rows
+        ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
+    const size_t i = static_cast<size_t>(block) * blockDim.x + threadIdx.x;
     const size_t piece_n = shared_piece_rows * width;
     const size_t threat_n = has_threat_shared ? 324 * threat_width : 0;
     if (i >= piece_n + threat_n) return;
