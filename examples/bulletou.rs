@@ -4428,6 +4428,25 @@ fn bulletou_settings_json_args(path: &std::path::Path) -> Result<Vec<std::ffi::O
         }
     }
     for (key, value) in root {
+        // Preserve the array grouping in teacher.txt, epoch resolution and resume.
+        let mut teacher_value;
+        let value = if key == "teacher" {
+            teacher_value = value.clone();
+            let encode = |v: &mut serde_json::Value| -> Result<(), String> {
+                if let Some(paths) = v.as_array() {
+                    if paths.is_empty() || !paths.iter().all(|p| p.as_str().is_some_and(|p| !p.trim().is_empty())) {
+                        return Err("teacher array requires nonempty paths".into());
+                    }
+                    *v = if paths.len() == 1 { paths[0].clone() }
+                        else { serde_json::Value::String(v.to_string()) };
+                }
+                Ok(())
+            };
+            if let Some(map) = teacher_value.as_object_mut() {
+                for item in map.values_mut() { encode(item)?; }
+            } else { encode(&mut teacher_value)?; }
+            &teacher_value
+        } else { value };
         let normalized_key = key.replace('-', "_");
         if all_optim_schedule.is_some() && (normalized_key == "all_optim" || fp16_keys.contains(&normalized_key.as_str())) {
             continue;
@@ -6610,6 +6629,9 @@ impl Args {
         }
         if self.sfnn_saturation_penalty != 0.0 && !eval_type.uses_layerstack() {
             return Err("--sfnn-saturation-penalty applies to SFNN / LayerStack eval types only".to_string());
+        }
+        if self.teacher.starts_with("[\"") && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
+            return Err("parallel teacher arrays require SFNNv20".into());
         }
         if !self.ft_grad_keep.is_finite() || !(0.05..=1.0).contains(&self.ft_grad_keep) {
             return Err("--ft-grad-keep must be in [0.05, 1.0]".into());
@@ -33171,6 +33193,29 @@ mod tests {
     }
 
     #[test]
+    fn parallel_teacher_settings_preserve_single_paths_and_schedule() {
+        let path = std::env::temp_dir().join(format!("teacher-array-{}.json", std::process::id()));
+        let parse = |teacher| {
+            std::fs::write(&path, serde_json::json!({
+                "arch":"SFNNv20_halfkahm2_ThreatFullSD_2304_16_64_k4k4", "teacher":teacher
+            }).to_string()).unwrap();
+            let raw = vec![OsString::from("bulletou"), OsString::from("--settings-file"), path.clone().into_os_string()];
+            Args::try_parse_from(expand_settings_file_args(raw)?).map_err(|e| e.to_string())
+        };
+        let both = serde_json::json!(["D:/part 1", "C:/part2"]);
+        let schedule = serde_json::json!({"epoch1":"old", "epoch3":both, "epoch5":["new"]});
+        let args = parse(schedule).unwrap();
+        assert_eq!(args_at_epoch(&args, 2).unwrap().teacher, "old");
+        assert_eq!(args_at_epoch(&args, 4).unwrap().teacher, both.to_string());
+        assert_eq!(args_at_epoch(&args, 5).unwrap().teacher, "new");
+        assert_eq!(parse(both.clone()).unwrap().teacher, both.to_string());
+        assert_eq!(parse(serde_json::json!(["old"])).unwrap().teacher, "old");
+        assert!(parse(serde_json::json!([])).is_err());
+        assert!(parse(serde_json::json!({"epoch1":"a","epoch3":["b",false]})).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn epoch_settings_file_and_cli_override() {
         let path = std::env::temp_dir().join(format!("epoch-settings-{}.json", std::process::id()));
         std::fs::write(&path, r#"{"teacher":"/dev/null","arch":"SFNN_halfka2_1024_8_64_k3k3","lr":{"epoch1":0.0004,"epoch11":0.0002},"sfnn_qat_l1":{"epoch1":true,"epoch11":false}}"#).unwrap();
@@ -43497,7 +43542,14 @@ mod tests {
             format!("{LEARN_LOG_HEADER}\nNNUE_KP,1,5,32,0.5,0.001,1.000,3000,legacy.hcpe\n"),
         )
         .unwrap();
-        assert_eq!(read_latest_saved_teacher(&tmp), None, "legacy 9-col row should be skipped");
+        // The incomplete checkpoint is skipped, leaving 0004 as the latest valid one.
+        assert!(!is_complete_checkpoint_dir(&d5));
+        assert_eq!(read_latest_saved_teacher(&tmp).as_deref(), Some("bar.hcpe,baz.hcpe"));
+
+        let paths = r#"["D:/part1","C:/part2"]"#;
+        let log = std::fs::read_to_string(d4.join("learn.log")).unwrap();
+        std::fs::write(d4.join("learn.log"), log.replace(&csv_escape("bar.hcpe,baz.hcpe"), &csv_escape(paths))).unwrap();
+        assert_eq!(read_latest_saved_teacher(&tmp).as_deref(), Some(paths));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

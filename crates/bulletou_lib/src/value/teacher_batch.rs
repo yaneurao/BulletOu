@@ -35,7 +35,7 @@ use crate::{
         FastBatchHost, FastBatchLayout, FastBatchProgressHost, NoOutputBuckets,
         loader::{
             DataLoader, DefaultDataLoader, DirectSequentialDataLoader, Hcpe3DataLoader, HcpeDataLoader,
-            MemoryDataLoader, RawPrefetchDataLoader, ShogiPackLoader, WinRateModelTargetParams,
+            MemoryDataLoader, parallel::PsvStream, ShogiPackLoader, WinRateModelTargetParams,
             load_and_map_shuffled_batches_with_prefetch, teacher_shuffle_window_records, win_rate_model_score_from_table,
             win_rate_model_score_table,
         },
@@ -1596,7 +1596,8 @@ where
         return Ok(0);
     }
 
-    let data_files_owned = expand_teacher(config.teacher).map_err(TeacherBatchError::invalid_input)?;
+    let groups = crate::teacher_path::teacher_groups(config.teacher).map_err(TeacherBatchError::invalid_input)?;
+    let data_files_owned: Vec<_> = groups.iter().flatten().cloned().collect();
     let data_files_ref: Vec<&str> = data_files_owned.iter().map(String::as_str).collect();
     let format = infer_data_format(&data_files_ref).map_err(TeacherBatchError::invalid_input)?;
 
@@ -1735,11 +1736,7 @@ where
             )
         }
         DataFormat::Psv => {
-            let loader = DirectSequentialDataLoader::new(&data_files_ref).with_single_epoch(single_epoch);
-            // Absorb variations in disk speed with a bounded queue of
-            // reusable 160 MiB blocks. Slots allocate lazily.
-            let loader = RawPrefetchDataLoader::new(loader, config.teacher_shuffle_buffer_batches == 0)
-                .with_slots(5);
+            let loader = PsvStream::new(groups, single_epoch, config.teacher_shuffle_buffer_batches == 0);
             let record_size = std::mem::size_of::<PackedSfenValue>();
             let total_records = total_fixed_record_teacher_records("PSV", &data_files_owned, record_size)?;
             let (loader_start_position, base_record_index) = match config.dataloader_resume_pos {
@@ -4599,6 +4596,34 @@ mod tests {
             });
             assert_eq!(batches.len(), 0);
         }
+    }
+
+    #[test]
+    fn parallel_teacher_filter_resumes_at_consumed_record() {
+        let (check, quiet) = check_filter_positions();
+        let mut dropped = quiet;
+        dropped.as_bytes_mut()[32..34].copy_from_slice(&4144i16.to_le_bytes());
+        let a = tmp_teacher_path("parallel_a", "bin");
+        let b = tmp_teacher_path("parallel_b", "psv");
+        for (path, rows) in [(&a, [quiet, check, quiet]), (&b, [dropped, quiet, quiet])] {
+            fs::write(path, rows.iter().flat_map(|p| p.as_bytes().iter().copied()).collect::<Vec<_>>()).unwrap();
+        }
+        let name = serde_json::json!([a,b]).to_string();
+        let mut cfg = sfnn_config();
+        cfg.teacher = &name;
+        cfg.skip_in_check = true;
+        cfg.refill_score_drop_abs = Some(4144);
+        for (start, expected) in [(None,[120,0,120]),(Some(120),[0,120,0])] {
+            cfg.dataloader_resume_pos = start.map(|byte_offset| TeacherDataloaderPos { byte_offset, plies:0 });
+            let mut got=Vec::new();
+            for_each_sfnn_halfka2_teacher_fast_batch(&cfg,3,|batch| {
+                got.push(batch.dataloader_pos.unwrap().byte_offset);
+                Ok::<(), String>(())
+            }).unwrap();
+            assert_eq!(got,expected);
+        }
+        fs::remove_file(a).unwrap();
+        fs::remove_file(b).unwrap();
     }
 
     #[test]

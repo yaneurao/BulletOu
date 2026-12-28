@@ -1,4 +1,5 @@
 mod direct;
+pub(crate) mod parallel;
 pub mod hcpe;
 pub mod hcpe3;
 mod montybinpack;

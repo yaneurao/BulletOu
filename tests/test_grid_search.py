@@ -77,6 +77,18 @@ class GridSearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grid.check_settings({**settings, "arch": "SFNN_halfkahm2_1024_15_64_k3k3_progress8"})
 
+    def test_parallel_teacher_arrays(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"}
+        paths = ["D:/part 1", "C:/part2"]
+        grid.check_settings({**settings, "teacher": paths})
+        schedule = {**settings, "teacher": {"epoch1": paths, "epoch13": "next"}}
+        grid.check_settings(schedule)
+        self.assertEqual(grid.resolve_epoch_settings(schedule, 12)["teacher"], paths)
+        self.assertEqual(grid.resolve_epoch_settings(schedule, 13)["teacher"], "next")
+        for bad in ([], [" "], ["ok", None], [["nested"]]):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**settings, "teacher": bad})
+
     def test_gptq_epoch_schedule(self):
         settings = {"sfnn_gptq": {"epoch1": True, "epoch13": False}}
         self.assertTrue(grid.resolve_epoch_settings(settings, 12)["sfnn_gptq"])
@@ -1650,6 +1662,23 @@ class GridSearchTests(unittest.TestCase):
             self.assertEqual(grid.trial_dir(self.output, before), grid.trial_dir(self.output, after))
             self.assertEqual(after["settings"]["teacher"], teacher)
             self.assertEqual(after["epoch_settings"]["1"]["settings"]["teacher"], self.common["teacher"])
+
+    def test_resume_adds_future_parallel_teacher_to_existing_trial(self):
+        self.common["arch"] = "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"
+        grid.atomic_json(self.settings_path, self.common)
+        argv, old = self.saved_scale_grid()
+        paths = ["D:/part 1", "C:/part2"]
+        teacher = {"epoch1": self.common["teacher"], "epoch9": paths}
+        grid.atomic_json(self.settings_path, {**self.common, "teacher": teacher, "max_epochs": 10})
+        requested = grid.make_plan(grid.parse_args([*argv, "--resume"]))
+        merged, selected = grid.plan_resume(self.output, old, requested)
+        self.assertEqual(selected, {1, 2, 3})
+        for trial in merged["trials"]:
+            self.assertEqual(trial["settings"]["teacher"], teacher)
+            self.assertEqual(grid.resolve_epoch_settings(trial["settings"], 9)["teacher"], paths)
+        grid.atomic_json(self.settings_path, {**self.common, "teacher": paths})
+        plan = grid.make_plan(grid.parse_args(argv))
+        self.assertEqual(plan["trials"][0]["settings"]["teacher"], paths)
 
     def test_resume_adds_ft_grad_schedule_to_existing_trial(self):
         self.common.update({"arch": "SFNNv20_halfkahm2_CYF_ThreatFull_NEE_CYF_EK_1536_16_64_k4k4",

@@ -15,6 +15,23 @@ Each switch starts reading the new teacher from the beginning, including when re
 
 This schedule is supported for SFNNv20 training; `test_teacher` is unchanged. Continue in the same output directory with `--resume` after adding a future teacher switch.
 
+## Parallel reads across drives (SFNNv20)
+
+Use `"teacher": ["D:/part1", "C:/part2"]` or mix arrays and single paths in an epoch schedule.
+
+```json
+{
+  "teacher": {
+    "epoch1": ["D:/sojo/part1", "C:/sojo/part2"],
+    "epoch13": ["E:/ponkotsu/part1", "C:/ponkotsu/part2"]
+  }
+}
+```
+
+Each entry names a directory or file. Multiple entries require fixed-size 40-byte `.bin` / `.psv` records. Each entry has a separate prefetch thread. The reader takes up to 20 MiB in filename order from the entry with the smallest fraction consumed, breaking ties by array order. Each pass covers every input record once before repeating. Counts are taken before filters. No mixing probabilities are needed. Copies of the same data at distinct paths count separately.
+
+Strings and one-element arrays use the original loader. Comma-separated strings remain sequential. Resume reconstructs each position from the combined consumed count. Preserve the order, grouping and files used at the checkpoint epoch. Moving the current teacher files to a different drive and changing the setting to an array will prevent exact resume.
+
 <a href="../../ja/tutorial/5-resume.md"><img alt="日本語で読む" src="https://img.shields.io/badge/Lang-日本語-DC2626?style=flat-square"></a>
 
 If training stops, rerun the same command with the same settings. BulletOu continues from the latest checkpoint.

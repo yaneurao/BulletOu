@@ -35,6 +35,39 @@ pub enum DataFormat {
 /// a user-friendly message when a path does not exist or a directory has no
 /// matching files.
 pub fn expand_teacher(teacher: &str) -> Result<Vec<String>, String> {
+    Ok(teacher_groups(teacher)?.into_iter().flatten().collect())
+}
+
+/// JSON arrays preserve reader boundaries. A legacy comma list remains one stream.
+pub fn teacher_groups(teacher: &str) -> Result<Vec<Vec<String>>, String> {
+    if !teacher.starts_with("[\"") && teacher != "[]" {
+        return Ok(vec![expand_stream(teacher)?]);
+    }
+    let paths: Vec<String> = serde_json::from_str(teacher).map_err(|e| format!("invalid teacher array: {e}"))?;
+    if paths.is_empty() { return Err("empty teacher array".into()); }
+    let mut seen = std::collections::HashSet::new();
+    let mut groups = Vec::new();
+    for path in paths {
+        let files = expand_stream(&path)?;
+        let refs: Vec<_> = files.iter().map(String::as_str).collect();
+        if infer_data_format(&refs)? != DataFormat::Psv {
+            return Err("parallel teacher arrays require .bin or .psv files".into());
+        }
+        let mut total = 0;
+        for file in &files {
+            let canonical = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
+            if !seen.insert(canonical) { return Err(format!("duplicate parallel teacher file: {file}")); }
+            let len = std::fs::metadata(file).map_err(|e| format!("{file}: {e}"))?.len();
+            if len % 40 != 0 { return Err(format!("partial PSV record in {file}")); }
+            total += len / 40;
+        }
+        if total == 0 { return Err(format!("empty teacher stream: {path}")); }
+        groups.push(files);
+    }
+    Ok(groups)
+}
+
+fn expand_stream(teacher: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for part in teacher.split(',') {
         let part = part.trim();

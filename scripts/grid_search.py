@@ -121,6 +121,11 @@ def key_name(key: str) -> str:
             "sfnn_l1_factorizer_alpha": "sfnn_factorizer_alpha"}.get(normalized, normalized)
 
 
+def valid_teacher(value):
+    paths = value if isinstance(value, list) else [value]
+    return bool(paths) and all(isinstance(p, str) and p.strip() for p in paths)
+
+
 def scalar(value):
     if isinstance(value, (list, dict)):
         raise ValueError("grid/settings values must be null, bool, number or string")
@@ -255,7 +260,7 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
             if not re.fullmatch(r"epoch[1-9][0-9]*", name):
                 raise ValueError(f"{key}: invalid epoch key {name!r}")
             if key == "teacher":
-                if not isinstance(item, str) or not item.strip():
+                if not valid_teacher(item):
                     raise ValueError(f"{key}.{name} must be a nonempty path")
             elif key in ("superbatches", "sfnn_ft_revive_batches"):
                 if type(item) is not int or item < 1:
@@ -333,7 +338,7 @@ def check_settings(settings: dict) -> None:
             raise ValueError("skip_in_check requires SFNN or SFNNv20")
         if any(settings.get(k) for k in ("teacher_shuffle_buffer_sbs", "teacher_shuffle_buffer_batches", "teacher_memory_cache_sbs")):
             raise ValueError("skip_in_check requires streaming teachers and no teacher shuffle")
-    if isinstance(settings.get("teacher"), dict) and not str(settings.get("arch", "")).lower().startswith("sfnnv20_"):
+    if isinstance(settings.get("teacher"), (dict, list)) and not str(settings.get("arch", "")).lower().startswith("sfnnv20_"):
         raise ValueError("teacher epoch schedule is currently supported only for SFNNv20")
     for key in settings:
         if key.replace("-", "_") == "optimizer_weight_decay":
@@ -351,7 +356,8 @@ def check_settings(settings: dict) -> None:
             check_settings(resolve_epoch_settings(settings, epoch))
         return
     for key, value in settings.items():
-        scalar(value)
+        if key != "teacher":
+            scalar(value)
         if key == "settings_file":
             raise ValueError("nested settings_file is not supported")
     threat_width = settings.get("sfnn_threat_width")
@@ -371,7 +377,9 @@ def check_settings(settings: dict) -> None:
         raise ValueError("grid_search.py currently supports the cuda-cpp production schedule")
     if settings.get("cuda_cpp_train_steps") is not None:
         raise ValueError("use superbatches/max_epochs, not cuda_cpp_train_steps")
-    for key in ("teacher", "test_teacher", "arch"):
+    if not valid_teacher(settings.get("teacher")):
+        raise ValueError("teacher must be a nonempty path or array of paths")
+    for key in ("test_teacher", "arch"):
         if not isinstance(settings.get(key), str) or not settings[key]:
             raise ValueError(f"{key} must be specified in common settings")
     for key in ("max_epochs", "superbatches"):
@@ -463,7 +471,7 @@ def make_plan(args) -> dict:
         key = key_name(raw_key)
         if key in template:
             raise ValueError(f"duplicate normalized setting: {key}")
-        template[key] = value if isinstance(value, dict) else scalar(value)
+        template[key] = value if key == "teacher" or isinstance(value, dict) else scalar(value)
     for key in OUTPUT_KEYS:
         template.pop(key, None)
     if args.checkpoint:

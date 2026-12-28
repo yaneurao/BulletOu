@@ -144,7 +144,7 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
 const PREFETCH_BLOCK_BYTES: usize = 160 << 20;
 
 impl DirectSequentialDataLoader {
-    fn read_chunks<T: CanBeDirectlySequentiallyLoaded, F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(
+    pub(super) fn read_chunks<T: CanBeDirectlySequentiallyLoaded, F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(
         &self, start_position: usize, buffer_size: usize, mut f: F,
     ) {
         let data_size = std::mem::size_of::<T>() as u64;

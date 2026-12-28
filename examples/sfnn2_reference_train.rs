@@ -154,6 +154,8 @@ struct FileIdentity {
 struct ReferenceIdentity {
     version: u32,
     teacher: Vec<FileIdentity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parallel_group_sizes: Vec<usize>,
     progress_size: u64,
     progress_hash: u64,
     batch_size: usize,
@@ -175,7 +177,9 @@ struct SavedCursor {
 
 /// Teacher identity uses canonical path, file size, and modification time; it is not a content hash.
 fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
-    let paths = bulletou_lib::teacher_path::expand_teacher(&args.teacher)?;
+    let groups = bulletou_lib::teacher_path::teacher_groups(&args.teacher)?;
+    let parallel_group_sizes = if groups.len() > 1 { groups.iter().map(Vec::len).collect() } else { Vec::new() };
+    let paths: Vec<_> = groups.into_iter().flatten().collect();
     let mut teacher = Vec::with_capacity(paths.len());
     for path in paths {
         let canonical = std::fs::canonicalize(&path).map_err(|e| format!("teacher {path}: {e}"))?;
@@ -196,6 +200,7 @@ fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
     Ok(ReferenceIdentity {
         version: 1,
         teacher,
+        parallel_group_sizes,
         progress_size,
         progress_hash,
         batch_size: args.batch_size,
@@ -4151,6 +4156,9 @@ mod tests {
             trace_updates: false, score_drop_abs: 0, validation_score_drop_abs: 0,
         };
         let before = input_identity(&args).unwrap();
+        let legacy = serde_json::to_string(&before).unwrap();
+        assert!(!legacy.contains("parallel_group_sizes"));
+        assert_eq!(serde_json::from_str::<ReferenceIdentity>(&legacy).unwrap(), before);
         args.score_drop_abs = 32000;
         assert_ne!(before, input_identity(&args).unwrap());
         args.score_drop_abs = 0;
