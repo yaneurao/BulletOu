@@ -1516,12 +1516,32 @@ __global__ void sfnn2_activation_to_gather(const float* pre, const float* upstre
     atomicAdd(bias+col+half,sy);
 }
 
+// The first view overwrote its own rows. Before adding the second view,
+// clear only newly active rows. Scatter has no offsets and can touch any row.
+__global__ void sfnn2_prepare_second_view(float4* grad, int* active, const int* offsets,
+    unsigned rows, unsigned pieces, unsigned w, unsigned tw) {
+    const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % 32;
+    bool clear = false;
+    if (!lane && !active[row] && (!offsets || offsets[row] != offsets[row+1])) {
+        active[row] = 1;
+        clear = true;
+    }
+    if (!__any_sync(0xffffffffu, clear)) return;
+    const unsigned threat = row < pieces ? 0u : min(row - pieces, 216720u);
+    const unsigned base = (row - threat) * w + threat * tw;
+    const unsigned stride = row >= pieces && row < pieces + 216720 ? tw : w;
+    for (unsigned col = lane; col < stride; col += 32)
+        grad[base + col] = make_float4(0.f,0.f,0.f,0.f);
+}
+
 extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* gradients,
     BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int half_grad, int trailing_padding,
     int defer_shared, int compute_bias, BulletOuCudaCppF32Buffer* pre, BulletOuCudaCppF32Buffer* incoming, int side, int bytes,
-    BulletOuCudaCppI32Buffer* active_rows) {
+    BulletOuCudaCppI32Buffer* active_rows, int reuse_gradients) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
@@ -1579,12 +1599,27 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     // share this layout. Each half must contain complete 64-column tiles.
     const bool tiled = pre && gather_threat && !half_grad && width%128 == 0 &&
         !std::getenv("BULLETOU_FT_ROW_MAJOR");
+    if (reuse_gradients && (!active_rows || !defer_shared || width%4 || threat_width%4))
+        return fail_message("invalid masked FT gradient reuse");
+    const auto prepare_second = [&](const int* offsets) {
+        const unsigned rows = piece_rows + 216720 + ek_rows;
+        sfnn2_prepare_second_view<<<(rows+7)/8,256,0,ctx->stream>>>(
+            reinterpret_cast<float4*>(gradients->ptr),active_rows->ptr,offsets,
+            rows,piece_rows,width/4,threat_width/4);
+        return check_kernel_launch("prepare second FT view");
+    };
     if (active_rows) {
         const size_t rows = piece_rows + 216720 + ek_rows;
         if (!pre || validate_i32_buffer(ctx,active_rows,rows,"packed FT active rows"))
             return fail_message("invalid FT activity buffer");
         // Scatter cannot prove inactivity. Force a full read even if only one view falls back.
         if (!gather_threat) {
+            if (reuse_gradients && side) {
+                if (prepare_second(nullptr)) return -1;
+            } else if (reuse_gradients) {
+                const auto err = cudaMemsetAsync(gradients->ptr, 0, elements*sizeof(float), ctx->stream);
+                if (err != cudaSuccess) return fail("clear FT gradients before scatter",err);
+            }
             auto err = cudaMemsetAsync(active_rows->ptr, 1, rows * sizeof(int), ctx->stream);
             if (err != cudaSuccess) return fail("mark all FT rows active", err);
         }
@@ -1616,8 +1651,10 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         gather_piece && half_grad ? ctx->sfnn_ft_half_grads : nullptr,compute_bias);
     if (check_kernel_launch("SFNN2 packed FT backward")) return -1;
     if (gather_piece) {
+        const bool merge = gather_threat && reuse_gradients && side;
         if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, inverse_rows,
-            gather_threat && active_rows ? active_rows->ptr : nullptr, side != 0)) return -1;
+            gather_threat && active_rows && !merge ? active_rows->ptr : nullptr, side != 0)) return -1;
+        if (merge && prepare_second(ctx->sfnn_inverse_offsets)) return -1;
         if (gather_threat)
             return gather_ft_sections<false>(ctx,upstream->ptr,half_grad ? ctx->sfnn_ft_half_grads : nullptr,
                 gradients->ptr,nullptr,batch,width,threat_width,piece_rows,ek_rows,pre && side == 0,tiled);
