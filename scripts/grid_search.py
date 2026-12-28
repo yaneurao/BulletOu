@@ -58,7 +58,7 @@ COMMON_COLUMNS = (
     "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
     "sfnn_threat_width", "sfnn_threat_factorizer", "ft_grad_keep", "ft_grad_keep_from_l1", "ft_update_interval",
-    "score_drop_abs", "validation_score_drop_abs",
+    "score_drop_abs", "validation_score_drop_abs", "skip_in_check",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
     "sfnn_l1_revive", "sfnn_l1_revive_lr_suppress_sb", "sfnn_l1_initial_lr_suppress_sb",
@@ -336,9 +336,10 @@ def check_settings(settings: dict) -> None:
         and (settings.get("sfnn_threat_width") or settings.get("sfnn_threat_factorizer"))
     ):
         raise ValueError("ft_i8_clamp requires SFNNv20 with packed Threat")
-    cap = settings.get("validation_score_drop_abs", 0)
-    if type(cap) is not int or not 0 <= cap <= 65535:
-        raise ValueError("validation_score_drop_abs must be an integer in [0, 65535]")
+    for key in ("score_drop_abs", "validation_score_drop_abs"):
+        cap = settings.get(key, 0)
+        if type(cap) is not int or not 0 <= cap <= 65535:
+            raise ValueError(f"{key} must be an integer in [0, 65535]")
     if type(settings.get("skip_in_check", False)) is not bool:
         raise ValueError("skip_in_check must be true/false")
     if settings.get("skip_in_check"):
@@ -655,6 +656,15 @@ def checkpoint_path(directory: Path, row: dict) -> str:
     path = (directory / value).resolve()
     if not path.is_relative_to(directory.resolve()):
         raise ValueError("checkpoint in summary must be inside its trial directory")
+    if path.parent != directory.resolve() or (path / "nn-export-pending-or-invalid.txt").exists():
+        return ""
+    target = (int(row["epoch"]), int(row["superbatch"]))
+    named = re.fullmatch(r"([0-9]{4,})-([0-9]{4,})sb", path.name)
+    if named:
+        if (int(named[1]), int(named[2])) != target:
+            return ""
+    elif not re.fullmatch(r"[0-9]+", path.name) or checkpoint_metadata_position(path) != target:
+        return ""
     state = path / "state.bin"
     return str(path) if state.is_file() and state.stat().st_size > 0 else ""
 
@@ -705,8 +715,14 @@ def is_complete(directory: Path, trial: dict, state: dict, rows=None) -> bool:
     last = next((r for r in reversed(rows) if (int(r["epoch"]), int(r["superbatch"])) == target), None)
     # A saved final row can recover completion after a runner interruption just
     # after the child finished, before grid-state.json was updated.
-    return last is not None and (state.get("status") == "done" or (
-        state.get("status") != "failed" and bool(checkpoint_path(directory, last))))
+    if last is None or state.get("status") == "failed":
+        return False
+    if state.get("status") == "done":
+        return True  # Completed runs may intentionally omit a final save.
+    checkpoint = checkpoint_path(directory, last)
+    if not checkpoint:
+        return False
+    return checkpoint_metadata_position(Path(checkpoint)) == target
 
 
 def has_resume_checkpoint(directory: Path) -> bool:
@@ -724,6 +740,8 @@ def checkpoint_metadata_position(path: Path) -> tuple[int, int] | None:
         "eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,train_value_loss,lr_start,lr_end,lambda,positions,quantized_value_accuracy,quantized_value_loss,teacher",
     }
     try:
+        if (path / "nn-export-pending-or-invalid.txt").exists():
+            return None
         if not (path / "state.bin").is_file() or (path / "state.bin").stat().st_size == 0:
             return None
         pos = (path / "dataloader_pos.txt").read_text(encoding="utf-8").strip().split(",")
@@ -1044,7 +1062,7 @@ def summarize(root: Path, plan: dict, epochs=None, *, trial_rows=None) -> tuple[
                                 for settings in all_settings)]
     parameter_columns = list(dict.fromkeys([*parameter_columns, *changed_setting_columns(plan)]))
     parameter_columns = list(dict.fromkeys([*parameter_columns,
-        *(key for settings in all_settings for key, value in settings.items() if isinstance(value, dict))]))
+        *(key for settings in all_settings for key, value in settings.items() if isinstance(value, (dict, list)))]))
     fields = ["trial", "epoch", "superbatch", *METRICS, *LAST8_METRICS, *GPTQ_METRICS, "positions",
               *parameter_columns, "status", "trial_status", "output_dir", "checkpoint"]
     # Generic grid keys must not duplicate metric/status columns.
@@ -1071,6 +1089,8 @@ def summarize(root: Path, plan: dict, epochs=None, *, trial_rows=None) -> tuple[
             settings = resolve_epoch_settings(epoch_settings(trial, epoch, group), epoch, historical=True)
             closed = last and int(last["superbatch"]) == (settings.get("warmup_sb", 0) if epoch == 0 else settings["superbatches"])
             row = {key: settings.get(key, "") for key in parameter_columns}
+            if isinstance(row.get("teacher"), list):
+                row["teacher"] = json.dumps(row["teacher"], ensure_ascii=False, separators=(",", ":"))
             if not closed:
                 row.update(trial=trial["id"], epoch=epoch,
                            status="incomplete" if trial_status == "done" else trial_status,

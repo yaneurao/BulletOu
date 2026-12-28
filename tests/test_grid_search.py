@@ -82,6 +82,18 @@ class GridSearchTests(unittest.TestCase):
         grid.atomic_json(self.settings_path, {**self.common, "teacher": [self.common["teacher"]]})
         self.assertEqual(original["trials"], grid.make_plan(grid.parse_args(self.argv))["trials"])
 
+    def test_parallel_teacher_summary_preserves_array_order_and_literal_paths(self):
+        paths = ["D:/first,part.bin", r"C:\second.psv"]
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"}
+        for teacher in [paths, {"epoch1": paths, "epoch2": "next.bin"}]:
+            grid.atomic_json(self.settings_path, {**settings, "teacher": teacher})
+            path = self.output / "grid_summary.csv"
+            grid.write_summary(self.output, self.plan(), path)
+            rows = self.csv_rows(path)
+            self.assertEqual(json.loads(rows[0]["teacher"]), paths)
+            if isinstance(teacher, dict):
+                self.assertEqual(rows[1]["teacher"], "next.bin")
+
     def test_parallel_teacher_arrays(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"}
         paths = ["D:/part 1", "C:/part2"]
@@ -1198,8 +1210,8 @@ class GridSearchTests(unittest.TestCase):
     def test_summary_recovers_saved_final_but_excludes_failed_trial(self):
         plan = self.plan()
         directory = grid.trial_dir(self.output, plan["trials"][0])
-        self.checkpoint(directory)
-        self.summary(directory, [self.metrics(epoch=1, sb=2), self.metrics(epoch=2, checkpoint="0001")])
+        self.checkpoint(directory, "0002")
+        self.summary(directory, [self.metrics(epoch=1, sb=2), self.metrics(epoch=2, checkpoint="0002")])
         grid.atomic_json(directory / "grid-state.json", {"status": "interrupted"})
         rows = grid.summarize(self.output, plan)[1]
         self.assertEqual([r["epoch"] for r in rows if r["status"] == "done"], [2])
@@ -1370,12 +1382,30 @@ class GridSearchTests(unittest.TestCase):
         archive=next((self.output / "interrupted-runs").iterdir())
         self.assertEqual((archive / grid.SUMMARY_CSV_NAME).read_text(),"epoch,superbatch,test_value_accuracy\n1,")
 
+    def test_interrupted_trial_needs_the_final_checkpoint_at_the_right_position(self):
+        trial = self.plan()["trials"][0]
+        directory = grid.trial_dir(self.output, trial)
+        state = {"status": "interrupted"}
+        for name in ["0001", "0002-0003sb", "0002-0004sb"]:
+            cp = self.checkpoint(directory, name)
+            self.summary(directory, [self.metrics(epoch=2, checkpoint=name)])
+            with self.subTest(checkpoint=name):
+                self.assertEqual(grid.is_complete(directory, trial, state), name == "0002-0004sb")
+                self.assertEqual(bool(grid.checkpoint_path(directory, grid.log_rows(directory)[0])),
+                                 name == "0002-0004sb")
+        marker = cp / "nn-export-pending-or-invalid.txt"
+        marker.write_text("pending")
+        self.assertFalse(grid.is_complete(directory, trial, state))
+        marker.unlink()
+        (cp / "dataloader_pos.txt").write_text("invalid")
+        self.assertFalse(grid.is_complete(directory, trial, state))
+
     def test_failed_run_even_with_final_save_not_skipped(self):
         plan = self.plan()
         trial = plan["trials"][0]
         directory = grid.trial_dir(self.output, trial)
-        self.checkpoint(directory)
-        self.summary(directory, [self.metrics(epoch=2, checkpoint="0001")])
+        self.checkpoint(directory, "0002")
+        self.summary(directory, [self.metrics(epoch=2, checkpoint="0002")])
         self.assertTrue(grid.is_complete(directory, trial, {"status": "running"}))
         self.assertFalse(grid.is_complete(directory, trial, {"status": "failed"}))
 
@@ -1576,6 +1606,17 @@ class GridSearchTests(unittest.TestCase):
         grid.check_settings({**options, "sfnn_threat_width": 512})
         with self.assertRaises(ValueError):
             grid.check_settings({**options, "sfnn_threat_width": 512, "ft_i8_clamp": "false"})
+
+    def test_training_filter_settings_in_summary(self):
+        settings = {**self.common, "skip_in_check": True, "score_drop_abs": 4144,
+                    "validation_score_drop_abs": 0}
+        grid.atomic_json(self.settings_path, settings)
+        fields, rows = grid.summarize(self.output, self.plan())
+        self.assertIn("skip_in_check", fields)
+        self.assertTrue(all(r["skip_in_check"] is True for r in rows))
+        for cap in (-1, 65536, 3.5, True, "4144"):
+            with self.assertRaisesRegex(ValueError, "score_drop_abs"):
+                grid.check_settings({**settings, "score_drop_abs": cap})
 
     def test_skip_in_check_requires_boolean_and_streaming(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4", "skip_in_check": True}
