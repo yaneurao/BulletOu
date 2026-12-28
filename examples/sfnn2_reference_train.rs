@@ -175,6 +175,21 @@ struct SavedCursor {
     cursor: Vec<u8>,
 }
 
+// JSON encodes the cursor as decimal bytes. Reserve for three digits per
+// variable byte, even when the initial position would fit in a single digit.
+fn check_checkpoint_cursor_size(identity: &ReferenceIdentity) -> Result<(), String> {
+    let cursor = sfnn2_cursor::encode(bulletou_lib::value::TeacherDataloaderPos {
+        byte_offset: u64::MAX, plies: usize::MAX,
+    }).map_err(str::to_owned)?;
+    let probe = SavedCursor { identity: identity.clone(), cursor: cursor.to_vec() };
+    let bytes = serde_json::to_vec(&probe).map_err(|e| e.to_string())?.len();
+    if bytes > sfnn2_checkpoint::MAX_CURSOR {
+        return Err(format!("SFNNv20 teacher manifest for {} files requires up to {bytes} bytes, checkpoint limit is {} bytes",
+            identity.teacher.len(), sfnn2_checkpoint::MAX_CURSOR));
+    }
+    Ok(())
+}
+
 /// Teacher identity uses canonical path, file size, and modification time; it is not a content hash.
 fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
     let groups = bulletou_lib::teacher_path::teacher_groups(&args.teacher)?;
@@ -796,6 +811,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     // A contiguous run of the same teacher uses one loader. A change starts
     // a new loader at offset zero, even if that teacher was used previously.
     let mut segments: Vec<(usize, usize, ReferenceArgs, ReferenceIdentity)> = Vec::new();
+    let checkpoint_epochs: std::collections::BTreeSet<_> = schedule.chunks.iter()
+        .filter(|c| c.save_checkpoint).map(|c| c.epoch).collect();
     let mut last_epoch = None;
     for chunk in &schedule.chunks {
         if last_epoch == Some(chunk.epoch) {
@@ -806,6 +823,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let mut segment_args = identity_args.clone();
         segment_args.teacher = args_at_epoch(args, chunk.epoch)?.teacher;
         let identity = input_identity(&segment_args)?;
+        if checkpoint_epochs.contains(&chunk.epoch) {
+            check_checkpoint_cursor_size(&identity).map_err(|e| format!("epoch {}: {e}", chunk.epoch))?;
+        }
         let paths = expand_teacher(&segment_args.teacher)?;
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         validate_sfnn2_prefetch(infer_data_format(&refs)?, queue_depth)?;
@@ -1260,10 +1280,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
         None
     };
     if let Some(id) = identity.as_ref() {
-        let probe = SavedCursor { identity: id.clone(), cursor: vec![0; 24] };
-        if serde_json::to_vec(&probe).map_err(|e| e.to_string())?.len() > 65_536 {
-            return Err("reference input manifest exceeds checkpoint cursor limit".into());
-        }
+        check_checkpoint_cursor_size(id)?;
     }
     let mut restored = if let Some(path) = &args.resume_from {
         let state = sfnn2_checkpoint::Checkpoint::load(path)
@@ -4167,6 +4184,12 @@ mod tests {
             trace_updates: false, score_drop_abs: 0, validation_score_drop_abs: 0,
         };
         let before = input_identity(&args).unwrap();
+        let mut many = before.clone();
+        many.teacher = vec![before.teacher[0].clone(); 1024];
+        assert!(serde_json::to_vec(&many).unwrap().len() > 65_536);
+        check_checkpoint_cursor_size(&many).unwrap();
+        many.teacher[0].path = "x".repeat(sfnn2_checkpoint::MAX_CURSOR);
+        assert!(check_checkpoint_cursor_size(&many).unwrap_err().contains("1024 files"));
         let legacy = serde_json::to_string(&before).unwrap();
         assert!(!legacy.contains("parallel_group_sizes"));
         assert_eq!(serde_json::from_str::<ReferenceIdentity>(&legacy).unwrap(), before);

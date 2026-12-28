@@ -30,6 +30,8 @@ Use `"teacher": ["D:/part1", "C:/part2"]` or mix arrays and single paths in an e
 
 Each entry names a directory or file. Multiple entries require fixed-size 40-byte `.bin` / `.psv` records. Each entry has a separate prefetch thread. The reader takes up to 20 MiB in filename order from the entry with the smallest fraction consumed, breaking ties by array order. Each pass covers every input record once before repeating. Counts are taken before filters. No mixing probabilities are needed. Copies of the same data at distinct paths count separately.
 
+SFNNv20 checkpoints store the teacher file list and read position together. The limit is 16 MiB. The trainer checks this before training for each epoch with a scheduled save. If this information exceeds 64 KiB, use a build supporting the larger limit when resuming.
+
 Strings and one-element arrays use the original loader. Comma-separated strings remain sequential. Each array item represents one literal path. Use an array for file names containing commas. Resume reconstructs each position from the combined consumed count. Preserve the order, grouping and files used at the checkpoint epoch. Moving the current teacher files to a different drive and changing the setting to an array will prevent exact resume.
 
 <a href="../../ja/tutorial/5-resume.md"><img alt="日本語で読む" src="https://img.shields.io/badge/Lang-日本語-DC2626?style=flat-square"></a>

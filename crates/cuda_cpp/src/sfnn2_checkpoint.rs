@@ -14,7 +14,9 @@ const MAGIC_PAIR_L1: &[u8; 8] = b"BOSF2S05";
 const MAGIC_FT_PAIR_L1: &[u8; 8] = b"BOSF2S06";
 // Packed FT uses the dense-only checkpoint with pair factorization and 64 L2 units.
 const MAGIC_PAIR_L1_H2_64: &[u8; 8] = b"BOSF2S07";
-const MAX_CURSOR: usize = 65_536;
+// The SFNNv20 cursor includes a JSON manifest of all teacher shards.
+// Keep the allocation bounded on read and use the same limit in packed frames.
+pub const MAX_CURSOR: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
@@ -156,9 +158,11 @@ impl Checkpoint {
             lengths.extend([axes * 16 * self.shape.width, axes * 16]);
         }
         // Epoch zero is the production scheduler's independent warmup epoch.
+        if self.teacher_cursor.len() > MAX_CURSOR {
+            return Err(invalid("checkpoint cursor too large"));
+        }
         if self.superbatch == 0
             || self.optimizer_step == 0
-            || self.teacher_cursor.len() > MAX_CURSOR
             || !matches!(self.snapshot.weights.len(), 8 | 10 | 12)
             || self.snapshot.optimizer.len() != self.snapshot.weights.len()
         {
@@ -380,6 +384,9 @@ mod tests {
         let mut data = Vec::new();
         checkpoint.write_to(&mut data).unwrap();
         assert_eq!(Checkpoint::read_from(data.as_slice()).unwrap(), checkpoint);
+        checkpoint.teacher_cursor.resize(MAX_CURSOR + 1, 0);
+        assert!(checkpoint.write_to(Vec::new()).is_err());
+        checkpoint.teacher_cursor.truncate(3);
         checkpoint.superbatch = 0;
         assert!(checkpoint.write_to(Vec::new()).is_err());
         checkpoint.superbatch = 3;

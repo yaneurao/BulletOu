@@ -145,7 +145,7 @@ fn validate_dense_frame(file: &mut File, len: u64) -> io::Result<()> {
     }
     let _epoch = number(file)?; let _superbatch = number(file)?; let _step = number(file)?;
     let cursor = number(file)?;
-    if cursor > 65536 { return Err(invalid("dense checkpoint cursor too large")); }
+    if cursor > crate::sfnn2_checkpoint::MAX_CURSOR as u64 { return Err(invalid("dense checkpoint cursor too large")); }
     let elements = sizes.into_iter().try_fold(0u64, |n, x| n.checked_add(x as u64))
         .ok_or_else(|| invalid("dense checkpoint length overflow"))?;
     let expected = elements.checked_mul(16).and_then(|n| n.checked_add(88))
@@ -206,6 +206,18 @@ mod tests {
         bytes.pop();
         fs::write(&path, &bytes).unwrap();
         assert!(PackedCheckpoint::load(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_teacher_manifest_roundtrips_in_packed_checkpoint() {
+        let mut state = fixture();
+        state.dense.teacher_cursor = vec![123; 128 * 1024];
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("bulletou-packed-manifest-{}-{nonce}.bin", std::process::id()));
+        state.save_new(&path).unwrap();
+        assert_eq!(peek_ft_shape(&path).unwrap(), state.ft.shape);
+        assert_eq!(PackedCheckpoint::load(&path).unwrap(), state);
         fs::remove_file(path).unwrap();
     }
 
