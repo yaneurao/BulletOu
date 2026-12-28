@@ -3050,11 +3050,12 @@ mod tests {
     fn sampled_gather_fp32_prescaled_threat_pairs() {
         // Exercise both sides of the retained-row layout switch.
         for batch in [16384, 32768] {
-            check_prescaled_pairs(batch);
+            check_prescaled_pairs(batch, false);
+            check_prescaled_pairs(batch, true);
         }
     }
 
-    fn check_prescaled_pairs(batch: usize) {
+    fn check_prescaled_pairs(batch: usize, from_l1: bool) {
         // Distinct upstream derivatives for each tile and perspective.
         // Include both a long row and a sparse row in the Threat section.
         let ctx = Context::new(0).unwrap();
@@ -3063,6 +3064,7 @@ mod tests {
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         r.set_i8_clamp(true);
         r.set_half_gradients(false);
+        r.sample_from_l1 = from_l1;
         r.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
         let a = [0, 1].repeat(s.batch);
         let b: Vec<_> = (0..s.batch).flat_map(|i| [0, if i < 257 { 216720 } else { -1 }]).collect();

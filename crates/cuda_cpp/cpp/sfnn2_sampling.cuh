@@ -366,9 +366,9 @@ __global__ void sampled_l1_norm(const float* gx, float* norms, unsigned width) {
     }
 }
 
-// Weight gradients are importance-corrected later in gather/apply. The bias
-// has no gather, so correct its two contributions here before reduction.
-template<bool Packed, bool Paired>
+// Tiled FP32 rows include the importance correction before gather.
+// Other layouts defer it to gather/apply. Bias is always corrected here.
+template<bool Packed, bool Paired, bool Tiled = false>
 __global__ void sampled_l1_retained(const float* first, const float* second, const float* gx,
     float* a, float* b, float* bias, const float* factors, unsigned width, bool bytes,
     bool split_bias, bool half_grad, unsigned long long* counts) {
@@ -398,7 +398,13 @@ __global__ void sampled_l1_retained(const float* first, const float* second, con
                     row[j+(Paired ? 2*gridDim.x*half_width : half_width)] = y;
                 } else d = make_float2(__half2float(x)/scale,__half2float(y)/scale);
             }
-            if constexpr (!Packed) {
+            if constexpr (Tiled) {
+                // Match sampled_retained_rows: contiguous rows of 64 columns.
+                // Preserve FP32 rounding before the existing reduction.
+                const unsigned j = ((c/64)*gridDim.x + sample)*64 + c%64;
+                dst[j] = __fmul_rn(d.x,factor);
+                dst[j+half_width*gridDim.x] = __fmul_rn(d.y,factor);
+            } else if constexpr (!Packed) {
                 dst[i] = d.x;
                 dst[i+half_width] = d.y;
             }
@@ -526,25 +532,26 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     }
     if (check_kernel_launch("sampling norm")) return -1;
     if (from_l1 != 2 && sfnn2_draw_ft(ctx,factors,state,batch,ratio,seed,step)) return -1;
+    const bool tiled = (defer_fp32 || (from_l1 && gather && !half_grad)) &&
+        batch >= 32768 && width%128 == 0 && !std::getenv("BULLETOU_FT_ROW_MAJOR");
     if (from_l1) {
         const bool split = gather && batch >= 4096 && ctx->sfnn_inverse_positions_len >= 32*width;
         float* partial = split ? reinterpret_cast<float*>(ctx->sfnn_inverse_positions) : bias->ptr;
-        const auto launch = [&](auto packed, auto both) {
-            sampled_l1_retained<decltype(packed)::value,decltype(both)::value><<<batch,256,0,ctx->stream>>>(
+        const auto launch = [&](auto packed, auto both, auto tile) {
+            sampled_l1_retained<decltype(packed)::value,decltype(both)::value,decltype(tile)::value><<<batch,256,0,ctx->stream>>>(
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,width,bytes,split,half_grad,
                 ctx->sfnn_ft_half_grad_clipped);
         };
-        if (paired) launch(std::true_type{},std::true_type{});
-        else if (gather && pack_half) launch(std::true_type{},std::false_type{});
-        else launch(std::false_type{},std::false_type{});
+        if (paired) launch(std::true_type{},std::true_type{},std::false_type{});
+        else if (gather && pack_half) launch(std::true_type{},std::false_type{},std::false_type{});
+        else if (tiled) launch(std::false_type{},std::false_type{},std::true_type{});
+        else launch(std::false_type{},std::false_type{},std::false_type{});
         if (check_kernel_launch("L1 sampled FT backward")) return -1;
         if (split) sampled_merge_bias<<<(width+127)/128,128,0,ctx->stream>>>(bias->ptr,partial,width);
     }
     if (gather) {
         if (active_rows && validate_i32_buffer(ctx,active_rows,pieces+216720+ek,"sampled FT active rows")) return -1;
         int* rows = active_rows ? active_rows->ptr : nullptr;
-        const bool tiled = defer_fp32 && batch >= 32768 && width%128 == 0 &&
-            !std::getenv("BULLETOU_FT_ROW_MAJOR");
         if (paired) {
             // b is free until the next batch. Reuse its indices as int2
             // (half2 offset, scaled factor) entries after building the inverse index.
@@ -561,7 +568,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         if (defer_half)
             sampled_retained_rows<true><<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
-        else if (tiled)
+        else if (defer_fp32 && tiled)
             sampled_retained_rows<false,true><<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
         else if (defer_fp32)
@@ -569,7 +576,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
         else
             sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
-        const float* scale = defer_fp32 ? nullptr : factors->ptr;
+        const float* scale = (defer_fp32 || tiled) ? nullptr : factors->ptr;
         if (check_kernel_launch("mask sampled rows")) return -1;
         if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,!accumulate,rows,tiled) ||
             gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,false,rows,tiled)) return -1;
