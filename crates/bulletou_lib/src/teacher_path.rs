@@ -41,14 +41,15 @@ pub fn expand_teacher(teacher: &str) -> Result<Vec<String>, String> {
 /// JSON arrays preserve reader boundaries. A legacy comma list remains one stream.
 pub fn teacher_groups(teacher: &str) -> Result<Vec<Vec<String>>, String> {
     if !teacher.starts_with("[\"") && teacher != "[]" {
-        return Ok(vec![expand_stream(teacher)?]);
+        return Ok(vec![expand_paths(teacher.split(','))?]);
     }
     let paths: Vec<String> = serde_json::from_str(teacher).map_err(|e| format!("invalid teacher array: {e}"))?;
     if paths.is_empty() { return Err("empty teacher array".into()); }
     let mut seen = std::collections::HashSet::new();
     let mut groups = Vec::new();
     for path in paths {
-        let files = expand_stream(&path)?;
+        // Each array item is a literal path, including commas in file names.
+        let files = expand_paths([path.as_str()])?;
         let refs: Vec<_> = files.iter().map(String::as_str).collect();
         if infer_data_format(&refs)? != DataFormat::Psv {
             return Err("parallel teacher arrays require .bin or .psv files".into());
@@ -67,9 +68,9 @@ pub fn teacher_groups(teacher: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(groups)
 }
 
-fn expand_stream(teacher: &str) -> Result<Vec<String>, String> {
+fn expand_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
-    for part in teacher.split(',') {
+    for part in paths {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -153,6 +154,20 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn parallel_paths_are_literal_and_scalar_lists_remain_sequential() {
+        let d = tmp_dir("literal_array");
+        let a = d.join("first,part.bin");
+        let b = d.join("second.bin");
+        let c = d.join("third.psv");
+        for path in [&a, &b, &c] { fs::write(path, [0u8; 40]).unwrap(); }
+        let groups = teacher_groups(&serde_json::json!([a, b]).to_string()).unwrap();
+        assert_eq!(groups, vec![vec![a.display().to_string()], vec![b.display().to_string()]]);
+        let legacy = teacher_groups(&format!("{},{}", b.display(), c.display())).unwrap();
+        assert_eq!(legacy, vec![vec![b.display().to_string(), c.display().to_string()]]);
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

@@ -131,11 +131,11 @@ impl<T: CanBeDirectlySequentiallyLoaded> DataLoader<T> for DirectSequentialDataL
     }
 
     fn map_chunks<F: FnMut(&[T]) -> bool>(&self, start_position: usize, mut f: F) {
-        self.read_chunks(start_position, 256 << 20, |buf, range| f(&buf[range]));
+        self.read_chunks(start_position, 256 << 20, None, |buf, range| f(&buf[range]));
     }
 
     fn map_recycled_chunks<F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(&self, start: usize, f: F) {
-        self.read_chunks(start, PREFETCH_BLOCK_BYTES, f);
+        self.read_chunks(start, PREFETCH_BLOCK_BYTES, None, f);
     }
 }
 
@@ -145,7 +145,7 @@ const PREFETCH_BLOCK_BYTES: usize = 160 << 20;
 
 impl DirectSequentialDataLoader {
     pub(super) fn read_chunks<T: CanBeDirectlySequentiallyLoaded, F: FnMut(&mut Vec<T>, std::ops::Range<usize>) -> bool>(
-        &self, start_position: usize, buffer_size: usize, mut f: F,
+        &self, start_position: usize, buffer_size: usize, expected_ends: Option<&[usize]>, mut f: F,
     ) {
         let data_size = std::mem::size_of::<T>() as u64;
         let cap = (buffer_size / data_size as usize).max(1);
@@ -160,6 +160,9 @@ impl DirectSequentialDataLoader {
         assert!(positions_per_epoch > 0, "No readable records in data files.");
 
         // start_position から (epoch_idx, in-epoch offset) を導出
+        if let Some(ends) = expected_ends {
+            assert_eq!(ends.last(), Some(&positions_per_epoch), "parallel teacher size changed before reading");
+        }
         let mut epoch_idx = start_position / positions_per_epoch;
         let mut start_in_epoch = start_position % positions_per_epoch;
 
@@ -185,6 +188,12 @@ impl DirectSequentialDataLoader {
                 assert_eq!(this_size % data_size, 0, "partial record in {file_path}");
                 let this_positions = (this_size / data_size) as usize;
 
+                // An integral number of lost blocks cannot be detected by checking
+                // individual chunk lengths. Do not wrap early into the next pass.
+                if let Some(ends) = expected_ends {
+                    let previous = if file_idx == 0 { 0 } else { ends[file_idx - 1] };
+                    assert_eq!(this_positions, ends[file_idx] - previous, "teacher size changed: {file_path}");
+                }
                 if to_skip >= this_positions {
                     to_skip -= this_positions;
                     continue;

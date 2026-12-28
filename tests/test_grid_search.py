@@ -77,10 +77,16 @@ class GridSearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grid.check_settings({**settings, "arch": "SFNN_halfkahm2_1024_15_64_k3k3_progress8"})
 
+    def test_single_teacher_array_preserves_legacy_trial_name_and_settings(self):
+        original = grid.make_plan(grid.parse_args(self.argv))
+        grid.atomic_json(self.settings_path, {**self.common, "teacher": [self.common["teacher"]]})
+        self.assertEqual(original["trials"], grid.make_plan(grid.parse_args(self.argv))["trials"])
+
     def test_parallel_teacher_arrays(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"}
         paths = ["D:/part 1", "C:/part2"]
         grid.check_settings({**settings, "teacher": paths})
+        grid.check_settings({**settings, "arch": settings["arch"].replace("SFNNv20", "SFNN2"), "teacher": paths})
         schedule = {**settings, "teacher": {"epoch1": paths, "epoch13": "next"}}
         grid.check_settings(schedule)
         self.assertEqual(grid.resolve_epoch_settings(schedule, 12)["teacher"], paths)

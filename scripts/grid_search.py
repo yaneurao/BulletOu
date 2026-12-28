@@ -121,6 +121,14 @@ def key_name(key: str) -> str:
             "sfnn_l1_factorizer_alpha": "sfnn_factorizer_alpha"}.get(normalized, normalized)
 
 
+def normalize_teacher(value):
+    # Match the native settings parser before hashing the trial. A literal
+    # comma would become a legacy list if flattened to a string.
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], str) and "," not in value[0]:
+        return value[0]
+    return value
+
+
 def valid_teacher(value):
     paths = value if isinstance(value, list) else [value]
     return bool(paths) and all(isinstance(p, str) and p.strip() for p in paths)
@@ -338,8 +346,9 @@ def check_settings(settings: dict) -> None:
             raise ValueError("skip_in_check requires SFNN or SFNNv20")
         if any(settings.get(k) for k in ("teacher_shuffle_buffer_sbs", "teacher_shuffle_buffer_batches", "teacher_memory_cache_sbs")):
             raise ValueError("skip_in_check requires streaming teachers and no teacher shuffle")
-    if isinstance(settings.get("teacher"), (dict, list)) and not str(settings.get("arch", "")).lower().startswith("sfnnv20_"):
-        raise ValueError("teacher epoch schedule is currently supported only for SFNNv20")
+    if (isinstance(normalize_teacher(settings.get("teacher")), (dict, list))
+            and not str(settings.get("arch", "")).upper().startswith(("SFNNV20_", "SFNN2_"))):
+        raise ValueError("teacher epoch schedule and parallel paths require SFNNv20")
     for key in settings:
         if key.replace("-", "_") == "optimizer_weight_decay":
             raise ValueError("optimizer_weight_decay was removed; use group-specific weight decay settings")
@@ -471,6 +480,9 @@ def make_plan(args) -> dict:
         key = key_name(raw_key)
         if key in template:
             raise ValueError(f"duplicate normalized setting: {key}")
+        if key == "teacher":
+            value = ({k: normalize_teacher(v) for k, v in value.items()} if isinstance(value, dict)
+                     else normalize_teacher(value))
         template[key] = value if key == "teacher" or isinstance(value, dict) else scalar(value)
     for key in OUTPUT_KEYS:
         template.pop(key, None)

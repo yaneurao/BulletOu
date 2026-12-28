@@ -810,7 +810,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         validate_sfnn2_prefetch(infer_data_format(&refs)?, queue_depth)?;
         if let Some(last) = segments.last_mut().filter(|last|
-            last.2.teacher == segment_args.teacher && last.3.teacher == identity.teacher) {
+            last.2.teacher == segment_args.teacher && last.3 == identity) {
             last.1 = chunk.cumulative_steps;
         } else {
             let start = chunk.cumulative_steps - chunk.steps;
@@ -895,9 +895,20 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let mut train_elapsed = std::time::Duration::ZERO;
     let mut progress_meter = CudaCppProgressMeter::default();
     for (segment_start, segment_end, segment_args, identity) in &segments {
-        let saved_position = saved_cursor.as_ref().filter(|(saved, _)|
-            *segment_start == 0 && saved_teacher_name.as_deref() == Some(segment_args.teacher.as_str())
-                && saved.teacher == identity.teacher).map(|(_, pos)| *pos);
+        // A later teacher may have been moved or replaced while earlier epochs ran.
+        // Fail before consuming it, rather than at the first checkpoint afterwards.
+        if *identity != input_identity(segment_args)? {
+            return Err("SFNN2 teacher changed after schedule preparation".into());
+        }
+        let saved_position = if *segment_start == 0
+            && saved_teacher_name.as_deref() == Some(segment_args.teacher.as_str())
+        {
+            let (saved, pos) = saved_cursor.as_ref().ok_or("missing SFNN2 resume cursor")?;
+            if saved != identity {
+                return Err("SFNN2 teacher changed while restoring cursor".into());
+            }
+            Some(*pos)
+        } else { None };
         let mut config = base_config.clone();
         config.teacher = &segment_args.teacher;
         config.batch_index = usize::try_from(prior_steps).map_err(|_| "SFNN2 batch index overflow")?
@@ -4170,6 +4181,17 @@ mod tests {
         std::fs::write(&progress, b"progress").unwrap();
         std::fs::write(&teacher, b"changed teacher size").unwrap();
         assert_ne!(before, input_identity(&args).unwrap());
+        let other = teacher.with_extension("psv");
+        std::fs::write(&teacher, [0u8; 40]).unwrap();
+        std::fs::write(&other, [0u8; 80]).unwrap();
+        args.teacher = format!("{},{}", teacher.display(), other.display());
+        let serial = input_identity(&args).unwrap();
+        args.teacher = serde_json::json!([teacher, other]).to_string();
+        let parallel = input_identity(&args).unwrap();
+        assert_eq!(parallel.teacher, serial.teacher);
+        assert_ne!(parallel, serial);
+        assert_eq!(parallel.parallel_group_sizes, [1, 1]);
+        std::fs::remove_file(other).unwrap();
         std::fs::remove_file(teacher).unwrap();
         std::fs::remove_file(progress).unwrap();
     }

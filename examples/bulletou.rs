@@ -4437,7 +4437,9 @@ fn bulletou_settings_json_args(path: &std::path::Path) -> Result<Vec<std::ffi::O
                     if paths.is_empty() || !paths.iter().all(|p| p.as_str().is_some_and(|p| !p.trim().is_empty())) {
                         return Err("teacher array requires nonempty paths".into());
                     }
-                    *v = if paths.len() == 1 { paths[0].clone() }
+                    *v = if paths.len() == 1 && !paths[0].as_str().unwrap().contains(',') {
+                        paths[0].clone()
+                    }
                         else { serde_json::Value::String(v.to_string()) };
                 }
                 Ok(())
@@ -33210,6 +33212,8 @@ mod tests {
         assert_eq!(args_at_epoch(&args, 5).unwrap().teacher, "new");
         assert_eq!(parse(both.clone()).unwrap().teacher, both.to_string());
         assert_eq!(parse(serde_json::json!(["old"])).unwrap().teacher, "old");
+        let literal = serde_json::json!(["D:/first,part.bin"]);
+        assert_eq!(parse(literal.clone()).unwrap().teacher, literal.to_string());
         assert!(parse(serde_json::json!([])).is_err());
         assert!(parse(serde_json::json!({"epoch1":"a","epoch3":["b",false]})).is_err());
         std::fs::remove_file(path).unwrap();

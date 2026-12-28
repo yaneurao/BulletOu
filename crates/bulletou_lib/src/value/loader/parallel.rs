@@ -54,8 +54,9 @@ impl PsvStream {
                     continue;
                 }
                 let offset = lane.used;
+                let ends = lane.ends.clone();
                 scope.spawn(move || {
-                    source.read_chunks(offset, block * size_of::<Record>(), |buf, range| {
+                    source.read_chunks(offset, block * size_of::<Record>(), Some(&ends), |buf, range| {
                         let Ok(mut spare) = empty.recv() else { return true };
                         std::mem::swap(buf, &mut spare);
                         tx.send((spare, range)).is_err()
@@ -141,6 +142,22 @@ impl DataLoader<Record> for PsvStream {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn changed_file_boundaries_fail_even_when_total_is_unchanged() {
+        let root = std::env::temp_dir().join(format!("parallel-resize-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.bin");
+        let b = root.join("b.bin");
+        fs::write(&a, [0u8; 80]).unwrap();
+        fs::write(&b, [0u8; 160]).unwrap();
+        let source = direct(&[a.display().to_string(), b.display().to_string()], true);
+        let result = std::panic::catch_unwind(|| {
+            source.read_chunks::<Record, _>(0, 80, Some(&[4, 6]), |_, _| false);
+        });
+        fs::remove_dir_all(root).unwrap();
+        assert!(result.is_err());
+    }
 
     #[test]
     fn parallel_resume_across_blocks_files_and_wrap() {
