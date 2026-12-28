@@ -1043,6 +1043,43 @@ impl ShogiHalfKaHmThreat {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn teacher_check_filter_matches_attacks_from_every_square() {
+        use super::*;
+        use crate::shogi::types::Piece;
+        // The teacher filter scans outwards from the king. Cross-check it
+        // against attacks in the opposite direction, with friendly blockers.
+        for side in [Color::Black, Color::White] {
+            for king in (0..81).map(Square) {
+                for blockers in [0, 0x1042_4488_1022_8409_2011u128] {
+                    let mut board = ShogiBoard {
+                        side_to_move: side, black_king_sq: king, white_king_sq: king,
+                        ..Default::default()
+                    };
+                    for (i, piece) in board.board.iter_mut().enumerate() {
+                        if blockers & (1 << i) != 0 { *piece = Piece::new(side, PieceType::Pawn); }
+                    }
+                    board.board[king.index()] = Piece::new(side, PieceType::King);
+                    for from in (0..81).map(Square).filter(|&sq| sq != king) {
+                        let saved = board.piece_on(from);
+                        let occ = Occupied::from_bits(blockers | (1 << king.index()) | (1 << from.index()));
+                        for pt in (1..=PieceType::Dragon as u8).map(PieceType::from_u8) {
+                            board.board[from.index()] = Piece::new(side.opponent(), pt);
+                            // Threat inputs omit kings, but adjacent kings give check.
+                            let mut attacks = pt == PieceType::King
+                                && from.file().abs_diff(king.file()) <= 1
+                                && from.rank().abs_diff(king.rank()) <= 1;
+                            for_each_attack(pt, side.opponent(), from, &occ, |to| attacks |= to == king);
+                            assert_eq!(board.in_check(), attacks,
+                                "{side:?} king={king:?} from={from:?} {pt:?} blockers={blockers:x}");
+                        }
+                        board.board[from.index()] = saved;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn occupied_attack_enumeration_matches_filtered_full_attacks() {
         use super::*;
         use crate::shogi::types::Piece;
