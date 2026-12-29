@@ -4696,8 +4696,13 @@ fn args_at_epoch(args: &Args, epoch: usize) -> Result<Args, String> {
         return Err("sfnn_l1_factorizer epoch schedule requires non-BN cuda-cpp SFNN".into());
     }
     if !resolved.lr.is_finite() || !resolved.lr_min.is_finite() || resolved.lr <= 0.0
-        || resolved.lr_min <= 0.0 || resolved.lr_min > resolved.lr || resolved.batches_per_update == 0 {
-        return Err(format!("invalid epoch {epoch} settings: require lr >= lr_min > 0 and batches_per_update > 0"));
+        || resolved.lr_min <= 0.0 || resolved.batches_per_update == 0 {
+        return Err(format!("invalid epoch {epoch} settings: require positive lr, lr_min and batches_per_update"));
+    }
+    // Global schedules derive their final LR from the two divisors, not lr_min.
+    if !matches!(resolved.lr_schedule, LrScheduleKind::OneCycle | LrScheduleKind::Wsd)
+        && resolved.lr_min > resolved.lr {
+        return Err(format!("invalid epoch {epoch} settings: require lr >= lr_min"));
     }
     for (name, value) in [("ft_weight_decay", resolved.ft_weight_decay), ("virtual_ft_weight_decay", resolved.virtual_ft_weight_decay), ("dense_weight_decay", resolved.dense_weight_decay), ("factorized_weight_decay", resolved.factorized_weight_decay)] {
         if !value.is_finite() || value < 0.0 { return Err(format!("epoch {epoch}: {name} must be finite and non-negative")); }

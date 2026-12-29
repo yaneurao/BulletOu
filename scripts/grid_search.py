@@ -501,7 +501,7 @@ def check_settings(settings: dict) -> None:
             raise ValueError("wrm_target_epsilon must be finite and 0 <= epsilon < 0.5")
         if epsilon and settings.get("loss_sigmoid_mse"):
             raise ValueError("wrm_target_epsilon requires WRM loss")
-    if "lr" in settings and "lr_min" in settings and settings["lr_min"] > settings["lr"]:
+    if not uses_global_cycle(settings) and "lr" in settings and "lr_min" in settings and settings["lr_min"] > settings["lr"]:
         raise ValueError("lr_min > lr in a grid combination; choose compatible lists (no combinations are silently skipped)")
     for key in ("validation_rate", "quantized_validation_rate"):
         if key in settings and (type(settings[key]) is not int or settings[key] < -1):
@@ -543,7 +543,9 @@ def make_plan(args) -> dict:
         template["max_epochs"] = max(axes["max_epochs"])
         if args.epochs and max(args.epochs) > template["max_epochs"]:
             raise ValueError("--epochs cannot exceed the largest --grid max_epochs value")
-    check_settings(template)
+    # An explicit grid schedule overrides the JSON for every trial, including
+    # the warmup QAT and LR floor checks. Validate each combination below.
+    check_settings({**template, "lr_schedule": axes["lr_schedule"][0]} if "lr_schedule" in axes else template)
     epochs = sorted(set(args.epochs or range(1, template["max_epochs"] + 1)))
     root = args.output_folder.resolve()
     count = math.prod(len(values) for values in axes.values())
@@ -1041,7 +1043,9 @@ def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
         if saved != requested:
             raise ValueError(f"{path}: checkpoint {key} is {saved}, requested {requested}")
 
-    files = [name for name in ("one-cycle", "wsd") if (path / f"{name}.json").is_file()]
+    files = [name for name in ("one-cycle", "wsd") if (path / f"{name}.json").exists()]
+    if not files and uses_global_cycle(saved_settings):
+        raise ValueError(f"{path}: checkpoint is missing LR cycle metadata")
     wsd = settings.get("lr_schedule") == "wsd"
     kind = "wsd" if wsd else "one-cycle"
     if files != ([kind] if uses_global_cycle(settings) else []):

@@ -764,6 +764,39 @@ fn restored_superbatches(dir: &Path, steps: u64, local: u64, fallback: impl FnOn
     Ok(count)
 }
 
+fn check_cycle_metadata(path: &Path, requested: Option<GlobalCycle>) -> Result<(), String> {
+    let mut saved = None;
+    for (name, wsd) in [("wsd.json", true), ("one-cycle.json", false)] {
+        let bytes = match std::fs::read(path.join(name)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{name}: {e}")),
+        };
+        let cycle: GlobalCycle = serde_json::from_slice(&bytes).map_err(|e| format!("{name}: {e}"))?;
+        if saved.is_some() || cycle.wsd.is_some() != wsd {
+            return Err(format!("conflicting LR cycle metadata in {name}"));
+        }
+        saved = Some(cycle);
+    }
+    // A lost schedule file must not turn a global schedule into an epoch reset.
+    if saved.is_none() && requested.is_none() {
+        let file = path.join("bulletou-settings.json");
+        if file.try_exists().map_err(|e| e.to_string())? {
+            let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+            let settings: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("checkpoint settings: {e}"))?;
+            let kind = settings.get("lr_schedule").or_else(|| settings.get("lr-schedule"));
+            if matches!(kind.and_then(|v| v.as_str()), Some("one-cycle" | "one_cycle" | "wsd")) {
+                return Err("checkpoint is missing LR cycle metadata".into());
+            }
+        }
+    }
+    if saved != requested {
+        return Err(format!("LR cycle settings differ on resume: saved={saved:?}, requested={requested:?}"));
+    }
+    Ok(())
+}
+
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
     let cycle = GlobalCycle::from_args(args)?;
     if let Some(c) = cycle {
@@ -821,20 +854,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         Ok::<_, String>(args_at_epoch(args, epoch)?.teacher)
     }).transpose()?;
     let (mut restored, mut packed_restored) = if let Some(path) = previous.as_ref() {
-        let wsd_path = path.join("wsd.json");
-        let one_path = path.join("one-cycle.json");
-        if wsd_path.try_exists().map_err(|e| e.to_string())? && one_path.try_exists().map_err(|e| e.to_string())? {
-            return Err("conflicting WSD and One Cycle checkpoint metadata".into());
-        }
-        let cycle_path = if wsd_path.is_file() { wsd_path } else { one_path };
-        let saved_cycle = match std::fs::read(&cycle_path) {
-            Ok(bytes) => Some(serde_json::from_slice::<GlobalCycle>(&bytes).map_err(|e| e.to_string())?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        if saved_cycle != cycle {
-            return Err(format!("LR cycle settings differ on resume: saved={saved_cycle:?}, requested={cycle:?}"));
-        }
+        check_cycle_metadata(path, cycle)?;
         let optimizer_path = path.join("sfnn2-optimizer.txt");
         let saved_optimizer = match std::fs::read_to_string(&optimizer_path) {
             Ok(value) => value.trim().to_owned(),
@@ -1893,7 +1913,8 @@ fn sfnn2_learn_log_row(args: &Args, log: CudaCppCheckpointLog, quantized: Option
     let (accuracy, loss) = metrics(log.test_metrics);
     let (qaccuracy, qloss) = metrics(quantized);
     let positions = log.prior_positions.saturating_add(log.train_steps.saturating_mul(effective_batch_size(args)));
-    format!("{}-{},{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{},{}\n",
+    // Both summary and checkpoint rows must preserve small LR values exactly.
+    format!("{}-{},{},{},{},{},{},{},{},{},{},{:.6},{},{}\n",
         args.eval_type().cli_name(), args.train_arch().unwrap().cli_name(), log.epoch, log.superbatch,
         log.curr_batch, accuracy, loss, qaccuracy, qloss, log.lr_start, log.lr_end, args.lambda,
         positions, csv_escape(&resolve_teacher_for_log(&args.teacher)))
@@ -2971,6 +2992,29 @@ mod tests {
     }
 
     #[test]
+    fn cycle_metadata_rejects_missing_mislabeled_and_conflicting_schedules() {
+        let root = std::env::temp_dir().join(format!("wsd-meta-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let c = GlobalCycle { steps: 12, peak: 0.001, warmup: 0.25, div: 10., final_div: 100.,
+            wsd: Some(WsdPhases::new(12, 0.25, 0.5)) };
+        check_cycle_metadata(&root, None).unwrap();
+        std::fs::write(root.join("bulletou-settings.json"), r#"{"lr_schedule":"wsd"}"#).unwrap();
+        assert!(check_cycle_metadata(&root, None).is_err());
+        assert!(check_cycle_metadata(&root, Some(c)).is_err());
+        let bytes = serde_json::to_vec(&c).unwrap();
+        std::fs::write(root.join("one-cycle.json"), &bytes).unwrap();
+        assert!(check_cycle_metadata(&root, Some(c)).is_err());
+        std::fs::write(root.join("wsd.json"), &bytes).unwrap();
+        assert!(check_cycle_metadata(&root, Some(c)).is_err());
+        std::fs::remove_file(root.join("one-cycle.json")).unwrap();
+        check_cycle_metadata(&root, Some(c)).unwrap();
+        assert!(check_cycle_metadata(&root, Some(GlobalCycle { steps: 14, ..c })).is_err());
+        std::fs::remove_file(root.join("wsd.json")).unwrap();
+        std::fs::remove_file(root.join("bulletou-settings.json")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn wsd_schedule_resumes_across_teacher_and_epoch_boundaries() {
         let raw: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "test.bin", "--backend", "cuda-cpp",
             "--arch", sfnn2_file::ARCH, "--superbatches", "4", "--max-epochs", "2",
@@ -2997,6 +3041,9 @@ mod tests {
         assert_eq!(schedule.lr_for_step(&args, 0, 1024), c.lr(8));
         let restored: GlobalCycle = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(restored, c);
+        args.lr = 0.000005;
+        check_scheduled_epoch_settings(&args, 2).unwrap();
+        assert_eq!(GlobalCycle::from_args(&args).unwrap().unwrap().lr(5), args.lr);
         args.lr_decay_pct = None;
         assert_eq!(GlobalCycle::from_args(&args).unwrap().unwrap().wsd.unwrap().decay_start, 9);
         args.lr_decay_pct = Some(1.01);
@@ -3932,13 +3979,15 @@ mod tests {
         let log = CudaCppCheckpointLog {
             epoch: 2, superbatch: 3, curr_batch: 4, prior_positions: 32, train_steps: 4,
             test_metrics: Some(TestMetrics { accuracy: 0.62, loss: 0.68 }),
-            lr_start: 0.001, lr_end: 0.0005,
+            lr_start: 0.0004379375, lr_end: 0.000000875,
             dataloader_pos: bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 },
         };
         let row = sfnn2_learn_log_row(&args, log, Some(TestMetrics { accuracy: 0.61, loss: 0.67 }));
         let fields = split_log_csv_row(row.trim_end());
         assert_eq!(fields.len(), 13);
         assert_eq!(&fields[1..8], &["2", "3", "4", "0.620000", "0.680000", "0.610000", "0.670000"]);
+        assert_eq!(fields[8].parse::<f32>().unwrap(), 0.0004379375);
+        assert_eq!(fields[9].parse::<f32>().unwrap(), 0.000000875);
         assert_eq!(fields[11], "96");
     }
     #[test]

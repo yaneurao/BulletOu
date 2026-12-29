@@ -1312,6 +1312,24 @@ class GridSearchTests(unittest.TestCase):
         code, calls = self.run_grid([*extra, "--resume"], resumed)
         self.assertEqual((code, calls.call_count), (0, 2))
 
+    def test_wsd_grid_schedule_overrides_unused_lr_floor_and_supports_delayed_qat(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+                    "lr": 0.000005, "lr_min": 0.00001, "sfnn_qat_after_warmup": True}
+        grid.atomic_json(self.settings_path, settings)
+        args = grid.parse_args([*self.argv[:-3], "--grid", "lr_schedule", "wsd", "one-cycle"])
+        trials = grid.make_plan(args)["trials"]
+        self.assertEqual([t["settings"]["lr_schedule"] for t in trials], ["wsd", "one-cycle"])
+        with self.assertRaisesRegex(ValueError, "lr_min"):
+            grid.check_settings({**settings, "sfnn_qat_after_warmup": False, "lr_schedule": "step"})
+
+    def test_lost_wsd_metadata_cannot_turn_resume_into_step(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+                    "optimizer": "radam", "lr_schedule": "wsd"}
+        cp = self.sfnnv20_checkpoint(self.output, "0001-0004sb")
+        grid.atomic_json(cp / "bulletou-settings.json", settings)
+        with self.assertRaisesRegex(ValueError, "missing LR cycle"):
+            grid.check_sfnnv20_resume(self.output, {**settings, "lr_schedule": "step"})
+
     def test_wsd_trial_and_resume_phase_checks(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
                     "optimizer": "radam", "lr_schedule": "wsd", "lr_warmup_pct": 0.2,
