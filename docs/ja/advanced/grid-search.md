@@ -32,6 +32,15 @@ python .\scripts\grid_search.py `
 
 各条件を1epoch・32SBで学習します。元のJSONは変更しません。優先順位は共通JSON < 上記のCLI上書き < 明示的な `--grid superbatches ...` です。`--max-epochs` と `--epochs` の併用時、前者が学習終了epoch、後者が集計対象です（終了epochを超える指定はエラー）。`--max-epochs` 未指定時の `--epochs` は従来通り最大値まで学習します。`--resume` にも適用され、終了epochの短縮もできます。保存済みのcheckpointや元の設定は保持します。再開時の上書きを維持するには同じ引数を指定してください。
 
+## SFNNv20 WSD
+
+`"lr_schedule": "wsd"` では、学習率を直線で上げ、最大値を維持し、最後に半コサインで下げます。epochや教師が変わってもリセットしません。全期間の更新回数は `lr_total_steps` で指定します。省略すると、全epochのsb数と1sbのバッチ数から計算します。
+
+- 開始lrは `lr / lr_div_factor`、最大lrは `lr`、最終lrは開始lrを `lr_final_div_factor` で割った値です。各除数の既定値は25と10000です。
+- `lr_warmup_pct` は0以上1未満で既定値0.2、WSD専用の `lr_decay_pct` は0以上1以下で既定値0.25です。各期間は総更新数に割合を掛けて切り捨て、最低1更新とします。減衰はwarmupが終わるまで始まりません。最終更新以降は最終lrを維持します。
+- `sfnn_qat_after_warmup: true` ではWSDのwarmup完了後にQATを有効にします。別のwarmupやepoch別のlrは併用できません。
+- 再開時はcheckpointの `wsd.json` と総更新数、各期間、lr設定を照合します。One Cycleからの切り替えはできません。
+
 ## SFNNv20 QAT
 
 One Cycleの学習率が上がる間だけFT・Denseの両方のQATを止める場合は `"sfnn_qat": true, "sfnn_qat_after_warmup": true` を指定します。既定値は `false` です。全更新数に `lr_warmup_pct` を掛け、最も近い整数に丸めた回数が終わった次の更新からQATを使います。例えば600sbで割合が1/30なら、sb 21の先頭からです。再開時は保存済みの累計更新数を使います。`ft_weight_qat_start_sb` も指定すると、FTは両方の条件を満たした時点で有効になります。

@@ -68,7 +68,7 @@ COMMON_COLUMNS = (
     "sfnn_bn_l2_effective_weight_clip",
     "nnue_bn_ft", "nnue_bn_l1", "nnue_bn_l2", "nnue_bn_gamma", "nnue_bn_beta", "nnue_bn_momentum", "nnue_bn_epsilon",
     "sfnn_bn_ft", "sfnn_bn_l1", "sfnn_bn_l2", "sfnn_bn_qat", "sfnn_bn_gamma", "sfnn_bn_beta", "sfnn_bn_momentum", "sfnn_bn_epsilon",
-    "arch", "optimizer", "optimizer_momentum", "lr", "lr_min", "lr_schedule", "lr_total_steps", "lr_warmup_pct", "lr_div_factor", "lr_final_div_factor", "sfnn_qat_after_warmup", "ft_weight_qat_start_sb", "ft_i8_clamp", "teacher_shuffle_seed",
+    "arch", "optimizer", "optimizer_momentum", "lr", "lr_min", "lr_schedule", "lr_total_steps", "lr_warmup_pct", "lr_decay_pct", "lr_div_factor", "lr_final_div_factor", "sfnn_qat_after_warmup", "ft_weight_qat_start_sb", "ft_i8_clamp", "teacher_shuffle_seed",
     "warmup_sb", "warmup", "warmup_start_lr", "sfnn_qat", "batch_size", "batches_per_update",
     "positions_per_superbatch", "superbatches", "sfnn_l1_factorizer", "sfnn2_ft_clip_interval",
     "sfnn_ft_saturation_penalty", "sfnn_ft_saturation_rate", "sfnn_ft_saturation_patience",
@@ -312,41 +312,45 @@ def resolve_epoch_settings(settings: dict, epoch: int, *, historical: bool = Fal
     return resolved
 
 
-def uses_one_cycle(settings: dict) -> bool:
-    return settings.get("lr_schedule") in ("one-cycle", "one_cycle")
+def uses_global_cycle(settings: dict) -> bool:
+    return settings.get("lr_schedule") in ("one-cycle", "one_cycle", "wsd")
 
 
 def check_cycle_options(settings: dict) -> None:
     # Validate the final trial, since --grid can supply the schedule itself.
-    if not uses_one_cycle(settings):
+    wsd = settings.get("lr_schedule") == "wsd"
+    if "lr_decay_pct" in settings and not wsd:
+        raise ValueError("lr_decay_pct requires lr_schedule=wsd")
+    if not uses_global_cycle(settings):
         if any(settings.get(k) is not None for k in (
                 "lr_total_steps", "lr_warmup_pct", "lr_div_factor", "lr_final_div_factor")):
-            raise ValueError("one-cycle options require lr_schedule=one-cycle")
+            raise ValueError("cycle options require lr_schedule=one-cycle or wsd")
         return
     if not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_")):
-        raise ValueError("one-cycle requires SFNNv20")
+        raise ValueError("one-cycle and wsd require SFNNv20")
     if (any(isinstance(settings.get(k), dict) for k in ("lr", "lr_min", "warmup"))
             or any(settings.get(k) for k in ("warmup", "warmup_sb", "warmup_start_lr"))
             or any(settings.get(k) is not None for k in ("lr_step_gamma", "lr_step_positions"))):
-        raise ValueError("one-cycle requires a single peak lr and its own warmup and decay")
+        raise ValueError("one-cycle or wsd requires a single peak lr and its own warmup and decay")
     if "lr_total_steps" in settings and positive_int(settings, "lr_total_steps") < 2:
         raise ValueError("lr_total_steps must be at least 2")
-    for key in ("lr_warmup_pct", "lr_div_factor", "lr_final_div_factor"):
+    for key in ("lr_warmup_pct", "lr_decay_pct", "lr_div_factor", "lr_final_div_factor"):
         if key in settings:
             value = settings[key]
             if (type(value) not in (int, float) or not math.isfinite(value)
-                    or (not 0 <= value <= 1 if key == "lr_warmup_pct" else value < 1)):
-                raise ValueError(f"invalid one-cycle {key}")
+                    or (not 0 <= value <= 1 if key.endswith("_pct") else value < 1)
+                    or (wsd and key == "lr_warmup_pct" and struct.unpack("f", struct.pack("f", value))[0] >= 1)):
+                raise ValueError(f"invalid cycle {key}")
 
 
 def check_settings(settings: dict) -> None:
     if type(settings.get("sfnn_qat_after_warmup", False)) is not bool:
         raise ValueError("sfnn_qat_after_warmup must be true/false")
     if settings.get("sfnn_qat_after_warmup") and (
-        not uses_one_cycle(settings)
+        not uses_global_cycle(settings)
         or not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_"))
     ):
-        raise ValueError("sfnn_qat_after_warmup requires SFNNv20 with one-cycle")
+        raise ValueError("sfnn_qat_after_warmup requires SFNNv20 with one-cycle or wsd")
     if "ft_weight_qat_start_sb" in settings:
         positive_int(settings, "ft_weight_qat_start_sb")
         if not str(settings.get("arch", "")).upper().startswith(("SFNN2_", "SFNNV20_")):
@@ -1037,14 +1041,16 @@ def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
         if saved != requested:
             raise ValueError(f"{path}: checkpoint {key} is {saved}, requested {requested}")
 
-    try:
-        cycle = read_json(path / "one-cycle.json")
-    except FileNotFoundError:
-        cycle = None
-    if (cycle is not None) != uses_one_cycle(settings):
-        raise ValueError(f"{path}: cannot switch to or from one-cycle on resume")
-    if cycle is None:
+    files = [name for name in ("one-cycle", "wsd") if (path / f"{name}.json").is_file()]
+    wsd = settings.get("lr_schedule") == "wsd"
+    kind = "wsd" if wsd else "one-cycle"
+    if files != ([kind] if uses_global_cycle(settings) else []):
+        raise ValueError(f"{path}: cannot switch to or from one-cycle or wsd on resume")
+    if not files:
         return
+    cycle = read_json(path / f"{kind}.json")
+    if wsd != isinstance(cycle.get("wsd"), dict):
+        raise ValueError(f"{path}: invalid {kind} phase metadata")
 
     steps = settings.get("lr_total_steps")
     if steps is None:
@@ -1052,18 +1058,24 @@ def check_sfnnv20_resume(directory: Path, settings: dict) -> None:
         batch = settings.get("batch_size", 65536)
         positions = settings.get("positions_per_superbatch", 100_000_000)
         if type(batch) is not int or batch <= 0 or type(positions) is not int or positions < batch:
-            raise ValueError("invalid batch_size or positions_per_superbatch for one-cycle")
+            raise ValueError("invalid batch_size or positions_per_superbatch for cycle")
         total_sb = sum(resolve_epoch_settings(settings, epoch)["superbatches"]
                        for epoch in range(1, settings["max_epochs"] + 1))
         steps = total_sb * (positions // batch)
     if type(steps) is not int or type(cycle.get("steps")) is not int or steps != cycle["steps"]:
-        raise ValueError(f"{path}: one-cycle steps differ: saved={cycle.get('steps')}, requested={steps}. "
+        raise ValueError(f"{path}: {kind} steps differ: saved={cycle.get('steps')}, requested={steps}. "
                          "Check lr_total_steps and the epoch lengths.")
     for field, key, default in (("peak", "lr", 0.000875), ("warmup", "lr_warmup_pct", 0.2),
                                 ("div", "lr_div_factor", 25), ("final_div", "lr_final_div_factor", 10000)):
         requested = settings.get(key, default)
         if f32(cycle.get(field)) != f32(requested):
-            raise ValueError(f"{path}: one-cycle {key} differs: saved={cycle[field]}, requested={requested}")
+            raise ValueError(f"{path}: {kind} {key} differs: saved={cycle[field]}, requested={requested}")
+    if wsd:
+        # Rust serializes the f32 fraction using its shortest round-trip decimal.
+        warmup = max(1, math.floor(steps * cycle["warmup"]))
+        decay = max(1, math.floor(steps * settings.get("lr_decay_pct", 0.25)))
+        if cycle["wsd"] != {"warmup_steps": warmup, "decay_start": max(warmup, steps - decay)}:
+            raise ValueError(f"{path}: wsd phases differ; check lr_warmup_pct and lr_decay_pct")
 
 
 def ft_factorizer_schedule_compatible(directory: Path, requested: dict) -> bool:

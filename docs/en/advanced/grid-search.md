@@ -30,6 +30,15 @@ python .\scripts\grid_search.py `
 
 Each condition trains for one epoch of 32 SB. The source JSON is not modified. Precedence is common JSON < CLI overrides < explicit `--grid superbatches ...`. With both `--max-epochs` and `--epochs`, the former sets the training endpoint and the latter selects report epochs; report epochs beyond the endpoint are rejected. Without `--max-epochs`, `--epochs` retains its existing train-through-maximum behavior. Overrides also apply on `--resume`, including shortening the training endpoint. Saved checkpoints and original settings are retained. Repeat the arguments on resume to retain the overrides.
 
+## SFNNv20 WSD
+
+Set `"lr_schedule": "wsd"` for linear warmup, a constant peak and half-cosine decay. The update counter continues across epochs and teacher changes. Set `lr_total_steps` explicitly or let BulletOu infer it from all scheduled superbatches and the number of batches per superbatch.
+
+- The initial rate is `lr / lr_div_factor`. The peak is `lr`. The final rate is the initial rate divided by `lr_final_div_factor`. The divisors default to 25 and 10000.
+- `lr_warmup_pct` defaults to 0.2 and must be in [0, 1). The WSD-only `lr_decay_pct` defaults to 0.25 and must be in [0, 1]. Each duration is the total update count times its fraction, rounded down to at least one update. Decay cannot start during warmup. The last update and any later updates use the final rate.
+- With `sfnn_qat_after_warmup: true`, QAT starts after the WSD warmup. Do not combine WSD with a separate warmup or per-epoch rates.
+- Resume checks the total updates, phase boundaries and rate settings against `wsd.json` in the checkpoint. Switching from One Cycle on resume is unsupported.
+
 ## SFNNv20 QAT
 
 Set `"sfnn_qat": true, "sfnn_qat_after_warmup": true` to suspend both dense and FT QAT during the One Cycle LR rise. The latter option defaults to false. QAT starts after the global update count reaches the cycle length times `lr_warmup_pct`, rounded to the nearest whole update. With 600 superbatches and a fraction of 1/30, it starts at superbatch 21. Resume uses the saved update count. When `ft_weight_qat_start_sb` is also set, FT QAT waits for both conditions.

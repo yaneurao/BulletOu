@@ -1312,6 +1312,25 @@ class GridSearchTests(unittest.TestCase):
         code, calls = self.run_grid([*extra, "--resume"], resumed)
         self.assertEqual((code, calls.call_count), (0, 2))
 
+    def test_wsd_trial_and_resume_phase_checks(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
+                    "optimizer": "radam", "lr_schedule": "wsd", "lr_warmup_pct": 0.2,
+                    "sfnn_qat_after_warmup": True, "lr_total_steps": 100, "lr_decay_pct": 0.25}
+        grid.atomic_json(self.settings_path, settings)
+        trial = self.plan()["trials"][0]
+        cp = self.sfnnv20_checkpoint(self.output, "0001-0004sb")
+        grid.atomic_json(cp / "wsd.json", {"steps": 100, "peak": trial["settings"]["lr"],
+                         "warmup": 0.2, "div": 25, "final_div": 10000,
+                         "wsd": {"warmup_steps": 20, "decay_start": 75}})
+        grid.check_sfnnv20_resume(self.output, trial["settings"])
+        for change in ({"lr_schedule": "one-cycle"}, {"lr_decay_pct": 0.4}, {"lr_total_steps": 99}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                grid.check_sfnnv20_resume(self.output, {**trial["settings"], **change})
+        for change in ({"lr_schedule": "one-cycle"}, {"lr_decay_pct": -0.1}, {"lr_decay_pct": 1.1},
+                       {"lr_warmup_pct": 1}, {"warmup": True}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                grid.check_cycle_options({**settings, **change})
+
     def test_sfnnv20_resume_checks_actual_cycle_before_grid_writes(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8",
                     "loss": "wrm", "lr_schedule": "one-cycle", "lr_warmup_pct": 1 / 30,
