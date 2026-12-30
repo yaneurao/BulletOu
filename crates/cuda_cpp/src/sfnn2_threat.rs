@@ -1779,6 +1779,50 @@ mod tests {
         check_deferred_ft_update(false, true);
     }
 
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn direct_l1_byte_derivatives_cover_clipping_and_partial_groups() {
+        let ctx = Context::new(0).unwrap();
+        for batch in [1025, 1026] {
+            let s = PackedFtShape { batch, active: 1, width: 384, threat_width: 8,
+                piece_rows: batch, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            let bias: Vec<_> = (0..s.width).map(|c| [0., 1., 127., 254., 255.][c%5] / 256.).collect();
+            let ids: Vec<_> = (0..batch as i32).collect();
+            let mut packed = vec![0.0; batch*s.width];
+            let mut plain = packed.clone();
+            for i in 0..batch {
+                if i%7 == 0 { continue; }
+                packed[i] = 1.;
+                for k in 0..16 {
+                    let d = ((i+k)%13) as f32 / 64.;
+                    packed[batch+16*i+k] = d;
+                    for c in 0..s.width {
+                        let w = (((k*7+c)%19) as f32 - 9.) / 128.;
+                        packed[17*batch+k*s.width+c] = w;
+                        plain[i*s.width+c] += d*w;
+                    }
+                }
+            }
+            let run = |data: &[f32], stacks| {
+                let mut ft = PackedFtRunner::new(&ctx,s,&vec![0.;s.weight_elements().unwrap()],&bias).unwrap();
+                ft.set_i8_clamp(true);
+                ft.set_half_gradients(false);
+                ft.forward(&ctx,&ids,&ids).unwrap();
+                assert!(ft.byte_pre);
+                let gx = F32Buffer::from_host(&ctx,data).unwrap();
+                ft.backward_gx(&ctx,&gx,false,false,stacks).unwrap();
+                let gradients = ft.gradients.download(&ctx).unwrap();
+                gradients[..batch*s.width].to_vec()
+            };
+            let expected = run(&plain,0);
+            let actual = run(&packed,1);
+            assert!(expected.iter().any(|&x| x != 0.));
+            for (i, (&x, &y)) in expected.iter().zip(&actual).enumerate() {
+                assert_eq!(x, y, "batch={batch}, gradient={i}");
+            }
+        }
+    }
+
     fn check_deferred_ft_update(sampled: bool, half: bool) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 2, width: 1536, threat_width: 8,
