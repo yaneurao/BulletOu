@@ -914,7 +914,9 @@ extern "C" int bulletou_sfnn2_dense_reference(
             if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*max_tiles,"SFNN2 gx bucket tiles")) return -1;
             if (cudaMemsetAsync(ctx->dense_qat_bucket_tiles,0xff,2*max_tiles*sizeof(int),ctx->stream) != cudaSuccess)
                 return fail_message("SFNN2 gx bucket tiles reset failed");
-            if (draw && batch <= 65536 && batch >= 128*stacks &&
+            // An unsupported deferred product must materialize all rows.
+            // Only an explicit L1 draw may change which samples are kept.
+            if (draw && !draw->defer_gx && batch <= 65536 && batch >= 128*stacks &&
                 !std::getenv("BULLETOU_L1_NORM_REFERENCE")) {
                 if (!(draw->keep >= .05f && draw->keep < 1.f) ||
                     validate_buffer(ctx,draw->factors,batch,"L1 draw factors") ||

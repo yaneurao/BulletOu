@@ -222,6 +222,11 @@ impl<'a> L1Draw<'a> {
         Self { factors: factors.as_ptr(), state: state.as_ptr(), scratch: scratch.as_ptr(),
             seed, step, keep, selected: 0, defer_gx: 0, deferred_stacks: 0, _borrow: std::marker::PhantomData }
     }
+    pub(super) fn deferred() -> Self {
+        Self { factors: std::ptr::null_mut(), state: std::ptr::null_mut(), scratch: std::ptr::null_mut(),
+            seed: 0, step: 0, keep: 1.0, selected: 0, defer_gx: 1, deferred_stacks: 0,
+            _borrow: std::marker::PhantomData }
+    }
     pub(super) fn selected(&self) -> bool { self.selected != 0 }
 }
 
@@ -484,11 +489,11 @@ mod tests {
         // Exercise both input layouts with the same dimensions, including
         // a partial final tile and the largest bucket reduction split.
         for (inputs, rows) in if full_batch { vec![(1536, false), (1536, true)] } else {
-            vec![(132, false), (132, true), (768, true), (1024, false),
+            vec![(132, false), (132, true), (256, true), (768, true), (1024, false),
                  (1536, true), (1536, false), (2048, false), (2304, true)]
         } {
         for h2 in if full_batch { vec![64] } else if inputs == 1536 { vec![32,64] } else { vec![32] } {
-            let (batch, stacks) = if full_batch { (65536,16) } else {
+            let (batch, stacks) = if full_batch { (65536,16) } else if inputs == 256 { (65*128,65) } else {
                 // Exercise each reduction split, including sparse bucket sets.
                 (1025, match inputs { 132 => 72, 768 => 16, 1024 => 8, _ => 4 })
             };
@@ -568,9 +573,18 @@ mod tests {
                 run(None, Some(&cache));
                 run(Some(&fast),Some(&cache));
                 let all = fast[0].download(&ctx).unwrap();
-                if inputs >= 1024 {
-                    let mut deferred = L1Draw::new(&scratch,&state,&scratch,42,1,0.5);
-                    deferred.defer_gx = 1;
+                if stacks > 64 {
+                    // The L1 draw above is supported, but a deferred product
+                    // for the ordinary FT draw exceeds the bucket limit.
+                    let mut fallback = L1Draw::deferred();
+                    reference[0].fill(&ctx, 123.).unwrap();
+                    run(None, Some(&cache));
+                    run_draw(Some(&reference), Some(&cache), Some(&mut fallback));
+                    assert!(!fallback.selected());
+                    assert_eq!(fallback.deferred_stacks, 0);
+                    assert!(reference[0].download(&ctx).unwrap() == all);
+                } else if inputs >= 1024 {
+                    let mut deferred = L1Draw::deferred();
                     run(None, Some(&cache));
                     run_draw(Some(&reference),Some(&cache),Some(&mut deferred));
                     assert_eq!(deferred.deferred_stacks, stacks as i32);
