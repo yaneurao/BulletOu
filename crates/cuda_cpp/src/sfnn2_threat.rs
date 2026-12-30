@@ -120,7 +120,7 @@ unsafe extern "C" {
         ratio: f32, seed: u64, step: u64, half_grad: i32, first: *mut ffi::BulletOuCudaCppF32Buffer,
         second: *mut ffi::BulletOuCudaCppF32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, pieces: usize, tw: usize, ek: usize, gathered: *mut i32, bytes: i32,
-        active_rows: *mut ffi::BulletOuCudaCppI32Buffer, accumulate: i32, from_l1: i32, clear_if_unpaired: i32, deferred_stacks: i32) -> i32;
+        active_rows: *mut ffi::BulletOuCudaCppI32Buffer, accumulate: i32, from_l1: i32, reuse_dirty: i32, deferred_stacks: i32) -> i32;
     fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -864,10 +864,10 @@ impl PackedFtRunner {
             }
         } else { self.active_rows = None; }
         // Private training only: paired gather overwrites every active row.
-        // Direct gather clears second-only rows before adding that view.
+        // Separate gathers clear second-only rows before adding that view.
         // Both the shared reduction and the optimizer must ignore inactive rows.
         let reuse = masked_update && self.window.interval == 1 && self.active_rows.is_some()
-            && (direct || (gather_samples && self.half_gradients && fused))
+            && (direct || (gather_samples && fused))
             && std::env::var_os("BULLETOU_FT_CLEAR_REFERENCE").is_none();
         if dirty && !reuse { self.gradients.fill(ctx, 0.0)?; }
         let sampled = if let Some((ratio, seed, factors, search)) = &self.sampling {
@@ -892,7 +892,7 @@ impl PackedFtRunner {
                 shape, self.half_gradients && !sampled, true, true, !sampled, self.active_rows.as_ref(), direct.then_some((&self.second, upstream, 1, self.byte_pre)), direct && reuse && dirty)?;
         }
         if self.window.interval == 1 { self.reduce_shared(ctx)?; }
-        self.masked_gradients = reuse && (direct || gathered == 2);
+        self.masked_gradients = reuse && (direct || gathered != 0);
         self.gradient_ready = true;
         Ok(())
     }
@@ -2934,8 +2934,18 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn direct_gradient_reuse_handles_second_only_rows_and_scatter() {
+        check_second_view_reuse(128, 1.0);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn sampled_gradient_reuse_handles_second_only_rows_and_scatter() {
+        check_second_view_reuse(1024, 0.5);
+    }
+
+    fn check_second_view_reuse(width: usize, keep: f32) {
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch: 1024, active: 257, width: 128, threat_width: 8,
+        let s = PackedFtShape { batch: 1024, active: 257, width, threat_width: 8,
             piece_rows: 16, ek_rows: 2, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0., shared_decay: 0. };
@@ -2948,10 +2958,11 @@ mod tests {
         row[..5].copy_from_slice(&a[..5]);
         let wide = row.repeat(s.batch);
         for half in [false, true] {
-            let new = || PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.25;128]).unwrap();
+            let new = || PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &vec![0.25;width]).unwrap();
             let (mut ft, mut reference) = (new(), new());
             for runner in [&mut ft, &mut reference] {
                 runner.set_half_gradients(half);
+                runner.set_gradient_sampling(&ctx,keep,42).unwrap();
                 runner.set_half_moments(&ctx, half).unwrap();
             }
             ft.gradients.fill(&ctx, f32::NAN).unwrap();
@@ -2962,6 +2973,12 @@ mod tests {
                     unsafe { runner.forward_validated_packed24(&ctx,first,second,first.len()/s.batch,None,false,None,false,false) }.unwrap();
                     if reuse { runner.backward_selected(&ctx, &dy, false, true).unwrap(); }
                     else { runner.backward(&ctx, &dy).unwrap(); }
+                    if reuse && keep < 1.0 && index == 0 {
+                        assert!(runner.masked_gradients);
+                        let grad = runner.gradients.download(&ctx).unwrap();
+                        assert!(grad[2*width] > 0.0 && grad[2*width].is_finite());
+                        assert!(grad[3*width].is_nan());
+                    }
                     runner.step_with_norm(&ctx, params, groups, false, 0.0001, None).unwrap();
                 }
                 assert!(ft.snapshot(&ctx).unwrap() == reference.snapshot(&ctx).unwrap(), "half={half} update {}", index+1);
@@ -2998,7 +3015,7 @@ mod tests {
             else { ft.backward_selected(&ctx, &dy, false, true).unwrap(); }
             let grad = ft.gradients.download(&ctx).unwrap();
             assert!(grad[piece*s.width] > 0.);
-            if active == 256 || index == 6 {
+            if index == 6 {
                 assert!(!ft.masked_gradients);
                 assert_eq!(grad[(1-piece)*s.width], 0.);
                 assert!(grad.iter().all(|x| x.is_finite()));

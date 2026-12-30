@@ -1477,10 +1477,20 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
     return rounded ? run(std::true_type{}) : run(std::false_type{});
 }
 
+__global__ void sfnn2_prepare_second_view(float4*, int*, const int*, unsigned, unsigned, unsigned, unsigned);
+
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* input, float* gradients,
-    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows, bool tiled, int2* pairs) {
+    const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows, bool tiled, int2* pairs, bool merge_active) {
     const size_t index_rows = pairs ? 2*batch : batch;
-    if (launch_sfnn_build_inverse_index(ctx,indices,index_rows,active,pieces+216720+ek,active_rows,!first_view)) return -1;
+    const size_t rows = pieces+216720+ek;
+    // Preserve the first view's mask until newly active rows have been
+    // cleared. The second view then adds into the union of both views.
+    if (launch_sfnn_build_inverse_index(ctx,indices,index_rows,active,rows,merge_active ? nullptr : active_rows,!first_view)) return -1;
+    if (merge_active) {
+        sfnn2_prepare_second_view<<<(rows+7)/8,256,0,ctx->stream>>>(
+            reinterpret_cast<float4*>(gradients),active_rows,ctx->sfnn_inverse_offsets,rows,pieces,width/4,tw/4);
+        if (check_kernel_launch("prepare second sampled FT view")) return -1;
+    }
     // A null factor array means the retained rows were already scaled.
     if (!factors)
         return gather_ft_sections<false>(ctx,input,nullptr,gradients,nullptr,batch,width,tw,pieces,ek,first_view,tiled,true);
