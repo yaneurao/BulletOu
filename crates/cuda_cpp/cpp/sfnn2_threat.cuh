@@ -1513,9 +1513,9 @@ int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* in
 // For unsampled batches the inverse gather can consume the derivative
 // directly in its target precision. Bias always uses the unrounded values.
 constexpr unsigned FtBiasGroup = 16;
-template<bool Half>
+template<bool Half, bool InlineGx = false>
 __global__ void sfnn2_activation_to_gather(const float* pre, const float* upstream, float* grad,
-    __half* rounded, float* bias, unsigned long long* counts, unsigned batch, unsigned width, unsigned side, bool bytes, bool tiled) {
+    __half* rounded, float* bias, unsigned long long* counts, unsigned batch, unsigned width, unsigned side, bool bytes, bool tiled, unsigned stacks) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned half = width/2, first = (i/half)*FtBiasGroup, col = i%half;
     if (first >= batch) return;
@@ -1527,7 +1527,17 @@ __global__ void sfnn2_activation_to_gather(const float* pre, const float* upstre
     #pragma unroll 4
     for (unsigned sample=first; sample<end; ++sample) {
         const unsigned j = sample*width+col;
-        const float x=ft_pre_value(pre,j,bytes), y=ft_pre_value(pre,j+half,bytes), g=upstream[j+side*half];
+        const float x=ft_pre_value(pre,j,bytes), y=ft_pre_value(pre,j+half,bytes);
+        float g=0.f;
+        if constexpr (InlineGx) {
+            // Same layout and sum order as the sampled activation path.
+            const unsigned bucket = static_cast<unsigned>(upstream[sample])-1;
+            if (bucket < stacks) {
+                #pragma unroll
+                for (unsigned k=0; k<16; ++k)
+                    g += upstream[batch+16*sample+k]*upstream[17*batch+(16*bucket+k)*width+col+side*half];
+            }
+        } else g=upstream[j+side*half];
         constexpr float cap = 255.f/256.f;
         const bool valid = isfinite(x) && isfinite(y);
         const float dx = !valid ? NAN : (x>0.f && x<cap) ? g*fminf(cap,fmaxf(0.f,y)) : 0.f;
@@ -1575,7 +1585,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* bias_gradient, size_t batch, size_t active, size_t width, size_t threat_width,
     size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared, int half_grad, int trailing_padding,
     int defer_shared, int compute_bias, BulletOuCudaCppF32Buffer* pre, BulletOuCudaCppF32Buffer* incoming, int side, int bytes,
-    BulletOuCudaCppI32Buffer* active_rows, int reuse_gradients) {
+    BulletOuCudaCppI32Buffer* active_rows, int reuse_gradients, int deferred_stacks) {
     if (!ctx || !batch || batch > 65536 || !active || active > 4096 || !width || width > 4096 || width % 2 ||
         !threat_width || threat_width > width || threat_width % 2 || !piece_rows || piece_rows > 783280 ||
         ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
@@ -1658,19 +1668,26 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
             if (err != cudaSuccess) return fail("mark all FT rows active", err);
         }
     }
+    if (deferred_stacks && (deferred_stacks < 0 || deferred_stacks > 64 || !pre ||
+        17*batch+16*deferred_stacks*width > batch*width))
+        return fail_message("invalid direct FT gradient factors");
     if (pre) {
         if (!compute_bias || side < 0 || side > 1 || pre == upstream || incoming == upstream ||
             validate_buffer(ctx,pre,batch*width,"packed FT preactivation") ||
             validate_buffer(ctx,incoming,batch*width,"packed FT incoming gradient"))
             return fail_message("invalid FT gather activation");
         const size_t groups = (batch + FtBiasGroup - 1) / FtBiasGroup;
-        auto derive = [&](auto mode) {
-            sfnn2_activation_to_gather<decltype(mode)::value><<<(groups*(width/2)+255)/256,256,0,ctx->stream>>>(
+        auto derive = [&](auto mode, auto deferred) {
+            sfnn2_activation_to_gather<decltype(mode)::value,decltype(deferred)::value><<<(groups*(width/2)+255)/256,256,0,ctx->stream>>>(
                 pre->ptr,incoming->ptr,upstream->ptr,ctx->sfnn_ft_half_grads,bias_gradient->ptr,
-                ctx->sfnn_ft_half_grad_clipped,batch,width,side,bytes,tiled);
+                ctx->sfnn_ft_half_grad_clipped,batch,width,side,bytes,tiled,deferred_stacks);
         };
         // On workspace fallback leave conversion to the original scatter kernel.
-        if (gather_threat && half_grad) derive(std::true_type{}); else derive(std::false_type{});
+        const auto launch = [&](auto deferred) {
+            if (gather_threat && half_grad) derive(std::true_type{},deferred);
+            else derive(std::false_type{},deferred);
+        };
+        if (deferred_stacks) launch(std::true_type{}); else launch(std::false_type{});
         if (check_kernel_launch("packed FT activation to gather")) return -1;
         compute_bias = 0;
     }
