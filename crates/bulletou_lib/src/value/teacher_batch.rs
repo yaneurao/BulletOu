@@ -197,7 +197,7 @@ struct TransferBytes {
     #[cfg(feature = "cuda-cpp-backend")]
     pinned: Option<(bulletou_cuda_cpp::PinnedBytes, usize)>,
     #[cfg(feature = "cuda-cpp-backend")]
-    attempted: bool,
+    pin_failed: bool,
 }
 
 impl TransferBytes {
@@ -215,8 +215,10 @@ impl TransferBytes {
 
     #[cfg(feature = "cuda-cpp-backend")]
     fn pin_for_reuse(&mut self, ctx: &bulletou_cuda_cpp::Context) {
-        if self.attempted { return; }
-        self.attempted = true;
+        // A wider batch can outgrow a previously pinned allocation. Allow
+        // the consumer to pin its replacement after upload. Only a failed
+        // allocation disables future attempts for this recycled buffer.
+        if self.pinned.is_some() || self.pin_failed { return; }
         let len = self.plain.len();
         // Bound page-locked memory and allow for small changes in row width.
         if !(1024*1024..=32*1024*1024).contains(&len) { return; }
@@ -224,6 +226,8 @@ impl TransferBytes {
         if let Ok(storage) = bulletou_cuda_cpp::PinnedBytes::new(ctx, cap) {
             self.pinned = Some((storage, len));
             self.plain = Vec::new();
+        } else {
+            self.pin_failed = true;
         }
     }
 }
@@ -4138,6 +4142,26 @@ mod tests {
         bytes.resize(5*1024*1024);
         assert!(bytes.pinned.is_none());
         assert_eq!(bytes.len(), 5*1024*1024);
+        bytes.pin_for_reuse(&ctx);
+        assert!(bytes.pinned.is_some());
+        let ptr = bytes.as_ptr();
+        bytes.resize(7*1024*1024);
+        bytes.pin_for_reuse(&ctx);
+        assert_eq!(bytes.as_ptr(), ptr);
+
+        // A small tail on first use must not prevent pinning a full batch.
+        let mut tail = TransferBytes::from(vec![0; 128]);
+        tail.pin_for_reuse(&ctx);
+        assert!(tail.pinned.is_none());
+        tail.resize(1024*1024);
+        tail.pin_for_reuse(&ctx);
+        assert!(tail.pinned.is_some());
+
+        let mut failed = TransferBytes { pin_failed: true, ..Default::default() };
+        failed.resize(1024*1024);
+        failed.pin_for_reuse(&ctx);
+        assert!(failed.pinned.is_none());
+        assert_eq!(failed.len(), 1024*1024);
     }
 
     #[test]
