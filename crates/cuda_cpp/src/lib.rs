@@ -10014,6 +10014,7 @@ pub(crate) struct FtWindowUpdate {
 struct FtNextPack<'a> {
     cache: &'a F32Buffer,
     partial: &'a F32Buffer,
+    float_bits: i32,
     partner_start: usize,
     shared_rows: usize,
 }
@@ -10058,7 +10059,8 @@ fn ranger_update_device_range_norm(ctx: &Context, params: RangerUpdateParams,
         window.map_or(std::ptr::null_mut(), |(_,p)| p.as_ptr()), i32::from(retain_grad),
         pack.as_ref().map_or(std::ptr::null_mut(), |p| p.cache.as_ptr()),
         pack.as_ref().map_or(std::ptr::null_mut(), |p| p.partial.as_ptr()),
-        pack.as_ref().map_or(0, |p| p.partner_start), pack.as_ref().map_or(0, |p| p.shared_rows)) })
+        pack.as_ref().map_or(0, |p| p.partner_start), pack.as_ref().map_or(0, |p| p.shared_rows),
+        pack.as_ref().map_or(0, |p| p.float_bits)) })
 }
 
 pub fn ranger_update_stacked_dirty_device(
@@ -11151,7 +11153,7 @@ mod ffi {
             active_rows: *mut BulletOuCudaCppI32Buffer, row_start: usize,
             window: *const super::FtWindowUpdate, products: *mut BulletOuCudaCppF32Buffer, retain_grad: i32,
             cache: *mut BulletOuCudaCppF32Buffer, partial: *mut BulletOuCudaCppF32Buffer,
-            partner_start: usize, shared_rows: usize,
+            partner_start: usize, shared_rows: usize, float_bits: i32,
         ) -> i32;
         pub fn bulletou_cuda_cpp_ft_half_moments_create(ctx: *mut BulletOuCudaCppContext,
             momentum: *mut BulletOuCudaCppF32Buffer, velocity: *mut BulletOuCudaCppF32Buffer,

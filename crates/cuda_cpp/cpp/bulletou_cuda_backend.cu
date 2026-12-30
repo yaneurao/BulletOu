@@ -10837,13 +10837,14 @@ static_assert(sizeof(FtWindowUpdate) == 7 * sizeof(float));
 __device__ __forceinline__ size_t sfnn2_threat_pair(size_t row);
 template<typename Output> __device__ __forceinline__ Output sfnn2_forward_copy(float4 x);
 constexpr unsigned Sfnn2NormParts = 256;
+struct alignas(8) Sfnn2ForwardHalf4 { __half2 lo, hi; };
 
-template<bool Half, bool Masked, bool Windowed, bool Pack = false>
+template<bool Half, bool Masked, bool Windowed, bool Pack = false, typename Output = char4>
 __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
     const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
     float lr, float step, int denom, float decay, float beta1, float beta2, float eps,
     float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows, FtWindowUpdate win, bool retain_grad,
-    char4* cache, float4* partial, const float4* partners, unsigned shared_rows, bool threat) {
+    Output* cache, float4* partial, const float4* partners, unsigned shared_rows, bool threat) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if constexpr (!Pack) { if (i >= n) return; }
     unsigned col = i % stride;
@@ -10957,7 +10958,7 @@ __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m,
             const float4 w = update_vector(i);
             const unsigned row = i / stride;
             const float4 y = shared_rows ? partners[(threat ? sfnn2_threat_pair(row) : row % shared_rows) * stride + local] : float4{};
-            cache[i] = sfnn2_forward_copy<char4>(make_float4(w.x+y.x,w.y+y.y,w.z+y.z,w.w+y.w));
+            cache[i] = sfnn2_forward_copy<Output>(make_float4(w.x+y.x,w.y+y.y,w.z+y.z,w.w+y.w));
             sum.x += w.x*w.x; sum.y += w.y*w.y;
             sum.z += w.z*w.z; sum.w += w.w*w.w;
         }
@@ -10976,7 +10977,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width,
     BulletOuCudaCppI32Buffer* live_moments, BulletOuCudaCppI32Buffer* active_rows, size_t row_start,
     const FtWindowUpdate* window, BulletOuCudaCppF32Buffer* products, int retain_grad,
-    BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* partial, size_t partner_start, size_t shared_rows) {
+    BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* partial, size_t partner_start, size_t shared_rows, int float_bits) {
     if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
         return fail_message("invalid optimizer range or unsupported norm loss");
     if (validate_buffer(ctx, gradients, total, "range gradients") ||
@@ -11018,18 +11019,19 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
         if (live_moments && (offset % 128 || count % 128 ||
             validate_i32_buffer(ctx,live_moments,total/128,"FT moment mask")))
             return fail_message("invalid packed FT moment mask");
-        if (cache && (window || !live_moments || norm_stride%128 || norm_width%128 ||
+        if (cache && ((float_bits != 0 && float_bits != 16 && float_bits != 32) || window || !live_moments || norm_stride%128 || norm_width%128 ||
             (!offset && norm_stride != norm_width) || (offset && (count/norm_stride != 216720 || (shared_rows && shared_rows != 324))) ||
             partner_start < offset+count || partner_start > total || partner_start%4 ||
             shared_rows > (total-partner_start)/norm_stride ||
-            validate_buffer(ctx,cache,(offset+count)/4,"updated FT cache") ||
+            validate_buffer(ctx,cache,(offset+count)/(float_bits == 32 ? 1 : float_bits == 16 ? 2 : 4),"updated FT cache") ||
             validate_buffer(ctx,partial,norm_width*Sfnn2NormParts,"updated FT norm")))
             return fail_message("invalid packed FT update cache");
         const auto run = [&](auto hp, auto masked, auto grouped, auto pack) {
-            constexpr bool fused = decltype(pack)::value;
+            constexpr bool fused = !std::is_same_v<decltype(pack),std::nullptr_t>;
+            using Output = std::conditional_t<fused,std::remove_pointer_t<decltype(pack)>,char4>;
             const unsigned threads = fused ? 128 : 256;
             const unsigned blocks = fused ? (norm_stride/4)*Sfnn2NormParts/threads : (count/4+255)/256;
-            sfnn2_ranger_norm_update<decltype(hp)::value,decltype(masked)::value,decltype(grouped)::value,fused><<<blocks,threads,0,ctx->stream>>>(
+            sfnn2_ranger_norm_update<decltype(hp)::value,decltype(masked)::value,decltype(grouped)::value,fused,Output><<<blocks,threads,0,ctx->stream>>>(
                 reinterpret_cast<float4*>(g.ptr), reinterpret_cast<float4*>(w.ptr),
                 half ? static_cast<void*>(h.momentum) : static_cast<void*>(m.ptr),
                 half ? static_cast<void*>(h.velocity) : static_cast<void*>(v.ptr),
@@ -11039,16 +11041,20 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
                 half ? h.clipped : nullptr,
                 live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr,
                 active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{}, retain_grad && active_rows && !window,
-                fused ? reinterpret_cast<char4*>(cache->ptr)+offset/4 : nullptr,
+                fused ? reinterpret_cast<Output*>(cache->ptr)+offset/4 : nullptr,
                 fused ? reinterpret_cast<float4*>(partial->ptr) : nullptr,
                 fused ? reinterpret_cast<const float4*>(weights->ptr+partner_start) : nullptr,shared_rows,offset!=0);
         };
         const auto launch = [&](auto hp, auto masked) {
             if constexpr (decltype(masked)::value) {
-                if (cache) return run(hp,masked,std::false_type{},std::true_type{});
+                if (cache) {
+                    if (float_bits == 32) return run(hp,masked,std::false_type{},reinterpret_cast<float4*>(cache->ptr));
+                    if (float_bits == 16) return run(hp,masked,std::false_type{},reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
+                    return run(hp,masked,std::false_type{},reinterpret_cast<char4*>(cache->ptr));
+                }
             }
-            if (window) run(hp,masked,std::true_type{},std::false_type{});
-            else run(hp,masked,std::false_type{},std::false_type{});
+            if (window) run(hp,masked,std::true_type{},nullptr);
+            else run(hp,masked,std::false_type{},nullptr);
         };
         if (half && live_moments) launch(std::true_type{},std::true_type{});
         else if (half) launch(std::true_type{},std::false_type{});

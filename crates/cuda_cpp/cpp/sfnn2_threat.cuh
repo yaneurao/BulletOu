@@ -71,7 +71,7 @@ __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
 // continues to own the original FP32 weights and gradients.
 // Widths are multiples of eight. Use four weights per thread and
 // compute the shared-row address only once per vector.
-struct alignas(8) Sfnn2ForwardHalf4 { __half2 lo, hi; };
+
 
 template<typename Output>
 __device__ __forceinline__ Output sfnn2_forward_copy(float4 x) {
@@ -443,10 +443,16 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
     if (reuse == 2) {
         // Optimizer wrote physical columns. Complete EK and shared terms
         // only after the previous step and all shared updates have finished.
-        if (!norm || float_bits) return fail_message("missing updated int8 FT cache");
-        sfnn2_norm::pack_reduce<char4,true><<<dim3((width/4+63)/64,sfnn2_norm::Parts),64,0,ctx->stream>>>(
-            reinterpret_cast<const float4*>(weights->ptr),reinterpret_cast<char4*>(cache->ptr),
-            reinterpret_cast<float4*>(norm->ptr),width/4,tw/4,pieces,ek,shared,factor);
+        if (!norm) return fail_message("missing updated FT cache");
+        const auto finish = [&](auto* dst) {
+            using Output = std::remove_pointer_t<decltype(dst)>;
+            sfnn2_norm::pack_reduce<Output,true><<<dim3((width/4+63)/64,sfnn2_norm::Parts),64,0,ctx->stream>>>(
+                reinterpret_cast<const float4*>(weights->ptr),dst,
+                reinterpret_cast<float4*>(norm->ptr),width/4,tw/4,pieces,ek,shared,factor);
+        };
+        if (float_bits == 16) finish(reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
+        else if (float_bits) finish(reinterpret_cast<float4*>(cache->ptr));
+        else finish(reinterpret_cast<char4*>(cache->ptr));
     } else if (reuse) { /* The window holds FT weights fixed. Bias is read separately below. */ }
     else if (float_bits == 16) pack(reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
     else if (float_bits) pack(reinterpret_cast<float4*>(cache->ptr));
