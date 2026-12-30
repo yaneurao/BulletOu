@@ -1217,6 +1217,11 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         }
         return g;
     };
+    // Each lane supplies one position for a complete 64-column FP32 tile.
+    const auto broadcast_pair = [&](unsigned base, int lane) {
+        const unsigned offset = __shfl_sync(0xffffffffu, base, lane) + origin;
+        return reinterpret_cast<const float2*>(input)[offset];
+    };
     float2 accum[4] = {};
     if constexpr (Long) {
         const unsigned chain = threadIdx.y;
@@ -1224,6 +1229,19 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         const int stop = end - (end - begin) % 4;
         float2 sum = {};
         int k = begin + chain;
+        if constexpr (!Half && !Sampled && !Scalar) {
+            // Long rows launch four full warps, one per reduction chain.
+            // Test the common span, not the lane index of the last element.
+            for (; stop - (k - static_cast<int>(chain)) >= 128; k += 128) {
+                const unsigned base = positions[k + 4*threadIdx.x] * pitch;
+                #pragma unroll
+                for (int j=0; j<32; ++j) {
+                    const float2 g = broadcast_pair(base, j);
+                    sum.x += g.x;
+                    sum.y += g.y;
+                }
+            }
+        }
         for (; k + 31 < stop; k += 32) {
             #pragma unroll
             for (int j = 0; j < 32; j += 4) {
@@ -1262,8 +1280,7 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
                 const unsigned base = positions[k + threadIdx.x] * pitch;
                 #pragma unroll 32
                 for (int j = 0; j < 32; ++j) {
-                    const unsigned offset = __shfl_sync(0xffffffffu, base, j) + origin;
-                    const float2 g = reinterpret_cast<const float2*>(input)[offset];
+                    const float2 g = broadcast_pair(base, j);
                     accum[j%4].x += g.x;
                     accum[j%4].y += g.y;
                 }
