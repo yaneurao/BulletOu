@@ -1297,6 +1297,29 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
                     accum[j%4].y += g.y;
                 }
             }
+            // Share the last 1..31 positions too. All lanes participate,
+            // but only valid lanes read a position or act as a source.
+            if (k < end) {
+                const int lane = k + threadIdx.x;
+                const unsigned base = lane < end ? positions[lane] * pitch : 0;
+                const int count = (end - k) & ~3;
+                #pragma unroll 2
+                for (int j = 0; j < count; j += 4) {
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float2 g = broadcast_pair(base, j + q);
+                        accum[q].x += g.x;
+                        accum[q].y += g.y;
+                    }
+                }
+                // As in the scalar scan, leftovers all go to chain zero.
+                for (int j = count; j < end - k; ++j) {
+                    const float2 g = broadcast_pair(base, j);
+                    accum[0].x += g.x;
+                    accum[0].y += g.y;
+                }
+                k = end;
+            }
         }
         for (; k + chunk - 1 < end; k += chunk) {
             #pragma unroll

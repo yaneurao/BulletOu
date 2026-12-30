@@ -3594,7 +3594,7 @@ mod tests {
         r.set_i8_clamp(true);
         r.set_half_gradients(false);
         let mut a = Vec::new();
-        for (row, n) in [1, 3, 4, 23, 24, 25, 31, 32, 33, 63, 64, 65, 95, 96, 97].into_iter().enumerate() {
+        for (row, n) in (1..=97).enumerate() {
             a.resize(a.len() + n, row as i32);
         }
         a.resize(s.batch, 1024);
