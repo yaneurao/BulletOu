@@ -702,3 +702,54 @@ wallとtrainの表示は一致した。FT更新と追加処理の時間はCUPTI�
 
 CUDAテスト61件合格。FP16とFP32の両方で初期勾配をNaNにし、片側のみの出現、両側の出現、
 scatterへの切替と復帰を含む7更新で、各更新後のFTスナップショットが毎回クリアする経路と一致した。
+
+### 2026-12-31　FT1536、WSD、部分幅Threatとtataraの再比較
+
+BulletOu 3edf60cf、tatara e0c83f5。RTX 4090、Ryzen 5 5600G。
+学習中盤の構成は SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4、
+Threat幅512、FT・Threatのfactorizerあり、L1 pair。
+tataraはhalfka-hm-merged、full-symdedup、DenseConcat 1536-16-64、
+bucket specはownking:4/8/9+oppking:4/8/9。FT factorizerの既定で駒とThreatの対を共有し、
+追加のthreat-square-factorizeは外した。FT倍率はBulletOuが256、tataraが255。
+後段、初期化、勾配の数値精度にも差があり、速度の比較に限る。
+
+Cドライブ上の同じsplit_053.bin先頭から王手除外、score_drop_abs=4144、シャッフルなし。
+Ranger、WRM、norm loss 0.0001、WSDの総更新数3,662,400と初期のlr推移を維持。
+各条件を初期化から4sb、1sbは65,536 × 610 = 39,976,960局面。
+計算経路を再現するため初回からFTと後段のQATを有効にした。各行は4sb目のみ、秒単位。
+検証・保存を含まず、学習全体の時間や収束を示す値ではない。
+tataraは12スレッド、gpu-fast-paths。BulletOuは既定の自動選択で11スレッド。
+
+| all_optim | ft_grad_keep | L1勾配で選別 | FT更新間隔 | BulletOu wall | train | tatara sb |
+|---|---:|---|---:|---:|---:|---:|
+| true | 1.0 | 無 | 1 | 10.4 | 10.4 | 11.5 |
+| true | 0.5 | 無 | 1 | 9.3 | 9.3 | 8.4 |
+| true | 0.5 | 有 | 1 | 8.5 | 8.5 | 8.1 |
+| true | 0.5 | 有 | 3 | 8.0 | 7.8 | 6.3 |
+| false | 1.0 | 無 | 1 | 13.4 | 13.4 | 23.7（条件差あり） |
+
+いずれもFT int8 clampを有効にしたが、tataraのall_optim=falseだけは
+FP16のFTと活性を必須とする制約で起動できず、clampを外して参考値を測った。
+L1勾配での選別は、FT勾配を求める局面とbias更新を変える。FT更新間隔3は
+重みの更新頻度も変える。この2項目は既存のオプションで、本番設定と既定値は変更していない。
+
+間引きありでは、tataraの自動選択がFTの勾配を128列単位でint8化し、高頻度384行を行列積で計算。
+BulletOuは集計前の勾配をFP16で保持する。別計測でtataraのint8勾配を外し、
+ft-u8-activation、batch-dense-optimizer、l1-grad-from-levels、fuse-ft-forward-post、
+fuse-layerstack-tail、ft-dense-rows 384、ft-lazy-momentsを指定した。
+間隔1ではft-grad-keep-norm-in-postも有効にした。
+tataraのこの条件では間隔1が9.2秒（4,328,921局面/秒）、間隔3が6.9秒。
+間隔1でのBulletOuは4,320,012局面/秒。間隔3は5,124,897局面/秒だった。
+集計のレイアウトも変わるため、時間差をint8化単独の効果として扱わない。
+
+#### PSV復号と待ち時間
+
+玉を除くマスを連続して復号し、64bit窓から12bitの表引きを4回ずつ行う。
+新旧で実データ262,144局面の盤面と持ち駒が一致した。10周する単体試験で
+旧517.0ms → 新433.8ms、逆順で新432.2ms → 旧516.3ms。
+玉位置128×128通りを1駒ずつの復号と照合する回帰試験を含めて20件合格。
+
+更新間隔3の同条件で新旧のwallはともに8.0秒。教師読み込みと選別は旧2.596秒、新2.559秒。
+スレッド数を10、11、12にした別試行ではそれぞれ8.0、7.9、8.0秒。
+12ではキュー受信待ちが0.002秒に下がったが、全体は短縮しなかった。
+キュー待ちにはGPU計算と重なる時間が含まれるためwallから引いてGPU単独時間とはできない。
