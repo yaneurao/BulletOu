@@ -1170,7 +1170,7 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
     constexpr unsigned tile = 64/lanes;
     const unsigned pitch = tile_batch ? tile : width/lanes;
     const unsigned origin = tile_batch ? (src/tile)*tile_batch*tile + src%tile : src;
-    static_assert(!Weighted || (Sampled && Half && !Long));
+    static_assert(!Weighted || (Sampled && Half));
     const auto load = [&](unsigned index) {
         unsigned pos;
         float factor;
@@ -1287,7 +1287,7 @@ __global__ void sfnn2_gather_rows(const float* input, const __half2* half_input,
         // handles another row only when the list exceeds the grid limit.
         const unsigned count = static_cast<unsigned>(long_rows[0]);
         for (unsigned block = blockIdx.x; block < count; block += gridDim.x) {
-            sfnn2_gather_row<Half,Sampled,Scalar,true>(block, input, half_input, positions, offsets, output,
+            sfnn2_gather_row<Half,Sampled,Scalar,true,Weighted>(block, input, half_input, positions, offsets, output,
                 width, tw, rows, scale, factors, first_view, tile_batch, long_rows, order);
             // All four warps must finish reading partial sums before reuse.
             if (block + gridDim.x < count) __syncthreads();
@@ -1331,7 +1331,7 @@ __global__ void sfnn2_gather_short_rows(const float* input, const __half2* half_
 
 // Preserve the inverse index order. A single aligned load now supplies the
 // position and its exact FP32 sampling factor for every pair of columns.
-__global__ void sfnn2_pair_piece_factors(const int* positions, const int* end, const float* factors,
+__global__ void sfnn2_pair_sample_factors(const int* positions, const int* end, const float* factors,
     int2* pairs, unsigned pitch, float scale) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= *end) return;
@@ -1424,6 +1424,17 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
                 gradients+offset,width,stride,rows,scale,factors,first_view,tile_rows,list,order);
             if (split) {
                 const dim3 groups(std::min(Sfnn2LongGrid, static_cast<unsigned>(limit)), static_cast<unsigned>(cols/32));
+                // Long rows reuse each factor across the full column tile.
+                // Short rows keep the smaller, unpaired position stream.
+                if constexpr (Sampled && decltype(mode)::value && !single) {
+                    if (weighted) {
+                        sfnn2_gather_rows<true,true,false,true,true><<<groups,dim3(32,4),0,ctx->stream>>>(
+                            input,reinterpret_cast<const __half2*>(rounded),
+                            reinterpret_cast<const int*>(weighted),ctx->sfnn_inverse_offsets+start,
+                            gradients+offset,width,stride,rows,1.f,nullptr,first_view,tile_rows,list,nullptr);
+                        return;
+                    }
+                }
                 sfnn2_gather_rows<decltype(mode)::value,Sampled,single,true><<<groups,dim3(32,4),0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
@@ -1463,14 +1474,16 @@ int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* in
     if (!factors)
         return gather_ft_sections<false>(ctx,input,nullptr,gradients,nullptr,batch,width,tw,pieces,ek,first_view,tiled,true);
     int2* weighted = nullptr;
+    // Pack through the last Threat offset when long rows are split. Both
+    // scratch layouts can hold index_rows*active pairs, including Threat.
     // The sampled gradient buffer holds batch*width floats. Packed halves
     // use only the first half, leaving room for batch*width/4 int2 entries.
     if (half && batch >= 32768 && active <= width/4 && !std::getenv("BULLETOU_FT_GATHER_REFERENCE")) {
         weighted = pairs ? pairs : reinterpret_cast<int2*>(input + batch*width/2);
-        sfnn2_pair_piece_factors<<<(index_rows*active+255)/256,256,0,ctx->stream>>>(
-            ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+pieces,factors,weighted,
+        sfnn2_pair_sample_factors<<<(index_rows*active+255)/256,256,0,ctx->stream>>>(
+            ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+pieces+(tw%64==0 ? 216720 : 0),factors,weighted,
             pairs ? 32 : width/2, 1.f/(16384.f*batch));
-        if (check_kernel_launch("pair sampled FT piece factors")) return -1;
+        if (check_kernel_launch("pair sampled FT factors")) return -1;
     }
     return gather_ft_sections<true>(ctx,input,half ? reinterpret_cast<const __half*>(input) : nullptr,
         gradients,factors,batch,width,tw,pieces,ek,first_view,false,false,weighted,pairs ? index_rows : 0);

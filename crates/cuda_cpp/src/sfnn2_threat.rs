@@ -3128,8 +3128,15 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn sampled_fp16_piece_factors_follow_both_inverse_indices() {
+        // Unsplit, inline long-row list, and separate row partition.
+        for width in [8, 64, 256] {
+            check_sampled_fp16_inverse_factors(width);
+        }
+    }
+
+    fn check_sampled_fp16_inverse_factors(threat_width: usize) {
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch: 32768, active: 2, width: 1024, threat_width: 8,
+        let s = PackedFtShape { batch: 32768, active: 2, width: 1024, threat_width,
             piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
         let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         ft.set_i8_clamp(true);
@@ -3153,15 +3160,17 @@ mod tests {
             assert!(factors.contains(&0.) && factors.iter().any(|&x| x > 1.));
             // Check the view, tile and sampling-factor offsets independently.
             let mut expected = vec![[0_f64; 8]; s.piece_rows];
-            let mut threat = [0_f64; 2];
+            let mut threat = [[0_f64; 2]; 2];
             for (i, &factor) in factors.iter().enumerate() {
                 let delta = 0.5 * f64::from(g(i)) * f64::from(factor);
                 for tile in 0..8 {
                     expected[a[2*i] as usize][tile] += delta * (1 + tile) as f64;
                     expected[b[2*i] as usize][tile] += delta * (9 + tile) as f64;
                 }
-                threat[0] += delta;
-                threat[1] += 9. * delta;
+                for tile in 0..2 {
+                    threat[0][tile] += (1 + tile) as f64 * delta;
+                    threat[1][tile] += (9 + tile) as f64 * delta;
+                }
             }
             for (i, values) in expected.iter().enumerate() {
                 for (col, &x) in actual[i*s.width..(i+1)*s.width].iter().enumerate() {
@@ -3170,9 +3179,10 @@ mod tests {
                         "keep={keep} row={i} col={col} expected={value} got={x}");
                 }
             }
-            for (row, value) in threat.into_iter().enumerate() {
+            for (row, values) in threat.into_iter().enumerate() {
                 let start = s.piece_rows*s.width + row*s.threat_width;
-                for &x in &actual[start..start+s.threat_width] {
+                for (col, &x) in actual[start..start+s.threat_width].iter().enumerate() {
+                    let value = values[col % (s.threat_width / 2) / 64];
                     assert!((f64::from(x)-value).abs() <= 5e-5*value, "threat {row} expected={value} got={x}");
                 }
             }
