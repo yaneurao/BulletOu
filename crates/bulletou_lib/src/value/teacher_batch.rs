@@ -213,6 +213,37 @@ impl TransferBytes {
         self.plain.resize(len, 0);
     }
 
+    // Widen from the back so that an expanded row never clobbers an
+    // unread prefix. Unlike resize for a fresh batch, preserve old bytes
+    // even when the pinned allocation is too small for the new stride.
+    #[cfg(target_arch = "x86_64")]
+    fn widen_packed_rows(&mut self, old: usize, new: usize, tails: &[(usize, Vec<i32>)]) {
+        let rows = self.len() / (3 * old);
+        let len = rows * 3 * new;
+        #[cfg(feature = "cuda-cpp-backend")]
+        if let Some((buf, used)) = &self.pinned {
+            if len > buf.as_slice().len() {
+                self.plain.reserve(len);
+                self.plain.extend_from_slice(&buf.as_slice()[..*used]);
+                self.pinned = None;
+            }
+        }
+        self.resize(len);
+        let bytes = &mut self[..];
+        for row in (0..rows).rev() {
+            let src = row * 3 * old;
+            let dst = row * 3 * new;
+            bytes.copy_within(src..src + 3 * old, dst);
+            bytes[dst + 3 * old..dst + 3 * new].fill(0xff);
+        }
+        for (row, tail) in tails {
+            let start = (row * new + old) * 3;
+            for (slot, index) in bytes[start..start + tail.len() * 3].chunks_exact_mut(3).zip(tail) {
+                slot.copy_from_slice(&index.to_le_bytes()[..3]);
+            }
+        }
+    }
+
     #[cfg(feature = "cuda-cpp-backend")]
     fn pin_for_reuse(&mut self, ctx: &bulletou_cuda_cpp::Context) {
         // A wider batch can outgrow a previously pinned allocation. Allow
@@ -3720,7 +3751,7 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
             zero_records.fetch_add(skipped, Ordering::Relaxed);
         }
         if compact { largest_row.fetch_max(local_largest_row, Ordering::Relaxed); }
-        let _ = chunk_index;
+        local_largest_row
     };
 
     // A fixed classifier needs no per-position progress feature array. This
@@ -3737,6 +3768,9 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                 let width = packed.first.len() / (batch_size * 3);
                 assert!(width <= max_active && max_active <= 256 && sparse24_available());
                 let bytes = 3 * width * chunk_size;
+                // Usually only a few rows exceed the predicted width.
+                // Save their suffixes before reusing worker-local scratch.
+                let tails = std::sync::Mutex::new([Vec::new(), Vec::new()]);
                 // Rayon owns the workers for this producer. Keep at most
                 // two 128 x 256 i32 arrays per worker, never per queued batch.
                 thread_local! {
@@ -3753,7 +3787,17 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                             let n = positions.len() * max_active;
                             if scratch.len() < 2 * n { scratch.resize(2 * n, -1); }
                             let (a, b) = scratch[..2 * n].split_at_mut(n);
-                            fill_chunk(i, positions, a, b, buckets, targets, weights, None, None);
+                            let longest = fill_chunk(i, positions, a, b, buckets, targets, weights, None, None);
+                            if longest > width {
+                                let mut saved = tails.lock().unwrap();
+                                for (view, indices) in saved.iter_mut().zip([&*a, &*b]) {
+                                    for (r, row) in indices.chunks_exact(max_active).enumerate() {
+                                        if row[width] >= 0 {
+                                            view.push((i * chunk_size + r, row[width..longest].to_vec()));
+                                        }
+                                    }
+                                }
+                            }
                             // AVX2 checked above. Both byte slices are disjoint
                             // complete rows, including a possible short final chunk.
                             unsafe {
@@ -3762,6 +3806,14 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                             }
                         });
                     });
+                let used = largest_row.load(Ordering::Relaxed);
+                if used > width && overflow.load(Ordering::Relaxed) == 0 {
+                    let [first, second] = tails.into_inner().unwrap();
+                    rayon::join(
+                        || packed.first.widen_packed_rows(width, used, &first),
+                        || packed.second.widen_packed_rows(width, used, &second),
+                    );
+                }
                 return;
             }
             let rows = data.par_chunks(chunk_size)
@@ -4317,9 +4369,14 @@ mod tests {
                 assert_eq!(actual.layout.max_active, 0);
                 assert_eq!(transfer.early.unwrap().slices(), packed.slices());
             } else {
-                assert!(transfer.early.is_none());
-                assert_eq!(actual.stm, batch.stm);
-                assert_eq!(actual.nstm, batch.nstm);
+                assert!(actual.stm.is_empty() && actual.nstm.is_empty());
+                let widened = transfer.early.unwrap();
+                for (actual, original) in [(widened.slices().0, packed.slices().0), (widened.slices().1, packed.slices().1)] {
+                    assert_eq!(actual.len(), n * used * 3);
+                    for (row, full) in actual.chunks_exact(used * 3).zip(original.chunks_exact(width * 3)) {
+                        assert_eq!(row, &full[..used * 3]);
+                    }
+                }
             }
         }
         for (bytes, indices) in [(&packed.first, expected.stm), (&packed.second, expected.nstm)] {
