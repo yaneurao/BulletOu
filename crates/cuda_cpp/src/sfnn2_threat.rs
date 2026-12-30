@@ -1754,6 +1754,96 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn deferred_l1_paired_gather_preserves_half_moment_clipping() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 32768, active: 2, width: 1536, threat_width: 8,
+            piece_rows: 256, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+        let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+            physical_decay: 0.0, shared_decay: 0.0 };
+        let a: Vec<i32> = (0..s.batch as i32).flat_map(|i| [i%256,256+i]).collect();
+        let b: Vec<i32> = (0..s.batch as i32).flat_map(|i| [(i*13+5)%256,65536+i]).collect();
+        // Two buckets with different gradient directions but identical norms.
+        // Repeated pieces exceed the moment limit; unique Threat rows do not.
+        let value = |bucket: usize, col: usize| {
+            let sign = if (col+bucket)%3 == 0 { -1.0 } else { 1.0 };
+            sign * (1 + col%4) as f32 / 32768.0
+        };
+        let run = |defer: bool| {
+            let mut ft = PackedFtRunner::new(&ctx,s,&vec![0.;s.weight_elements().unwrap()],&vec![0.5;s.width]).unwrap();
+            ft.set_i8_clamp(true);
+            ft.set_half_gradients(true);
+            ft.set_half_moments(&ctx,true).unwrap();
+            ft.set_gradient_sampling(&ctx,0.5,42).unwrap();
+            ft.forward(&ctx,&a,&b).unwrap();
+            assert!(ft.byte_pre);
+            let mut data = vec![0.0f32; s.batch*s.width];
+            if defer {
+                for i in 0..s.batch {
+                    data[i] = (i%2+1) as f32;
+                    data[s.batch+i*16+i%16] = 1.0;
+                }
+                for i in 0..32*s.width {
+                    data[17*s.batch+i] = value(i/(16*s.width),i%s.width);
+                }
+            } else {
+                for (i,x) in data.iter_mut().enumerate() { *x = value(i/s.width%2,i%s.width); }
+            }
+            let gx = F32Buffer::from_host(&ctx,&data).unwrap();
+            // Masked gather leaves inactive rows untouched. Initialize them for a whole-buffer comparison.
+            ft.gradients.fill(&ctx,0.0).unwrap();
+            ft.backward_gx(&ctx,&gx,false,true,if defer { 2 } else { 0 }).unwrap();
+            assert!(ft.masked_gradients, "expected paired gather");
+            let factors = ft.sampling.as_ref().unwrap().2.download(&ctx).unwrap();
+            let packed_grad = ft.first_gradient.download(&ctx).unwrap();
+            let grad = ft.gradients.download(&ctx).unwrap();
+            let bias = ft.bias_gradient.download(&ctx).unwrap();
+            let clipped = ctx.take_ft_half_grad_counts().unwrap();
+            let params = RangerUpdateParams { radam: RAdamUpdateParams { step: 1, learning_rate: 0.0004,
+                ..Default::default() }, ..Default::default() };
+            ft.step_with_norm(&ctx,params,groups,false,0.0001,None).unwrap();
+            let moments = ft.take_half_moment_counts(&ctx).unwrap();
+            (factors,grad,bias,clipped,moments,packed_grad)
+        };
+        let old = run(false);
+        let new = run(true);
+        assert!(old.0.contains(&0.) && old.0.iter().any(|&v| v > 1.));
+        assert!(old.0 == new.0);
+        // Both views share the first gradient buffer. Compare the half
+        // bits before the order-dependent reduction over repeated rows.
+        assert!(old.5.iter().zip(&new.5).all(|(a,b)| a.to_bits() == b.to_bits()));
+        let piece_len = s.piece_rows*s.width;
+        assert!(old.1[piece_len..] == new.1[piece_len..]);
+        // Atomic insertion into the inverse index may permute the 256
+        // terms per piece even on repeat runs of the same kernel. Check
+        // both against an independent FP64 sum, including cancellation.
+        // The two FT halves have the same derivative and period 12 here.
+        let mut sums = vec![[0.0f64;12];s.piece_rows];
+        let mut abs = sums.clone();
+        for (i,&factor) in old.0.iter().enumerate() {
+            for row in [a[i*2] as usize,b[i*2] as usize] {
+                for c in 0..12 {
+                    let x = 0.5*f64::from(value(i%2,c))*f64::from(factor);
+                    sums[row][c] += x;
+                    abs[row][c] += x.abs();
+                }
+            }
+        }
+        for g in [&old.1,&new.1] {
+            for (r,row) in g[..piece_len].chunks_exact(s.width).enumerate() {
+                for (c,&v) in row.iter().enumerate() {
+                    let bound = 256.0*f64::from(f32::EPSILON)*abs[r][c%12];
+                    assert!((f64::from(v)-sums[r][c%12]).abs() <= bound, "row={r} col={c}");
+                }
+            }
+        }
+        assert!(old.2 == new.2);
+        assert_eq!(old.3,new.3);
+        assert!(old.4[0] > 0);
+        assert_eq!(old.4,new.4);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn sampled_activation_matches_separate_steps() {
         let ctx = Context::new(0).unwrap();
         for width in [1024usize,1536,2048,2304] {
