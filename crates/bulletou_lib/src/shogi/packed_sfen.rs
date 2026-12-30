@@ -254,23 +254,23 @@ impl ShogiBoard {
         board.black_king_sq = Square(black_king_idx);
         board.white_king_sq = Square(white_king_idx);
 
-        // 玉を盤面に配置
+        // Decode one contiguous run, then open the slots omitted by PSV.
+        // Equal king indices consume one slot, and off-board kings consume none.
+        let lo = black_king_idx.min(white_king_idx).min(81) as usize;
+        let hi = black_king_idx.max(white_king_idx).min(81) as usize;
+        let gaps = usize::from(lo < 81) + usize::from(hi < 81 && hi != lo);
+        decode_board_run(&mut stream, &mut board.board[gaps..]);
+        if gaps != 0 {
+            board.board.copy_within(gaps..gaps + lo, 0);
+            if gaps == 2 {
+                board.board.copy_within(lo + 2..hi + 1, lo + 1);
+            }
+        }
         if black_king_idx < 81 {
             board.board[black_king_idx as usize] = Piece::new(Color::Black, PieceType::King);
         }
         if white_king_idx < 81 {
             board.board[white_king_idx as usize] = Piece::new(Color::White, PieceType::King);
-        }
-
-        // 3. 盤上の駒 (Huffman符号)
-        let lo = black_king_idx.min(white_king_idx).min(81) as usize;
-        let hi = black_king_idx.max(white_king_idx).min(81) as usize;
-        decode_board_run(&mut stream, &mut board.board[..lo]);
-        if lo + 1 < hi {
-            decode_board_run(&mut stream, &mut board.board[lo + 1..hi]);
-        }
-        if hi < 81 {
-            decode_board_run(&mut stream, &mut board.board[hi + 1..]);
         }
 
         // 4. 持ち駒・駒箱 (Huffman符号、256bitまで)
@@ -433,7 +433,7 @@ pub(crate) fn decode_board_piece(stream: &mut BitStream) -> Piece {
 
 // A 12-bit prefix covers up to four complete squares. The table writes
 // four slots but advances only by complete symbols. Subsequent iterations
-// overwrite any unused slots before returning. Runs stop at each king.
+// overwrite any unused slots before returning. King slots are inserted after decoding.
 #[inline]
 fn decode_board_run(stream: &mut BitStream, out: &mut [Piece]) {
     const N: usize = 4;
@@ -456,6 +456,20 @@ fn decode_board_run(stream: &mut BitStream, out: &mut [Piece]) {
     });
     let table = &*RUNS;
     let mut pos = 0;
+    // A word contains at least 57 usable bits at any bit alignment.
+    // Four successive 12-bit lookups can share the same unaligned load.
+    while pos + 4 * N <= out.len() {
+        let i = stream.bit_cursor / 8;
+        let Some(bytes) = stream.data.get(i..i + 8) else { break };
+        let mut window = u64::from_le_bytes(bytes.try_into().unwrap()) >> (stream.bit_cursor % 8);
+        for _ in 0..4 {
+            let (pieces, bits, count) = table[(window & 4095) as usize];
+            out[pos..pos+N].copy_from_slice(&pieces);
+            pos += count as usize;
+            stream.bit_cursor += bits as usize;
+            window >>= bits;
+        }
+    }
     while pos + N <= out.len() {
         let i = stream.bit_cursor / 8;
         // Use one unaligned word load. Decode the tail one symbol at a
@@ -596,6 +610,42 @@ impl crate::value::loader::LoadableDataType for PackedSfenValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contiguous_psv_decode_matches_symbol_stream_for_all_king_slots() {
+        let mut state = 0x5329_a4f1u32;
+        for black in 0..128u8 {
+            for white in 0..128u8 {
+                let mut psv = PackedSfenValue::default();
+                for b in &mut psv.data[..32] {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b = (state >> 24) as u8;
+                }
+                psv.data[0] = (black << 1) | (psv.data[0] & 1);
+                psv.data[1] = white | (psv.data[1] & 128);
+                let board = psv.decode();
+                let mut bits = BitStream::new(&psv.sfen().data);
+                bits.bit_cursor = 15;
+                for sq in 0..81u8 {
+                    let expected = if sq == white {
+                        Piece::new(Color::White, PieceType::King)
+                    } else if sq == black {
+                        Piece::new(Color::Black, PieceType::King)
+                    } else {
+                        decode_board_piece_bits(&mut bits)
+                    };
+                    assert_eq!(board.board[sq as usize], expected, "kings {black}/{white}, sq {sq}");
+                }
+                let mut hands = [Hand::EMPTY; 2];
+                while bits.cursor() < 256 {
+                    let (piece, boxed) = decode_hand_piece_bits(&mut bits);
+                    if !boxed { hands[piece.color as usize].add(piece.piece_type, 1); }
+                }
+                assert_eq!(board.black_hand.counts, hands[0].counts);
+                assert_eq!(board.white_hand.counts, hands[1].counts);
+            }
+        }
+    }
 
     #[test]
     fn board_runs_preserve_cursor_for_every_prefix_and_alignment() {
