@@ -660,14 +660,14 @@ impl PackedFtRunner {
             }
             active = count / self.shape.batch;
             if !staged { self.stage_sparse24(ctx, first.len(), (a, b))?; }
-            // The staging slots are not used by backward. Finish decoding
-            // both views before they can be recycled on the transfer stream.
+            // The overlapped runner waits for its loss event before reusing
+            // either staging slot. Standalone callers still drain both views.
             for (slot, dst) in [(&self.first_24, &self.first_indices), (&self.second_24, &self.second_indices)] {
                 let src = slot.as_ref().ok_or_else(|| CudaCppError::message("missing packed24 staging"))?;
                 check(unsafe { bulletou_sfnn2_packed_upload24(ctx.as_ptr(), src.as_ptr(), dst.as_ptr(),
                     std::ptr::null(), count) })?;
             }
-            ctx.synchronize()?;
+            if !staged { ctx.synchronize()?; }
             self.last_active = active;
         } else { self.upload_indices(ctx, first, second, active)?; }
         self.forward_uploaded(ctx, norm, byte_rows, clip_float)

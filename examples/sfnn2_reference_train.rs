@@ -1157,8 +1157,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     .map_err(|e| e.to_string())
             };
             if previous.is_some() {
-                // Reading the previous loss already synchronized its end event.
+                // The loss can be read during backward. Only wait for the
+                // previous update after submitting the next batch.
                 let (a, b) = &timers[(step - 1) % 2];
+                b.synchronize().map_err(|e| e.to_string())?;
                 train_elapsed += elapsed(a, b)?;
             }
             if current.is_some() {

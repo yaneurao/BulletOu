@@ -36,6 +36,8 @@ pub struct Batch<'a> {
 // The transfer stream can populate these slots while the compute stream
 // still reads the previous batch. The normal buffers remain compute-only.
 struct StagedMetadata {
+    loss_ready: crate::Event,
+    pending: bool,
     buckets: I32Buffer,
     targets: F32Buffer,
     entry: F32Buffer,
@@ -44,6 +46,8 @@ struct StagedMetadata {
 impl StagedMetadata {
     fn new(ctx: &Context, batch: usize) -> Result<Self> {
         Ok(Self {
+            loss_ready: crate::Event::new(ctx)?,
+            pending: false,
             buckets: I32Buffer::new(ctx, batch)?,
             targets: F32Buffer::new(ctx, batch)?,
             entry: F32Buffer::new(ctx, batch)?,
@@ -648,6 +652,25 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
         packed24: Option<(&[u8], &[u8])>, pending: bool, flush: bool,
     ) -> Result<(Option<f32>, Option<f32>)> {
+        // The loss and staging slots are ready after forward. Backward
+        // consumes separate device buffers. Keep all parameter updates
+        // ordered on ctx, but read the scalar on the transfer stream.
+        let previous = {
+            let mut slot = self.staged_metadata.borrow_mut();
+            match slot.as_mut() {
+                Some(meta) if meta.pending => {
+                    meta.loss_ready.synchronize()?;
+                    let mean = pending.then(|| self.read_step_mean(transfer)).transpose()?;
+                    meta.pending = false;
+                    mean
+                }
+                _ => pending.then(|| self.read_step_mean(ctx)).transpose()?,
+            }
+        };
+        if previous.is_some_and(|v| !v.is_finite()) {
+            ctx.synchronize()?;
+            return Err(CudaCppError::message("non-finite SFNN2 scheduled loss"));
+        }
         // Check all host values during the previous update. A packed-only
         // batch has a validated host stride of zero, distinct from None.
         let staged_active = if let Some(bytes) = packed24 {
@@ -663,10 +686,6 @@ impl Runner {
             }
             active
         } else { None };
-        let previous = pending.then(|| self.read_step_mean(ctx)).transpose()?;
-        if previous.is_some_and(|v| !v.is_finite()) {
-            return Err(CudaCppError::message("non-finite SFNN2 scheduled loss"));
-        }
         let step = unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw,
             packed24, staged_active) };
         if step.is_err() && packed24.is_some() {
@@ -676,6 +695,9 @@ impl Runner {
         }
         step?;
         let current = flush.then(|| self.read_step_mean(ctx)).transpose()?;
+        if let Some(meta) = self.staged_metadata.borrow_mut().as_mut() {
+            meta.pending = staged_active.is_some() && !flush;
+        }
         Ok((previous, current))
     }
 
@@ -760,8 +782,7 @@ impl Runner {
             self.nstm.upload(ctx, batch.nstm)?;
         }
         if staged {
-            // The packed forward synchronizes after unpacking both views
-            // (or uploading compact indices), before the slots can be reused.
+            // Both copies and the unpack precede loss_ready on this stream.
             let slot = self.staged_metadata.borrow();
             let meta = slot.as_ref().ok_or_else(|| CudaCppError::message("missing staged batch metadata"))?;
             self.buckets.copy_from(ctx, &meta.buckets)?;
@@ -906,6 +927,11 @@ impl Runner {
         if !reference_loss_sum {
             check(unsafe { bulletou_sfnn2_loss_sum(ctx.as_ptr(), self.loss.per_sample.as_ptr(),
                 self.loss.weighted_sum.as_ptr(), self.loss.mean.as_ptr(), self.batch) })?;
+        }
+        if staged {
+            let slot = self.staged_metadata.borrow();
+            let meta = slot.as_ref().ok_or_else(|| CudaCppError::message("missing staged batch metadata"))?;
+            meta.loss_ready.record(ctx)?;
         }
         let mut draw = packed_rows.as_ref().and_then(|p| p.l1_draw());
         sfnn2_dense::forward_backward_draw(
@@ -1472,6 +1498,65 @@ mod tests {
             }
             assert_eq!(runner.snapshot_packed(&ctx).unwrap(), restored.snapshot_packed(&ctx).unwrap());
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA; experimental packed Threat runner"]
+    fn overlap_recycles_inputs_without_intervening_compute_sync() {
+        let ctx = Context::new(0).unwrap();
+        let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 4,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+        let mut ft = vec![0.0; shape.weight_elements().unwrap()];
+        ft[..8].copy_from_slice(&[0.1, 0.05, 0.15, 0.05, 0.02, 0.03, 0.04, 0.05]);
+        let bias = [0.2, 0.3, 0.25, 0.2];
+        let l1 = [0.01; 64]; let b1 = [0.15; 16]; let l2 = [0.02; 1024];
+        let b2 = [0.1; 32]; let l3 = [0.01; 96]; let b3 = [0.0; 1];
+        let init = || InitialWeights { ft: &ft, ft_bias: &bias, l1: &l1, l1_bias: &b1,
+            l2: &l2, l2_bias: &b2, output: &l3, output_bias: &b3 };
+        let transfer = Context::new(0).unwrap();
+        let run = |overlap: bool| {
+            let r = Runner::new_with_packed_threat(&ctx, shape, 1, &ft, &bias, init()).unwrap();
+            let mut losses = Vec::new();
+            let mut pending = false;
+            let mut pinned = crate::PinnedBytes::new(&ctx, 12).unwrap();
+            for step in 1..=12 {
+                let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.001,
+                    ..Default::default() }, ..Default::default() };
+                let targets = [step as f32 / 16.0];
+                let entries = [1.0 / step as f32];
+                let first = [0, if step%2 == 0 { 1 } else { -1 }];
+                let second = [0, if step%3 == 0 { -1 } else { 1 }];
+                let batch = Batch { stm: &first, nstm: &second, buckets: &[0],
+                    targets: &targets, entry_weights: &entries };
+                if overlap {
+                    for (dst, src) in pinned.as_mut_slice().chunks_exact_mut(3).zip(first.iter().chain(&second)) {
+                        dst.copy_from_slice(&src.to_le_bytes()[..3]);
+                    }
+                    // Exercise packed-only input and transfer slot reuse on
+                    // both sides of a flush, without a synchronous reference
+                    // step accidentally draining the compute stream.
+                    let input = Batch { stm: &[], nstm: &[], ..batch };
+                    let flush = step%6 == 0;
+                    let (prev, now) = unsafe { r.step_overlap_packed24(&ctx, &transfer, input, params,
+                        ScalarLossKind::BceWithLogits, 1.0, false, LayerLrMultipliers::default(), false,
+                        Some(pinned.as_slice().split_at(6)), pending, flush) }.unwrap();
+                    pinned.as_mut_slice().fill(0xff);
+                    assert_eq!(prev.is_some(), pending);
+                    assert_eq!(now.is_some(), flush);
+                    losses.extend(prev);
+                    losses.extend(now);
+                    pending = !flush;
+                } else {
+                    losses.push(r.step_with_qat_lrs_optimizer(&ctx, batch, params, ScalarLossKind::BceWithLogits,
+                        1.0, false, LayerLrMultipliers::default(), false).unwrap().mean);
+                }
+            }
+            (losses, r.snapshot_packed(&ctx).unwrap())
+        };
+        let (losses, state) = run(false);
+        let (overlapped, actual) = run(true);
+        assert_eq!(losses, overlapped);
+        assert!(state == actual);
     }
 
     #[test]
