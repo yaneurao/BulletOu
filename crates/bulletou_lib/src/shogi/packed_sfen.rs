@@ -236,6 +236,58 @@ impl Default for ShogiBoard {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CheckRay {
+    near: u16,
+    far: u16,
+    squares: [u8; 8],
+    len: u8,
+}
+
+// Directions are relative to the side to move. The first occupied square
+// blocks the ray even when its piece cannot attack the king.
+static CHECK_RAYS: [[CheckRay; 10]; 162] = {
+    use PieceType::*;
+    let gold = (1 << Gold as u8) | (1 << ProPawn as u8) | (1 << ProLance as u8)
+        | (1 << ProKnight as u8) | (1 << ProSilver as u8);
+    let mut table = [[CheckRay { near: 0, far: 0, squares: [0; 8], len: 0 }; 10]; 162];
+    let mut k = 0;
+    while k < 162 {
+        let forward = if k < 81 { -1 } else { 1 };
+        let dirs = [(-1,2), (1,2), (-1,1), (0,1), (1,1), (-1,0), (1,0), (-1,-1), (0,-1), (1,-1)];
+        let mut d = 0;
+        while d < dirs.len() {
+            let (dx, dy) = dirs[d];
+            let ray = &mut table[k][d];
+            if dy == 2 {
+                ray.near = 1 << Knight as u8;
+            } else {
+                let diagonal = dx != 0 && dy != 0;
+                ray.far = if diagonal { (1 << Bishop as u8) | (1 << Horse as u8) }
+                    else { (1 << Rook as u8) | (1 << Dragon as u8) };
+                if dx == 0 && dy == 1 { ray.far |= 1 << Lance as u8; }
+                ray.near = ray.far | (1 << King as u8) | (1 << Horse as u8) | (1 << Dragon as u8);
+                if dx == 0 && dy == 1 { ray.near |= 1 << Pawn as u8; }
+                if diagonal || dy == 1 { ray.near |= 1 << Silver as u8; }
+                if !diagonal || dy == 1 { ray.near |= gold; }
+            }
+            let mut x = (k % 81 / 9) as i32 + dx;
+            let mut y = (k % 9) as i32 + dy * forward;
+            while x >= 0 && x < 9 && y >= 0 && y < 9 {
+                ray.squares[ray.len as usize] = (x * 9 + y) as u8;
+                ray.len += 1;
+                if dy == 2 { break; }
+                x += dx;
+                y += dy * forward;
+            }
+            if ray.len == 0 { ray.near = 0; }
+            d += 1;
+        }
+        k += 1;
+    }
+    table
+};
+
 impl ShogiBoard {
     /// PackedSfenValue からデコード
     pub fn from_packed_sfen(psv: &PackedSfenValue) -> Self {
@@ -311,45 +363,29 @@ impl ShogiBoard {
     /// Whether the side to move is in check. Scan outwards from its king,
     /// stopping at the first occupied square on each ray.
     pub fn in_check(&self) -> bool {
-        use PieceType::*;
         let king = self.king_square(self.side_to_move);
         if !king.is_valid() { return false; }
-        let enemy = self.side_to_move.opponent();
-        let forward = if self.side_to_move == Color::Black { -1i8 } else { 1 };
-        let (file, rank) = (king.file() as i8, king.rank() as i8);
-        let at = |x: i8, y: i8| self.board[x as usize * 9 + y as usize];
-        for dx in [-1, 1] {
-            let (x, y) = (file + dx, rank + 2 * forward);
-            if (0..9).contains(&x) && (0..9).contains(&y) && at(x,y) == Piece::new(enemy, Knight) {
-                return true;
-            }
+        let rays = &CHECK_RAYS[self.side_to_move as usize * 81 + king.index()];
+        // Test both knight origins and all adjacent squares without
+        // branching on each occupant. Only empty neighbours can expose
+        // a distant slider. Off-board origins have a zero near mask.
+        let mut open = 0u32;
+        let mut check = false;
+        for (i, ray) in rays.iter().enumerate() {
+            let p = self.board[ray.squares[0] as usize];
+            check |= (p.color != self.side_to_move) & (ray.near & (1 << p.piece_type as u8) != 0);
+            open |= u32::from(p.is_none() & (ray.len > 1)) << i;
         }
-        for (dx, dy) in [(-1,-1), (0,-1), (1,-1), (-1,0), (1,0), (-1,1), (0,1), (1,1)] {
-            let diagonal = dx != 0 && dy != 0;
-            let mut x = file + dx;
-            let mut y = rank + dy;
-            let mut adjacent = true;
-            while (0..9).contains(&x) && (0..9).contains(&y) {
-                let p = at(x, y);
+        if check { return true; }
+        while open != 0 {
+            let ray = &rays[open.trailing_zeros() as usize];
+            open &= open - 1;
+            for &sq in &ray.squares[1..ray.len as usize] {
+                let p = self.board[sq as usize];
                 if p.is_some() {
-                    if p.color == enemy && match p.piece_type {
-                        Rook => !diagonal,
-                        Bishop => diagonal,
-                        Dragon => !diagonal || adjacent,
-                        Horse => diagonal || adjacent,
-                        Lance => dx == 0 && dy == forward,
-                        King => adjacent,
-                        Pawn => adjacent && dx == 0 && dy == forward,
-                        Silver => adjacent && (diagonal || dy == forward),
-                        Gold | ProPawn | ProLance | ProKnight | ProSilver =>
-                            adjacent && (!diagonal || dy == forward),
-                        _ => false,
-                    } { return true; }
+                    if p.color != self.side_to_move && ray.far & (1 << p.piece_type as u8) != 0 { return true; }
                     break;
                 }
-                adjacent = false;
-                x += dx;
-                y += dy;
             }
         }
         false
@@ -701,6 +737,71 @@ mod tests {
                 slow.bit_cursor = offset;
                 assert_eq!(decode_hand_piece(&mut fast), decode_hand_piece_bits(&mut slow));
                 assert_eq!(fast.cursor(), slow.cursor());
+            }
+        }
+    }
+
+    // Original coordinate scan, independent of the precomputed rays.
+    fn scan_check(board: &ShogiBoard) -> bool {
+        use PieceType::*;
+        let king = board.king_square(board.side_to_move);
+        if !king.is_valid() { return false; }
+        let enemy = board.side_to_move.opponent();
+        let forward = if board.side_to_move == Color::Black { -1i8 } else { 1 };
+        let (file, rank) = (king.file() as i8, king.rank() as i8);
+        let at = |x: i8, y: i8| board.board[x as usize * 9 + y as usize];
+        for dx in [-1, 1] {
+            let (x, y) = (file + dx, rank + 2 * forward);
+            if (0..9).contains(&x) && (0..9).contains(&y) && at(x,y) == Piece::new(enemy, Knight) {
+                return true;
+            }
+        }
+        for (dx, dy) in [(-1,-1), (0,-1), (1,-1), (-1,0), (1,0), (-1,1), (0,1), (1,1)] {
+            let diagonal = dx != 0 && dy != 0;
+            let mut x = file + dx;
+            let mut y = rank + dy;
+            let mut adjacent = true;
+            while (0..9).contains(&x) && (0..9).contains(&y) {
+                let p = at(x, y);
+                if p.is_some() {
+                    if p.color == enemy && match p.piece_type {
+                        Rook => !diagonal,
+                        Bishop => diagonal,
+                        Dragon => !diagonal || adjacent,
+                        Horse => diagonal || adjacent,
+                        Lance => dx == 0 && dy == forward,
+                        King => adjacent,
+                        Pawn => adjacent && dx == 0 && dy == forward,
+                        Silver => adjacent && (diagonal || dy == forward),
+                        Gold | ProPawn | ProLance | ProKnight | ProSilver =>
+                            adjacent && (!diagonal || dy == forward),
+                        _ => false,
+                    } { return true; }
+                    break;
+                }
+                adjacent = false;
+                x += dx;
+                y += dy;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn check_rays_match_scan_for_every_origin_and_piece() {
+        for side in [Color::Black, Color::White] {
+            for k in 0..81 {
+                let mut b = ShogiBoard { side_to_move: side, black_king_sq: Square(k),
+                    white_king_sq: Square(k), ..Default::default() };
+                for sq in 0..81 {
+                    for pt in 1..=PieceType::Dragon as u8 {
+                        for color in [Color::Black, Color::White] {
+                            b.board[sq] = Piece::new(color, PieceType::from_u8(pt));
+                            assert_eq!(b.in_check(), scan_check(&b), "{side:?} {k} {sq} {pt} {color:?}");
+                        }
+                    }
+                    b.board[sq] = Piece::NONE;
+                }
             }
         }
     }
