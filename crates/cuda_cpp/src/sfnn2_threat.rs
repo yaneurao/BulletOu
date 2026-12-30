@@ -3498,6 +3498,39 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn fp32_piece_gather_handles_full_warps_and_tails() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 32768, active: 1, width: 512, threat_width: 128,
+            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+        let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 512]).unwrap();
+        r.set_i8_clamp(true);
+        r.set_half_gradients(false);
+        let mut a = Vec::new();
+        for (row, n) in [1, 3, 4, 23, 24, 25, 31, 32, 33, 63, 64, 65, 95, 96, 97].into_iter().enumerate() {
+            a.resize(a.len() + n, row as i32);
+        }
+        a.resize(s.batch, 1024);
+        let b: Vec<_> = a.iter().rev().map(|&x| (x + 1) % 1025).collect();
+        // Dyadic derivatives keep sums exact despite inverse-index insertion order.
+        let dy: Vec<_> = (0..s.batch * s.width).map(|i| (1 + (i * 7) % 101) as f32 / 1048576.).collect();
+        let mut expected = vec![0.; s.piece_rows * s.width];
+        for (i, d) in dy.chunks_exact(s.width).enumerate() {
+            for col in 0..s.width {
+                let x = col % (s.width / 2);
+                expected[a[i] as usize * s.width + col] += 0.5 * d[x];
+                expected[b[i] as usize * s.width + col] += 0.5 * d[x + s.width / 2];
+            }
+        }
+        let dy = F32Buffer::from_host(&ctx, &dy).unwrap();
+        r.forward(&ctx, &a, &b).unwrap();
+        let grad = r.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
+        for (i, &x) in expected.iter().enumerate() {
+            assert_eq!(grad[i], x, "piece gradient {i}");
+        }
+    }
+
     fn check_prescaled_pairs(batch: usize, from_l1: bool) {
         // Distinct upstream derivatives for each tile and perspective.
         // Include both a long row and a sparse row in the Threat section.
