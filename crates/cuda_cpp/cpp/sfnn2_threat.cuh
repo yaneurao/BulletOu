@@ -302,7 +302,7 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
         if (active >= 32) {
             index = indices[sample * active + threadIdx.x % 32];
             if (__all_sync(0xffffffffu, static_cast<unsigned>(index) < static_cast<unsigned>(pieces))) {
-                #pragma unroll 8
+                #pragma unroll 32
                 for (int j = 0; j < 32; ++j) {
                     const int offset = __shfl_sync(0xffffffffu, index, j) * w + col;
                     add_i8x4(cache[offset], xe, xo);
@@ -314,29 +314,41 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
         }
     }
     if constexpr (Tiled) {
-        // Whole warps outside the Threat prefix only need piece and EK
-        // rows. Inspect 32 indices at once, preserving their original order.
-        // A warp straddling the boundary still uses the per-column scan.
-        if (blockIdx.y * 32 >= th) {
+        // A warp wholly inside the Threat prefix uses every live row.
+        // Outside it, only piece and EK rows contribute. A straddling
+        // warp still needs the per-column scan below.
+        const bool inside = (blockIdx.y + 1) * 32 <= th;
+        if (inside || blockIdx.y * 32 >= th) {
             for (; start < active; start += 32) {
                 const int j = start + threadIdx.x % 32;
                 const int v = j < active ? indices[sample * active + j] : -1;
                 const unsigned ends = __ballot_sync(0xffffffffu, v < 0);
                 const unsigned live = ends ? (ends & -ends) - 1u : ~0u;
-                // Restart this group in the general scan for invalid rows
-                // so its error sentinel is identical in both output formats.
+                // Restart the group in the general scan for invalid rows.
                 if (__ballot_sync(0xffffffffu, v >= pieces + 216720 + ek) & live) break;
-                const unsigned keep = __ballot_sync(0xffffffffu, v < pieces || v >= pieces + 216720) & live;
-                // Inactive lanes may contain arbitrary padding after a terminator.
                 const unsigned row = static_cast<unsigned>(v);
-                const unsigned base = v < pieces ? row * w :
-                    pieces * w + 216720 * tw + (row - pieces - 216720u) * w;
-                for (unsigned bits = keep; bits; bits &= bits - 1) {
-                    const unsigned x = __shfl_sync(0xffffffffu, base, __ffs(bits) - 1) + col;
-                    add_i8x4(cache[x], xe, xo);
-                    add_i8x4(cache[x + half], ye, yo);
+                const bool threat = v >= pieces && v < pieces + 216720;
+                const unsigned x = v < pieces ? row*w : threat ?
+                    pieces*w + (row-pieces)*tw :
+                    pieces*w + 216720*tw + (row-pieces-216720u)*w;
+                if (inside) {
+                    const unsigned y = x + (threat ? th : half);
+                    const int n = __popc(live);
+                    #pragma unroll 8
+                    for (int a = 0; a < n; ++a) {
+                        add_i8x4(cache[__shfl_sync(0xffffffffu,x,a)+col], xe, xo);
+                        add_i8x4(cache[__shfl_sync(0xffffffffu,y,a)+col], ye, yo);
+                    }
+                    shift += n*128;
+                } else {
+                    const unsigned keep = __ballot_sync(0xffffffffu, !threat) & live;
+                    for (unsigned bits = keep; bits; bits &= bits - 1) {
+                        const unsigned base = __shfl_sync(0xffffffffu, x, __ffs(bits) - 1) + col;
+                        add_i8x4(cache[base], xe, xo);
+                        add_i8x4(cache[base + half], ye, yo);
+                    }
+                    shift += __popc(keep) * 128;
                 }
-                shift += __popc(keep) * 128;
                 if (ends) { start = active; break; }
             }
         }
@@ -500,7 +512,7 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
                     side, batch, active, ek, width/4, tw/4, pieces, bytes, byte_rows, order);
             };
             // A warp covers 32 pairs of four columns. Only use full warps.
-            if (width % 256 == 0) launch(std::true_type{}, dim3((batch+7)/8,width/256), 256);
+            if (width % 256 == 0) launch(std::true_type{}, dim3((batch+15)/16,width/256), 512);
             else launch(std::false_type{}, dim3((batch*(width/8)+127)/128), 128);
         } else sfnn2_sum_i8<<<(batch*width/4+255)/256,256,0,ctx->stream>>>((side ? second : first)->ptr,
             reinterpret_cast<const char4*>(cache->ptr), bias->ptr, reinterpret_cast<float4*>((side ? b : a)->ptr),

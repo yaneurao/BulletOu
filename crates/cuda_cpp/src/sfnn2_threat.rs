@@ -1418,8 +1418,10 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn tiled_i8_piece_prefix_matches_integer_with_mixed_tails() {
         let ctx = Context::new(0).unwrap();
-        for width in [1024, 1536, 2048, 2304] {
-            let shape = PackedFtShape { batch: 8, active: 97, width, threat_width: 8,
+        // A warp covers 256 units. Include a full-width tile, a boundary
+        // inside the second tile, and tiles with no Threat columns.
+        for (width, threat_width) in [(256, 256), (1024, 264), (1024, 8), (1536, 8), (2048, 8), (2304, 8)] {
+            let shape = PackedFtShape { batch: 8, active: 97, width, threat_width,
                 piece_rows: 40, ek_rows: 1, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
             let mut weights = vec![0.; shape.weight_elements().unwrap()];
             for (i, x) in weights.iter_mut().enumerate() {
