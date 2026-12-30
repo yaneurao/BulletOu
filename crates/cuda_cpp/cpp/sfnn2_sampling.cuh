@@ -104,7 +104,16 @@ extern "C" __global__ void ft_sampling_search(
     }
     const float scale = __uint_as_float(lo + (hi - lo) / 2);
     float sum = 0;
-    for (unsigned i = t; i < batch; i += blockDim.x)
+    // Expose independent loads without a bounds check between terms.
+    // Preserve each thread's sum order: rounding here can change the draw.
+    constexpr unsigned chunk = 16;
+    unsigned i = t;
+    for (; i < batch && batch - i > (chunk - 1) * blockDim.x; i += chunk * blockDim.x) {
+        #pragma unroll
+        for (unsigned j = 0; j < chunk; ++j)
+            sum += ft_sampling::probability(norms[i + j * blockDim.x], scale);
+    }
+    for (; i < batch; i += blockDim.x)
         sum += ft_sampling::probability(norms[i], scale);
     sum = ft_sampling::warp_sum(sum);
     if (t % 32 == 0) sums[t / 32] = sum;
