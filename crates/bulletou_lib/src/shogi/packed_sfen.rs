@@ -294,14 +294,21 @@ impl ShogiBoard {
         let mut board =
             ShogiBoard { score: psv.score(), result: psv.game_result(), ply: psv.game_ply(), ..Default::default() };
 
-        let mut stream = BitStream::new(&psv.sfen().data);
+        // Keep the word-sized lookups in decode_board_run and next_symbol
+        // available near the last byte without reading the next record.
+        // Zero bits match read_bit beyond EOF, including a truncated piece.
+        // Only the original 256 bits may start a hand symbol (zero encodes
+        // a pawn). The temporary stream is local and its cursor never escapes.
+        let mut padded = [0; 48];
+        padded[..32].copy_from_slice(&psv.sfen().data);
+        let mut stream = BitStream::new(&padded);
 
-        // 1. 手番 (1 bit)
-        board.side_to_move = if stream.read_bit() { Color::White } else { Color::Black };
-
-        // 2. 玉の位置 (7 bit × 2)
-        let black_king_idx = stream.read_bits(7) as u8;
-        let white_king_idx = stream.read_bits(7) as u8;
+        // Bits 0, 1..=7 and 8..=14 encode side, black king and white king.
+        let header = u16::from_le_bytes([padded[0], padded[1]]);
+        board.side_to_move = if header & 1 != 0 { Color::White } else { Color::Black };
+        let black_king_idx = ((header >> 1) & 127) as u8;
+        let white_king_idx = ((header >> 8) & 127) as u8;
+        stream.bit_cursor = 15;
 
         board.black_king_sq = Square(black_king_idx);
         board.white_king_sq = Square(white_king_idx);
@@ -661,7 +668,9 @@ mod tests {
                 psv.data[1] = white | (psv.data[1] & 128);
                 let board = psv.decode();
                 let mut bits = BitStream::new(&psv.sfen().data);
-                bits.bit_cursor = 15;
+                assert_eq!(board.side_to_move, if bits.read_bit() { Color::White } else { Color::Black });
+                assert_eq!(board.black_king_sq, Square(bits.read_bits(7) as u8));
+                assert_eq!(board.white_king_sq, Square(bits.read_bits(7) as u8));
                 for sq in 0..81u8 {
                     let expected = if sq == white {
                         Piece::new(Color::White, PieceType::King)
