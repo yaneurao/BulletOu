@@ -284,6 +284,8 @@ struct FtWindow {
     decay: [f32; 5],
     products: Option<F32Buffer>,
     cache: Option<(i32, usize)>,
+    // Physical rows and column partials produced by the last optimizer step.
+    updated_pack: Option<usize>,
 }
 
 impl FtWindow {
@@ -373,13 +375,14 @@ impl PackedFtRunner {
 
     pub(crate) fn set_i8_clamp(&mut self, enabled: bool) {
         self.i8_clamp = enabled;
-        if !enabled { self.clipped_cache = None; self.window.cache = None; }
+        if !enabled { self.clipped_cache = None; self.window.cache = None; self.window.updated_pack = None; }
     }
 
     pub fn set_fake_quant(&mut self, enabled: bool) -> Result<()> {
         if self.ready || self.gradient_ready {
             return Err(CudaCppError::message("packed Threat FT mode change requires a completed operation"));
         }
+        if self.shape.fake_quant != enabled { self.window.updated_pack = None; }
         self.shape.fake_quant = enabled;
         Ok(())
     }
@@ -500,6 +503,7 @@ impl PackedFtRunner {
             return Err(CudaCppError::message("packed Threat FT clip requires a completed update"));
         }
         let s = self.shape;
+        self.window.updated_pack = None;
         check(unsafe { bulletou_sfnn2_packed_ft_clip(ctx.as_ptr(), self.weights.as_ptr(), s.width,
             s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
     }
@@ -545,6 +549,7 @@ impl PackedFtRunner {
         }
         let elements = state.shape.weight_elements()?;
         self.live_moments = None;
+        self.window.updated_pack = None;
         self.weights.upload(ctx, &state.weights)?;
         self.bias.upload(ctx, &state.bias)?;
         self.weight_optimizer.upload(ctx, elements, RangerParamHostState {
@@ -680,6 +685,7 @@ impl PackedFtRunner {
         let active = self.last_active;
         let shape = PackedFtShape { active, ..self.shape };
         let cached = self.window.cache.take();
+        let updated = self.window.updated_pack.take();
         let float_pack = self.prepare_float_pack(ctx, clip_float);
         let float_bits = if !float_pack { 0 } else if self.half_forward && self.half_gradients { 16 } else { 32 };
         if float_pack || (shape.fake_quant && self.i8_clamp) {
@@ -694,12 +700,16 @@ impl PackedFtRunner {
                 }
                 self.byte_pre = !float_pack && active <= 257 && self.byte_pre_enabled;
                 let key = (float_bits, norm.map_or(0, |n| n.as_ptr() as usize));
-                let reuse = self.window.steps != 0 && cached == Some(key);
+                let reuse = if float_bits == 0 && norm.is_some() && updated == Some(key.1) {
+                    2 // Finish the optimizer's partial sums and EK rows.
+                } else {
+                    i32::from(self.window.steps != 0 && cached == Some(key))
+                };
                 check(unsafe { bulletou_sfnn2_clipped_forward(ctx.as_ptr(), self.weights.as_ptr(), self.bias.as_ptr(),
                     self.output.as_ptr(), self.clipped_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
                     self.first.as_ptr(), self.second.as_ptr(), shape.batch, active, shape.width, shape.threat_width,
                     shape.piece_rows, shape.ek_rows, shape.shared_piece_rows, i32::from(shape.threat_factorizer),
-                    i32::from(self.byte_pre), norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), i32::from(byte_rows), float_bits, i32::from(reuse)) })?;
+                    i32::from(self.byte_pre), norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), i32::from(byte_rows), float_bits, reuse) })?;
                 self.window.cache = Some(key);
             } else {
                 // The scalar engine path handles non-vector-aligned Threat widths.
@@ -994,7 +1004,18 @@ impl PackedFtRunner {
             }
             self.window.steps += 1;
         }
-        for (id, (start, end, multiplier, decay)) in ranges.into_iter().enumerate() {
+        // The factorizer gradients were reduced before the update. Update
+        // shared rows first so both physical groups see the new partners.
+        // Keep the old path for windows, non-aligned or frozen groups.
+        self.window.updated_pack = None;
+        let next = self.clipped_cache.as_ref().zip(norm).filter(|_| {
+            fused && !windowed && self.window.interval == 1 && self.uses_i8_pack()
+                && live.is_some() && s.width % 128 == 0 && s.threat_width % 128 == 0
+                && std::env::var_os("BULLETOU_FT_UPDATE_PACK_REFERENCE").is_none()
+        });
+        let order = if next.is_some() { [3, 4, 2, 0, 1] } else { [0, 1, 2, 3, 4] };
+        for id in order {
+            let (start, end, multiplier, decay) = ranges[id];
             if start == end { continue; }
             let mut p = params;
             p.radam.learning_rate *= multiplier;
@@ -1017,7 +1038,12 @@ impl PackedFtRunner {
                 slow_params: &self.weight_optimizer.slow_params,
             }, self.half_moments.as_ref(), adamw, start, end - start, stride, s.width,
                 live.as_ref().filter(|_| start % 128 == 0 && end % 128 == 0), active,
-                coefficients.as_ref().zip(self.window.products.as_ref()), self.masked_gradients)?;
+                coefficients.as_ref().zip(self.window.products.as_ref()), self.masked_gradients,
+                next.filter(|_| id < 2).map(|(cache, partial)| super::FtNextPack {
+                    cache, partial,
+                    partner_start: if id == 0 { e } else { v },
+                    shared_rows: if id == 0 { s.shared_piece_rows } else if s.threat_factorizer { 324 } else { 0 },
+                }))?;
         }
         let mut bias_params = params;
         bias_params.radam.decay = 0.0;
@@ -1027,6 +1053,7 @@ impl PackedFtRunner {
             slow_params: &self.bias_optimizer.slow_params,
         }, None, adamw)?;
         if close { self.window.steps = 0; }
+        self.window.updated_pack = next.map(|(_, sums)| sums.as_ptr() as usize);
         self.live_moments = live;
         self.gradients_cleared = !self.masked_gradients;
         self.optimizer_step = params.radam.step;
@@ -1393,6 +1420,66 @@ mod tests {
                 assert_eq!(actual, expected);
                 if !bytes { assert_eq!(ft.first.download(&ctx).unwrap(), pre); }
                 ft.discard_pending();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn updated_ft_pack_matches_rebuild_after_ranger_and_lookahead() {
+        let ctx = Context::new(0).unwrap();
+        for (half, factor, tw) in [(true, true, 128), (false, false, 256)] {
+            let shape = PackedFtShape { batch: 1, active: 2, width: 256, threat_width: tw,
+                piece_rows: 513, ek_rows: 1, shared_piece_rows: if factor { 2 } else { 0 },
+                threat_factorizer: factor, fake_quant: true };
+            let host: Vec<_> = (0..shape.weight_elements().unwrap())
+                .map(|i| (i%37) as f32 * 0.001 - 0.015).collect();
+            let mut ft = PackedFtRunner::new(&ctx, shape, &host, &[0.25; 256]).unwrap();
+            ft.set_i8_clamp(true);
+            ft.set_half_moments(&ctx, half).unwrap();
+            let mut reference = PackedFtRunner::new(&ctx, shape, &host, &[0.25; 256]).unwrap();
+            reference.set_i8_clamp(true);
+            reference.set_half_moments(&ctx, half).unwrap();
+            let norm = F32Buffer::new(&ctx, shape.width * 256).unwrap();
+            let dy = F32Buffer::from_host(&ctx, &[0.00001; 256]).unwrap();
+            let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
+                physical_decay: 0.02, shared_decay: 0.01 };
+            let forward = |ft: &mut PackedFtRunner| unsafe {
+                ft.forward_validated_packed24(&ctx, &[0, 513], &[217232, 217233], 2,
+                    None, false, Some(&norm), false, false).unwrap().download(&ctx).unwrap()
+            };
+            forward(&mut ft);
+            for step in 1..=3 {
+                ft.backward(&ctx, &dy).unwrap();
+                reference.forward(&ctx, &[0, 513], &[217232, 217233]).unwrap();
+                reference.backward(&ctx, &dy).unwrap();
+                let params = RangerUpdateParams { radam: RAdamUpdateParams { step,
+                    learning_rate: 0.005, ..Default::default() }, lookahead_period: 2, ..Default::default() };
+                // No partial buffer forces the ordinary optimizer and a fresh reduction.
+                reference.step_with_norm(&ctx, params, groups, false, 0.001, None).unwrap();
+                ft.step_with_norm(&ctx, params, groups, false, 0.001, Some(&norm)).unwrap();
+                {
+                    let a = ft.snapshot(&ctx).unwrap();
+                    let b = reference.snapshot(&ctx).unwrap();
+                    assert!(a == b, "optimizer state differs at {step}, half={half}");
+                }
+                if std::env::var_os("BULLETOU_FT_UPDATE_PACK_REFERENCE").is_none()
+                    && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none()
+                    && std::env::var_os("BULLETOU_FT_MOMENT_REFERENCE").is_none() {
+                    assert!(ft.window.updated_pack.is_some());
+                }
+                if step == 3 {
+                    ft.clip_weights(&ctx).unwrap();
+                    assert!(ft.window.updated_pack.is_none());
+                }
+                let actual = forward(&mut ft);
+                let sums = norm.download(&ctx).unwrap();
+                let bytes = ft.clipped_cache.as_ref().unwrap().download(&ctx).unwrap();
+                ft.discard_pending();
+                assert_eq!(actual, forward(&mut ft));
+                assert!(sums.iter().zip(norm.download(&ctx).unwrap()).all(|(a,b)| a.to_bits() == b.to_bits()));
+                assert!(bytes.iter().zip(ft.clipped_cache.as_ref().unwrap().download(&ctx).unwrap())
+                    .all(|(a,b)| a.to_bits() == b.to_bits()));
             }
         }
     }

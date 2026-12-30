@@ -185,11 +185,11 @@ __global__ void __launch_bounds__(Warps * 32) sfnn2_sum_clipped_pairs(const int*
 }
 
 namespace sfnn2_norm {
-constexpr unsigned Parts = 256;
+constexpr unsigned Parts = Sfnn2NormParts;
 
 // Follow Layout::partial's row order exactly. Norms use the original FP32
 // parameters; only the training cache includes the shared row.
-template<typename Output>
+template<typename Output, bool Finish = false>
 __global__ void pack_reduce(const float4* w, Output* cache, float4* partial,
     unsigned width, unsigned tw, unsigned pieces, unsigned ek, unsigned shared, bool factor) {
     const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -207,18 +207,22 @@ __global__ void pack_reduce(const float4* w, Output* cache, float4* partial,
     const auto store = [&](size_t i, float4 x, float4 y) {
         cache[i] = sfnn2_forward_copy<Output>(make_float4(x.x+y.x,x.y+y.y,x.z+y.z,x.w+y.w));
     };
-    #pragma unroll 4
-    for (unsigned r=part; r<pieces; r+=Parts) {
-        const size_t i = size_t(r)*width+col;
-        float4 x = w[i]; add(x);
-        store(i,x,shared ? base[(r%shared)*width+col] : float4{});
-    }
-    if (within < tw/2) {
+    if constexpr (Finish) {
+        sum = partial[part*width+col];
+    } else {
         #pragma unroll 4
-        for (unsigned r=part; r<216720; r+=Parts) {
-            const size_t i = threat + r*tw+c;
+        for (unsigned r=part; r<pieces; r+=Parts) {
+            const size_t i = size_t(r)*width+col;
             float4 x = w[i]; add(x);
-            store(i,x,factor ? base[size_t(shared)*width+sfnn2_threat_pair(r)*tw+c] : float4{});
+            store(i,x,shared ? base[(r%shared)*width+col] : float4{});
+        }
+        if (within < tw/2) {
+            #pragma unroll 4
+            for (unsigned r=part; r<216720; r+=Parts) {
+                const size_t i = threat + r*tw+c;
+                float4 x = w[i]; add(x);
+                store(i,x,factor ? base[size_t(shared)*width+sfnn2_threat_pair(r)*tw+c] : float4{});
+            }
         }
     }
     for (unsigned r=part; r<ek+shared; r+=Parts) {
@@ -436,7 +440,14 @@ extern "C" int bulletou_sfnn2_clipped_forward(BulletOuCudaCppContext* ctx, Bulle
                 pieces*width/4,216720*tw/4,ek*width/4,shared*width/4,tw/4,factor);
         }
     };
-    if (reuse) { /* The window holds FT weights fixed. Bias is read separately below. */ }
+    if (reuse == 2) {
+        // Optimizer wrote physical columns. Complete EK and shared terms
+        // only after the previous step and all shared updates have finished.
+        if (!norm || float_bits) return fail_message("missing updated int8 FT cache");
+        sfnn2_norm::pack_reduce<char4,true><<<dim3((width/4+63)/64,sfnn2_norm::Parts),64,0,ctx->stream>>>(
+            reinterpret_cast<const float4*>(weights->ptr),reinterpret_cast<char4*>(cache->ptr),
+            reinterpret_cast<float4*>(norm->ptr),width/4,tw/4,pieces,ek,shared,factor);
+    } else if (reuse) { /* The window holds FT weights fixed. Bias is read separately below. */ }
     else if (float_bits == 16) pack(reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
     else if (float_bits) pack(reinterpret_cast<float4*>(cache->ptr));
     else pack(reinterpret_cast<char4*>(cache->ptr));

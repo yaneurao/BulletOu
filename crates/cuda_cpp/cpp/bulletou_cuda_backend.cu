@@ -497,7 +497,7 @@ __device__ __forceinline__ void radam_update_one(
     float max_weight,
     float* weight,
     float* momentum,
-    float* velocity) {
+    float* velocity, bool round_decay_first = false) {
     float rate = learning_rate * step_size;
     float w = *weight * (1.0f - decay * rate);
     float m = beta1 * *momentum + (1.0f - beta1) * grad;
@@ -507,7 +507,10 @@ __device__ __forceinline__ void radam_update_one(
     if (use_denom != 0) {
         update /= sqrtf(v) + epsilon;
     }
-    w -= rate * update;
+    if (round_decay_first) {
+        const float decayed = __fmul_rn(*weight, __fmaf_rn(-decay, rate, 1.f));
+        w = __fmaf_rn(-rate, update, decayed);
+    } else w -= rate * update;
     w = clip_updated_weight(w, min_weight, max_weight);
 
     *weight = w;
@@ -10830,106 +10833,136 @@ struct FtWindowUpdate {
 };
 static_assert(sizeof(FtWindowUpdate) == 7 * sizeof(float));
 
-template<bool Half, bool Masked, bool Windowed>
+// Definitions shared with the standalone forward packer.
+__device__ __forceinline__ size_t sfnn2_threat_pair(size_t row);
+template<typename Output> __device__ __forceinline__ Output sfnn2_forward_copy(float4 x);
+constexpr unsigned Sfnn2NormParts = 256;
+
+template<bool Half, bool Masked, bool Windowed, bool Pack = false>
 __global__ void sfnn2_ranger_norm_update(float4* grad, float4* weights, void* m, void* v, float4* slow,
     const float4* factors, unsigned n, unsigned stride, unsigned width, float gradient_factor,
     float lr, float step, int denom, float decay, float beta1, float beta2, float eps,
-    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows, FtWindowUpdate win, bool retain_grad) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+    float lower, float upper, int lookahead, float alpha, int post_clip, unsigned long long* counts, unsigned* mask, const int* active_rows, FtWindowUpdate win, bool retain_grad,
+    char4* cache, float4* partial, const float4* partners, unsigned shared_rows, bool threat) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if constexpr (!Pack) { if (i >= n) return; }
     unsigned col = i % stride;
     if (col >= stride/2) col += (width-stride)/2;
     const float4 f = factors[col];
-    const float4 g = (!active_rows || active_rows[i / stride]) ? grad[i] : make_float4(0.f,0.f,0.f,0.f);
-    const float4 original = weights[i];
-    float4 w = original, moment, velocity;
-    const unsigned lane = i % 32;
-    unsigned live = ~0u;
-    if constexpr (Masked) {
-        // One bit per float4, set if either moment is not all positive zero.
-        // The launch guarantees complete warps and disjoint mask words.
-        live = __shfl_sync(0xffffffffu, lane == 0 ? mask[i / 32] : 0u, 0);
-    }
-    Sfnn2Half4 hm, hv;
-    if constexpr (Half) {
-        if (!Masked || (live & (1u << lane))) {
-            hm = static_cast<const Sfnn2Half4*>(m)[i];
-            hv = static_cast<const Sfnn2Half4*>(v)[i];
+    const auto update_vector = [&](unsigned i) {
+        const float4 g = (!active_rows || active_rows[i / stride]) ? grad[i] : make_float4(0.f,0.f,0.f,0.f);
+        const float4 original = weights[i];
+        float4 w = original, moment, velocity;
+        const unsigned lane = i % 32;
+        unsigned live = ~0u;
+        if constexpr (Masked) {
+            // One bit per float4, set if either moment is not all positive zero.
+            // The launch guarantees complete warps and disjoint mask words.
+            live = __shfl_sync(0xffffffffu, lane == 0 ? mask[i / 32] : 0u, 0);
+        }
+        Sfnn2Half4 hm, hv;
+        if constexpr (Half) {
+            if (!Masked || (live & (1u << lane))) {
+                hm = static_cast<const Sfnn2Half4*>(m)[i];
+                hv = static_cast<const Sfnn2Half4*>(v)[i];
+            } else {
+                hm.lo = hm.hi = hv.lo = hv.hi = __float2half2_rn(0.f);
+            }
+            const float2 a = __half22float2(hm.lo), b = __half22float2(hm.hi);
+            const float2 c = __half22float2(hv.lo), d = __half22float2(hv.hi);
+            moment = make_float4(a.x/FT_MOMENTUM_SCALE,a.y/FT_MOMENTUM_SCALE,b.x/FT_MOMENTUM_SCALE,b.y/FT_MOMENTUM_SCALE);
+            velocity = make_float4(c.x/FT_VELOCITY_SCALE,c.y/FT_VELOCITY_SCALE,d.x/FT_VELOCITY_SCALE,d.y/FT_VELOCITY_SCALE);
+        } else if (Masked && !(live & (1u << lane))) {
+            moment = velocity = make_float4(0.f,0.f,0.f,0.f);
         } else {
-            hm.lo = hm.hi = hv.lo = hv.hi = __float2half2_rn(0.f);
+            moment = static_cast<float4*>(m)[i];
+            velocity = static_cast<float4*>(v)[i];
         }
-        const float2 a = __half22float2(hm.lo), b = __half22float2(hm.hi);
-        const float2 c = __half22float2(hv.lo), d = __half22float2(hv.hi);
-        moment = make_float4(a.x/FT_MOMENTUM_SCALE,a.y/FT_MOMENTUM_SCALE,b.x/FT_MOMENTUM_SCALE,b.y/FT_MOMENTUM_SCALE);
-        velocity = make_float4(c.x/FT_VELOCITY_SCALE,c.y/FT_VELOCITY_SCALE,d.x/FT_VELOCITY_SCALE,d.y/FT_VELOCITY_SCALE);
-    } else if (Masked && !(live & (1u << lane))) {
-        moment = velocity = make_float4(0.f,0.f,0.f,0.f);
-    } else {
-        moment = static_cast<float4*>(m)[i];
-        velocity = static_cast<float4*>(v)[i];
-    }
-    const float4 old_m = moment, old_v = velocity;
-    const float4 zero = make_float4(0.f,0.f,0.f,0.f);
-    if (!retain_grad && sfnn2_changed(g, zero)) grad[i] = zero;
-    const auto update = [&](float& weight, float factor, float gradient, float& mt, float& vt) {
-        weight = __fmul_rn(weight, factor);
-        if constexpr (Windowed) {
-            const float g = gradient_factor * gradient;
-            const float direction = win.prior * mt + win.gradient * g;
-            mt = win.keep1 * mt + win.gain1 * g;
-            vt = win.keep2 * vt + (1.f-beta2) * g * g;
-            weight = clip_updated_weight(weight * win.decay - win.rate * (direction / (sqrtf(vt)+eps)), lower, upper);
-        } else radam_update_one(gradient_factor*gradient,lr,step,denom,decay,beta1,beta2,eps,lower,upper,&weight,&mt,&vt);
-    };
-    update(w.x,f.x,g.x,moment.x,velocity.x);
-    update(w.y,f.y,g.y,moment.y,velocity.y);
-    update(w.z,f.z,g.z,moment.z,velocity.z);
-    update(w.w,f.w,g.w,moment.w,velocity.w);
-    if constexpr (Half) {
-        const auto store = [&](void* dst, float4 val, float scale, Sfnn2Half4 prev) {
-            Sfnn2Half4 out;
-            out.lo = __floats2half2_rn(ft_half_moment_scaled(val.x,scale,counts),ft_half_moment_scaled(val.y,scale,counts));
-            out.hi = __floats2half2_rn(ft_half_moment_scaled(val.z,scale,counts),ft_half_moment_scaled(val.w,scale,counts));
-            // Compare stored bits after rounding and clipping. Only positive
-            // zero can be reconstructed without reading the next step.
-            const auto bits = [](Sfnn2Half4 h) {
-                uint2 u;
-                static_assert(sizeof(u) == sizeof(h));
-                memcpy(&u, &h, sizeof(u));
-                return u;
+        const float4 old_m = moment, old_v = velocity;
+        const float4 zero = make_float4(0.f,0.f,0.f,0.f);
+        if (!retain_grad && sfnn2_changed(g, zero)) grad[i] = zero;
+        const auto update = [&](float& weight, float factor, float gradient, float& mt, float& vt, bool last = false) {
+            weight = __fmul_rn(weight, factor);
+            if constexpr (Windowed) {
+                const float g = gradient_factor * gradient;
+                const float direction = win.prior * mt + win.gradient * g;
+                mt = win.keep1 * mt + win.gain1 * g;
+                vt = win.keep2 * vt + (1.f-beta2) * g * g;
+                weight = clip_updated_weight(weight * win.decay - win.rate * (direction / (sqrtf(vt)+eps)), lower, upper);
+            } else radam_update_one(gradient_factor*gradient,lr,step,denom,decay,beta1,beta2,eps,lower,upper,&weight,&mt,&vt,Pack && last);
+        };
+        update(w.x,f.x,g.x,moment.x,velocity.x);
+        update(w.y,f.y,g.y,moment.y,velocity.y);
+        update(w.z,f.z,g.z,moment.z,velocity.z);
+        // Match the standalone vector update: nvcc rounds the decayed
+        // weight before the final FMA for the last component. Moving the
+        // vector into a loop otherwise changes that contraction.
+        update(w.w,f.w,g.w,moment.w,velocity.w,true);
+        if constexpr (Half) {
+            const auto store = [&](void* dst, float4 val, float scale, Sfnn2Half4 prev) {
+                Sfnn2Half4 out;
+                out.lo = __floats2half2_rn(ft_half_moment_scaled(val.x,scale,counts),ft_half_moment_scaled(val.y,scale,counts));
+                out.hi = __floats2half2_rn(ft_half_moment_scaled(val.z,scale,counts),ft_half_moment_scaled(val.w,scale,counts));
+                // Compare stored bits after rounding and clipping. Only positive
+                // zero can be reconstructed without reading the next step.
+                const auto bits = [](Sfnn2Half4 h) {
+                    uint2 u;
+                    static_assert(sizeof(u) == sizeof(h));
+                    memcpy(&u, &h, sizeof(u));
+                    return u;
+                };
+                const uint2 a = bits(out), b = bits(prev);
+                if (a.x != b.x || a.y != b.y) static_cast<Sfnn2Half4*>(dst)[i] = out;
+                return a.x | a.y;
             };
-            const uint2 a = bits(out), b = bits(prev);
-            if (a.x != b.x || a.y != b.y) static_cast<Sfnn2Half4*>(dst)[i] = out;
-            return a.x | a.y;
-        };
-        const unsigned mb = store(m,moment,FT_MOMENTUM_SCALE,hm);
-        const unsigned vb = store(v,velocity,FT_VELOCITY_SCALE,hv);
-        if constexpr (Masked) {
-            const unsigned next = __ballot_sync(0xffffffffu, (mb | vb) != 0);
-            if (lane == 0 && live != next) mask[i / 32] = next;
+            const unsigned mb = store(m,moment,FT_MOMENTUM_SCALE,hm);
+            const unsigned vb = store(v,velocity,FT_VELOCITY_SCALE,hv);
+            if constexpr (Masked) {
+                const unsigned next = __ballot_sync(0xffffffffu, (mb | vb) != 0);
+                if (lane == 0 && live != next) mask[i / 32] = next;
+            }
+        } else {
+            if constexpr (Masked) {
+                const unsigned next = __ballot_sync(0xffffffffu,
+                    sfnn2_changed(moment, zero) || sfnn2_changed(velocity, zero));
+                if (lane == 0 && live != next) mask[i / 32] = next;
+            }
+            if (sfnn2_changed(old_m, moment)) static_cast<float4*>(m)[i] = moment;
+            if (sfnn2_changed(old_v, velocity)) static_cast<float4*>(v)[i] = velocity;
         }
+        if (lookahead) {
+            const float4 prev = slow[i];
+            const auto mix = [&](float x, float y) {
+                return clip_updated_weight(alpha*x+(1.f-alpha)*y, post_clip?lower:-FLT_MAX, post_clip?upper:FLT_MAX);
+            };
+            w = make_float4(mix(w.x,prev.x),mix(w.y,prev.y),mix(w.z,prev.z),mix(w.w,prev.w));
+            // The fast and slow weights can change independently. Compare against
+            // the previous slow value, including the sign of zero, before storing.
+            if (sfnn2_changed(prev, w)) slow[i] = w;
+        }
+        // Even inactive rows can change through normalization, clipping or Lookahead.
+        // Compare the final bits so signed zero and nonfinite values are preserved.
+        if (sfnn2_changed(original, w)) weights[i] = w;
+        return w;
+    };
+    if constexpr (!Pack) {
+        update_vector(i);
     } else {
-        if constexpr (Masked) {
-            const unsigned next = __ballot_sync(0xffffffffu,
-                sfnn2_changed(moment, zero) || sfnn2_changed(velocity, zero));
-            if (lane == 0 && live != next) mask[i / 32] = next;
+        // One thread per (norm partition, column). Preserve pack_reduce's
+        // row order, including the transition from pieces to Threat.
+        const unsigned local = i % stride;
+        const unsigned slot = (i / stride) * width + col;
+        float4 sum = threat ? partial[slot] : float4{};
+        for (; i < n; i += stride * Sfnn2NormParts) {
+            const float4 w = update_vector(i);
+            const unsigned row = i / stride;
+            const float4 y = shared_rows ? partners[(threat ? sfnn2_threat_pair(row) : row % shared_rows) * stride + local] : float4{};
+            cache[i] = sfnn2_forward_copy<char4>(make_float4(w.x+y.x,w.y+y.y,w.z+y.z,w.w+y.w));
+            sum.x += w.x*w.x; sum.y += w.y*w.y;
+            sum.z += w.z*w.z; sum.w += w.w*w.w;
         }
-        if (sfnn2_changed(old_m, moment)) static_cast<float4*>(m)[i] = moment;
-        if (sfnn2_changed(old_v, velocity)) static_cast<float4*>(v)[i] = velocity;
+        partial[slot] = sum;
     }
-    if (lookahead) {
-        const float4 prev = slow[i];
-        const auto mix = [&](float x, float y) {
-            return clip_updated_weight(alpha*x+(1.f-alpha)*y, post_clip?lower:-FLT_MAX, post_clip?upper:FLT_MAX);
-        };
-        w = make_float4(mix(w.x,prev.x),mix(w.y,prev.y),mix(w.z,prev.z),mix(w.w,prev.w));
-        // The fast and slow weights can change independently. Compare against
-        // the previous slow value, including the sign of zero, before storing.
-        if (sfnn2_changed(prev, w)) slow[i] = w;
-    }
-    // Even inactive rows can change through normalization, clipping or Lookahead.
-    // Compare the final bits so signed zero and nonfinite values are preserved.
-    if (sfnn2_changed(original, w)) weights[i] = w;
 }
 
 extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
@@ -10942,7 +10975,8 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     BulletOuCudaCppF32Buffer* velocity, BulletOuCudaCppF32Buffer* slow,
     BulletOuCudaCppHalfMoments* half, size_t norm_stride, size_t norm_width,
     BulletOuCudaCppI32Buffer* live_moments, BulletOuCudaCppI32Buffer* active_rows, size_t row_start,
-    const FtWindowUpdate* window, BulletOuCudaCppF32Buffer* products, int retain_grad) {
+    const FtWindowUpdate* window, BulletOuCudaCppF32Buffer* products, int retain_grad,
+    BulletOuCudaCppF32Buffer* cache, BulletOuCudaCppF32Buffer* partial, size_t partner_start, size_t shared_rows) {
     if (!ctx || offset > total || count > total - offset || norm_loss_rate != 0.0f)
         return fail_message("invalid optimizer range or unsupported norm loss");
     if (validate_buffer(ctx, gradients, total, "range gradients") ||
@@ -10984,8 +11018,18 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
         if (live_moments && (offset % 128 || count % 128 ||
             validate_i32_buffer(ctx,live_moments,total/128,"FT moment mask")))
             return fail_message("invalid packed FT moment mask");
-        const auto run = [&](auto hp, auto masked, auto grouped) {
-            sfnn2_ranger_norm_update<decltype(hp)::value,decltype(masked)::value,decltype(grouped)::value><<<(count/4+255)/256,256,0,ctx->stream>>>(
+        if (cache && (window || !live_moments || norm_stride%128 || norm_width%128 ||
+            (!offset && norm_stride != norm_width) || (offset && (count/norm_stride != 216720 || (shared_rows && shared_rows != 324))) ||
+            partner_start < offset+count || partner_start > total || partner_start%4 ||
+            shared_rows > (total-partner_start)/norm_stride ||
+            validate_buffer(ctx,cache,(offset+count)/4,"updated FT cache") ||
+            validate_buffer(ctx,partial,norm_width*Sfnn2NormParts,"updated FT norm")))
+            return fail_message("invalid packed FT update cache");
+        const auto run = [&](auto hp, auto masked, auto grouped, auto pack) {
+            constexpr bool fused = decltype(pack)::value;
+            const unsigned threads = fused ? 128 : 256;
+            const unsigned blocks = fused ? (norm_stride/4)*Sfnn2NormParts/threads : (count/4+255)/256;
+            sfnn2_ranger_norm_update<decltype(hp)::value,decltype(masked)::value,decltype(grouped)::value,fused><<<blocks,threads,0,ctx->stream>>>(
                 reinterpret_cast<float4*>(g.ptr), reinterpret_cast<float4*>(w.ptr),
                 half ? static_cast<void*>(h.momentum) : static_cast<void*>(m.ptr),
                 half ? static_cast<void*>(h.velocity) : static_cast<void*>(v.ptr),
@@ -10994,11 +11038,17 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
                 beta1,beta2,epsilon,min_weight,max_weight,do_lookahead,lookahead_alpha,clip_after_lookahead,
                 half ? h.clipped : nullptr,
                 live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr,
-                active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{}, retain_grad && active_rows && !window);
+                active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{}, retain_grad && active_rows && !window,
+                fused ? reinterpret_cast<char4*>(cache->ptr)+offset/4 : nullptr,
+                fused ? reinterpret_cast<float4*>(partial->ptr) : nullptr,
+                fused ? reinterpret_cast<const float4*>(weights->ptr+partner_start) : nullptr,shared_rows,offset!=0);
         };
         const auto launch = [&](auto hp, auto masked) {
-            if (window) run(hp,masked,std::true_type{});
-            else run(hp,masked,std::false_type{});
+            if constexpr (decltype(masked)::value) {
+                if (cache) return run(hp,masked,std::false_type{},std::true_type{});
+            }
+            if (window) run(hp,masked,std::true_type{},std::false_type{});
+            else run(hp,masked,std::false_type{},std::false_type{});
         };
         if (half && live_moments) launch(std::true_type{},std::true_type{});
         else if (half) launch(std::true_type{},std::false_type{});
