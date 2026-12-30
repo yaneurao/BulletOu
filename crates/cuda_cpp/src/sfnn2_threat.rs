@@ -6,6 +6,16 @@ pub(super) fn regularize_dense(ctx: &Context, weights: &F32Buffer, length: usize
         0, 0, 0, 0, 0, 0, rate, 0, std::ptr::null_mut()) })
 }
 
+pub(super) fn regularize_dense_groups(ctx: &Context, weights: &[F32Buffer], lengths: &[usize], rate: f32) -> Result<()> {
+    if weights.len() != lengths.len() || weights.is_empty() || weights.len() > 10 {
+        return Err(CudaCppError::message("invalid SFNNv20 dense norm group count"));
+    }
+    let mut buffers = [std::ptr::null_mut(); 10];
+    for (dst, w) in buffers.iter_mut().zip(weights) { *dst = w.as_ptr(); }
+    // The backend copies descriptors into the launch arguments before returning.
+    check(unsafe { bulletou_sfnn2_dense_norm_groups(ctx.as_ptr(), buffers.as_ptr(), lengths.as_ptr(), weights.len(), rate) })
+}
+
 pub(super) fn regularize_ft(ctx: &Context, weights: &F32Buffer, rows: usize, width: usize, rate: f32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), weights.as_ptr(), 0,
         width, 0, rows, 0, 0, 0, rate, 0, std::ptr::null_mut()) })
@@ -62,6 +72,8 @@ fn validate_sparse_row(row: &[i32], rows: usize) -> Option<usize> {
 }
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_dense_norm_groups(ctx: *mut ffi::BulletOuCudaCppContext,
+        weights: *const *mut ffi::BulletOuCudaCppF32Buffer, lengths: *const usize, count: usize, rate: f32) -> i32;
     fn bulletou_sfnn2_norm_loss(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *mut ffi::BulletOuCudaCppF32Buffer, length: usize, width: usize, compact: usize,
         piece: usize, threat: usize, extra: usize, shared: usize, rate: f32, defer: i32,
@@ -1714,6 +1726,34 @@ mod tests {
         regularize_dense(&ctx, &d, 2, 0.1).unwrap();
         let rows = d.download(&ctx).unwrap();
         assert!((rows[0] - 2.76).abs() < 1e-6 && (rows[3] - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn grouped_dense_norm_matches_individual_rows_and_biases() {
+        let ctx = Context::new(0).unwrap();
+        for width in [128, 1024, 1536, 2048, 2304] {
+            let lengths = [width, 256, 32, 1024, 160, 16, width, 16, width, 128];
+            let rows = [256, 1, 1024, 1, 16, 1, 16, 1, 128, 1];
+            let mut groups = Vec::new();
+            let mut reference = Vec::new();
+            for (i, (&len, n)) in lengths.iter().zip(rows).enumerate() {
+                let data: Vec<_> = (0..len*n).map(|j| ((j*17+i)%97) as f32 / 101. - 0.5).collect();
+                groups.push(F32Buffer::from_host(&ctx, &data).unwrap());
+                reference.push(F32Buffer::from_host(&ctx, &data).unwrap());
+            }
+            for count in [6, 8, 10] {
+                regularize_dense_groups(&ctx, &groups[..count], &lengths[..count], 0.001).unwrap();
+                for i in 0..count {
+                    regularize_dense(&ctx, &reference[i], lengths[i], 0.001).unwrap();
+                }
+                for (i, (a,b)) in groups.iter().zip(&reference).enumerate() {
+                    assert!(a.download(&ctx).unwrap() == b.download(&ctx).unwrap(), "width={width} group={i}");
+                }
+            }
+            assert!(regularize_dense_groups(&ctx, &groups, &lengths[..8], 0.001).is_err());
+            assert!(regularize_dense_groups(&ctx, &groups[..1], &[0], 0.001).is_err());
+        }
     }
 
     #[test]

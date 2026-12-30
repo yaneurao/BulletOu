@@ -999,15 +999,17 @@ impl Runner {
                 sfnn2_threat::regularize_ft(ctx, &self.weights[0], self.rows, self.width, norm_rate)?;
                 sfnn2_threat::regularize_dense(ctx, &self.weights[1], self.width, norm_rate)?;
             }
-            for (i, w) in self.weights.iter().enumerate().skip(2) {
-                let length = match i {
+            let dense = &self.weights[2..];
+            let mut lengths = [0; 10];
+            for (i, (len, w)) in lengths.iter_mut().zip(dense).enumerate() {
+                *len = match i + 2 {
                     2 | 8 | 10 => self.width,
                     4 => 32,
                     6 => 32 + 2 * self.h2,
                     _ => w.len(), // each bias tensor is one group
                 };
-                sfnn2_threat::regularize_dense(ctx, w, length, norm_rate)?;
             }
+            sfnn2_threat::regularize_dense_groups(ctx, dense, &lengths[..dense.len()], norm_rate)?;
         }
         for i in 0..self.weights.len() {
             if self.packed_ft.is_some() && i < 2 { continue; }

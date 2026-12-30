@@ -2127,9 +2127,8 @@ __device__ float scale(float sum, float rate) {
     return 1.f - rate * (1.f - 1.f / (sqrtf(sum) + 1.e-8f));
 }
 
-__global__ void dense(float* weights, unsigned length, float rate) {
+__device__ __forceinline__ void dense_row(float* row, unsigned length, float rate) {
     __shared__ float sums[128];
-    float* row = weights + static_cast<size_t>(blockIdx.x) * length;
     const unsigned lane = threadIdx.x;
     float sum = 0.f;
     for (unsigned i = lane; i < length; i += 128) sum += row[i] * row[i];
@@ -2141,6 +2140,30 @@ __global__ void dense(float* weights, unsigned length, float rate) {
     }
     const float multiplier = scale(sums[0], rate);
     for (unsigned i = lane; i < length; i += 128) row[i] *= multiplier;
+}
+
+__global__ void dense(float* weights, unsigned length, float rate) {
+    dense_row(weights + static_cast<size_t>(blockIdx.x) * length, length, rate);
+}
+
+// Pass the small descriptor list by value. Each block still reduces one
+// complete output or bias tensor with the same 128-thread reduction tree.
+struct DenseGroups {
+    struct Group { float* weights; unsigned length, rows; };
+    Group groups[10];
+};
+
+__global__ void dense_groups(DenseGroups batch, float rate) {
+    unsigned row = blockIdx.x;
+    #pragma unroll
+    for (unsigned i=0; i<10; ++i) {
+        const auto group = batch.groups[i];
+        if (row < group.rows) {
+            dense_row(group.weights + size_t(row)*group.length, group.length, rate);
+            return;
+        }
+        row -= group.rows;
+    }
 }
 
 struct Layout {
@@ -2211,6 +2234,26 @@ extern "C" int bulletou_sfnn2_window_norm(BulletOuCudaCppContext* ctx, BulletOuC
     sfnn2_accumulate_norm<<<(width+127)/128,128,0,ctx->stream>>>(
         product->ptr, enabled ? ctx->sfnn2_norm_partials : nullptr, width, first);
     return check_kernel_launch("FT window norm");
+}
+
+extern "C" int bulletou_sfnn2_dense_norm_groups(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* const* weights, const size_t* lengths, size_t count, float rate) {
+    sfnn2_norm::DenseGroups batch{};
+    if (!ctx || !weights || !lengths || !count || count > 10 || !std::isfinite(rate) || rate < 0.f ||
+        set_context_device(ctx)) return fail_message("invalid SFNNv20 dense norm groups");
+    unsigned blocks = 0;
+    for (size_t i=0; i<count; ++i) {
+        auto* w = weights[i];
+        const size_t length = lengths[i];
+        if (!w || !length || length > 16777216 || !w->len || w->len % length ||
+            w->len / length > 2147483647u - blocks || validate_buffer(ctx,w,w->len,"dense norm weights"))
+            return fail_message("invalid grouped dense norm shape");
+        const unsigned rows = static_cast<unsigned>(w->len / length);
+        batch.groups[i] = {w->ptr,static_cast<unsigned>(length),rows};
+        blocks += rows;
+    }
+    sfnn2_norm::dense_groups<<<blocks,128,0,ctx->stream>>>(batch, rate);
+    return check_kernel_launch("grouped dense norm loss");
 }
 
 extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
