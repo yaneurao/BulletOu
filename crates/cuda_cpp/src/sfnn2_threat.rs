@@ -3129,20 +3129,33 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn sampled_fp16_piece_factors_follow_both_inverse_indices() {
         // Unsplit, inline long-row list, and separate row partition.
-        for width in [8, 64, 256] {
-            check_sampled_fp16_inverse_factors(width);
+        for (width, active) in [(8, 2), (64, 35), (256, 97)] {
+            check_sampled_fp16_inverse_factors(width, active);
         }
     }
 
-    fn check_sampled_fp16_inverse_factors(threat_width: usize) {
+    fn check_sampled_fp16_inverse_factors(threat_width: usize, active: usize) {
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch: 32768, active: 2, width: 1024, threat_width,
+        let s = PackedFtShape { batch: 32768, active, width: 1024, threat_width,
             piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
         let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         ft.set_i8_clamp(true);
         ft.set_half_gradients(true);
-        let a: Vec<i32> = (0..s.batch).flat_map(|i| [(i % 1025) as i32, 1025]).collect();
-        let b: Vec<i32> = (0..s.batch).flat_map(|i| [((i * 37 + 3) % 1025) as i32, 1026]).collect();
+        // Put the monitored Threat index beyond the first warp on wide
+        // rows. Alternate full and padded rows, keeping padding at the end.
+        let indices = |other: bool| {
+            let mut rows = vec![-1; s.batch * active];
+            for (i, row) in rows.chunks_exact_mut(active).enumerate() {
+                row[0] = (if other { (i * 37 + 3) % 1025 } else { i % 1025 }) as i32;
+                let last = active - 1 - usize::from(active > 2 && i % 2 == 0);
+                for (j, x) in row[1..last].iter_mut().enumerate() {
+                    *x = 1027 + j as i32;
+                }
+                row[last] = if other { 1026 } else { 1025 };
+            }
+            rows
+        };
+        let (a, b) = (indices(false), indices(true));
         // Exact FP16 derivatives with varying norms and different perspectives.
         let g = |i: usize| (1 + i % 7) as f32 / 1048576.;
         let mut data = vec![0.; s.batch*s.width];
@@ -3164,8 +3177,8 @@ mod tests {
             for (i, &factor) in factors.iter().enumerate() {
                 let delta = 0.5 * f64::from(g(i)) * f64::from(factor);
                 for tile in 0..8 {
-                    expected[a[2*i] as usize][tile] += delta * (1 + tile) as f64;
-                    expected[b[2*i] as usize][tile] += delta * (9 + tile) as f64;
+                    expected[a[active*i] as usize][tile] += delta * (1 + tile) as f64;
+                    expected[b[active*i] as usize][tile] += delta * (9 + tile) as f64;
                 }
                 for tile in 0..2 {
                     threat[0][tile] += (1 + tile) as f64 * delta;
