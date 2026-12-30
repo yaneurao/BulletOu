@@ -33,6 +33,33 @@ pub struct Batch<'a> {
     pub entry_weights: &'a [f32],
 }
 
+// The transfer stream can populate these slots while the compute stream
+// still reads the previous batch. The normal buffers remain compute-only.
+struct StagedMetadata {
+    buckets: I32Buffer,
+    targets: F32Buffer,
+    entry: F32Buffer,
+}
+
+impl StagedMetadata {
+    fn new(ctx: &Context, batch: usize) -> Result<Self> {
+        Ok(Self {
+            buckets: I32Buffer::new(ctx, batch)?,
+            targets: F32Buffer::new(ctx, batch)?,
+            entry: F32Buffer::new(ctx, batch)?,
+        })
+    }
+
+    fn upload(&self, transfer: &Context, batch: &Batch<'_>) -> Result<()> {
+        let copies = self.buckets.upload(transfer, batch.buckets)
+            .and_then(|_| self.targets.upload(transfer, batch.targets))
+            .and_then(|_| self.entry.upload(transfer, batch.entry_weights));
+        // Release borrowed host slices only after all submitted DMA, even
+        // when a later upload failed.
+        copies.and(transfer.synchronize())
+    }
+}
+
 /// Owned, immutable validation inputs. Reuse only with the same feature and
 /// bucket bounds. Model outputs are always recomputed with current weights.
 pub struct ValidationBatch {
@@ -106,6 +133,7 @@ pub struct Runner {
     buckets: I32Buffer,
     targets: F32Buffer,
     entry: F32Buffer,
+    staged_metadata: RefCell<Option<StagedMetadata>>,
     weights: Vec<F32Buffer>,
     pair_effective_l1: Option<(F32Buffer, F32Buffer)>,
     optimizer: Vec<RefCell<RangerParamState>>,
@@ -246,6 +274,7 @@ impl Runner {
             buckets: I32Buffer::new(ctx, batch)?,
             targets: F32Buffer::new(ctx, batch)?,
             entry: F32Buffer::new(ctx, batch)?,
+            staged_metadata: RefCell::new(None),
             weights,
             pair_effective_l1: None,
             optimizer,
@@ -585,7 +614,7 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
         packed24: Option<(&[u8], &[u8])>,
     ) -> Result<ScalarLossReadback> {
-        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24, false)? };
+        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24, None)? };
         self.loss.download(ctx)
     }
 
@@ -599,7 +628,7 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
         packed24: Option<(&[u8], &[u8])>,
     ) -> Result<f32> {
-        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24, false)? };
+        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw, packed24, None)? };
         self.read_step_mean(ctx)
     }
 
@@ -619,16 +648,33 @@ impl Runner {
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
         packed24: Option<(&[u8], &[u8])>, pending: bool, flush: bool,
     ) -> Result<(Option<f32>, Option<f32>)> {
-        if let Some(bytes) = packed24 {
-            self.packed_ft.as_ref().ok_or_else(|| CudaCppError::message("expected packed FT"))?
-                .borrow_mut().stage_sparse24(transfer, batch.stm.len(), bytes)?;
-        }
+        // Check all host values during the previous update. A packed-only
+        // batch has a validated host stride of zero, distinct from None.
+        let staged_active = if let Some(bytes) = packed24 {
+            let packed = self.packed_ft.as_ref().ok_or_else(|| CudaCppError::message("expected packed FT"))?;
+            let active = self.validate_batch_mode(&batch, true)?;
+            packed.borrow_mut().stage_sparse24(transfer, batch.stm.len(), bytes)?;
+            let mut slot = self.staged_metadata.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(StagedMetadata::new(ctx, self.batch)?);
+            }
+            if let Some(meta) = slot.as_ref() {
+                meta.upload(transfer, &batch)?;
+            }
+            active
+        } else { None };
         let previous = pending.then(|| self.read_step_mean(ctx)).transpose()?;
         if previous.is_some_and(|v| !v.is_finite()) {
             return Err(CudaCppError::message("non-finite SFNN2 scheduled loss"));
         }
-        unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw,
-            packed24, packed24.is_some())? };
+        let step = unsafe { self.enqueue_training_step(ctx, batch, params, kind, output_inv_scale, qat, lrs, adamw,
+            packed24, staged_active) };
+        if step.is_err() && packed24.is_some() {
+            // A failed enqueue may have copied only part of the staging slots.
+            // Drain before the next call can overwrite them on another stream.
+            let _ = ctx.synchronize();
+        }
+        step?;
         let current = flush.then(|| self.read_step_mean(ctx)).transpose()?;
         Ok((previous, current))
     }
@@ -637,7 +683,7 @@ impl Runner {
     unsafe fn enqueue_training_step(
         &self, ctx: &Context, batch: Batch<'_>, params: RangerUpdateParams,
         kind: ScalarLossKind, output_inv_scale: f32, qat: bool, lrs: LayerLrMultipliers, adamw: bool,
-        packed24: Option<(&[u8], &[u8])>, staged: bool,
+        packed24: Option<(&[u8], &[u8])>, staged_active: Option<usize>,
     ) -> Result<()> {
         if self.packed_ft.is_some() && (params.sgd_momentum.is_some()
             || params.tatara_sgd
@@ -656,7 +702,11 @@ impl Runner {
         // SFNNv20 applies per-output correction once before RAdam. Disable
         // the legacy per-tensor correction in the generic optimizer.
         let params = RangerUpdateParams { norm_loss_strength: 0.0, ..params };
-        let packed_active = self.validate_batch_mode(&batch, packed24.is_some())?;
+        let staged = staged_active.is_some();
+        let packed_active = match staged_active {
+            Some(active) => Some(active),
+            None => self.validate_batch_mode(&batch, packed24.is_some())?,
+        };
         self.prepare_pair_l1(ctx)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
@@ -709,9 +759,19 @@ impl Runner {
             self.stm.upload(ctx, batch.stm)?;
             self.nstm.upload(ctx, batch.nstm)?;
         }
-        self.buckets.upload(ctx, batch.buckets)?;
-        self.targets.upload(ctx, batch.targets)?;
-        self.entry.upload(ctx, batch.entry_weights)?;
+        if staged {
+            // The packed forward synchronizes after unpacking both views
+            // (or uploading compact indices), before the slots can be reused.
+            let slot = self.staged_metadata.borrow();
+            let meta = slot.as_ref().ok_or_else(|| CudaCppError::message("missing staged batch metadata"))?;
+            self.buckets.copy_from(ctx, &meta.buckets)?;
+            self.targets.copy_from(ctx, &meta.targets)?;
+            self.entry.copy_from(ctx, &meta.entry)?;
+        } else {
+            self.buckets.upload(ctx, batch.buckets)?;
+            self.targets.upload(ctx, batch.targets)?;
+            self.entry.upload(ctx, batch.entry_weights)?;
+        }
         let ft_qat = qat && self.train_ft_qat.get();
         if ft_qat && self.packed_ft.is_none() {
             sfnn2_ft::prepare_ft_mode(ctx, &self.weights[0], &self.quant_ft, self.rows, self.width, self.factorizer, true)?;
@@ -1482,19 +1542,23 @@ mod tests {
             let mut pending = None;
             let mut pinned = crate::PinnedBytes::new(&ctx, 12).unwrap();
             for step in 1..=3 {
+                // Changing labels and weights makes one-batch lag observable.
+                let targets = [step as f32 * 0.2];
+                let entries = [1.0 / step as f32];
+                let current = || Batch { targets: &targets, entry_weights: &entries, ..batch() };
                 let params = RangerUpdateParams { radam: RAdamUpdateParams { step, learning_rate: 0.001, ..Default::default() },
                     lookahead_period: u64::MAX, ..Default::default() };
-                let a = packed.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
+                let a = packed.step_with_qat_lrs_optimizer(&ctx, current(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
                 let wire = [0, 0, 0, 1, 0, 0, 0, 0, 0, 255, 255, 255];
                 pinned.as_mut_slice().copy_from_slice(&wire);
                 let bytes = if step == 1 { &wire[..] } else { pinned.as_slice() };
-                let (prev, now) = unsafe { compressed.step_overlap_packed24(&ctx, &transfer, batch(), params,
+                let (prev, now) = unsafe { compressed.step_overlap_packed24(&ctx, &transfer, current(), params,
                     ScalarLossKind::BceWithLogits, 1.0, qat, LayerLrMultipliers::default(), adamw,
                     Some(bytes.split_at(6)), step > 1, step == 3) }.unwrap();
                 // Recycle the host storage immediately, even with a pending loss.
                 pinned.as_mut_slice().fill(0xff);
-                let b = full.step_with_qat_lrs_optimizer(&ctx, batch(), params, ScalarLossKind::BceWithLogits,
+                let b = full.step_with_qat_lrs_optimizer(&ctx, current(), params, ScalarLossKind::BceWithLogits,
                     1.0, qat, LayerLrMultipliers::default(), adamw).unwrap();
                 assert!((a.mean-b.mean).abs() < 1e-7);
                 assert_eq!(prev, pending);
