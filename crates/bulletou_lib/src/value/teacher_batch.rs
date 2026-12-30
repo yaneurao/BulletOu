@@ -3360,10 +3360,53 @@ fn sparse24_available() -> bool {
 unsafe fn stream_sparse24(src: &[i32], dst: &mut [u8], stride: usize, width: usize) {
     use std::arch::x86_64::*;
     const BLOCK: usize = 16;
-    let mut temp = [0u8; BLOCK*256*3];
     assert!(width <= stride && stride <= 256 && width > 0);
     assert_eq!(src.len() % stride, 0);
     assert_eq!(src.len() / stride * width * 3, dst.len());
+    // Align the destination once. Three bytes per
+    // index and 43 * 3 == 1 (mod 64), so at most 63 indices precede it.
+    let n = dst.len() / 3;
+    // For trimmed rows the prefix and tail must fit within one row.
+    // An 8-byte aligned destination makes prefix a multiple of 8, so
+    // each 8-index load fits on one side of the source padding.
+    let grouped = width >= 64 && width % 8 == 0 && dst.as_ptr().align_offset(8) == 0;
+    if (width == stride || grouped) && n >= 128 {
+        let prefix = (dst.as_ptr().align_offset(64) * 43) % 64;
+        let end = prefix + (n - prefix) / 64 * 64;
+        unsafe {
+            pack_sparse24_avx2(&src[..prefix], &mut dst[..3 * prefix]);
+            let mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                0,1,2,4,5,6,8,9,10,12,13,14,-1,-1,-1,-1));
+            let mut base = 0;
+            let mut boundary = if width == stride { n } else { width };
+            for i in (prefix..end).step_by(32) {
+                // Four 24-byte groups occupy three complete vectors. Rotate
+                // each group into place while removing the shuffle gaps.
+                if i >= boundary {
+                    base += stride - width;
+                    boundary += width;
+                }
+                let group = |j: usize, order| {
+                    let jump = if i + j >= boundary { stride - width } else { 0 };
+                    let x = _mm256_loadu_si256(src.as_ptr().add(base + i + j + jump).cast());
+                    _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(x, mask), order)
+                };
+                let a = group(0,  _mm256_setr_epi32(0,1,2,4,5,6,0,0));
+                let b = group(8,  _mm256_setr_epi32(2,4,5,6,0,0,0,1));
+                let c = group(16, _mm256_setr_epi32(5,6,0,0,0,1,2,4));
+                let d = group(24, _mm256_setr_epi32(0,0,0,1,2,4,5,6));
+                let out = dst.as_mut_ptr().add(i*3).cast::<__m256i>();
+                _mm256_stream_si256(out, _mm256_blend_epi32::<0xc0>(a,b));
+                _mm256_stream_si256(out.add(1), _mm256_blend_epi32::<0xf0>(b,c));
+                _mm256_stream_si256(out.add(2), _mm256_blend_epi32::<0xfc>(c,d));
+            }
+            let last = src.len() - (stride - width);
+            pack_sparse24_avx2(&src[last - (n - end)..last], &mut dst[3 * end..]);
+            _mm_sfence();
+        }
+        return;
+    }
+    let mut temp = [0u8; BLOCK*256*3];
     unsafe {
         for (input, out) in src.chunks(stride*BLOCK).zip(dst.chunks_mut(width*3*BLOCK)) {
             let stage = &mut temp[..out.len()];
@@ -3924,7 +3967,7 @@ mod tests {
         if !std::arch::is_x86_feature_detected!("avx2") { return; }
         // Include a short final staging block and non-padding data in the
         // discarded columns, so an incorrect source stride cannot go unnoticed.
-        for (stride, width) in [(8, 1), (96, 89), (112, 90), (112, 112), (256, 255), (256, 256)] {
+        for (stride, width) in [(1, 1), (4, 4), (8, 1), (9, 9), (96, 89), (112, 90), (112, 96), (128, 112), (112, 112), (256, 255), (256, 256)] {
             let input: Vec<i32> = (0..35*stride).map(|i| match i % 7 {
                 0 => -1, 1 => (1 << 23) - 1, _ => i as i32,
             }).collect();
