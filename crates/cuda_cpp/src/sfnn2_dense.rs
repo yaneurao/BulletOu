@@ -212,6 +212,7 @@ pub(super) struct L1Draw<'a> {
     state: *mut ffi::BulletOuCudaCppI32Buffer,
     scratch: *mut ffi::BulletOuCudaCppF32Buffer,
     seed: u64, step: u64, keep: f32, selected: i32,
+    pub(super) defer_gx: i32, pub(super) deferred_stacks: i32,
     _borrow: std::marker::PhantomData<&'a ()>,
 }
 
@@ -219,7 +220,7 @@ impl<'a> L1Draw<'a> {
     pub(super) fn new(factors: &'a F32Buffer, state: &'a I32Buffer, scratch: &'a F32Buffer,
         seed: u64, step: u64, keep: f32) -> Self {
         Self { factors: factors.as_ptr(), state: state.as_ptr(), scratch: scratch.as_ptr(),
-            seed, step, keep, selected: 0, _borrow: std::marker::PhantomData }
+            seed, step, keep, selected: 0, defer_gx: 0, deferred_stacks: 0, _borrow: std::marker::PhantomData }
     }
     pub(super) fn selected(&self) -> bool { self.selected != 0 }
 }
@@ -567,6 +568,27 @@ mod tests {
                 run(None, Some(&cache));
                 run(Some(&fast),Some(&cache));
                 let all = fast[0].download(&ctx).unwrap();
+                if inputs >= 1024 {
+                    let mut deferred = L1Draw::new(&scratch,&state,&scratch,42,1,0.5);
+                    deferred.defer_gx = 1;
+                    run(None, Some(&cache));
+                    run_draw(Some(&reference),Some(&cache),Some(&mut deferred));
+                    assert_eq!(deferred.deferred_stacks, stacks as i32);
+                    let gx = reference[0].download(&ctx).unwrap();
+                    for sample in 0..batch.min(160) {
+                        for col in [0, 13, inputs/2, inputs-1] {
+                            let mut g = 0.0f32;
+                            if gx[sample] > 0.0 {
+                                let bucket = gx[sample] as usize - 1;
+                                for unit in 0..16 {
+                                    let d = gx[batch+sample*16+unit];
+                                    g = d.mul_add(gx[17*batch+(bucket*16+unit)*inputs+col],g);
+                                }
+                            }
+                            assert_eq!(g, all[sample*inputs+col], "deferred gx {sample} {col}");
+                        }
+                    }
+                }
                 let mut scales = Vec::new();
                 for (i,&f) in factors.iter().enumerate() {
                     let row = i*inputs..(i+1)*inputs;

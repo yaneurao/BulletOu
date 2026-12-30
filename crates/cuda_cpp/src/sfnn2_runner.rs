@@ -874,12 +874,13 @@ impl Runner {
             transpose && !direct_rows,
             row_input, byte_rows, draw.as_mut(),
         )?;
+        let deferred_stacks = draw.as_ref().map_or(0, |d| d.deferred_stacks);
         let selected = draw.is_some_and(|d| d.selected());
         drop(packed_rows);
         if let Some(packed) = &self.packed_ft {
             let mut ft = packed.borrow_mut();
             let masked = packed_update.is_some_and(|(p, groups)| ft.fused_norm(p, groups, adamw, norm_rate));
-            ft.backward_selected(ctx, ft_gradient, selected, masked)?;
+            ft.backward_gx(ctx, ft_gradient, selected, masked, deferred_stacks)?;
         } else { sfnn2_ft::forward_backward_factorized_mode(
             ctx,
             &self.stm,

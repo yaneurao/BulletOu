@@ -562,6 +562,7 @@ struct Sfnn2L1Draw {
     unsigned long long seed, step;
     float keep;
     int selected;
+    int defer_gx, deferred_stacks;
 };
 int sfnn2_draw_ft(BulletOuCudaCppContext*, BulletOuCudaCppF32Buffer*, BulletOuCudaCppI32Buffer*,
     size_t, float, unsigned long long, unsigned long long);
@@ -569,6 +570,26 @@ int sfnn2_draw_ft(BulletOuCudaCppContext*, BulletOuCudaCppF32Buffer*, BulletOuCu
 __device__ __forceinline__ float sfnn2_gx_weight(const float* w, const signed char* q, unsigned i) {
     if (!q) return w[i];
     return q[i] == -128 ? sfnn2_weight(w[i],128.f,2) : q[i]/128.f;
+}
+
+// Pass the compact factors of W^T g to the activation kernel in the
+// existing gx allocation. Each sample keeps its original position.
+// Layout: batch bucket tags, batch x 16 deltas, stacks x 16 x inputs.
+__global__ void sfnn2_pack_gx(const float* weights, const signed char* quant,
+    const float* cache, const int* buckets, float* gx, unsigned batch,
+    unsigned inputs, unsigned stacks, unsigned cache_stride) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < 16 * batch) {
+        const unsigned sample = i / 16;
+        const float* row = cache + sample * cache_stride;
+        if (!(i % 16)) {
+            const unsigned bucket = buckets[sample];
+            gx[sample] = bucket < stacks && isfinite(row[cache_stride-1]) ? float(bucket+1) : 0.f;
+        }
+        gx[batch+i] = row[i%16];
+    }
+    if (i < stacks * 16 * inputs)
+        gx[17*batch+i] = sfnn2_gx_weight(weights,quant,i);
 }
 
 // The squared input gradient norm is g^T (W W^T) g. Only the upper triangle
@@ -880,6 +901,15 @@ extern "C" int bulletou_sfnn2_dense_reference(
                 ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride,rows ? rows->ptr : nullptr,byte_rows);
         if (check_kernel_launch("SFNN2 tiled L1 gradients")) return -1;
         if (tiled_gx) {
+            if (draw && draw->defer_gx && batch <= 65536 && inputs <= 4096 &&
+                stacks <= 64 && 17*batch + 16*stacks*inputs <= batch*inputs) {
+                const size_t count = 16*std::max(batch, stacks*inputs);
+                sfnn2_pack_gx<<<(count+255)/256,256,0,ctx->stream>>>(w1->ptr,
+                    quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr,
+                    cache->ptr,buckets->ptr,gx->ptr,batch,inputs,stacks,cache_stride);
+                draw->deferred_stacks = static_cast<int>(stacks);
+                return check_kernel_launch("pack L1 input gradient factors");
+            }
             const size_t max_tiles = (batch+15)/16 + stacks;
             if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*max_tiles,"SFNN2 gx bucket tiles")) return -1;
             if (cudaMemsetAsync(ctx->dense_qat_bucket_tiles,0xff,2*max_tiles*sizeof(int),ctx->stream) != cudaSuccess)

@@ -174,9 +174,9 @@ __device__ __forceinline__ float2 ft_pre_derivative(const float* src, unsigned i
 
 // Each warp processes one position. Defer the second half of each lane's sum
 // so the norm uses the same addition order as ft_sampling::norm.
-template<unsigned Width, bool HalfGrad, bool SkipFp32, bool Bytes, bool DeferHalf = false>
+template<unsigned Width, bool HalfGrad, bool SkipFp32, bool Bytes, bool DeferHalf = false, bool InlineGx = false>
 __global__ void sampled_activation_norm(const float* first, const float* second, const float* upstream,
-    float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts, bool split_bias, bool paired = false) {
+    float* a, float* b, float* bias, float* norms, unsigned batch, unsigned long long* counts, bool split_bias, bool paired = false, unsigned stacks = 0, bool scatter = false) {
     const unsigned sample = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (sample >= batch) return;
     constexpr unsigned Half = Width/2;
@@ -189,7 +189,14 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
     __shared__ float partial[Shared ? Half/32 : 1][Shared ? 128 : 1];
     float tail[Shared ? 1 : Half/32];
     float sum = 0.f;
-    #pragma unroll (Shared ? 4 : Half/32)
+    float delta[InlineGx ? 16 : 1];
+    unsigned bucket = 0;
+    if constexpr (InlineGx) {
+        bucket = static_cast<unsigned>(upstream[sample]) - 1;
+        #pragma unroll
+        for (unsigned j=0; j<16; ++j) delta[j] = upstream[batch+16*sample+j];
+    }
+    #pragma unroll (InlineGx ? 2 : Shared ? 4 : Half/32)
     for (unsigned k=0;k<Half/32;++k) {
         const unsigned c = k*32+lane;
         const unsigned i = sample*Width+c;
@@ -198,7 +205,16 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
         for (unsigned p=0;p<2;++p) {
             const float* src = p ? second : first;
             float* dst = p ? b : a;
-            const float2 d = ft_pre_derivative(src,i,Half,upstream[i+p*Half],Bytes);
+            float g = 0.f;
+            if constexpr (InlineGx) {
+                // Same order and FMA contraction as sfnn2_l1_input_grad_tiled.
+                if (bucket < stacks) {
+                    #pragma unroll
+                    for (unsigned j=0; j<16; ++j)
+                        g += delta[j]*upstream[17*batch+(bucket*16+j)*Width+c+p*Half];
+                }
+            } else g = upstream[i+p*Half];
+            const float2 d = ft_pre_derivative(src,i,Half,g,Bytes);
             dx[p] = d.x;
             dy[p] = d.y;
             atomicAdd(bias+c,dx[p]);
@@ -210,6 +226,13 @@ __global__ void sampled_activation_norm(const float* first, const float* second,
                 dx[p] = __half2float(hx) / scale;
                 dy[p] = __half2float(hy) / scale;
                 if constexpr (SkipFp32 && !DeferHalf) {
+                    if constexpr (InlineGx) {
+                        if (scatter) {
+                            dst[i] = dx[p];
+                            dst[i+Half] = dy[p];
+                            continue;
+                        }
+                    }
                     // Two half rows fit in one float row. Group 64 columns across
                     // both views so the inverse gather reuses a narrow cache slice.
                     const unsigned j = paired ? ((c/64)*(2*batch)+2*sample+p)*64+c%64 : i;
@@ -439,7 +462,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     unsigned long long step, int half_grad, BulletOuCudaCppF32Buffer* first,
     BulletOuCudaCppF32Buffer* second, BulletOuCudaCppF32Buffer* upstream,
     BulletOuCudaCppF32Buffer* gradients, size_t pieces, size_t tw, size_t ek, int* gathered, int bytes,
-    BulletOuCudaCppI32Buffer* active_rows, int accumulate, int from_l1, int clear_if_unpaired) {
+    BulletOuCudaCppI32Buffer* active_rows, int accumulate, int from_l1, int clear_if_unpaired, int deferred_stacks) {
     if (!ctx || !batch || !width || !active || ratio < .05f || ratio >= 1.0f ||
         (half_grad != 0 && half_grad != 1) || set_context_device(ctx))
         return fail_message("invalid FT sampling parameters");
@@ -476,6 +499,9 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         const auto err = cudaMemsetAsync(gradients->ptr, 0, gradients->len*sizeof(float), ctx->stream);
         if (err != cudaSuccess) return fail("clear FT gradients before unpaired fallback",err);
     }
+    if (deferred_stacks && (deferred_stacks < 0 || deferred_stacks > 64 || !pack_half ||
+        from_l1 || !bytes || ratio <= .25f || 17*batch+16*deferred_stacks*width > batch*width))
+        return fail_message("invalid packed L1 gradient factors");
     const bool defer_half = !from_l1 && gather && pack_half && bytes && ratio <= 0.25f;
     const bool defer_fp32 = !from_l1 && gather && first && bytes && !half_grad && ratio <= 0.5f;
     if (half_grad && prepare_sfnn_ft_half_gradients(ctx, 0)) return -1;
@@ -497,7 +523,10 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         const auto run = [&](auto size, auto format) {
             constexpr unsigned W = decltype(size)::value;
             constexpr bool Bytes = decltype(format)::value;
-            if (defer_half)
+            if (deferred_stacks)
+                sampled_activation_norm<W,true,true,true,false,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
+                    upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,batch,ctx->sfnn_ft_half_grad_clipped,split_bias,paired,deferred_stacks,!gather);
+            else if (defer_half)
                 sampled_activation_norm<W,true,true,true,true><<<(batch+3)/4,128,0,ctx->stream>>>(first->ptr,second->ptr,
                     upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,static_cast<unsigned>(batch),ctx->sfnn_ft_half_grad_clipped,split_bias);
             else if (pack_half && gather)
