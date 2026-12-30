@@ -156,14 +156,16 @@ pub(super) fn fill_halfka_hm2_grouped(
 
 #[inline]
 pub(super) fn group_board_squares(board: &ShogiBoard) -> [u128; 30] {
-    let mut groups = [0u128; 30];
-    for (square, &piece) in board.board.iter().enumerate() {
-        // Keep empty squares and kings too, for reuse by CYF. The HalfKA
-        // enumeration below still visits only BOARD_PIECE_TYPES.
-        let group = (piece.piece_type as usize) * 2 + piece.color as usize;
-        groups[group] |= 1u128 << square;
+    // Split at square 64 so the hot loop only shifts and updates one word.
+    // Include empty squares and kings for CYF, in the original board order.
+    let mut groups = [[0u64; 2]; 30];
+    for (lane, chunk) in board.board.chunks(64).enumerate() {
+        for (bit, piece) in chunk.iter().enumerate() {
+            let group = 2 * piece.piece_type as usize + piece.color as usize;
+            groups[group][lane] |= 1u64 << bit;
+        }
     }
-    groups
+    groups.map(|[lo, hi]| u128::from(lo) | (u128::from(hi) << 64))
 }
 
 fn map_halfka_hm2_features<F: FnMut(usize, usize)>(board: &ShogiBoard, f: F) {
