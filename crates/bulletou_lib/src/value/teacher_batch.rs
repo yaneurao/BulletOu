@@ -3311,6 +3311,45 @@ fn sfnn_feature_indices_valid(indices: &[i32], input_size: usize) -> bool {
     }
 }
 
+// Reduce both perspectives together. A negative index is an out-of-range
+// unsigned value. The last vector may overlap its predecessor since max
+// is idempotent, but never reads padding or the next position.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn feature_pair_valid_avx2(stm: &[i32], nstm: &[i32], limit: i32) -> bool {
+    use std::arch::x86_64::*;
+    debug_assert!(limit > 0);
+    let mut largest = _mm256_setzero_si256();
+    for row in [stm, nstm] {
+        if row.len() < 8 {
+            if !sfnn_feature_indices_valid(row, limit as usize) { return false; }
+            continue;
+        }
+        let last = row.len() - 8;
+        let mut i = 0;
+        // SAFETY: each unaligned load starts at or before len - 8.
+        unsafe {
+            while i < last {
+                largest = _mm256_max_epu32(largest, _mm256_loadu_si256(row.as_ptr().add(i).cast()));
+                i += 8;
+            }
+            largest = _mm256_max_epu32(largest, _mm256_loadu_si256(row.as_ptr().add(last).cast()));
+        }
+    }
+    let upper = _mm256_set1_epi32(limit - 1);
+    _mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_max_epu32(largest, upper), upper)) == -1
+}
+
+#[inline]
+fn feature_pair_valid(stm: &[i32], nstm: &[i32], input_size: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if (1..=i32::MAX as usize).contains(&input_size) && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available and the exclusive limit fits in a positive i32.
+        return unsafe { feature_pair_valid_avx2(stm, nstm, input_size as i32) };
+    }
+    sfnn_feature_indices_valid(stm, input_size) && sfnn_feature_indices_valid(nstm, input_size)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn pack_sparse24_avx2(src: &[i32], dst: &mut [u8]) {
@@ -3605,10 +3644,12 @@ fn prepare_sfnn_fast_batch_with_compact_bound(
                 stm_count <= max_active && nstm_count <= max_active,
                 "SFNN/{input_label} active feature count exceeded max_active {max_active}"
             );
-            assert!(sfnn_feature_indices_valid(&stm_chunk[sparse_offset..sparse_offset + stm_count], input_size),
-                "SFNN/{input_label} STM feature index exceeded input size");
-            assert!(sfnn_feature_indices_valid(&nstm_chunk[sparse_offset..sparse_offset + nstm_count], input_size),
-                "SFNN/{input_label} NSTM feature index exceeded input size");
+            let stm_indices = &stm_chunk[sparse_offset..sparse_offset + stm_count];
+            let nstm_indices = &nstm_chunk[sparse_offset..sparse_offset + nstm_count];
+            if !feature_pair_valid(stm_indices, nstm_indices, input_size) {
+                let view = if sfnn_feature_indices_valid(stm_indices, input_size) { "NSTM" } else { "STM" };
+                panic!("SFNN/{input_label} {view} feature index exceeded input size");
+            }
             // Recycled rows may contain features from a longer previous row.
             if reused {
                 stm_chunk[sparse_offset + stm_count..sparse_offset + max_active].fill(-1);
@@ -4105,6 +4146,32 @@ mod tests {
             for values in [&[][..], &[0][..], &[-1][..], &[0, 42, i32::MAX][..], &[i32::MIN, 1][..]] {
                 assert_eq!(sfnn_feature_indices_valid(values, input_size),
                     values.iter().all(|&idx| idx >= 0 && (idx as usize) < input_size));
+            }
+        }
+    }
+
+    #[test]
+    fn feature_pair_checks_every_lane_and_ignores_padding() {
+        for limit in [0, 1, 73_305, i32::MAX as usize, i32::MAX as usize + 1, usize::MAX] {
+            let high = limit.saturating_sub(1).min(i32::MAX as usize) as i32;
+            let other = [high; 41];
+            for len in 0..=97 {
+                let mut row = [-1; 100];
+                let values = &mut row[1..1+len];
+                values.fill(high);
+                let check = |x: &[i32]| {
+                    let want = sfnn_feature_indices_valid(x, limit) && sfnn_feature_indices_valid(&other, limit);
+                    assert_eq!(feature_pair_valid(x, &other, limit), want);
+                    assert_eq!(feature_pair_valid(&other, x, limit), want);
+                };
+                check(values);
+                for i in 0..len {
+                    for bad in [-1, i32::MIN, high.saturating_add(1)] {
+                        values[i] = bad;
+                        check(values);
+                    }
+                    values[i] = high;
+                }
             }
         }
     }
