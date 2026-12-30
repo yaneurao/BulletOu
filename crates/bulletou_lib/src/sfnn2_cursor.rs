@@ -15,7 +15,7 @@ pub fn encode(pos: TeacherDataloaderPos) -> Result<[u8; 24], &'static str> {
 
 pub fn decode(bytes: &[u8]) -> Result<TeacherDataloaderPos, &'static str> {
     if bytes.len() != 24 || &bytes[..8] != MAGIC {
-        return Err("invalid SFNN2 teacher cursor");
+        return Err("invalid SFNNv20 teacher cursor");
     }
     let byte_offset = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     let plies =

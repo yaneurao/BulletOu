@@ -164,10 +164,10 @@ impl Runner {
     pub fn h2(&self) -> usize { self.h2 }
     /// Adds the axis tensors after shared L1; stack layouts are 8 or 9×8.
     pub fn with_pair_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
-        let axes = match self.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(CudaCppError::message("unsupported SFNN2 pair layout")) };
+        let axes = match self.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(CudaCppError::message("unsupported SFNNv20 pair layout")) };
         if self.weights.len() != 10 || weights.len() != axes * 16 * self.width || bias.len() != axes * 16
             || weights.iter().chain(bias).any(|v| !v.is_finite()) {
-            return Err(CudaCppError::message("invalid SFNN2 pair L1 tensors"));
+            return Err(CudaCppError::message("invalid SFNNv20 pair L1 tensors"));
         }
         for values in [weights, bias] {
             self.weights.push(F32Buffer::from_host(ctx, values)?);
@@ -193,7 +193,7 @@ impl Runner {
             || bias.len() != 16
             || weights.iter().chain(bias).any(|v| !v.is_finite())
         {
-            return Err(CudaCppError::message("invalid SFNN2 shared L1 initial values"));
+            return Err(CudaCppError::message("invalid SFNNv20 shared L1 initial values"));
         }
         for values in [weights, bias] {
             self.weights.push(F32Buffer::from_host(ctx, values)?);
@@ -237,7 +237,7 @@ impl Runner {
             || width > 4096
             || stacks > 4096
         {
-            return Err(CudaCppError::message("unsupported SFNN2 reference runner shape"));
+            return Err(CudaCppError::message("unsupported SFNNv20 reference runner shape"));
         }
         if factorizer.is_some_and(|f| {
             f.base == 0
@@ -246,17 +246,17 @@ impl Runner {
                 || !f.alpha.is_finite()
                 || f.alpha < 0.0
         }) {
-            return Err(CudaCppError::message("invalid SFNN2 FT factorizer"));
+            return Err(CudaCppError::message("invalid SFNNv20 FT factorizer"));
         }
         let h2 = init.l2_bias.len() / stacks;
-        if !matches!(h2, 32 | 64) { return Err(CudaCppError::message("unsupported SFNN2 L2 width")); }
+        if !matches!(h2, 32 | 64) { return Err(CudaCppError::message("unsupported SFNNv20 L2 width")); }
         let sizes =
             [rows * width, width, stacks * 16 * width, stacks * 16, stacks * 32 * h2, stacks * h2, stacks * (32+2*h2), stacks];
         let initial =
             [init.ft, init.ft_bias, init.l1, init.l1_bias, init.l2, init.l2_bias, init.output, init.output_bias];
         for (index, (&size, values)) in sizes.iter().zip(initial.iter()).enumerate() {
             if values.len() != size || values.iter().any(|x| !x.is_finite()) {
-                return Err(CudaCppError::message(format!("invalid SFNN2 initial weight group {index}")));
+                return Err(CudaCppError::message(format!("invalid SFNNv20 initial weight group {index}")));
             }
         }
         let weights = initial.iter().map(|v| F32Buffer::from_host(ctx, v)).collect::<Result<Vec<_>>>()?;
@@ -372,7 +372,7 @@ impl Runner {
             || b.targets.len() != self.batch
             || b.entry_weights.len() != self.batch
         {
-            return Err(CudaCppError::message("invalid SFNN2 training batch shape"));
+            return Err(CudaCppError::message("invalid SFNNv20 training batch shape"));
         }
         let physical_rows = self.factorizer.map_or(self.rows, |f| f.base);
         let packed_active = if let Some(packed) = &self.packed_ft {
@@ -389,13 +389,13 @@ impl Runner {
                 Some(active)
             } else { Some(packed.borrow().validate_indices(b.stm, b.nstm)?) }
         } else if b.stm.iter().chain(b.nstm).any(|&i| i < -1 || i >= physical_rows as i32) {
-            return Err(CudaCppError::message("invalid SFNN2 training feature index"));
+            return Err(CudaCppError::message("invalid SFNNv20 training feature index"));
         } else { None };
         if b.buckets.iter().any(|&i| i < 0 || i >= self.stacks as i32)
             || b.targets.iter().any(|v| !v.is_finite())
             || b.entry_weights.iter().any(|v| !v.is_finite() || *v < 0.0)
         {
-            return Err(CudaCppError::message("invalid SFNN2 training batch value"));
+            return Err(CudaCppError::message("invalid SFNNv20 training batch value"));
         }
         Ok(packed_active)
     }
@@ -457,7 +457,7 @@ impl Runner {
 
     pub fn forward_validation(&self, ctx: &Context, data: &ValidationBatch, integer: bool) -> Result<Vec<f32>> {
         if data.bounds != self.validation_bounds() || data.active.is_some() != self.packed_ft.is_some() {
-            return Err(CudaCppError::message("SFNN2 validation layout changed"));
+            return Err(CudaCppError::message("SFNNv20 validation layout changed"));
         }
         self.forward_checked(ctx, data.batch(), i32::from(integer), false, data.active, false)
     }
@@ -551,7 +551,7 @@ impl Runner {
     pub fn forward_quantized_saturation(&self, ctx: &Context, batch: Batch<'_>, positions: usize)
         -> Result<(Vec<f32>, SaturationCounts)> {
         if positions == 0 || positions > self.batch {
-            return Err(CudaCppError::message("invalid SFNN2 saturation position count"));
+            return Err(CudaCppError::message("invalid SFNNv20 saturation position count"));
         }
         let output = self.forward_impl(ctx, batch, true, true)?;
         let result = F32Buffer::new(ctx, 10)?;
@@ -669,7 +669,7 @@ impl Runner {
         };
         if previous.is_some_and(|v| !v.is_finite()) {
             ctx.synchronize()?;
-            return Err(CudaCppError::message("non-finite SFNN2 scheduled loss"));
+            return Err(CudaCppError::message("non-finite SFNNv20 scheduled loss"));
         }
         // Check all host values during the previous update. A packed-only
         // batch has a validated host stride of zero, distinct from None.
@@ -732,10 +732,10 @@ impl Runner {
         self.prepare_pair_l1(ctx)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
-            return Err(CudaCppError::message("SFNN2 FP16 FT moments do not support SGD"));
+            return Err(CudaCppError::message("SFNNv20 FP16 FT moments do not support SGD"));
         }
         if [lrs.ft, lrs.ft_bucket, lrs.threat, lrs.l1, lrs.l2, lrs.l2_bias, lrs.output].into_iter().any(|v| !v.is_finite() || v < 0.0) {
-            return Err(CudaCppError::message("invalid SFNN2 layer learning-rate multiplier"));
+            return Err(CudaCppError::message("invalid SFNNv20 layer learning-rate multiplier"));
         }
         if let Some(decays) = lrs.weight_decays { decays.validate()?; }
         let packed_update = if let Some(packed) = &self.packed_ft {
@@ -775,7 +775,7 @@ impl Runner {
             p.validate()?;
         }
         if !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
-            return Err(CudaCppError::message("invalid SFNN2 output scale"));
+            return Err(CudaCppError::message("invalid SFNNv20 output scale"));
         }
         if self.packed_ft.is_none() {
             self.stm.upload(ctx, batch.stm)?;
@@ -1030,7 +1030,7 @@ impl Runner {
                     let offset = start * self.width; let count = (end-start) * self.width;
                     if (count % 4 == 0 && offset % 4 != 0)
                         || (half.is_some() && (offset % 4 != 0 || count % 4 != 0)) {
-                        return Err(CudaCppError::message("unaligned SFNN2 FT optimizer ranges"));
+                        return Err(CudaCppError::message("unaligned SFNNv20 FT optimizer ranges"));
                     }
                     let mut p = group_params[i]; p.radam.learning_rate *= multiplier; if let Some(d) = decay { p.radam.decay = grouped_decay_for_kernel(p, d, adamw); } p.validate()?;
                 }
@@ -1095,7 +1095,7 @@ impl Runner {
         if self.packed_ft.is_some() && group < 2 {
             return Err(CudaCppError::message("use packed FT snapshot for packed Threat weight probes"));
         }
-        let weights = self.weights.get(group).ok_or_else(|| CudaCppError::message("invalid SFNN2 probe group"))?;
+        let weights = self.weights.get(group).ok_or_else(|| CudaCppError::message("invalid SFNNv20 probe group"))?;
         sfnn2_ft::probe(ctx, weights, offsets)
     }
 
@@ -1118,7 +1118,7 @@ impl Runner {
         let len = self.weights[0].len();
         if enabled && half.is_none() {
             if len % 4 != 0 {
-                return Err(CudaCppError::message("SFNN2 FP16 FT moments require a length divisible by four"));
+                return Err(CudaCppError::message("SFNNv20 FP16 FT moments require a length divisible by four"));
             }
             let empty_momentum = F32Buffer::new(ctx, 0)?;
             let empty_velocity = F32Buffer::new(ctx, 0)?;
@@ -1229,10 +1229,10 @@ impl Runner {
 
     fn validate_dense_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         if snapshot.ft_factorizer != self.factorizer {
-            return Err(CudaCppError::message("SFNN2 FT factorizer differs from checkpoint"));
+            return Err(CudaCppError::message("SFNNv20 FT factorizer differs from checkpoint"));
         }
         if snapshot.weights.len() != self.weights.len() || snapshot.optimizer.len() != self.optimizer.len() {
-            return Err(CudaCppError::message("invalid SFNN2 reference snapshot group count"));
+            return Err(CudaCppError::message("invalid SFNNv20 reference snapshot group count"));
         }
         for i in 0..self.weights.len() {
             let n = self.weights[i].len();
@@ -1248,7 +1248,7 @@ impl Runner {
                     .chain(&o.slow_params)
                     .any(|v| !v.is_finite())
             {
-                return Err(CudaCppError::message(format!("invalid SFNN2 reference snapshot group {i}")));
+                return Err(CudaCppError::message(format!("invalid SFNNv20 reference snapshot group {i}")));
             }
         }
         Ok(())
@@ -2161,7 +2161,7 @@ mod tests {
         let count = |i: usize| u64::from(words[i*2].to_bits()) | (u64::from(words[i*2+1].to_bits()) << 32);
         assert_eq!(count(0), host_ft_count as u64);
         for i in 0..4 { assert_eq!(count(i+1), host_dense_counts[i] as u64); }
-        println!("SFNN2 saturation 65536 positions: host={host_time:?} gpu={gpu_time:?}");
+        println!("SFNNv20 saturation 65536 positions: host={host_time:?} gpu={gpu_time:?}");
     }
     #[test]
     fn half_ft_moments_toggle_and_restore_continue_training() {

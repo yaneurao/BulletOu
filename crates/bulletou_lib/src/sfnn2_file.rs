@@ -71,7 +71,7 @@ pub fn quantize_auxiliary(w: &FloatWeights<'_>, shared_l1: Option<&SharedL1<'_>>
         w.ft_bias.len() != width || w.l1.len() != stacks*16*width || w.l1_bias.len() != stacks*16 ||
         w.l2.len() != stacks*32*h2 || w.l2_bias.len() != stacks*h2 ||
         w.output.len() != stacks*(32+2*h2) || w.output_bias.len() != stacks {
-        return Err(invalid("invalid SFNN2 auxiliary weight shape"));
+        return Err(invalid("invalid SFNNv20 auxiliary weight shape"));
     }
     let q8 = |v: &[f32], scale| -> io::Result<Vec<i8>> {
         v.iter().map(|&x| quantize(x, scale, 127).map(|q| q as i8)).collect()
@@ -104,11 +104,11 @@ fn invalid(message: &str) -> io::Error {
 /// `scale` must be the exact layer scale specified by the file format.
 pub fn quantize(value: f32, scale: f32, max: i32) -> io::Result<i32> {
     if !value.is_finite() || !scale.is_finite() || scale <= 0.0 || max <= 0 {
-        return Err(invalid("non-finite SFNN2 value or invalid quantization scale"));
+        return Err(invalid("non-finite SFNNv20 value or invalid quantization scale"));
     }
     let rounded = (value * scale).round_ties_even();
     if !rounded.is_finite() || f64::from(rounded).abs() > f64::from(max) {
-        return Err(invalid("SFNN2 quantized value outside symmetric range"));
+        return Err(invalid("SFNNv20 quantized value outside symmetric range"));
     }
     Ok(rounded as i32)
 }
@@ -131,10 +131,10 @@ fn write_packed_ft_rows_format(w: &mut impl Write, layout: crate::sfnn2_threat::
     let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
         layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
     if layout != expected || weights.len() != layout.elements {
-        return Err(invalid("invalid packed SFNN2 FT export layout"));
+        return Err(invalid("invalid packed SFNNv20 FT export layout"));
     }
     let rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
-        .and_then(|n| n.checked_add(layout.ek_rows)).ok_or_else(|| invalid("packed SFNN2 FT row count overflow"))?;
+        .and_then(|n| n.checked_add(layout.ek_rows)).ok_or_else(|| invalid("packed SFNNv20 FT row count overflow"))?;
     use rayon::prelude::*;
     // Keep the output ordered and bounded. Compact Threat rows store only
     // the active prefix of each half, even when exporting a very wide FT.
@@ -180,20 +180,20 @@ fn write_packed_network_impl(mut w: impl Write, arch: &str, layout: crate::sfnn2
     let expected = crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
         layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer).map_err(invalid)?;
     let rows = layout.piece_rows.checked_add(crate::sfnn2_threat::THREAT_ROWS)
-        .and_then(|n| n.checked_add(layout.ek_rows)).ok_or_else(|| invalid("packed SFNN2 FT row count overflow"))?;
+        .and_then(|n| n.checked_add(layout.ek_rows)).ok_or_else(|| invalid("packed SFNNv20 FT row count overflow"))?;
     if layout != expected || weights.len() != layout.elements || layout.width > 4096 || rows > 1_000_000 ||
         arch.is_empty() || arch.len() > u32::MAX as usize || buckets.is_empty() || buckets.len() > 4096 ||
         ft_bias.len() != layout.width || ft_bias.contains(&i16::MIN) {
-        return Err(invalid("invalid packed SFNN2 network layout"));
+        return Err(invalid("invalid packed SFNNv20 network layout"));
     }
     let h2 = buckets[0].b2.len();
-    if !matches!(h2, 32 | 64) { return Err(invalid("invalid packed SFNN2 L2 width")); }
+    if !matches!(h2, 32 | 64) { return Err(invalid("invalid packed SFNNv20 L2 width")); }
     for b in buckets {
         if b.b1.len() != 16 || b.w1.len() != 16*layout.width || b.b2.len() != h2 ||
             b.w2.len() != 32*h2 || b.w3.len() != 32+2*h2 || b.b1.contains(&i32::MIN) ||
             b.b2.contains(&i32::MIN) || b.b3 == i32::MIN || b.w1.contains(&i8::MIN) ||
             b.w2.contains(&i8::MIN) || b.w3.contains(&i8::MIN) {
-            return Err(invalid("invalid packed SFNN2 dense bucket"));
+            return Err(invalid("invalid packed SFNNv20 dense bucket"));
         }
     }
     if arch.contains(",ThreatWidth=") { return Err(invalid("duplicate ThreatWidth in architecture")); }
@@ -309,13 +309,13 @@ impl Network {
         width: usize,
     ) -> io::Result<Self> {
         if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || factorized_rows > rows || stacks == 0 || stacks > 4096 {
-            return Err(invalid("invalid SFNN2 layout"));
+            return Err(invalid("invalid SFNNv20 layout"));
         }
         if factorizer.is_some_and(|alpha| !alpha.is_finite() || alpha < 0.0) {
-            return Err(invalid("invalid SFNN2 FT factorizer coefficient"));
+            return Err(invalid("invalid SFNNv20 FT factorizer coefficient"));
         }
         if shared_l1.is_some_and(|s| s.weights.len() != 16 * width || s.bias.len() != 16) {
-            return Err(invalid("invalid SFNN2 L1 factorizer shape"));
+            return Err(invalid("invalid SFNNv20 L1 factorizer shape"));
         }
         const VIRTUAL_ROWS: usize = 1629;
         let expected_ft_rows = rows + if factorizer.is_some() { VIRTUAL_ROWS } else { 0 };
@@ -328,7 +328,7 @@ impl Network {
             || w.output.len() != stacks * 96
             || w.output_bias.len() != stacks
         {
-            return Err(invalid("invalid SFNN2 float weight shape"));
+            return Err(invalid("invalid SFNNv20 float weight shape"));
         }
         let q8 = |v: &[f32], scale| -> io::Result<Vec<i8>> {
             v.iter().map(|&x| quantize(x, scale, 127).map(|q| q as i8)).collect()
@@ -357,16 +357,16 @@ impl Network {
 
     fn validate_layout(&self, rows: usize, stacks: usize, width: usize) -> io::Result<()> {
         if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || stacks == 0 || stacks > 4096 {
-            return Err(invalid("invalid SFNN2 layout"));
+            return Err(invalid("invalid SFNNv20 layout"));
         }
         if self.ft_bias.len() != width || self.ft_weights.len() != rows * width || self.buckets.len() != stacks {
-            return Err(invalid("invalid SFNN2 FT or bucket shape"));
+            return Err(invalid("invalid SFNNv20 FT or bucket shape"));
         }
         if self.ft_bias.contains(&i16::MIN) || self.ft_weights.contains(&i8::MIN) {
-            return Err(invalid("SFNN2 FT value outside symmetric quantization range"));
+            return Err(invalid("SFNNv20 FT value outside symmetric quantization range"));
         }
         let h2 = self.buckets[0].b2.len();
-        if !matches!(h2, 32 | 64) { return Err(invalid("invalid SFNN2 L2 width")); }
+        if !matches!(h2, 32 | 64) { return Err(invalid("invalid SFNNv20 L2 width")); }
         for b in &self.buckets {
             if b.b1.len() != 16
                 || b.w1.len() != 16 * width
@@ -374,7 +374,7 @@ impl Network {
                 || b.w2.len() != 32 * h2
                 || b.w3.len() != 32 + 2*h2
             {
-                return Err(invalid("invalid SFNN2 dense bucket shape"));
+                return Err(invalid("invalid SFNNv20 dense bucket shape"));
             }
             if b.b1.contains(&i32::MIN)
                 || b.b2.contains(&i32::MIN)
@@ -383,7 +383,7 @@ impl Network {
                 || b.w2.contains(&i8::MIN)
                 || b.w3.contains(&i8::MIN)
             {
-                return Err(invalid("SFNN2 dense value outside symmetric quantization range"));
+                return Err(invalid("SFNNv20 dense value outside symmetric quantization range"));
             }
         }
         Ok(())
@@ -427,21 +427,21 @@ impl Network {
     }
 
     pub fn read_layout_with_h2(mut r: impl Read, expected_arch: &str, rows: usize, stacks: usize, width: usize, h2: usize) -> io::Result<Self> {
-        if !matches!(h2, 32 | 64) { return Err(invalid("invalid SFNN2 L2 width")); }
+        if !matches!(h2, 32 | 64) { return Err(invalid("invalid SFNNv20 L2 width")); }
         if width == 0 || width > 4096 || width % 2 != 0 || rows == 0 || rows > 1_000_000 || stacks == 0 || stacks > 4096 {
-            return Err(invalid("invalid SFNN2 layout"));
+            return Err(invalid("invalid SFNNv20 layout"));
         }
         if get_u32(&mut r)? != VERSION || get_u32(&mut r)? != NETWORK_HASH {
-            return Err(invalid("invalid SFNN2 header"));
+            return Err(invalid("invalid SFNNv20 header"));
         }
         let legacy = expected_arch.replacen("SFNNV20_", "SFNN2_", 1);
         let arch_len = get_u32(&mut r)? as usize;
         if arch_len > expected_arch.len().max(legacy.len()) + 32 {
-            return Err(invalid("invalid SFNN2 header"));
+            return Err(invalid("invalid SFNNv20 header"));
         }
         let mut arch = vec![0u8; arch_len];
         r.read_exact(&mut arch)?;
-        let arch = std::str::from_utf8(&arch).map_err(|_| invalid("invalid SFNN2 architecture"))?;
+        let arch = std::str::from_utf8(&arch).map_err(|_| invalid("invalid SFNNv20 architecture"))?;
         let (base_arch, threat_width) = if let Some((base, token)) = arch.split_once(",ThreatWidth=") {
             let with_ek = rows == CYF_FT_ROWS && expected_arch.contains("_CYF_THREATFULL_");
             let without_ek = rows == FT_ROWS + crate::sfnn2_threat::THREAT_ROWS
@@ -455,7 +455,7 @@ impl Network {
             (base, Some(n))
         } else { (arch, None) };
         if (base_arch != expected_arch && base_arch != legacy) || get_u32(&mut r)? != FT_HASH {
-            return Err(invalid("invalid SFNN2 architecture or FT hash"));
+            return Err(invalid("invalid SFNNv20 architecture or FT hash"));
         }
         let mut ft_bias = Vec::with_capacity(width);
         for _ in 0..width {
@@ -480,7 +480,7 @@ impl Network {
         let mut buckets = Vec::with_capacity(stacks);
         for _ in 0..stacks {
             if get_u32(&mut r)? != NETWORK_HASH {
-                return Err(invalid("invalid SFNN2 bucket hash"));
+                return Err(invalid("invalid SFNNv20 bucket hash"));
             }
             let b1 = get_i32s(&mut r, 16)?;
             let w1 = get_i8s(&mut r, 16 * width)?;
@@ -492,7 +492,7 @@ impl Network {
         }
         let mut trailing = [0u8; 1];
         if r.read(&mut trailing)? != 0 {
-            return Err(invalid("trailing SFNN2 bytes"));
+            return Err(invalid("trailing SFNNv20 bytes"));
         }
         let network = Self { ft_bias, ft_weights, buckets };
         network.validate_layout(rows, stacks, width)?;

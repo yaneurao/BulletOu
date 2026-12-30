@@ -5417,7 +5417,7 @@ struct Args {
     #[arg(long, default_value_t = 0.0)]
     warmup_start_lr: f32,
 
-    /// Enable SFNN2 fake quantization during training.
+    /// Enable SFNNv20 fake quantization during training.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     sfnn_qat: bool,
 
@@ -5710,7 +5710,7 @@ struct Args {
     #[arg(long = "sfnn-ft-factorizer", visible_alias = "ft-factorizer", default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
     ft_factorizer: bool,
 
-    /// SFNN2: clip effective FT weights every N optimizer updates; 0 clips at epoch end.
+    /// SFNNv20: clip effective FT weights every N optimizer updates; 0 clips at epoch end.
     #[arg(long, default_value_t = 0)]
     sfnn2_ft_clip_interval: u64,
 
@@ -5726,7 +5726,7 @@ struct Args {
     #[arg(long, default_value = "1.0")]
     nnue_pytorch_init_scale: f32,
 
-    /// Named scratch initializer for SFNN / SFNN2 (currently stockfish-2026).
+    /// Named scratch initializer for SFNN / SFNNv20 (currently stockfish-2026).
     #[arg(long)]
     sfnn_init: Option<String>,
 
@@ -6196,7 +6196,7 @@ impl Args {
 
     fn ensure_sfnn2_training_connected(&self) -> Result<(), String> {
         if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
-            return Err("SFNN2 worker and legacy training are not connected yet; use the normal settings CLI for the supported SFNN2 configuration".into());
+            return Err("SFNNv20 worker and legacy training are not connected yet; use the normal settings CLI for the supported SFNNv20 configuration".into());
         }
         Ok(())
     }
@@ -6222,12 +6222,12 @@ impl Args {
 
     fn validate_arch_flags(&self) -> Result<(), String> {
         if self.loss.is_some() && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
-            return Err("named loss is currently supported only for SFNN2".into());
+            return Err("named loss is currently supported only for SFNNv20".into());
         }
         if let Some(name) = self.sfnn_init.as_deref() {
             if name != "stockfish-2026" { return Err(format!("unsupported SFNN initializer: {name}")); }
             if !self.eval_type().uses_layerstack() {
-                return Err("sfnn_init is supported for SFNN and SFNN2 only".into());
+                return Err("sfnn_init is supported for SFNN and SFNNv20 only".into());
             }
             if self.sfnn_init_ft_glorot || self.sfnn_init_l1_glorot || self.sfnn_init_l2_glorot || self.sfnn_init_l3_glorot
                 || self.nnue_pytorch_init_scale != 1.0 || self.sfnn_init_l2_scale.is_some() || self.sfnn_init_l3_scale.is_some()
@@ -6236,15 +6236,15 @@ impl Args {
             }
         }
         if self.sfnn2_ft_clip_interval != 0 && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
-            return Err("sfnn2_ft_clip_interval is supported only for SFNN2".into());
+            return Err("sfnn2_ft_clip_interval is supported only for SFNNv20".into());
         }
         if self.optimizer == OptimizerKind::AdamW && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {
-            return Err("AdamW is currently supported only for SFNN2".into());
+            return Err("AdamW is currently supported only for SFNNv20".into());
         }
         if matches!(self.train_arch(), Some(TrainArch::Sfnn2(_)))
             && (self.sfnn_bn_ft || self.sfnn_bn_l1 || self.sfnn_bn_l2 || self.sfnn_bn_qat
                 || self.sfnn_l1_center || self.sfnn_l2_l3_center) {
-            return Err("SFNN2 batch normalization and centering are not supported yet".into());
+            return Err("SFNNv20 batch normalization and centering are not supported yet".into());
         }
         if self.train_arch().and_then(TrainArch::nnue_arch).is_some_and(|arch| arch.cyf_mixed && self.sfnn_qat_ft) {
             return Err("CYF mixed FT QAT is not yet supported; omit --sfnn-qat-ft".into());
@@ -13475,7 +13475,7 @@ fn main() {
         #[cfg(feature = "cuda-cpp-backend")]
         {
             let args = sfnn2_reference_train::ReferenceArgs::parse_from(raw_args);
-            eprintln!("SFNN2 reference only: no production training");
+            eprintln!("SFNNv20 reference only: no production training");
             match sfnn2_reference_train::run(&args) {
                 Ok(report) => {
                     println!("[sfnn2-reference] complete: steps={} first_loss={:.8} last_loss={:.8}", report.steps, report.first_loss, report.last_loss);
@@ -13997,7 +13997,7 @@ fn main() {
         }
         #[cfg(not(feature = "cuda-cpp-backend"))]
         {
-            eprintln!("error: SFNN2 requires building with --features cuda-cpp-backend");
+            eprintln!("error: SFNNv20 requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
         return;
@@ -31284,7 +31284,7 @@ mod tests {
             "SFNNv20_halfkahm2_1024_16_32_k3k3_progress8"
         ]});
         let error = match super::worker_args_from_json(&request, "bulletou") {
-            Ok(_) => panic!("unsupported SFNN2 worker accepted"),
+            Ok(_) => panic!("unsupported SFNNv20 worker accepted"),
             Err(error) => error,
         };
         assert!(error.contains("not connected yet"));

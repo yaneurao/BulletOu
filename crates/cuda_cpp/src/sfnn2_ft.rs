@@ -63,7 +63,7 @@ pub fn probe(ctx: &Context, weights: &F32Buffer, offsets: &[usize]) -> Result<Ve
         return Ok(Vec::new());
     }
     if offsets.iter().any(|&i| i >= weights.len() || i > i32::MAX as usize) {
-        return Err(CudaCppError::message("invalid SFNN2 probe offset"));
+        return Err(CudaCppError::message("invalid SFNNv20 probe offset"));
     }
     let host: Vec<i32> = offsets.iter().map(|&v| v as i32).collect();
     let indices = I32Buffer::from_host(ctx, &host)?;
@@ -216,7 +216,7 @@ pub(crate) fn forward_backward_factorized_layout(
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     let f = factorizer.unwrap_or(Factorizer { base: 0, virtual_rows: 0, alpha: 0.0 });
     if factorizer.is_some() && (f.virtual_rows == 0 || f.base.checked_add(f.virtual_rows) != Some(rows)) {
-        return Err(CudaCppError::message("invalid SFNN2 FT factorizer dimensions"));
+        return Err(CudaCppError::message("invalid SFNNv20 FT factorizer dimensions"));
     }
     // The backend validates shape, ownership, and all buffer lengths.
     check(unsafe {

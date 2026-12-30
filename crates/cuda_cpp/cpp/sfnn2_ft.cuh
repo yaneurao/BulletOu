@@ -460,31 +460,31 @@ extern "C" int bulletou_sfnn2_ft_reference(
     if (!ctx || !batch || batch > 16777216 || !active || active > 4096 || !rows || rows > 1000000 ||
         !width || width > 4096 || width % 2 || !isfinite(alpha) || alpha < 0.0f ||
         (virtual_rows && (!base || base > rows || virtual_rows != rows-base)) ||
-        (!virtual_rows && base != 0)) return fail_message("invalid SFNN2 FT reference shape");
-    if (validate_i32_buffer(ctx,stm,batch*active,"SFNN2 stm") || validate_i32_buffer(ctx,nstm,batch*active,"SFNN2 nstm") ||
-        validate_buffer(ctx,weights,rows*width,"SFNN2 FT weights") || validate_buffer(ctx,bias,width,"SFNN2 FT bias") ||
-        validate_buffer(ctx,output,batch*width,"SFNN2 FT output") || set_context_device(ctx)) return -1;
-    if (cache && validate_buffer(ctx,cache,(batch*width+1)/2,"SFNN2 FT cache")) return -1;
-    if (quant_ft && (!qat || validate_buffer(ctx,quant_ft,((virtual_rows ? base : rows)*width+3)/4,"SFNN2 quantized FT"))) return -1;
+        (!virtual_rows && base != 0)) return fail_message("invalid SFNNv20 FT reference shape");
+    if (validate_i32_buffer(ctx,stm,batch*active,"SFNNv20 stm") || validate_i32_buffer(ctx,nstm,batch*active,"SFNNv20 nstm") ||
+        validate_buffer(ctx,weights,rows*width,"SFNNv20 FT weights") || validate_buffer(ctx,bias,width,"SFNNv20 FT bias") ||
+        validate_buffer(ctx,output,batch*width,"SFNNv20 FT output") || set_context_device(ctx)) return -1;
+    if (cache && validate_buffer(ctx,cache,(batch*width+1)/2,"SFNNv20 FT cache")) return -1;
+    if (quant_ft && (!qat || validate_buffer(ctx,quant_ft,((virtual_rows ? base : rows)*width+3)/4,"SFNNv20 quantized FT"))) return -1;
     if (upstream) {
         if (half_grad && prepare_sfnn_ft_half_gradients(ctx,0)) return -1;
-        if (validate_buffer(ctx,upstream,batch*width,"SFNN2 FT upstream") ||
-            validate_buffer(ctx,gw,rows*width,"SFNN2 FT gw") || validate_buffer(ctx,gb,width,"SFNN2 FT gb")) return -1;
+        if (validate_buffer(ctx,upstream,batch*width,"SFNNv20 FT upstream") ||
+            validate_buffer(ctx,gw,rows*width,"SFNNv20 FT gw") || validate_buffer(ctx,gb,width,"SFNNv20 FT gb")) return -1;
         if (cudaMemsetAsync(gw->ptr,0,gw->len*sizeof(float),ctx->stream)!=cudaSuccess ||
             cudaMemsetAsync(gb->ptr,0,gb->len*sizeof(float),ctx->stream)!=cudaSuccess)
-            return fail_message("SFNN2 FT gradient reset failed");
+            return fail_message("SFNNv20 FT gradient reset failed");
     }
     int blocks=0;
-    if (block_count_1d(batch*width,256,&blocks,"SFNN2 FT reference")) return -1;
+    if (block_count_1d(batch*width,256,&blocks,"SFNNv20 FT reference")) return -1;
     if (output_transposed) {
         if (upstream || !cache || !quant_ft || qat != 2 || width%128 != 0)
-            return fail_message("invalid SFNN2 transposed FT forward configuration");
+            return fail_message("invalid SFNNv20 transposed FT forward configuration");
         const size_t tile_blocks=((batch+15)/16)*(width/64);
-        if (tile_blocks>static_cast<size_t>(INT_MAX)) return fail_message("SFNN2 transposed FT grid too large");
+        if (tile_blocks>static_cast<size_t>(INT_MAX)) return fail_message("SFNNv20 transposed FT grid too large");
         sfnn2_ft_fake_forward_transposed<<<static_cast<unsigned>(tile_blocks),256,0,ctx->stream>>>(stm->ptr,nstm->ptr,
             weights->ptr,bias->ptr,output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),
             reinterpret_cast<const signed char*>(quant_ft->ptr),batch,active,rows,width,base,virtual_rows,alpha);
-        return check_kernel_launch("SFNN2 transposed FT forward");
+        return check_kernel_launch("SFNNv20 transposed FT forward");
     }
     const bool float_cache = qat == 0 && cache && cache->len >= 2*batch*width &&
         std::getenv("BULLETOU_SFNN2_FLOAT_FT_FORWARD_REFERENCE") == nullptr;
@@ -492,10 +492,10 @@ extern "C" int bulletou_sfnn2_ft_reference(
         std::getenv("BULLETOU_SFNN2_FLOAT_FT_FORWARD_REFERENCE") == nullptr) {
         const bool four = width % 8 == 0 && std::getenv("BULLETOU_SFNN2_FLOAT_FT_FORWARD_FOUR") != nullptr;
         int pair_blocks=0;
-        if (block_count_1d(batch*(width/(four ? 4 : 2)),256,&pair_blocks,"SFNN2 float FT pair forward")) return -1;
+        if (block_count_1d(batch*(width/(four ? 4 : 2)),256,&pair_blocks,"SFNNv20 float FT pair forward")) return -1;
         if (four) sfnn2_ft_float_forward_pair<4><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,output->ptr,float_cache ? cache->ptr : nullptr,batch,active,rows,width,base,virtual_rows,alpha);
         else sfnn2_ft_float_forward_pair<2><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,output->ptr,float_cache ? cache->ptr : nullptr,batch,active,rows,width,base,virtual_rows,alpha);
-        return check_kernel_launch("SFNN2 float FT pair forward");
+        return check_kernel_launch("SFNNv20 float FT pair forward");
     }
     if (!upstream && cache && quant_ft && qat == 2 && width % 4 == 0 &&
         std::getenv("BULLETOU_SFNN2_FT_FORWARD_REFERENCE") == nullptr) {
@@ -503,7 +503,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
         const bool four = width % 8 == 0 &&
             (std::getenv("BULLETOU_SFNN2_FT_FORWARD_FOUR") != nullptr ||
              ((width == 2048 || width == 2304) && std::getenv("BULLETOU_SFNN2_FT_FORWARD_FOUR_REFERENCE") == nullptr));
-        if (block_count_1d(batch*(width/(four ? 4 : 2)),256,&pair_blocks,"SFNN2 FT pair forward")) return -1;
+        if (block_count_1d(batch*(width/(four ? 4 : 2)),256,&pair_blocks,"SFNNv20 FT pair forward")) return -1;
         if (four)
             sfnn2_ft_fake_forward_pair<4><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
                 output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),reinterpret_cast<const signed char*>(quant_ft->ptr),
@@ -512,7 +512,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
             sfnn2_ft_fake_forward_pair<2><<<pair_blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
                 output->ptr,reinterpret_cast<unsigned short*>(cache->ptr),reinterpret_cast<const signed char*>(quant_ft->ptr),
                 batch,active,rows,width,base,virtual_rows,alpha);
-        return check_kernel_launch("SFNN2 FT pair forward");
+        return check_kernel_launch("SFNNv20 FT pair forward");
     }
     // A full-sized float cache stores exact unquantized accumulators; the smaller cache selects recomputation.
     if (upstream && cache && (qat == 0 || qat == 2) && sfnn_hm2_or_cyf_base(base) &&
@@ -524,7 +524,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
         if (half_grad) {
             if (ctx->sfnn2_ft_float_grads) {
                 const cudaError_t status = cudaFree(ctx->sfnn2_ft_float_grads);
-                if (status != cudaSuccess) return fail("release SFNN2 FT float gradients",status);
+                if (status != cudaSuccess) return fail("release SFNNv20 FT float gradients",status);
                 ctx->sfnn2_ft_float_grads=nullptr; ctx->sfnn2_ft_float_grads_len=0;
             }
             if (prepare_sfnn_ft_half_gradients(ctx, n)) return -1;
@@ -532,10 +532,10 @@ extern "C" int bulletou_sfnn2_ft_reference(
         } else {
             if (ctx->sfnn_ft_half_grads) {
                 const cudaError_t status = cudaFree(ctx->sfnn_ft_half_grads);
-                if (status != cudaSuccess) return fail("release SFNN2 FT half gradients",status);
+                if (status != cudaSuccess) return fail("release SFNNv20 FT half gradients",status);
                 ctx->sfnn_ft_half_grads=nullptr; ctx->sfnn_ft_half_grads_len=0;
             }
-            if (ensure_f32_scratch(&ctx->sfnn2_ft_float_grads,&ctx->sfnn2_ft_float_grads_len,2*n,"SFNN2 FT float gradients")) return -1;
+            if (ensure_f32_scratch(&ctx->sfnn2_ft_float_grads,&ctx->sfnn2_ft_float_grads_len,2*n,"SFNNv20 FT float gradients")) return -1;
             first_f32=ctx->sfnn2_ft_float_grads; second_f32=first_f32+n;
         }
         if (qat == 0 && float_cache) {
@@ -563,7 +563,7 @@ extern "C" int bulletou_sfnn2_ft_reference(
             sfnn2_ft_pregrad_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,output->ptr,
                 reinterpret_cast<unsigned short*>(cache->ptr),first,second,gb->ptr,batch,width,ctx->sfnn_ft_half_grad_clipped);
         }
-        if (check_kernel_launch("SFNN2 FT pregrad")) return -1;
+        if (check_kernel_launch("SFNNv20 FT pregrad")) return -1;
         const auto gather = [&](const int* indices, const __half* pre, const float* pre_f32) -> int {
             if (launch_sfnn_build_inverse_index(ctx,indices,batch,active,base)) return -1;
             const dim3 block(64,4);
@@ -576,19 +576,19 @@ extern "C" int bulletou_sfnn2_ft_reference(
                 sfnn_inverse_gather_l0w_gradients_kernel<<<grid,block,0,ctx->stream>>>(pre_f32,ctx->sfnn_inverse_positions,
                     ctx->sfnn_inverse_offsets,gw->ptr,base,width,1,true);
             }
-            return check_kernel_launch("SFNN2 FT gradient gather");
+            return check_kernel_launch("SFNNv20 FT gradient gather");
         };
         if (gather(stm->ptr,first,first_f32) || gather(nstm->ptr,second,second_f32)) return -1;
         int virtual_blocks = 0;
-        if (block_count_1d(virtual_rows*width,256,&virtual_blocks,"SFNN2 FT virtual gradients")) return -1;
+        if (block_count_1d(virtual_rows*width,256,&virtual_blocks,"SFNNv20 FT virtual gradients")) return -1;
         const size_t factorized_rows = sfnn_cyf_extra_base(base) ? SFNN_HALFKA_HM2_BASE_INPUT_SIZE : base;
         sfnn2_ft_virtual_grad_kernel<<<virtual_blocks,256,0,ctx->stream>>>(gw->ptr,base,factorized_rows,virtual_rows,width,alpha);
-        return check_kernel_launch("SFNN2 FT virtual gradients");
+        return check_kernel_launch("SFNNv20 FT virtual gradients");
     }
     sfnn2_ft_reference_kernel<<<blocks,256,0,ctx->stream>>>(stm->ptr,nstm->ptr,weights->ptr,bias->ptr,
         upstream?upstream->ptr:nullptr,output->ptr,gw?gw->ptr:nullptr,gb?gb->ptr:nullptr,batch,active,rows,width,qat,base,virtual_rows,alpha,cache?reinterpret_cast<unsigned short*>(cache->ptr):nullptr,quant_ft?reinterpret_cast<const signed char*>(quant_ft->ptr):nullptr,
         upstream && half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr, nullptr, nullptr, nullptr, nullptr);
-    return check_kernel_launch("SFNN2 FT reference");
+    return check_kernel_launch("SFNNv20 FT reference");
 }
 
 __global__ void sfnn2_prepare_ft_kernel(const float* weights, signed char* out, size_t physical, size_t width,
@@ -607,13 +607,13 @@ __global__ void sfnn2_prepare_ft_kernel(const float* weights, signed char* out, 
 extern "C" int bulletou_sfnn2_prepare_ft(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
     BulletOuCudaCppF32Buffer* out, size_t physical, size_t virtual_rows, size_t width, float alpha, int fake) {
     if (!ctx || !physical || physical > 1000000 || virtual_rows > 1000000-physical || !width || width > 4096 ||
-        !isfinite(alpha) || alpha < 0.0f || validate_buffer(ctx,weights,(physical+virtual_rows)*width,"SFNN2 FT weights") ||
-        validate_buffer(ctx,out,(physical*width+3)/4,"SFNN2 quantized FT") || set_context_device(ctx))
-        return fail_message("invalid SFNN2 quantized FT shape");
+        !isfinite(alpha) || alpha < 0.0f || validate_buffer(ctx,weights,(physical+virtual_rows)*width,"SFNNv20 FT weights") ||
+        validate_buffer(ctx,out,(physical*width+3)/4,"SFNNv20 quantized FT") || set_context_device(ctx))
+        return fail_message("invalid SFNNv20 quantized FT shape");
     int blocks=0;
-    if (block_count_1d(physical*width,256,&blocks,"SFNN2 prepare FT")) return -1;
+    if (block_count_1d(physical*width,256,&blocks,"SFNNv20 prepare FT")) return -1;
     sfnn2_prepare_ft_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,reinterpret_cast<signed char*>(out->ptr),physical,width,virtual_rows,alpha,fake);
-    return check_kernel_launch("SFNN2 prepare FT");
+    return check_kernel_launch("SFNNv20 prepare FT");
 }
 
 __global__ void sfnn2_ft_clip_effective_kernel(float* weights, size_t base, size_t virtual_rows, size_t width, float alpha) {
@@ -632,12 +632,12 @@ extern "C" int bulletou_sfnn2_ft_clip_effective(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* weights, size_t base, size_t virtual_rows, size_t width, float alpha) {
     if (!ctx || !base || base > 1000000 || virtual_rows > 1000000 - base ||
         !width || width > 4096 || !isfinite(alpha) || alpha < 0.0f ||
-        validate_buffer(ctx,weights,(base+virtual_rows)*width,"SFNN2 FT clip") || set_context_device(ctx))
-        return fail_message("invalid SFNN2 FT clip arguments");
+        validate_buffer(ctx,weights,(base+virtual_rows)*width,"SFNNv20 FT clip") || set_context_device(ctx))
+        return fail_message("invalid SFNNv20 FT clip arguments");
     int blocks=0;
-    if (block_count_1d(base*width,256,&blocks,"SFNN2 FT clip")) return -1;
+    if (block_count_1d(base*width,256,&blocks,"SFNNv20 FT clip")) return -1;
     sfnn2_ft_clip_effective_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,base,virtual_rows,width,alpha);
-    return check_kernel_launch("SFNN2 FT clip");
+    return check_kernel_launch("SFNNv20 FT clip");
 }
 
 // Five 32-bit words: raw-bound count (u64), unrepresentable-after-rounding
@@ -673,14 +673,14 @@ extern "C" int bulletou_sfnn2_ft_range_stats(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* weights, BulletOuCudaCppF32Buffer* out,
     size_t base, size_t virtual_rows, size_t width, float alpha) {
     if (!ctx || !base || base>1000000 || virtual_rows>1000000-base || !width || width>4096 ||
-        !isfinite(alpha) || alpha<0.0f || validate_buffer(ctx,weights,(base+virtual_rows)*width,"SFNN2 FT weights") ||
-        validate_buffer(ctx,out,5,"SFNN2 FT range stats") || set_context_device(ctx))
-        return fail_message("invalid SFNN2 FT range stats arguments");
-    if (cudaMemsetAsync(out->ptr,0,5*sizeof(float),ctx->stream)!=cudaSuccess) return fail_message("SFNN2 FT range stats clear failed");
-    int blocks=0; if (block_count_1d(base*width,256,&blocks,"SFNN2 FT range stats")) return -1;
+        !isfinite(alpha) || alpha<0.0f || validate_buffer(ctx,weights,(base+virtual_rows)*width,"SFNNv20 FT weights") ||
+        validate_buffer(ctx,out,5,"SFNNv20 FT range stats") || set_context_device(ctx))
+        return fail_message("invalid SFNNv20 FT range stats arguments");
+    if (cudaMemsetAsync(out->ptr,0,5*sizeof(float),ctx->stream)!=cudaSuccess) return fail_message("SFNNv20 FT range stats clear failed");
+    int blocks=0; if (block_count_1d(base*width,256,&blocks,"SFNNv20 FT range stats")) return -1;
     sfnn2_ft_range_stats_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,
         reinterpret_cast<unsigned long long*>(out->ptr),reinterpret_cast<unsigned*>(out->ptr)+4,base,virtual_rows,width,alpha);
-    return check_kernel_launch("SFNN2 FT range stats");
+    return check_kernel_launch("SFNNv20 FT range stats");
 }
 
 __global__ void sfnn2_probe_kernel(const float* weights, size_t weight_count, const int* indices, float* out, size_t n) {
@@ -690,10 +690,10 @@ __global__ void sfnn2_probe_kernel(const float* weights, size_t weight_count, co
 
 extern "C" int bulletou_sfnn2_probe(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
     BulletOuCudaCppI32Buffer* indices, BulletOuCudaCppF32Buffer* output, size_t n) {
-    if (!ctx || !weights || !n || validate_i32_buffer(ctx,indices,n,"SFNN2 probe indices") ||
-        validate_buffer(ctx,output,n,"SFNN2 probe output") || set_context_device(ctx)) return -1;
+    if (!ctx || !weights || !n || validate_i32_buffer(ctx,indices,n,"SFNNv20 probe indices") ||
+        validate_buffer(ctx,output,n,"SFNNv20 probe output") || set_context_device(ctx)) return -1;
     int blocks=0;
-    if (block_count_1d(n,256,&blocks,"SFNN2 probe")) return -1;
+    if (block_count_1d(n,256,&blocks,"SFNNv20 probe")) return -1;
     sfnn2_probe_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,weights->len,indices->ptr,output->ptr,n);
-    return check_kernel_launch("SFNN2 probe");
+    return check_kernel_launch("SFNNv20 probe");
 }

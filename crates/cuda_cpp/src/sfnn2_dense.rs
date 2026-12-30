@@ -237,7 +237,7 @@ pub(crate) fn forward_backward_draw(
     rows: Option<&F32Buffer>, byte_rows: bool, draw: Option<&mut L1Draw<'_>>,
 ) -> Result<()> {
     if gradients.is_some() && shared.as_ref().is_some_and(|s| s.gradients.is_none()) {
-        return Err(CudaCppError::message("SFNN2 shared L1 gradients are required"));
+        return Err(CudaCppError::message("SFNNv20 shared L1 gradients are required"));
     }
     let ptr = |v: Option<&F32Buffer>| v.map_or(std::ptr::null_mut(), F32Buffer::as_ptr);
     // The CUDA entry point validates device ownership, lengths, and shape.

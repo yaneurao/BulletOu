@@ -19,11 +19,11 @@ __global__ void sfnn2_loss_sum_kernel(const float* samples, float* sum_out, floa
 
 extern "C" int bulletou_sfnn2_loss_sum(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* samples,
     BulletOuCudaCppF32Buffer* sum, BulletOuCudaCppF32Buffer* mean, size_t batch) {
-    if (!ctx || !batch || validate_buffer(ctx,samples,batch,"SFNN2 loss samples") ||
-        validate_buffer(ctx,sum,1,"SFNN2 loss sum") || validate_buffer(ctx,mean,1,"SFNN2 loss mean") ||
+    if (!ctx || !batch || validate_buffer(ctx,samples,batch,"SFNNv20 loss samples") ||
+        validate_buffer(ctx,sum,1,"SFNNv20 loss sum") || validate_buffer(ctx,mean,1,"SFNNv20 loss mean") ||
         set_context_device(ctx)) return -1;
     sfnn2_loss_sum_kernel<<<1,256,0,ctx->stream>>>(samples->ptr,sum->ptr,mean->ptr,batch);
-    return check_kernel_launch("SFNN2 loss sum");
+    return check_kernel_launch("SFNNv20 loss sum");
 }
 
 __device__ __forceinline__ float sfnn2_c(float x) { return fminf(127.0f/128.0f, fmaxf(0.0f, x)); }
@@ -776,30 +776,30 @@ extern "C" int bulletou_sfnn2_dense_reference(
     if (byte_rows && (!rows || rows != x || transposed || qat != 2))
         return fail_message("invalid packed QAT row layout");
     if (!ctx || !batch || batch > 16777216 || !inputs || inputs > 4096 || !stacks || stacks > 4096)
-        return fail_message("invalid SFNN2 reference shape");
-    if (rows && validate_buffer(ctx,rows,batch*inputs,"SFNN2 FT rows")) return -1;
-    if (!b2 || (b2->len != stacks*32 && b2->len != stacks*64)) return fail_message("invalid SFNN2 L2 width");
+        return fail_message("invalid SFNNv20 reference shape");
+    if (rows && validate_buffer(ctx,rows,batch*inputs,"SFNNv20 FT rows")) return -1;
+    if (!b2 || (b2->len != stacks*32 && b2->len != stacks*64)) return fail_message("invalid SFNNv20 L2 width");
     const size_t h2 = b2->len / stacks;
     const size_t cache_stride = 49 + 3*h2;
-    if (validate_buffer(ctx,x,batch*inputs,"SFNN2 x") || validate_i32_buffer(ctx,buckets,batch,"SFNN2 buckets") ||
-        validate_buffer(ctx,w1,stacks*16*inputs,"SFNN2 w1") || validate_buffer(ctx,b1,stacks*16,"SFNN2 b1") ||
-        validate_buffer(ctx,w2,stacks*32*h2,"SFNN2 w2") || validate_buffer(ctx,b2,stacks*h2,"SFNN2 b2") ||
-        validate_buffer(ctx,w3,stacks*(32+2*h2),"SFNN2 w3") || validate_buffer(ctx,b3,stacks,"SFNN2 b3") ||
-        validate_buffer(ctx,output,batch,"SFNN2 output") || set_context_device(ctx)) return -1;
-    if (cache && validate_buffer(ctx,cache,batch*cache_stride,"SFNN2 dense cache")) return -1;
-    if (quant_w1 && (!qat || validate_buffer(ctx,quant_w1,(stacks*16*inputs+3)/4,"SFNN2 quantized L1"))) return -1;
-    if (!!shared_w != !!shared_b || (shared_w && (validate_buffer(ctx,shared_w,16*inputs,"SFNN2 shared w1") || validate_buffer(ctx,shared_b,16,"SFNN2 shared b1")))) return -1;
+    if (validate_buffer(ctx,x,batch*inputs,"SFNNv20 x") || validate_i32_buffer(ctx,buckets,batch,"SFNNv20 buckets") ||
+        validate_buffer(ctx,w1,stacks*16*inputs,"SFNNv20 w1") || validate_buffer(ctx,b1,stacks*16,"SFNNv20 b1") ||
+        validate_buffer(ctx,w2,stacks*32*h2,"SFNNv20 w2") || validate_buffer(ctx,b2,stacks*h2,"SFNNv20 b2") ||
+        validate_buffer(ctx,w3,stacks*(32+2*h2),"SFNNv20 w3") || validate_buffer(ctx,b3,stacks,"SFNNv20 b3") ||
+        validate_buffer(ctx,output,batch,"SFNNv20 output") || set_context_device(ctx)) return -1;
+    if (cache && validate_buffer(ctx,cache,batch*cache_stride,"SFNNv20 dense cache")) return -1;
+    if (quant_w1 && (!qat || validate_buffer(ctx,quant_w1,(stacks*16*inputs+3)/4,"SFNNv20 quantized L1"))) return -1;
+    if (!!shared_w != !!shared_b || (shared_w && (validate_buffer(ctx,shared_w,16*inputs,"SFNNv20 shared w1") || validate_buffer(ctx,shared_b,16,"SFNNv20 shared b1")))) return -1;
     if (upstream) {
-        if (validate_buffer(ctx,upstream,batch,"SFNN2 upstream") || validate_buffer(ctx,gx,batch*inputs,"SFNN2 gx") ||
-            validate_buffer(ctx,gw1,stacks*16*inputs,"SFNN2 gw1") || validate_buffer(ctx,gb1,stacks*16,"SFNN2 gb1") ||
-            validate_buffer(ctx,gw2,stacks*32*h2,"SFNN2 gw2") || validate_buffer(ctx,gb2,stacks*h2,"SFNN2 gb2") ||
-            validate_buffer(ctx,gw3,stacks*(32+2*h2),"SFNN2 gw3") || validate_buffer(ctx,gb3,stacks,"SFNN2 gb3")) return -1;
+        if (validate_buffer(ctx,upstream,batch,"SFNNv20 upstream") || validate_buffer(ctx,gx,batch*inputs,"SFNNv20 gx") ||
+            validate_buffer(ctx,gw1,stacks*16*inputs,"SFNNv20 gw1") || validate_buffer(ctx,gb1,stacks*16,"SFNNv20 gb1") ||
+            validate_buffer(ctx,gw2,stacks*32*h2,"SFNNv20 gw2") || validate_buffer(ctx,gb2,stacks*h2,"SFNNv20 gb2") ||
+            validate_buffer(ctx,gw3,stacks*(32+2*h2),"SFNNv20 gw3") || validate_buffer(ctx,gb3,stacks,"SFNNv20 gb3")) return -1;
         for (auto* p : {gw1,gb1,gw2,gb2,gw3,gb3})
-            if (cudaMemsetAsync(p->ptr,0,p->len*sizeof(float),ctx->stream)!=cudaSuccess) return fail_message("SFNN2 gradient reset failed");
-        if (shared_w && (validate_buffer(ctx,gshared_w,16*inputs,"SFNN2 shared gw1") || validate_buffer(ctx,gshared_b,16,"SFNN2 shared gb1") || cudaMemsetAsync(gshared_w->ptr,0,gshared_w->len*sizeof(float),ctx->stream)!=cudaSuccess || cudaMemsetAsync(gshared_b->ptr,0,gshared_b->len*sizeof(float),ctx->stream)!=cudaSuccess)) return -1;
+            if (cudaMemsetAsync(p->ptr,0,p->len*sizeof(float),ctx->stream)!=cudaSuccess) return fail_message("SFNNv20 gradient reset failed");
+        if (shared_w && (validate_buffer(ctx,gshared_w,16*inputs,"SFNNv20 shared gw1") || validate_buffer(ctx,gshared_b,16,"SFNNv20 shared gb1") || cudaMemsetAsync(gshared_w->ptr,0,gshared_w->len*sizeof(float),ctx->stream)!=cudaSuccess || cudaMemsetAsync(gshared_b->ptr,0,gshared_b->len*sizeof(float),ctx->stream)!=cudaSuccess)) return -1;
     }
     int blocks=0;
-    if (block_count_1d(batch,128,&blocks,"SFNN2 dense reference")) return -1;
+    if (block_count_1d(batch,128,&blocks,"SFNNv20 dense reference")) return -1;
     const bool tiled_l1 = upstream && cache && (qat == 0 || qat == 2) && (transposed || rows) && !shared_w && !gshared_w &&
         inputs >= 128 && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
     const bool tiled_gx = tiled_l1 && (qat == 0 || quant_w1) && (batch+15)/16+stacks <= 65535 &&
@@ -812,33 +812,33 @@ extern "C" int bulletou_sfnn2_dense_reference(
     if (float_rows) {
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
         const size_t count = (batch+15)/16 + stacks;
-        if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*count,"SFNN2 FP32 tiles")) return -1;
+        if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*count,"SFNNv20 FP32 tiles")) return -1;
         if (cudaMemsetAsync(ctx->dense_qat_bucket_tiles,0xff,2*count*sizeof(int),ctx->stream)!=cudaSuccess)
-            return fail_message("SFNN2 FP32 tile reset failed");
+            return fail_message("SFNNv20 FP32 tile reset failed");
         dense_qat_make_bucket_tiles<<<1,1,0,ctx->stream>>>(ctx->sfnn_inverse_offsets,ctx->dense_qat_bucket_tiles,stacks);
         sfnn2_l1_float_rows<<<count,64,0,ctx->stream>>>(x->ptr,w1->ptr,b1->ptr,ctx->sfnn_inverse_offsets,
             ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,cache->ptr,inputs,cache_stride);
-        if (check_kernel_launch("SFNN2 FP32 L1 rows")) return -1;
+        if (check_kernel_launch("SFNNv20 FP32 L1 rows")) return -1;
     }
     const bool dot_rows = !upstream && rows && cache && (qat == 2 || (qat == 1 && !transposed && rows == x)) && quant_w1 && !shared_w &&
         inputs % 128 == 0 && batch <= 65536 && stacks <= 4096;
     if (dot_rows) {
         sfnn2_l1_dot_rows<<<(batch+7)/8,256,0,ctx->stream>>>(rows->ptr,buckets->ptr,
             reinterpret_cast<const int*>(quant_w1->ptr),b1->ptr,cache->ptr,batch,inputs,stacks,cache_stride,byte_rows);
-        if (check_kernel_launch("SFNN2 QAT dot rows")) return -1;
+        if (check_kernel_launch("SFNNv20 QAT dot rows")) return -1;
     }
     if (dot_rows && qat == 2) {
         if (ensure_f32_scratch(&ctx->sfnn2_l2_columns,&ctx->sfnn2_l2_columns_len,
-            stacks*h2*32,"SFNN2 QAT L2 columns")) return -1;
+            stacks*h2*32,"SFNNv20 QAT L2 columns")) return -1;
         sfnn2_prepare_l2_columns<<<stacks*h2/32,256,0,ctx->stream>>>(w2->ptr,ctx->sfnn2_l2_columns);
-        if (check_kernel_launch("SFNN2 prepare QAT L2 columns")) return -1;
+        if (check_kernel_launch("SFNNv20 prepare QAT L2 columns")) return -1;
         const auto launch = [&](auto units) {
             sfnn2_qat_forward_columns<decltype(units)::value><<<(batch+3)/4,128,0,ctx->stream>>>(
                 buckets->ptr,ctx->sfnn2_l2_columns,b2->ptr,w3->ptr,b3->ptr,output->ptr,cache->ptr,batch,stacks);
         };
         if (h2 == 64) launch(std::integral_constant<int,64>{});
         else launch(std::integral_constant<int,32>{});
-        if (check_kernel_launch("SFNN2 QAT forward columns")) return -1;
+        if (check_kernel_launch("SFNNv20 QAT forward columns")) return -1;
     }
 #define LAUNCH_SFNN2_DENSE(H) sfnn2_dense_reference_kernel<H><<<blocks,128,0,ctx->stream>>>(x->ptr,buckets->ptr,w1->ptr,b1->ptr,w2->ptr,b2->ptr, \
         w3->ptr,b3->ptr,upstream?upstream->ptr:nullptr,output->ptr,gx?gx->ptr:nullptr,gw1?gw1->ptr:nullptr, \
@@ -859,20 +859,20 @@ extern "C" int bulletou_sfnn2_dense_reference(
         else launch(std::integral_constant<int,32>{});
     } else if (h2 == 64) { LAUNCH_SFNN2_DENSE(64); } else { LAUNCH_SFNN2_DENSE(32); }
 #undef LAUNCH_SFNN2_DENSE
-    if (check_kernel_launch("SFNN2 dense reference")) return -1;
+    if (check_kernel_launch("SFNNv20 dense reference")) return -1;
     if (tiled_l1) {
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
         if (tiled_l2) {
             const dim3 l2_grid((h2+15)/16, stacks, 32);
             sfnn2_l2_grad_tiled<32><<<l2_grid,512,0,ctx->stream>>>(cache->ptr,ctx->sfnn_inverse_offsets,
                 ctx->sfnn_inverse_positions,gw2->ptr,h2,cache_stride);
-            if (check_kernel_launch("SFNN2 tiled L2 gradients")) return -1;
+            if (check_kernel_launch("SFNNv20 tiled L2 gradients")) return -1;
         }
         if (tiled_l3) {
             const dim3 l3_grid((32+2*h2+127)/128, stacks, 32);
             sfnn2_l3_grad_tiled<32><<<l3_grid,128,0,ctx->stream>>>(cache->ptr,upstream->ptr,ctx->sfnn_inverse_offsets,
                 ctx->sfnn_inverse_positions,gw3->ptr,h2,cache_stride);
-            if (check_kernel_launch("SFNN2 tiled L3 gradients")) return -1;
+            if (check_kernel_launch("SFNNv20 tiled L3 gradients")) return -1;
         }
         // Divide long reductions by average rows per bucket, independently
         // of the FT width, L2 width and the bucket scheme.
@@ -899,7 +899,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
         else
             sfnn2_l1_grad_tiled<1><<<grid,128,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,
                 ctx->sfnn_inverse_positions,gw1->ptr,batch,inputs,cache_stride,rows ? rows->ptr : nullptr,byte_rows);
-        if (check_kernel_launch("SFNN2 tiled L1 gradients")) return -1;
+        if (check_kernel_launch("SFNNv20 tiled L1 gradients")) return -1;
         if (tiled_gx) {
             if (draw && draw->defer_gx && batch <= 65536 && inputs <= 4096 &&
                 stacks <= 64 && 17*batch + 16*stacks*inputs <= batch*inputs) {
@@ -911,9 +911,9 @@ extern "C" int bulletou_sfnn2_dense_reference(
                 return check_kernel_launch("pack L1 input gradient factors");
             }
             const size_t max_tiles = (batch+15)/16 + stacks;
-            if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*max_tiles,"SFNN2 gx bucket tiles")) return -1;
+            if (ensure_i32_scratch(&ctx->dense_qat_bucket_tiles,&ctx->dense_qat_bucket_tiles_len,2*max_tiles,"SFNNv20 gx bucket tiles")) return -1;
             if (cudaMemsetAsync(ctx->dense_qat_bucket_tiles,0xff,2*max_tiles*sizeof(int),ctx->stream) != cudaSuccess)
-                return fail_message("SFNN2 gx bucket tiles reset failed");
+                return fail_message("SFNNv20 gx bucket tiles reset failed");
             // An unsupported deferred product must materialize all rows.
             // Only an explicit L1 draw may change which samples are kept.
             if (draw && !draw->defer_gx && batch <= 65536 && batch >= 128*stacks &&
@@ -937,7 +937,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
             const dim3 gx_grid(static_cast<unsigned>((inputs+127)/128),static_cast<unsigned>(max_tiles));
             sfnn2_l1_input_grad_tiled<<<gx_grid,256,0,ctx->stream>>>(w1->ptr,quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr,
                 cache->ptr,ctx->sfnn_inverse_offsets,ctx->sfnn_inverse_positions,ctx->dense_qat_bucket_tiles,gx->ptr,inputs,cache_stride);
-            return check_kernel_launch("SFNN2 tiled L1 input gradients");
+            return check_kernel_launch("SFNNv20 tiled L1 input gradients");
         }
         return 0;
     }
@@ -961,12 +961,12 @@ __global__ void sfnn2_transpose_ft_kernel(const float* in, float* out, size_t ba
 extern "C" int bulletou_sfnn2_transpose_ft(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* in, BulletOuCudaCppF32Buffer* out, size_t batch, size_t width) {
     if (!ctx || !batch || batch > 16777216 || !width || width > 4096)
-        return fail_message("invalid SFNN2 FT transpose shape");
-    if (validate_buffer(ctx,in,batch*width,"SFNN2 FT transpose input") ||
-        validate_buffer(ctx,out,batch*width,"SFNN2 FT transpose output") || set_context_device(ctx)) return -1;
+        return fail_message("invalid SFNNv20 FT transpose shape");
+    if (validate_buffer(ctx,in,batch*width,"SFNNv20 FT transpose input") ||
+        validate_buffer(ctx,out,batch*width,"SFNNv20 FT transpose output") || set_context_device(ctx)) return -1;
     const dim3 block(32,8), grid(((width+31)/32)*((batch+31)/32));
     sfnn2_transpose_ft_kernel<<<grid,block,0,ctx->stream>>>(in->ptr,out->ptr,batch,width);
-    return check_kernel_launch("SFNN2 FT transpose");
+    return check_kernel_launch("SFNNv20 FT transpose");
 }
 
 // Prepare the effective QAT weights once per update rather than once per position.
@@ -982,14 +982,14 @@ __global__ void sfnn2_prepare_l1_kernel(const float* w, const float* shared, sig
 
 extern "C" int bulletou_sfnn2_prepare_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* w,
     BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* out, size_t inputs, size_t stacks, int fake) {
-    if (!ctx || !inputs || inputs > 4096 || !stacks || stacks > 4096) return fail_message("invalid SFNN2 quantized L1 shape");
+    if (!ctx || !inputs || inputs > 4096 || !stacks || stacks > 4096) return fail_message("invalid SFNNv20 quantized L1 shape");
     const size_t count = stacks * 16 * inputs, shared_count = 16 * inputs;
-    if (validate_buffer(ctx,w,count,"SFNN2 L1 weights") || validate_buffer(ctx,out,(count+3)/4,"SFNN2 quantized L1") ||
-        (shared && validate_buffer(ctx,shared,shared_count,"SFNN2 shared L1")) || set_context_device(ctx)) return -1;
+    if (validate_buffer(ctx,w,count,"SFNNv20 L1 weights") || validate_buffer(ctx,out,(count+3)/4,"SFNNv20 quantized L1") ||
+        (shared && validate_buffer(ctx,shared,shared_count,"SFNNv20 shared L1")) || set_context_device(ctx)) return -1;
     int blocks=0;
-    if (block_count_1d(count,256,&blocks,"SFNN2 prepare L1")) return -1;
+    if (block_count_1d(count,256,&blocks,"SFNNv20 prepare L1")) return -1;
     sfnn2_prepare_l1_kernel<<<blocks,256,0,ctx->stream>>>(w->ptr,shared?shared->ptr:nullptr,reinterpret_cast<signed char*>(out->ptr),count,shared_count,fake);
-    return check_kernel_launch("SFNN2 prepare L1");
+    return check_kernel_launch("SFNNv20 prepare L1");
 }
 
 __global__ void sfnn2_l1_clip_shared_kernel(float* residual, const float* shared, size_t size, size_t shared_size) {
@@ -1003,12 +1003,12 @@ __global__ void sfnn2_l1_clip_shared_kernel(float* residual, const float* shared
 extern "C" int bulletou_sfnn2_l1_clip_shared(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* residual,
     BulletOuCudaCppF32Buffer* shared, size_t inputs, size_t stacks) {
     if (!ctx || !inputs || inputs>4096 || !stacks || stacks>4096 ||
-        validate_buffer(ctx,residual,stacks*16*inputs,"SFNN2 l1 residual") ||
-        validate_buffer(ctx,shared,16*inputs,"SFNN2 l1 shared") || set_context_device(ctx)) return -1;
+        validate_buffer(ctx,residual,stacks*16*inputs,"SFNNv20 l1 residual") ||
+        validate_buffer(ctx,shared,16*inputs,"SFNNv20 l1 shared") || set_context_device(ctx)) return -1;
     int blocks=0;
-    if (block_count_1d(stacks*16*inputs,256,&blocks,"SFNN2 l1 clip")) return -1;
+    if (block_count_1d(stacks*16*inputs,256,&blocks,"SFNNv20 l1 clip")) return -1;
     sfnn2_l1_clip_shared_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,stacks*16*inputs,16*inputs);
-    return check_kernel_launch("SFNN2 l1 clip");
+    return check_kernel_launch("SFNNv20 l1 clip");
 }
 
 // `pair` uses the ordinary SFNN layout: king axes, king/progress pairs,
@@ -1136,19 +1136,19 @@ extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaC
     BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* axis, BulletOuCudaCppF32Buffer* out,
     size_t stride, size_t stacks, int mode) {
     if (!ctx || !stride || (stacks != 8 && stacks != 16 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048) || mode < 0 || mode > 2)
-        return fail_message("invalid SFNN2 pair layout");
+        return fail_message("invalid SFNNv20 pair layout");
     const size_t axes = stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
-    if (validate_buffer(ctx,residual,stacks*stride,"SFNN2 pair residual") ||
-        validate_buffer(ctx,shared,stride,"SFNN2 pair shared") ||
-        validate_buffer(ctx,axis,axes*stride,"SFNN2 pair axes") ||
-        (mode == 0 && validate_buffer(ctx,out,stacks*stride,"SFNN2 pair output")) || set_context_device(ctx)) return -1;
+    if (validate_buffer(ctx,residual,stacks*stride,"SFNNv20 pair residual") ||
+        validate_buffer(ctx,shared,stride,"SFNNv20 pair shared") ||
+        validate_buffer(ctx,axis,axes*stride,"SFNNv20 pair axes") ||
+        (mode == 0 && validate_buffer(ctx,out,stacks*stride,"SFNNv20 pair output")) || set_context_device(ctx)) return -1;
     const size_t count = mode == 1 ? (axes+1)*stride : stacks*stride;
     int blocks=0;
-    if (block_count_1d(count,256,&blocks,"SFNN2 pair L1")) return -1;
+    if (block_count_1d(count,256,&blocks,"SFNNv20 pair L1")) return -1;
     if (mode == 1) sfnn2_pair_grad_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,axis->ptr,stride,stacks,axes);
     else sfnn2_pair_fold_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,axis->ptr,
         mode == 2 ? residual->ptr : out->ptr,stride,stacks,mode == 2);
-    return check_kernel_launch("SFNN2 pair L1");
+    return check_kernel_launch("SFNNv20 pair L1");
 }
 
 // The FT cache packs four unsigned activations per 32-bit word. Dense cache
@@ -1191,13 +1191,13 @@ extern "C" int bulletou_sfnn2_saturation_counts(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* ft, BulletOuCudaCppF32Buffer* dense,
     BulletOuCudaCppF32Buffer* out, size_t positions, size_t width, size_t h2) {
     if (!ctx || !positions || !width || width > 4096 || (width & 1) || positions > 16777216 || (h2 != 32 && h2 != 64))
-        return fail_message("invalid SFNN2 saturation shape");
-    if (validate_buffer(ctx, ft, positions * width / 2, "SFNN2 saturation FT") ||
-        validate_buffer(ctx, dense, positions * (49+3*h2), "SFNN2 saturation dense") ||
-        validate_buffer(ctx, out, 10, "SFNN2 saturation output") || set_context_device(ctx)) return -1;
+        return fail_message("invalid SFNNv20 saturation shape");
+    if (validate_buffer(ctx, ft, positions * width / 2, "SFNNv20 saturation FT") ||
+        validate_buffer(ctx, dense, positions * (49+3*h2), "SFNNv20 saturation dense") ||
+        validate_buffer(ctx, out, 10, "SFNNv20 saturation output") || set_context_device(ctx)) return -1;
     cudaError_t status = cudaMemsetAsync(out->ptr, 0, 5 * sizeof(unsigned long long), ctx->stream);
-    if (status != cudaSuccess) return fail("SFNN2 saturation clear", status);
+    if (status != cudaSuccess) return fail("SFNNv20 saturation clear", status);
     sfnn2_saturation_counts_kernel<<<256,256,0,ctx->stream>>>(reinterpret_cast<const unsigned*>(ft->ptr), dense->ptr,
         reinterpret_cast<unsigned long long*>(out->ptr), positions, width, h2);
-    return check_kernel_launch("SFNN2 saturation counts");
+    return check_kernel_launch("SFNNv20 saturation counts");
 }

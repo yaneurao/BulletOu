@@ -41,7 +41,7 @@ impl Shape {
             || self.stacks == 0
             || self.stacks > 4096
         {
-            return Err(invalid("invalid SFNN2 checkpoint shape"));
+            return Err(invalid("invalid SFNNv20 checkpoint shape"));
         }
         Ok([
             self.rows * self.width,
@@ -144,7 +144,7 @@ impl Checkpoint {
         let mut lengths = self.shape.lengths()?.to_vec();
         if self.snapshot.weights.get(5).is_some_and(|b| b.len() == self.shape.stacks * 64) {
             if self.snapshot.weights.len() != 12 || self.snapshot.ft_factorizer.is_some() {
-                return Err(invalid("unsupported SFNN2 64-unit checkpoint layout"));
+                return Err(invalid("unsupported SFNNv20 64-unit checkpoint layout"));
             }
             lengths[4] = self.shape.stacks * 32 * 64;
             lengths[5] = self.shape.stacks * 64;
@@ -154,7 +154,7 @@ impl Checkpoint {
             lengths.extend([16 * self.shape.width, 16]);
         }
         if self.snapshot.weights.len() == 12 {
-            let axes = match self.shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+            let axes = match self.shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(invalid("invalid SFNNv20 pair layout")) };
             lengths.extend([axes * 16 * self.shape.width, axes * 16]);
         }
         // Epoch zero is the production scheduler's independent warmup epoch.
@@ -166,7 +166,7 @@ impl Checkpoint {
             || !matches!(self.snapshot.weights.len(), 8 | 10 | 12)
             || self.snapshot.optimizer.len() != self.snapshot.weights.len()
         {
-            return Err(invalid("invalid SFNN2 checkpoint metadata"));
+            return Err(invalid("invalid SFNNv20 checkpoint metadata"));
         }
         if self.snapshot.ft_factorizer.is_some_and(|f| {
             f.base == 0
@@ -175,7 +175,7 @@ impl Checkpoint {
                 || !f.alpha.is_finite()
                 || f.alpha < 0.0
         }) {
-            return Err(invalid("invalid SFNN2 checkpoint FT factorizer"));
+            return Err(invalid("invalid SFNNv20 checkpoint FT factorizer"));
         }
         for (i, &n) in lengths.iter().enumerate() {
             let o = &self.snapshot.optimizer[i];
@@ -186,7 +186,7 @@ impl Checkpoint {
                 || o.slow_params.len() != n
                 || w.iter().chain(&o.momentum).chain(&o.velocity).chain(&o.slow_params).any(|v| !v.is_finite())
             {
-                return Err(invalid("invalid SFNN2 checkpoint tensor"));
+                return Err(invalid("invalid SFNNv20 checkpoint tensor"));
             }
         }
         Ok(())
@@ -202,7 +202,7 @@ impl Checkpoint {
             (false, 12) if self.snapshot.weights[5].len() == self.shape.stacks * 64 => MAGIC_PAIR_L1_H2_64,
             (false, 12) => MAGIC_PAIR_L1,
             (true, 12) => MAGIC_FT_PAIR_L1,
-            _ => return Err(invalid("invalid SFNN2 group count")),
+            _ => return Err(invalid("invalid SFNNv20 group count")),
         };
         w.write_all(magic)?;
         for v in [self.shape.batch, self.shape.active, self.shape.rows, self.shape.width, self.shape.stacks] {
@@ -231,7 +231,7 @@ impl Checkpoint {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
         if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1, MAGIC_PAIR_L1, MAGIC_FT_PAIR_L1, MAGIC_PAIR_L1_H2_64].contains(&&magic) {
-            return Err(invalid("invalid SFNN2 checkpoint magic"));
+            return Err(invalid("invalid SFNNv20 checkpoint magic"));
         }
         let mut dim = || -> io::Result<usize> {
             usize::try_from(get_u64(&mut r)?).map_err(|_| invalid("checkpoint dimension overflow"))
@@ -247,7 +247,7 @@ impl Checkpoint {
             lengths.extend([16 * shape.width, 16]);
         }
         if &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 || &magic == MAGIC_PAIR_L1_H2_64 {
-            let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(invalid("invalid SFNN2 pair layout")) };
+            let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(invalid("invalid SFNNv20 pair layout")) };
             lengths.extend([axes * 16 * shape.width, axes * 16]);
         }
         let epoch = get_u64(&mut r)?;
@@ -280,7 +280,7 @@ impl Checkpoint {
         let saved_checksum = get_u64(&mut r)?;
         let mut trailing = [0];
         if r.read(&mut trailing)? != 0 {
-            return Err(invalid("trailing SFNN2 checkpoint bytes"));
+            return Err(invalid("trailing SFNNv20 checkpoint bytes"));
         }
         let state = Self {
             shape,
@@ -292,7 +292,7 @@ impl Checkpoint {
         };
         state.validate()?;
         if state.checksum() != saved_checksum {
-            return Err(invalid("SFNN2 checkpoint checksum mismatch"));
+            return Err(invalid("SFNNv20 checkpoint checksum mismatch"));
         }
         Ok(state)
     }

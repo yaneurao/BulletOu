@@ -116,7 +116,7 @@ fn actual_teacher_cursor_resumes_same_next_batch() {
     assert_eq!(resumed.batch.buckets, expected.batch.buckets);
     assert_eq!(resumed.batch.targets, expected.batch.targets);
     assert_eq!(resumed.batch.weights, expected.batch.weights);
-    eprintln!("SFNN2 teacher cursor {cursor:?}: resumed next batch matches");
+    eprintln!("SFNNv20 teacher cursor {cursor:?}: resumed next batch matches");
 }
 
 fn train_actual_teacher(qat: bool, factorized: bool, stockfish_init: bool) {
@@ -239,7 +239,7 @@ fn train_actual_teacher(qat: bool, factorized: bool, stockfish_init: bool) {
         losses.push(runner.step_with_qat(&ctx, b, p, ScalarLossKind::BceWithLogits, 1.0, qat).unwrap().mean);
     }
     eprintln!(
-        "SFNN2 real teacher reference: qat={} factorized={} positions={} buckets={:?} loss={:?}",
+        "SFNNv20 real teacher reference: qat={} factorized={} positions={} buckets={:?} loss={:?}",
         qat, factorized, batch.layout.batch_size, batch.buckets, losses
     );
     assert!(losses.iter().all(|v| v.is_finite()));
@@ -299,7 +299,7 @@ fn train_actual_teacher(qat: bool, factorized: bool, stockfish_init: bool) {
         assert!((uninterrupted.mean - resumed.mean).abs() < 1e-7);
         let got = runner.forward(&ctx, as_batch(&resumed_batch), true).unwrap();
         assert_eq!(got, expected);
-        eprintln!("SFNN2 full reference checkpoint: next teacher batch and output match after resume");
+        eprintln!("SFNNv20 full reference checkpoint: next teacher batch and output match after resume");
     }
     if qat {
         use bulletou_lib::{sfnn2_file, sfnn2_reference};

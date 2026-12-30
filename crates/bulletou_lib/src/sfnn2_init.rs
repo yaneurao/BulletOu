@@ -43,7 +43,7 @@ impl InitialModel {
 
     pub fn new_with_partial_threat_h2(shape: Shape, layout: crate::sfnn2_threat::PackedLayout,
         seed: u64, h2: usize) -> Result<Self, &'static str> {
-        if !matches!(h2, 32 | 64) { return Err("invalid SFNN2 L2 width"); }
+        if !matches!(h2, 32 | 64) { return Err("invalid SFNNv20 L2 width"); }
         if layout != crate::sfnn2_threat::PackedLayout::new(layout.width, layout.threat_width,
             layout.piece_rows, layout.ek_rows, layout.shared_piece_rows, layout.threat_factorizer)? {
             return Err("invalid partial Threat initialization layout");
@@ -93,7 +93,7 @@ impl InitialModel {
             || shape.stacks == 0
             || shape.stacks > 4096
         {
-            return Err("invalid SFNN2 initialization shape");
+            return Err("invalid SFNNv20 initialization shape");
         }
         let mut rng = Random(seed);
         let ft_limit = 1.0 / (shape.physical_rows as f32).sqrt();

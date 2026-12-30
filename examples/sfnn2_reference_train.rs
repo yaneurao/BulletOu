@@ -48,7 +48,7 @@ impl ReferenceArch {
                 Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304,Self::Cyf1536H64K4] {
                 if canonical.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
             }
-            Err(format!("unsupported SFNN2 reference arch: {s}"))
+            Err(format!("unsupported SFNNv20 reference arch: {s}"))
         }
     }
     fn width(self) -> usize {
@@ -82,14 +82,14 @@ impl ReferenceArch {
         if self.is_k4() { 16 } else if self == Self::HalfkaK8Hand4 { 2048 } else if self.is_cyf() { 8 } else if self.is_k8() { 512 } else if self.is_k5() { 200 } else { 72 }
     }
     fn layerstack(self) -> Result<LayerStackMode, String> {
-        parse_sfnn_layerstack_spec(if self.is_k4() { "k4k4" } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNN2")
+        parse_sfnn_layerstack_spec(if self.is_k4() { "k4k4" } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNNv20")
     }
 }
 
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "bulletou sfnn2-reference",
-    about = "Run SFNN2 reference steps with optional validation and reference checkpoint"
+    about = "Run SFNNv20 reference steps with optional validation and reference checkpoint"
 )]
 pub(super) struct ReferenceArgs {
     #[arg(long)]
@@ -278,7 +278,7 @@ fn make_sfnn2_runner(
             || state.shape.stacks != arch.stacks() || state.snapshot.weights.len() != if pair { 12 } else { 10 }
             || state.snapshot.ft_factorizer != Some(factorizer)
         {
-            return Err("SFNN2 checkpoint architecture, factorizer or batch layout differs".into());
+            return Err("SFNNv20 checkpoint architecture, factorizer or batch layout differs".into());
         }
         &state.snapshot.weights
     } else {
@@ -480,7 +480,7 @@ impl GlobalCycle {
 
 fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdateParams, String> {
     if !args.optimizer_weight_decay.is_finite() || args.optimizer_weight_decay < 0.0 {
-        return Err("SFNN2 RAdam weight decay must be finite and non-negative".into());
+        return Err("SFNNv20 RAdam weight decay must be finite and non-negative".into());
     }
     let defaults = RAdamUpdateParams::default();
     let params = RAdamUpdateParams {
@@ -490,7 +490,7 @@ fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdate
         epsilon: args.optimizer_epsilon.unwrap_or(defaults.epsilon),
         ..defaults
     };
-    params.validate().map_err(|e| format!("SFNN2 RAdam settings: {e}"))?;
+    params.validate().map_err(|e| format!("SFNNv20 RAdam settings: {e}"))?;
     Ok(params)
 }
 
@@ -513,21 +513,21 @@ fn sfnn2_pair_setting(args: &Args) -> Result<bool, String> {
                 let epoch: usize = key[5..].parse().unwrap();
                 let scheduled: SfnnFactorizerSpec = value.as_str().unwrap().parse()?;
                 if epoch <= args.max_epochs.unwrap_or(usize::MAX) && scheduled != spec {
-                    return Err("SFNN2 L1 factorizer changes during training are not supported yet".into());
+                    return Err("SFNNv20 L1 factorizer changes during training are not supported yet".into());
                 }
             }
         }
     }
     if spec == SfnnFactorizerSpec::PAIR { Ok(true) }
     else if spec == SfnnFactorizerSpec::SHARED { Ok(false) }
-    else { Err("SFNN2 supports L1 shared or pair factorizer only".into()) }
+    else { Err("SFNNv20 supports L1 shared or pair factorizer only".into()) }
 }
 
 fn validate_sfnn2_factorizer_settings(args: &Args) -> Result<(), String> {
     if args.sfnn_factorized == Some(false)
         || args.sfnn_factorizer_alpha.is_some_and(|alpha| !alpha.is_default())
         || args.sfnn_factorizer_residual_decay != 0.0 || args.sfnn_bucket_counts.is_some() {
-        return Err("SFNN2 requires L1 shared or pair factorizer with coefficient 1 and no bucket-count gates".into());
+        return Err("SFNNv20 requires L1 shared or pair factorizer with coefficient 1 and no bucket-count gates".into());
     }
     sfnn2_pair_setting(args)?;
     Ok(())
@@ -564,7 +564,7 @@ fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
         match name {
             "stockfish-2026" => return Ok(ReferenceLoss::Stockfish2026),
             "wrm" => (),
-            _ => return Err(format!("unsupported SFNN2 loss: {name}")),
+            _ => return Err(format!("unsupported SFNNv20 loss: {name}")),
         }
     } else if !args.loss_bce_with_logits {
         if args.bce_error_weight_k != 0.0 { return Err("BCE error weighting requires BCE".into()); }
@@ -575,12 +575,12 @@ fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
     }
     let target = bulletou_lib::value::WinRateModelTargetParams::with_epsilon(
         args.wrm_target_offset, args.wrm_target_scaling, args.wrm_target_epsilon)
-        .ok_or("invalid SFNN2 teacher target parameters")?;
+        .ok_or("invalid SFNNv20 teacher target parameters")?;
     let output_inv_scale = args.wrm_nnue2score / args.wrm_in_scaling;
     if !args.wrm_nnue2score.is_finite() || args.wrm_nnue2score <= 0.0
         || !args.wrm_in_scaling.is_finite() || args.wrm_in_scaling <= 0.0
         || !output_inv_scale.is_finite() || output_inv_scale <= 0.0 {
-        return Err("invalid SFNN2 output scaling".into());
+        return Err("invalid SFNNv20 output scaling".into());
     }
     if args.loss.as_deref() == Some("wrm") {
         let offset = args.wrm_in_offset / args.wrm_in_scaling;
@@ -595,14 +595,14 @@ fn scheduled_loss(args: &Args) -> Result<ReferenceLoss, String> {
 
 fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), String> {
     validate_sfnn2_factorizer_settings(args)?;
-    let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
-    at.validate_arch_flags().map_err(|e| format!("SFNN2 epoch {epoch}: {e}"))?;
+    let at = args_at_epoch(args, epoch).map_err(|e| format!("SFNNv20 epoch {epoch}: {e}"))?;
+    at.validate_arch_flags().map_err(|e| format!("SFNNv20 epoch {epoch}: {e}"))?;
     if !at.warmup_start_lr.is_finite() || at.warmup_start_lr < 0.0
         || (at.warmup && at.warmup_start_lr > at.lr) {
-        return Err(format!("SFNN2 epoch {epoch}: warmup_start_lr must be finite, nonnegative and no greater than lr during warmup"));
+        return Err(format!("SFNNv20 epoch {epoch}: warmup_start_lr must be finite, nonnegative and no greater than lr during warmup"));
     }
     if at.warmup && at.warmup_sb > 0 {
-        return Err("SFNN2 cannot combine warmup epochs with independent warmup_sb".into());
+        return Err("SFNNv20 cannot combine warmup epochs with independent warmup_sb".into());
     }
     if at.sfnn_norm_loss_strength != 0.0 && (at.optimizer != OptimizerKind::Ranger
         || !at.sfnn_norm_loss_strength.is_finite() || at.sfnn_norm_loss_strength < 0.0) {
@@ -619,7 +619,7 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
         || at.sfnn_ft_saturation_penalty != 0.0 || at.sfnn_update_scope != SfnnUpdateScopeArg::All
         || at.sfnn_bn_ft || at.sfnn_bn_l1 || at.sfnn_bn_l2 || at.sfnn_bn_qat
         || at.sfnn_l1_center || at.sfnn_l2_l3_center;
-    if incompatible { return Err(format!("unsupported SFNN2 scheduled settings at epoch {epoch}")); }
+    if incompatible { return Err(format!("unsupported SFNNv20 scheduled settings at epoch {epoch}")); }
     scheduled_radam_params(&at, 1, at.lr)?;
     scheduled_loss(&at)?;
     Ok(())
@@ -628,7 +628,7 @@ fn check_scheduled_epoch_settings(args: &Args, epoch: usize) -> Result<(), Strin
 fn clip_scheduled_epoch_end(args: &Args, epoch: usize, superbatch: usize,
     runner: &sfnn2_runner::Runner, ctx: &Context) -> Result<(), String> {
     if args.sfnn2_ft_clip_interval == 0 && superbatch == configured_epoch_superbatches(args, epoch) {
-        runner.clip_ft(ctx).map_err(|e| format!("SFNN2 epoch-end FT clip: {e}"))?;
+        runner.clip_ft(ctx).map_err(|e| format!("SFNNv20 epoch-end FT clip: {e}"))?;
     }
     Ok(())
 }
@@ -639,7 +639,7 @@ fn periodic_ft_clip_due(interval: u64, global_step: u64) -> bool {
 
 fn validate_sfnn2_prefetch(format: DataFormat, queue_depth: usize) -> Result<(), String> {
     if queue_depth > 1 && !matches!(format, DataFormat::Hcpe | DataFormat::Psv) {
-        return Err("SFNN2 scheduled prefetch with compressed teachers is not validated for exact resume; set batch_queue_size to 1".into());
+        return Err("SFNNv20 scheduled prefetch with compressed teachers is not validated for exact resume; set batch_queue_size to 1".into());
     }
     Ok(())
 }
@@ -669,7 +669,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         let value = item.to_string_lossy();
         if let Some(flag) = value.strip_prefix("--") {
             let name = flag.split('=').next().unwrap_or(flag);
-            if !ALLOWED.contains(&name) { return Err(format!("SFNN2 does not support option --{name} yet")); }
+            if !ALLOWED.contains(&name) { return Err(format!("SFNNv20 does not support option --{name} yet")); }
             if name == "loss-pow-exp" && args.loss.as_deref() != Some("wrm") {
                 return Err("SFNNv20 loss_pow_exp requires loss=wrm".into());
             }
@@ -683,7 +683,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         for key in value.as_object().ok_or("settings must be an object")?.keys() {
             let name = key.replace('_', "-");
-            if !ALLOWED.contains(&name.as_str()) { return Err(format!("SFNN2 does not support setting {key} yet")); }
+            if !ALLOWED.contains(&name.as_str()) { return Err(format!("SFNNv20 does not support setting {key} yet")); }
             if name == "loss-pow-exp" && args.loss.as_deref() != Some("wrm") {
                 return Err("SFNNv20 loss_pow_exp requires loss=wrm".into());
             }
@@ -698,13 +698,13 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
             "threat_lr_mult", "ft_grad_keep", "ft_update_interval", "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult", "bce_error_weight_k",
             "all_optim", "sfnn_ft_fp16", "sfnn_ft_fp16_grad", "sfnn_ft_fp16_act", "sfnn_ft_fp16_moments", "sfnn_l1_factorizer"];
         if let Some(name) = settings.keys().find(|key| !EPOCH_ALLOWED.contains(&key.as_str())) {
-            return Err(format!("SFNN2 does not support epoch schedule {name} yet"));
+            return Err(format!("SFNNv20 does not support epoch schedule {name} yet"));
         }
     }
     if args.backend != BackendKind::CudaCpp || !matches!(args.optimizer, OptimizerKind::Ranger | OptimizerKind::RAdam | OptimizerKind::AdamW)
         || (!args.loss_bce_with_logits && !matches!(args.loss.as_deref(), Some("stockfish-2026" | "wrm"))) || args.lambda != 1.0 || args.lr_schedule == LrScheduleKind::Plateau
         || args.superbatches.is_none() || args.max_epochs.is_none() {
-        return Err("SFNN2 requires cuda-cpp, Ranger, RAdam or AdamW, BCE, wrm or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
+        return Err("SFNNv20 requires cuda-cpp, Ranger, RAdam or AdamW, BCE, wrm or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
     }
     GlobalCycle::from_args(args)?;
     Ok(())
@@ -714,19 +714,19 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
     validate_cli_options(args, raw)?;
     let mut args = args.clone();
     if args.resume.is_none() { args.resume = Some(false); }
-    let arch = args.train_arch().ok_or("SFNN2 architecture missing")?.cli_name();
+    let arch = args.train_arch().ok_or("SFNNv20 architecture missing")?.cli_name();
     let k4 = ReferenceArch::parse(&arch)?.is_k4();
     let identity = ReferenceArgs {
         arch,
         teacher: args.teacher.clone(), progress_bin: if k4 {
             PathBuf::new()
-        } else { args.sfnn_progress_bin.clone().ok_or("SFNN2 requires sfnn_progress_bin")? },
+        } else { args.sfnn_progress_bin.clone().ok_or("SFNNv20 requires sfnn_progress_bin")? },
         steps: 1, batch_size: effective_batch_size(&args), lr: args.lr, device: args.cuda_cpp_device, seed: 1,
         score_drop_abs: args.score_drop_abs, validation_score_drop_abs: args.validation_score_drop_abs, checkpoint_out: None, nn_bin_out: None, resume_from: None,
         test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
         trace_updates: false,
     };
-    eprintln!("  SFNN2: {}, Stockfish-style fake quantization, {} L1 factorizer; qvalid uses integer inference",
+    eprintln!("  SFNNv20: {}, Stockfish-style fake quantization, {} L1 factorizer; qvalid uses integer inference",
         args.optimizer.cli_name(), if sfnn2_pair_setting(&args)? { "pair" } else { "shared" });
     run_scheduled_batches(&args, &identity)?;
     Ok(())
@@ -750,16 +750,16 @@ fn restored_superbatches(dir: &Path, steps: u64, local: u64, fallback: impl FnOn
             // Legacy saves have one optimizer step per batch. This recovers
             // the exact count for fixed-size SBs, including a short last epoch.
             let batches = std::fs::read_to_string(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH))
-                .map_err(|e| format!("missing SFNN2 superbatch length: {e}"))?
+                .map_err(|e| format!("missing SFNNv20 superbatch length: {e}"))?
                 .trim().parse::<u64>().map_err(|e| e.to_string())?;
-            if batches == 0 { return Err("zero SFNN2 superbatch length".into()); }
+            if batches == 0 { return Err("zero SFNNv20 superbatch length".into()); }
             if steps % batches == 0 && steps / batches >= local { steps / batches }
             else { fallback() }
         }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     if count < local || count > steps {
-        return Err(format!("invalid SFNN2 completed superbatches {count} at local sb {local}, update {steps}"));
+        return Err(format!("invalid SFNNv20 completed superbatches {count} at local sb {local}, update {steps}"));
     }
     Ok(count)
 }
@@ -823,7 +823,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     }
     if let Some((width, factorizer)) = packed_layout {
         let export = if width == arch.width() { "full-width nn.bin" } else { "partial-width nn.bin requires engine support" };
-        eprintln!("  SFNN2 Threat: width={width}/{} factorizer={} ({export})", arch.width(), factorizer);
+        eprintln!("  SFNNv20 Threat: width={width}/{} factorizer={} ({export})", arch.width(), factorizer);
     }
     validate_sfnn2_factorizer_settings(args)?;
     if args.resume.is_none() || args.cuda_cpp_train_steps.is_some()
@@ -835,22 +835,22 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         || identity_args.batch_size == 0 || identity_args.batch_size > 65_536 || args.score_drop_abs != identity_args.score_drop_abs
         || args.train_arch().is_none_or(|a| !a.cli_name().eq_ignore_ascii_case(&identity_args.arch))
     {
-        return Err("unsupported SFNN2 scheduled test settings".into());
+        return Err("unsupported SFNNv20 scheduled test settings".into());
     }
     let output = args.output_dir();
     ensure_no_unusable_checkpoint_payloads(&output).map_err(|e| e.to_string())?;
     let previous = if args.resume == Some(true) {
-        Some(latest_complete_checkpoint_dir_raw(&output).ok_or("SFNN2 resume checkpoint not found")?)
+        Some(latest_complete_checkpoint_dir_raw(&output).ok_or("SFNNv20 resume checkpoint not found")?)
     } else {
         if latest_complete_checkpoint_dir_raw(&output).is_some() || output.join(SUMMARY_LEARN_LOG_NAME).exists() {
-            return Err("SFNN2 fresh run refuses existing checkpoints or summary".into());
+            return Err("SFNNv20 fresh run refuses existing checkpoints or summary".into());
         }
         None
     };
     let saved_teacher_name = previous.as_ref().map(|path| {
         let epoch = path.file_name().and_then(|v| v.to_str())
             .and_then(parse_checkpoint_dir_name).map(|(epoch, _)| epoch)
-            .ok_or("invalid SFNN2 checkpoint directory name")?;
+            .ok_or("invalid SFNNv20 checkpoint directory name")?;
         Ok::<_, String>(args_at_epoch(args, epoch)?.teacher)
     }).transpose()?;
     let (mut restored, mut packed_restored) = if let Some(path) = previous.as_ref() {
@@ -862,7 +862,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             Err(e) => return Err(format!("{}: {e}", optimizer_path.display())),
         };
         if saved_optimizer != args.optimizer.cli_name() {
-            return Err(format!("SFNN2 checkpoint optimizer is {saved_optimizer}, requested {}; changing optimizer on resume is not supported", args.optimizer.cli_name()));
+            return Err(format!("SFNNv20 checkpoint optimizer is {saved_optimizer}, requested {}; changing optimizer on resume is not supported", args.optimizer.cli_name()));
         }
         let loss_path = path.join("sfnn2-loss.txt");
         let saved_loss = match std::fs::read_to_string(&loss_path) {
@@ -872,7 +872,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         };
         let requested_loss = args.loss.as_deref().unwrap_or("bce");
         if saved_loss != requested_loss {
-            return Err(format!("SFNN2 checkpoint loss is {saved_loss}, requested {requested_loss}; changing loss on resume is not supported"));
+            return Err(format!("SFNNv20 checkpoint loss is {saved_loss}, requested {requested_loss}; changing loss on resume is not supported"));
         }
         let mut checkpoint_identity = identity_args.clone();
         checkpoint_identity.teacher = saved_teacher_name.as_ref().unwrap().clone();
@@ -888,10 +888,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let schedule = cuda_cpp_run_schedule(args)?;
     validate_teacher_shuffle_buffer(args, schedule.batches_per_superbatch)?;
     if effective_teacher_shuffle_buffer_batches(args, schedule.batches_per_superbatch)? != 0 {
-        return Err("SFNN2 scheduled training does not support teacher shuffle with checkpoint resume yet; set teacher_shuffle_buffer_sbs to 0".into());
+        return Err("SFNNv20 scheduled training does not support teacher shuffle with checkpoint resume yet; set teacher_shuffle_buffer_sbs to 0".into());
     }
     if schedule.chunks.iter().any(|c| c.batches_per_update != 1) {
-        return Err("SFNN2 scheduled test requires one batch per update".into());
+        return Err("SFNNv20 scheduled test requires one batch per update".into());
     }
     let mut checked_epoch = None;
     for chunk in &schedule.chunks {
@@ -901,11 +901,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         }
     }
     if args.test_teacher.is_none() && schedule.chunks.iter().any(|c| c.run_validation || c.run_quantized_validation) {
-        return Err("SFNN2 validation teacher missing".into());
+        return Err("SFNNv20 validation teacher missing".into());
     }
     if schedule.prior_positions % identity_args.batch_size != 0
         || u64::try_from(schedule.prior_positions / identity_args.batch_size).ok() != Some(prior_steps) {
-        return Err("SFNN2 schedule and checkpoint optimizer step disagree".into());
+        return Err("SFNNv20 schedule and checkpoint optimizer step disagree".into());
     }
     if schedule.total_steps == 0 { return Ok(Vec::new()); }
     let queue_depth = cuda_cpp_effective_batch_queue_size(args);
@@ -943,16 +943,16 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     let loss_config = scheduled_loss(args)?;
     let layerstack = arch.layerstack()?;
     let validation_positions = if let Some(path) = &args.test_teacher {
-        let path = path.to_str().ok_or("SFNN2 validation path is not valid UTF-8")?;
+        let path = path.to_str().ok_or("SFNNv20 validation path is not valid UTF-8")?;
         let mut positions = match args.test_positions.and_then(ValidationPositionCount::limit) {
             None => read_all_teacher_positions(path),
             Some(n) => match args.test_sample {
                 TestSampleMode::Random => read_random_teacher_positions(path, n, args.test_seed),
                 TestSampleMode::Sequential => read_teacher_positions_prefix(path, n),
             },
-        }.map_err(|e| format!("SFNN2 validation teacher: {e}"))?;
+        }.map_err(|e| format!("SFNNv20 validation teacher: {e}"))?;
         filter_validation_scores(&mut positions, args.validation_score_drop_abs);
-        if positions.is_empty() { return Err("SFNN2 validation teacher has no positions".into()); }
+        if positions.is_empty() { return Err("SFNNv20 validation teacher has no positions".into()); }
         Some(positions)
     } else { None };
     // One validation set, architecture and progress table for the entire run.
@@ -985,7 +985,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     if let Some(state) = restored.as_ref() {
         let _lock = lock_summary_for_update(&output).map_err(|e| format!("summary lock: {e}"))?;
         truncate_summary_log_after_checkpoint(&output, (state.epoch as usize, state.superbatch as usize))
-            .map_err(|e| format!("SFNN2 summary rollback: {e}"))?;
+            .map_err(|e| format!("SFNNv20 summary rollback: {e}"))?;
     }
     let mut runner = None;
     let mut losses = Vec::new();
@@ -1024,21 +1024,21 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         // A later teacher may have been moved or replaced while earlier epochs ran.
         // Fail before consuming it, rather than at the first checkpoint afterwards.
         if *identity != input_identity(segment_args)? {
-            return Err("SFNN2 teacher changed after schedule preparation".into());
+            return Err("SFNNv20 teacher changed after schedule preparation".into());
         }
         let saved_position = if *segment_start == 0
             && saved_teacher_name.as_deref() == Some(segment_args.teacher.as_str())
         {
-            let (saved, pos) = saved_cursor.as_ref().ok_or("missing SFNN2 resume cursor")?;
+            let (saved, pos) = saved_cursor.as_ref().ok_or("missing SFNNv20 resume cursor")?;
             if saved != identity {
-                return Err("SFNN2 teacher changed while restoring cursor".into());
+                return Err("SFNNv20 teacher changed while restoring cursor".into());
             }
             Some(*pos)
         } else { None };
         let mut config = base_config.clone();
         config.teacher = &segment_args.teacher;
-        config.batch_index = usize::try_from(prior_steps).map_err(|_| "SFNN2 batch index overflow")?
-            .checked_add(*segment_start).ok_or("SFNN2 batch index overflow")?;
+        config.batch_index = usize::try_from(prior_steps).map_err(|_| "SFNNv20 batch index overflow")?
+            .checked_add(*segment_start).ok_or("SFNNv20 batch index overflow")?;
         config.dataloader_resume_pos = Some(saved_position.unwrap_or(
             bulletou_lib::value::TeacherDataloaderPos { byte_offset: 0, plies: 0 }));
         eprintln!("  [teacher] {}: {}", if saved_position.is_some() { "resume" } else { "start" }, segment_args.teacher);
@@ -1061,7 +1061,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             });
         }
         let step = losses.len() + usize::from(pending_loss) + 1;
-        let position = schedule.progress_for_step(step).ok_or("SFNN2 schedule position missing")?;
+        let position = schedule.progress_for_step(step).ok_or("SFNNv20 schedule position missing")?;
         if cached_epoch_args.as_ref().is_none_or(|(epoch, _)| *epoch != position.epoch) {
             let at = args_at_epoch(args, position.epoch)?;
             let r = runner.as_ref().unwrap();
@@ -1072,15 +1072,15 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                     eprintln!("  FT sampling uses L1 input gradient norms for both weights and bias");
                 }
                 r.set_ft_gradient_sampling(&ctx, at.ft_grad_keep, at.teacher_shuffle_seed).map_err(|e| e.to_string())?;
-                eprintln!("  SFNN2 FT gradient sampling: keep={} seed={}", at.ft_grad_keep, at.teacher_shuffle_seed);
+                eprintln!("  SFNNv20 FT gradient sampling: keep={} seed={}", at.ft_grad_keep, at.teacher_shuffle_seed);
             }
-            if at.ft_update_interval > 1 { eprintln!("  SFNN2 FT update interval={}", at.ft_update_interval); }
+            if at.ft_update_interval > 1 { eprintln!("  SFNNv20 FT update interval={}", at.ft_update_interval); }
             r.set_ft_half_moments(&ctx, at.sfnn_ft_fp16_moments).map_err(|e| e.to_string())?;
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
-            eprintln!("  SFNN2 epoch {}: exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
+            eprintln!("  SFNNv20 epoch {}: exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
                 position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
-            eprintln!("  SFNN2 FT LR multipliers: bucket={} threat={} shared=1 bias=1", at.ft_bucket_lr_mult, at.threat_lr_mult);
-            eprintln!("  SFNN2 weight decay: ft={} virtual_ft={} dense={} factorized={} bias=0", at.ft_weight_decay, at.virtual_ft_weight_decay, at.dense_weight_decay, at.factorized_weight_decay);
+            eprintln!("  SFNNv20 FT LR multipliers: bucket={} threat={} shared=1 bias=1", at.ft_bucket_lr_mult, at.threat_lr_mult);
+            eprintln!("  SFNNv20 weight decay: ft={} virtual_ft={} dense={} factorized={} bias=0", at.ft_weight_decay, at.virtual_ft_weight_decay, at.dense_weight_decay, at.factorized_weight_decay);
             cached_epoch_args = Some((position.epoch, at));
         }
         let epoch_args = &cached_epoch_args.as_ref().unwrap().1;
@@ -1123,7 +1123,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         // The producer validates each emitted feature, fills trailing padding
         // with -1 and may retain just the packed representation.
         if b.stm.is_empty() && packed24.is_none() {
-            return Err("missing SFNN2 sparse training inputs".into());
+            return Err("missing SFNNv20 sparse training inputs".into());
         }
         let input = sfnn2_runner::Batch {
             stm: &b.stm, nstm: &b.nstm, buckets: &b.buckets, targets: &b.targets, entry_weights: &b.weights,
@@ -1182,7 +1182,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             let before_fake = sample.map(|p| validate_fake_sample(r, &ctx, identity_args.batch_size, model_active,
                 layerstack, arch.feature(), p, config.hard_progress_params.as_ref(), loss_config)).transpose()?;
             let clip_started=std::time::Instant::now();
-            r.clip_ft(&ctx).map_err(|e| format!("SFNN2 periodic FT clip: {e}"))?;
+            r.clip_ft(&ctx).map_err(|e| format!("SFNNv20 periodic FT clip: {e}"))?;
             ctx.synchronize().map_err(|e| e.to_string())?;
             train_elapsed += clip_started.elapsed();
             if let Some(before) = before {
@@ -1204,7 +1204,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             }
         }
         for loss in previous.into_iter().chain(current) {
-            if !loss.is_finite() { return Err("non-finite SFNN2 scheduled loss".into()); }
+            if !loss.is_finite() { return Err("non-finite SFNNv20 scheduled loss".into()); }
             losses.push(loss);
         }
         if position.batch_in_superbatch == position.batches_per_superbatch {
@@ -1244,7 +1244,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             };
             let validate = chunk.run_validation || chunk.run_quantized_validation;
             let mut evaluate = || -> Result<ReferenceValidation, String> {
-                let positions = validation_positions.as_deref().ok_or("SFNN2 validation teacher missing")?;
+                let positions = validation_positions.as_deref().ok_or("SFNNv20 validation teacher missing")?;
                 if args.verbose {
                     validate_reference(r, &ctx, identity_args.batch_size, model_active,
                         layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config, true)
@@ -1253,11 +1253,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                         layerstack, arch.feature(), positions, config.hard_progress_params.as_ref(), loss_config,
                         chunk.run_validation, chunk.run_quantized_validation)
                 }
-                .map_err(|e| format!("SFNN2 validation failed: {e}"))
+                .map_err(|e| format!("SFNNv20 validation failed: {e}"))
             };
             let mut pending_metrics = None;
             let dir = if chunk.save_checkpoint {
-                let cursor = sample.dataloader_pos.ok_or("SFNN2 teacher cursor missing at checkpoint")?;
+                let cursor = sample.dataloader_pos.ok_or("SFNNv20 teacher cursor missing at checkpoint")?;
                 let dir = if packed_layout.is_some() {
                     if *identity != input_identity(segment_args)? {
                         return Err("teacher or progress.bin changed; packed checkpoint not saved".into());
@@ -1274,7 +1274,7 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
                         std::thread::scope(|scope| {
                             let writer = scope.spawn(save);
                             pending_metrics = Some(evaluate());
-                            writer.join().map_err(|_| "SFNN2 checkpoint writer panicked".to_string())?
+                            writer.join().map_err(|_| "SFNNv20 checkpoint writer panicked".to_string())?
                         })?
                     } else {
                         save()?
@@ -1319,9 +1319,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             Some(path) => format!("last checkpoint saved at {}; {e}", path.display()),
             None => e,
         })?;
-        if losses.len() != *segment_end { return Err("SFNN2 teacher ended before the scheduled segment".into()); }
+        if losses.len() != *segment_end { return Err("SFNNv20 teacher ended before the scheduled segment".into()); }
     }
-    if losses.len() != schedule.total_steps { return Err("SFNN2 teacher ended before the scheduled steps".into()); }
+    if losses.len() != schedule.total_steps { return Err("SFNNv20 teacher ended before the scheduled steps".into()); }
     Ok(losses)
 }
 
@@ -1416,7 +1416,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
     prior_steps
         .checked_add(args.steps as u64)
         .filter(|&n| n < u64::MAX)
-        .ok_or("SFNN2 reference step count overflow")?;
+        .ok_or("SFNNv20 reference step count overflow")?;
     if let Some(dir) = &args.checkpoint_dir {
         let end = prior_steps + args.steps as u64;
         let advance = args.checkpoint_every - (prior_steps % args.checkpoint_every);
@@ -1513,7 +1513,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
             .map_err(|e| e.to_string())?
             .mean;
         if !loss.is_finite() {
-            return Err("non-finite SFNN2 reference loss".into());
+            return Err("non-finite SFNNv20 reference loss".into());
         }
         losses.push(loss);
         let step = prior_steps + losses.len() as u64;
@@ -1582,7 +1582,7 @@ pub(super) fn run(args: &ReferenceArgs) -> Result<ReferenceReport, String> {
             None => error,
         });
     }
-    let r = runner.as_ref().ok_or("missing SFNN2 reference runner")?;
+    let r = runner.as_ref().ok_or("missing SFNNv20 reference runner")?;
     let trace = if let Some(probes) = probes.as_deref() {
         let stats = read_update_probes(r, &ctx, probes)?;
         for s in &stats {
@@ -1783,28 +1783,28 @@ fn write_numbered_checkpoint_impl(
         return Err("packed and dense checkpoint metadata differ".into());
     }
     if !matches!(args.train_arch(), Some(TrainArch::Sfnn2(_))) {
-        return Err("SFNN2 checkpoint requires an SFNN2 training architecture".into());
+        return Err("SFNNv20 checkpoint requires an SFNNv20 training architecture".into());
     }
     if state.epoch != log.epoch as u64 || state.superbatch != log.superbatch as u64 {
-        return Err("SFNN2 checkpoint position differs from log position".into());
+        return Err("SFNNv20 checkpoint position differs from log position".into());
     }
     if log.superbatch == 0 || log.superbatch > configured_epoch_superbatches(args, log.epoch)
         || args.lambda != 1.0 || !log.lr_start.is_finite() || log.lr_start <= 0.0
         || !log.lr_end.is_finite() || log.lr_end <= 0.0
     {
-        return Err("invalid SFNN2 checkpoint schedule, lambda or learning rate".into());
+        return Err("invalid SFNNv20 checkpoint schedule, lambda or learning rate".into());
     }
     let epoch_args = args_at_epoch(args, log.epoch)?;
     if args.cuda_cpp_train_steps.is_some() || epoch_args.batches_per_update != 1
         || log.curr_batch != effective_batches_per_superbatch(&epoch_args)?
     {
-        return Err("SFNN2 numbered checkpoint must be at a complete superbatch with one batch per update".into());
+        return Err("SFNNv20 numbered checkpoint must be at a complete superbatch with one batch per update".into());
     }
     let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor)
-        .map_err(|_| "SFNN2 checkpoint input identity is missing or invalid".to_string())?;
+        .map_err(|_| "SFNNv20 checkpoint input identity is missing or invalid".to_string())?;
     let cursor = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
     if cursor != log.dataloader_pos || saved.identity != input_identity(identity_args)? {
-        return Err("SFNN2 checkpoint teacher cursor or input identity differs".into());
+        return Err("SFNNv20 checkpoint teacher cursor or input identity differs".into());
     }
     let expected_arch = args.train_arch().unwrap().cli_name();
     let reference_arch = ReferenceArch::parse(&identity_args.arch)?;
@@ -1813,7 +1813,7 @@ fn write_numbered_checkpoint_impl(
         !reference_arch.is_cyf() || p.ft.shape.threat_width != args.sfnn_threat_width.unwrap_or(reference_arch.width()) ||
         p.ft.shape.threat_factorizer != args.sfnn_threat_factorizer || p.ft.shape.piece_rows != sfnn2_file::FT_ROWS ||
         p.ft.shape.ek_rows != reference_arch.ek_rows() || p.ft.shape.shared_piece_rows != 1629) {
-        return Err("SFNN2 checkpoint Threat layout differs from its settings".into());
+        return Err("SFNNv20 checkpoint Threat layout differs from its settings".into());
     }
     if !identity_args.arch.eq_ignore_ascii_case(&expected_arch)
         || args.teacher != identity_args.teacher
@@ -1828,23 +1828,23 @@ fn write_numbered_checkpoint_impl(
             base: reference_arch.rows(), virtual_rows: 1629, alpha: 1.0,
         }) }
     {
-        return Err("SFNN2 checkpoint settings do not match its input identity".into());
+        return Err("SFNNv20 checkpoint settings do not match its input identity".into());
     }
     if state.shape.batch == 0 || args.batches_per_update != 1 || log.prior_positions % state.shape.batch != 0
         || (log.prior_positions / state.shape.batch).checked_add(log.train_steps)
             .and_then(|n| u64::try_from(n).ok()) != Some(state.optimizer_step)
     {
-        return Err("SFNN2 checkpoint update count does not match recorded positions (batches_per_update must be 1)".into());
+        return Err("SFNNv20 checkpoint update count does not match recorded positions (batches_per_update must be 1)".into());
     }
     let recorded_positions = log.train_steps.checked_mul(state.shape.batch)
         .and_then(|n| log.prior_positions.checked_add(n)).and_then(|n| u64::try_from(n).ok());
     if state.optimizer_step == 0 || state.optimizer_step.checked_mul(state.shape.batch as u64) != recorded_positions
         || recorded_positions.is_none() {
-        return Err("SFNN2 checkpoint position count is invalid or overflows".into());
+        return Err("SFNNv20 checkpoint position count is invalid or overflows".into());
     }
     if log.test_metrics.into_iter().chain(quantized_metrics).any(|m|
         !m.accuracy.is_finite() || !(0.0..=1.0).contains(&m.accuracy) || !m.loss.is_finite()) {
-        return Err("SFNN2 checkpoint validation metrics are invalid".into());
+        return Err("SFNNv20 checkpoint validation metrics are invalid".into());
     }
     let (output, name, dir, tmp) = prepare_cuda_cpp_numbered_checkpoint_dir(args, log.epoch, log.superbatch)?;
     let write_result = (|| -> Result<(), String> {
@@ -1852,42 +1852,42 @@ fn write_numbered_checkpoint_impl(
             packed.save_new(&tmp.join("state.bin"))
         } else {
             state.save_new(&tmp.join("state.bin"))
-        }.map_err(|e| format!("failed to save SFNN2 checkpoint state: {e}"))?;
+        }.map_err(|e| format!("failed to save SFNNv20 checkpoint state: {e}"))?;
         std::fs::write(tmp.join("dataloader_pos.txt"), format!("{},{}\n", cursor.byte_offset, cursor.plies))
-            .map_err(|e| format!("failed to save SFNN2 teacher cursor: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 teacher cursor: {e}"))?;
         std::fs::write(tmp.join("teacher.txt"), format!("{}\n", args.teacher))
-            .map_err(|e| format!("failed to save SFNN2 teacher name: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 teacher name: {e}"))?;
         if let Some(cycle) = GlobalCycle::from_args(args)? {
             std::fs::write(tmp.join(if cycle.wsd.is_some() { "wsd.json" } else { "one-cycle.json" }), serde_json::to_vec(&cycle).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("failed to save LR cycle settings: {e}"))?;
         }
         std::fs::write(tmp.join("sfnn2-optimizer.txt"), format!("{}\n", args.optimizer.cli_name()))
-            .map_err(|e| format!("failed to save SFNN2 optimizer identity: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 optimizer identity: {e}"))?;
         std::fs::write(tmp.join("sfnn2-loss.txt"), format!("{}\n", args.loss.as_deref().unwrap_or("bce")))
-            .map_err(|e| format!("failed to save SFNN2 loss identity: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 loss identity: {e}"))?;
         std::fs::write(tmp.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME),
             format!("{}\n", configured_epoch_superbatches(args, log.epoch)))
-            .map_err(|e| format!("failed to save SFNN2 epoch length: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 epoch length: {e}"))?;
         std::fs::write(tmp.join(CHECKPOINT_COMPLETED_SB), format!("{completed_sb}\n"))
-            .map_err(|e| format!("failed to save SFNN2 cumulative superbatch count: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 cumulative superbatch count: {e}"))?;
         std::fs::write(tmp.join(CHECKPOINT_BATCHES_PER_SUPERBATCH), format!("{}\n", log.curr_batch))
-            .map_err(|e| format!("failed to save SFNN2 superbatch length: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 superbatch length: {e}"))?;
         std::fs::write(tmp.join("learn.log"), format!("{LEARN_LOG_HEADER}\n{}", sfnn2_learn_log_row(args, log, quantized_metrics)))
-            .map_err(|e| format!("failed to save SFNN2 learn log: {e}"))?;
+            .map_err(|e| format!("failed to save SFNNv20 learn log: {e}"))?;
         if !identity_args.progress_bin.as_os_str().is_empty() {
             std::fs::copy(&identity_args.progress_bin, tmp.join("progress.bin"))
-                .map_err(|e| format!("failed to save SFNN2 progress.bin: {e}"))?;
+                .map_err(|e| format!("failed to save SFNNv20 progress.bin: {e}"))?;
         }
         let saved_progress = if identity_args.progress_bin.as_os_str().is_empty() { (0,0) } else { progress_fingerprint(&tmp.join("progress.bin"))? };
         if saved_progress != (saved.identity.progress_size, saved.identity.progress_hash)
             || input_identity(identity_args)? != saved.identity
         {
-            return Err("SFNN2 teacher or progress.bin changed while saving".into());
+            return Err("SFNNv20 teacher or progress.bin changed while saving".into());
         }
-        write_build_info_file(&tmp).map_err(|e| format!("failed to save SFNN2 build information: {e}"))?;
+        write_build_info_file(&tmp).map_err(|e| format!("failed to save SFNNv20 build information: {e}"))?;
         if let Some(settings) = &args.settings_file {
             std::fs::copy(settings, tmp.join("bulletou-settings.json"))
-                .map_err(|e| format!("failed to save SFNN2 settings: {e}"))?;
+                .map_err(|e| format!("failed to save SFNNv20 settings: {e}"))?;
         }
         Ok(())
     })();
@@ -1933,10 +1933,10 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
 fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout: Option<(usize, bool)>)
     -> Result<(sfnn2_checkpoint::Checkpoint, Option<bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>), String> {
     if !is_complete_checkpoint_dir(dir) {
-        return Err(format!("incomplete SFNN2 checkpoint {}", dir.display()));
+        return Err(format!("incomplete SFNNv20 checkpoint {}", dir.display()));
     }
     let (epoch, superbatch) = dir.file_name().and_then(|n| n.to_str()).and_then(parse_checkpoint_dir_name)
-        .ok_or_else(|| format!("invalid SFNN2 checkpoint directory {}", dir.display()))?;
+        .ok_or_else(|| format!("invalid SFNNv20 checkpoint directory {}", dir.display()))?;
     let arch = ReferenceArch::parse(&args.arch)?;
     let expected_size = 12 + arch.name().len() + 4 + 2*arch.width() + arch.rows()*arch.width()
         + arch.stacks()*(4 + 16*4 + 16*arch.width() + arch.h2()*4 + 32*arch.h2() + 4 + 32+2*arch.h2());
@@ -1949,46 +1949,46 @@ fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout
     match std::fs::metadata(dir.join("nn.bin")) {
         Ok(metadata) if !metadata.is_file() || (metadata.len() != expected_size as u64 && metadata.len() != legacy_size as u64
             && compact_size.is_none_or(|size| metadata.len() != size as u64)) =>
-            return Err("SFNN2 checkpoint nn.bin has an invalid size".into()),
+            return Err("SFNNv20 checkpoint nn.bin has an invalid size".into()),
         Ok(_) => {},
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, // Export failure must not lose the saved training state.
-        Err(error) => return Err(format!("SFNN2 nn.bin: {error}")),
+        Err(error) => return Err(format!("SFNNv20 nn.bin: {error}")),
     }
     let identity = input_identity(args)?;
     let sidecar_progress = if args.progress_bin.as_os_str().is_empty() { (0,0) } else { progress_fingerprint(&dir.join("progress.bin"))? };
     if sidecar_progress != (identity.progress_size, identity.progress_hash)
         || saved_epoch_superbatches(dir, epoch).is_none_or(|count| superbatch == 0 || superbatch > count)
     {
-        return Err("SFNN2 checkpoint progress.bin or epoch length does not match".into());
+        return Err("SFNNv20 checkpoint progress.bin or epoch length does not match".into());
     }
     let packed = if let Some((width, factorizer)) = packed_layout {
         let shape = bulletou_cuda_cpp::sfnn2_packed_checkpoint::peek_ft_shape(&dir.join("state.bin"))
-            .map_err(|e| format!("SFNN2 packed checkpoint header: {e}"))?;
+            .map_err(|e| format!("SFNNv20 packed checkpoint header: {e}"))?;
         if shape.threat_width != width || shape.threat_factorizer != factorizer {
-            return Err("SFNN2 packed checkpoint Threat layout differs".into());
+            return Err("SFNNv20 packed checkpoint Threat layout differs".into());
         }
         Some(bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint::load(&dir.join("state.bin"))
-            .map_err(|e| format!("SFNN2 packed checkpoint state: {e}"))?)
+            .map_err(|e| format!("SFNNv20 packed checkpoint state: {e}"))?)
     } else { None };
     let state = if let Some(p) = &packed { p.dense.clone() } else {
         sfnn2_checkpoint::Checkpoint::load(&dir.join("state.bin"))
-            .map_err(|e| format!("SFNN2 checkpoint state: {e}"))?
+            .map_err(|e| format!("SFNNv20 checkpoint state: {e}"))?
     };
     let saved: SavedCursor = serde_json::from_slice(&state.teacher_cursor)
-        .map_err(|_| "SFNN2 checkpoint input identity is missing or invalid".to_string())?;
+        .map_err(|_| "SFNNv20 checkpoint input identity is missing or invalid".to_string())?;
     let cursor = sfnn2_cursor::decode(&saved.cursor).map_err(str::to_owned)?;
     let sidecar_cursor = read_dataloader_pos_file(&dir.join("dataloader_pos.txt"))?;
-    let log_text = std::fs::read_to_string(dir.join("learn.log")).map_err(|e| format!("SFNN2 learn.log: {e}"))?;
+    let log_text = std::fs::read_to_string(dir.join("learn.log")).map_err(|e| format!("SFNNv20 learn.log: {e}"))?;
     let last_row = log_text.lines().skip(1).filter(|line| !line.trim().is_empty()).last()
-        .ok_or("SFNN2 checkpoint learn.log has no data row")?;
+        .ok_or("SFNNv20 checkpoint learn.log has no data row")?;
     let fields = split_log_csv_row(last_row);
     let recorded_positions = fields.get(11).and_then(|value| value.parse::<u64>().ok());
     let recorded_batch = fields.get(3).and_then(|value| value.parse::<usize>().ok());
     let saved_batches = std::fs::read_to_string(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH))
         .ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0)
-        .ok_or("SFNN2 checkpoint superbatch length is missing or invalid")?;
+        .ok_or("SFNNv20 checkpoint superbatch length is missing or invalid")?;
     let expected_positions = state.optimizer_step.checked_mul(state.shape.batch as u64)
-        .ok_or("SFNN2 checkpoint position count overflow")?;
+        .ok_or("SFNNv20 checkpoint position count overflow")?;
     if state.epoch != epoch as u64 || state.superbatch != superbatch as u64
         || state.shape.batch != args.batch_size || state.shape.active != arch.feature().max_active()
         || state.shape.rows != if packed.is_some() { 1 } else { arch.rows() + 1629 }
@@ -2001,7 +2001,7 @@ fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout
         || cursor != sidecar_cursor || saved.identity != identity
         || recorded_positions != Some(expected_positions) || recorded_batch != Some(saved_batches)
     {
-        return Err("SFNN2 checkpoint state, position or input identity does not match its sidecars".into());
+        return Err("SFNNv20 checkpoint state, position or input identity does not match its sidecars".into());
     }
     Ok((state, packed))
 }
@@ -2043,7 +2043,7 @@ fn append_sfnn2_validation_summary(args: &Args, log: CudaCppCheckpointLog, metri
     if !metrics.loss.is_finite() || !metrics.quantized_loss.is_finite()
         || [metrics.accuracy, metrics.quantized_accuracy].into_iter().flatten()
             .any(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
-        return Err("invalid SFNN2 validation metrics".into());
+        return Err("invalid SFNNv20 validation metrics".into());
     }
     let row = sfnn2_learn_log_row(args, log, None);
     let mut fields = split_log_csv_row(row.trim_end()).iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -2074,7 +2074,7 @@ fn update_sfnn2_checkpoint_metrics(
         || [metrics.accuracy, metrics.quantized_accuracy].into_iter().flatten()
             .any(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
     {
-        return Err("invalid SFNN2 validation metrics".into());
+        return Err("invalid SFNNv20 validation metrics".into());
     }
     let accuracy = |value: Option<f64>| value.map_or_else(|| "-".to_string(), |v| format!("{v:.6}"));
     let checkpoint_name = checkpoint.file_name().and_then(|n| n.to_str()).ok_or("invalid checkpoint name")?;
@@ -2128,7 +2128,7 @@ fn reference_metrics(
 ) -> Result<ReferenceValidation, String> {
     let n = scores.len();
     if n == 0 || float.len() != n || quantized.len() != n || outcomes.len() != n {
-        return Err("invalid SFNN2 validation output lengths".into());
+        return Err("invalid SFNNv20 validation output lengths".into());
     }
     let mut loss = 0.0f64;
     let mut qloss = 0.0f64;
@@ -2293,7 +2293,7 @@ fn validate_fake_sample(runner: &sfnn2_runner::Runner, ctx: &Context, batch_size
     max_active: usize, layerstack: LayerStackMode, feature: CudaCppSfnnFeatureKind,
     positions: &[bulletou_lib::shogi::PackedSfenValue], progress: Option<&ShogiSfnnProgressQ16Params>,
     loss_config: ReferenceLoss) -> Result<ReferenceValidation, String> {
-    if positions.is_empty() || positions.len()>batch_size { return Err("invalid SFNN2 fake validation sample size".into()); }
+    if positions.is_empty() || positions.len()>batch_size { return Err("invalid SFNNv20 fake validation sample size".into()); }
     let mut b=reference_validation_batch(runner,feature,layerstack,positions,progress)?;
     if b.layout.max_active > max_active { return Err("validation sparse layout exceeds training".into()); }
     let stride = b.layout.max_active;
@@ -2457,7 +2457,7 @@ fn validate_reference(
 fn fold_sfnn2_pair_l1(arch: ReferenceArch, residual: &[f32], shared: &[f32], axis: &[f32], stride: usize) -> Result<Vec<f32>, String> {
         let stacks = arch.stacks(); let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else if stacks == 2048 { 828 } else { 8 };
         if residual.len() != stacks*stride || shared.len() != stride || axis.len() != axes*stride {
-            return Err("invalid SFNN2 pair L1 export shape".into());
+            return Err("invalid SFNNv20 pair L1 export shape".into());
         }
         let mut out = vec![0.0; residual.len()];
         for b in 0..stacks {
@@ -2479,7 +2479,7 @@ fn fold_sfnn2_pair_l1(arch: ReferenceArch, residual: &[f32], shared: &[f32], axi
 fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
     use std::io::Write;
     if !matches!(groups.len(), 10 | 12) {
-        return Err("SFNN2 reference expects FT and L1 factorizers".into());
+        return Err("SFNNv20 reference expects FT and L1 factorizers".into());
     }
     let folded = if groups.len() == 12 {
         Some((fold_sfnn2_pair_l1(arch, &groups[2], &groups[8], &groups[10], 16*arch.width())?,
@@ -3921,7 +3921,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires SFNN2 teacher, validation teacher and progress environment variables; writes ~1.3 GiB"]
+    #[ignore = "requires SFNNv20 teacher, validation teacher and progress environment variables; writes ~1.3 GiB"]
     fn actual_scheduled_validation_between_saves_rolls_back_on_resume() {
         let teacher = std::env::var("BULLETOU_SFNN2_TEACHER").unwrap();
         let test_teacher = std::env::var("BULLETOU_SFNN2_TEST_TEACHER").unwrap();
@@ -4466,7 +4466,7 @@ mod tests {
             "--steps",
             "1",
         ]);
-        assert!(run(&args).unwrap_err().contains("unsupported SFNN2"));
+        assert!(run(&args).unwrap_err().contains("unsupported SFNNv20"));
     }
     #[test]
     fn rejects_incomplete_periodic_settings_before_opening_teacher() {
@@ -4602,7 +4602,7 @@ mod tests {
         assert_eq!(valid.positions, 17);
         assert_eq!(report.validation_steps, vec![1, 2]);
         assert!(valid.decisive > 0 && valid.loss.is_finite() && valid.quantized_loss.is_finite());
-        eprintln!("SFNN2 held-out reference validation: {valid:?}");
+        eprintln!("SFNNv20 held-out reference validation: {valid:?}");
     }
 
     #[test]

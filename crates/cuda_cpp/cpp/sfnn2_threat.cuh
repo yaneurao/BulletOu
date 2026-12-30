@@ -824,14 +824,14 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
         (use_piece_cache && (fake_quant != 1 || !ctx->sfnn2_packed_piece_cache || ctx->sfnn2_packed_piece_cache_len < piece_rows * width)) ||
         (use_threat_cache && (!ctx->sfnn2_packed_threat_cache || ctx->sfnn2_packed_threat_cache_len < 216720 * threat_width)) ||
         weights == output || bias == output || set_context_device(ctx))
-        return fail_message("invalid SFNN2 packed FT dimensions");
+        return fail_message("invalid SFNNv20 packed FT dimensions");
     const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width +
         shared_piece_rows * width + (has_threat_shared ? 324 * threat_width : 0);
     if (validate_i32_buffer(ctx,indices,batch*active,"packed FT indices") ||
         validate_buffer(ctx,weights,elements,"packed FT weights") || validate_buffer(ctx,bias,width,"packed FT bias") ||
         validate_buffer(ctx,output,batch*width,"packed FT output")) return -1;
     int blocks = 0;
-    if (block_count_1d(batch*width,256,&blocks,"SFNN2 packed FT accumulation")) return -1;
+    if (block_count_1d(batch*width,256,&blocks,"SFNNv20 packed FT accumulation")) return -1;
     const bool use_eight = width % 16 == 0 && threat_width % 16 == 0 &&
         ((width == 1536 && threat_width == 512) || std::getenv("BULLETOU_PACKED_FORWARD8") != nullptr) &&
         std::getenv("BULLETOU_PACKED_FORWARD_REFERENCE") == nullptr;
@@ -861,7 +861,7 @@ extern "C" int bulletou_sfnn2_packed_ft_accumulate(BulletOuCudaCppContext* ctx,
         output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,fake_quant,trailing_padding,ctx->sfnn2_packed_piece_cache,nullptr);
     else sfnn2_packed_ft_accumulate_kernel<false,false><<<blocks,256,0,ctx->stream>>>(indices->ptr,weights->ptr,bias->ptr,
         output->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,fake_quant,trailing_padding,nullptr,nullptr);
-    return check_kernel_launch("SFNN2 packed FT accumulation");
+    return check_kernel_launch("SFNNv20 packed FT accumulation");
 }
 
 __global__ void sfnn2_packed_half_piece_cache_kernel(const float* weights, __half* cache,
@@ -1677,7 +1677,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         (defer_shared != 0 && defer_shared != 1) ||
         upstream == gradients || upstream == bias_gradient ||
         gradients == bias_gradient || set_context_device(ctx))
-        return fail_message("invalid SFNN2 packed FT gradient dimensions");
+        return fail_message("invalid SFNNv20 packed FT gradient dimensions");
     const size_t elements = piece_rows * width + 216720 * threat_width + ek_rows * width +
         shared_piece_rows * width + (has_threat_shared ? 324 * threat_width : 0);
     if (validate_i32_buffer(ctx,indices,batch*active,"packed FT indices") ||
@@ -1685,7 +1685,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         validate_buffer(ctx,gradients,elements,"packed FT gradients") ||
         validate_buffer(ctx,bias_gradient,width,"packed FT bias gradient")) return -1;
     int blocks = 0;
-    if (block_count_1d(batch*width,256,&blocks,"SFNN2 packed FT backward")) return -1;
+    if (block_count_1d(batch*width,256,&blocks,"SFNNv20 packed FT backward")) return -1;
     bool gather_piece = defer_shared && trailing_padding && batch >= 1024 && active <= 256 &&
         !std::getenv("BULLETOU_PACKED_PIECE_SCATTER");
     const bool compact = width % 4 == 0 && threat_width % 4 == 0 && !std::getenv("BULLETOU_THREAT_SCATTER");
@@ -1783,7 +1783,7 @@ extern "C" int bulletou_sfnn2_packed_ft_backward(BulletOuCudaCppContext* ctx,
         bias_gradient->ptr,batch,active,width,threat_width,piece_rows,ek_rows,shared_piece_rows,has_threat_shared,
         half_grad,half_grad ? ctx->sfnn_ft_half_grad_clipped : nullptr,trailing_padding,defer_shared,gather_piece,
         gather_piece && half_grad ? ctx->sfnn_ft_half_grads : nullptr,compute_bias);
-    if (check_kernel_launch("SFNN2 packed FT backward")) return -1;
+    if (check_kernel_launch("SFNNv20 packed FT backward")) return -1;
     if (gather_piece) {
         const bool merge = gather_threat && reuse_gradients && side;
         if (launch_sfnn_build_inverse_index(ctx, indices->ptr, batch, active, inverse_rows,
@@ -1913,18 +1913,18 @@ extern "C" int bulletou_sfnn2_packed_ft_activation(BulletOuCudaCppContext* ctx,
             (!upstream || !first_grad || !second_grad || first_grad == second_grad ||
              first_grad == first || first_grad == second || first_grad == upstream ||
              second_grad == first || second_grad == second || second_grad == upstream)) || set_context_device(ctx))
-        return fail_message("invalid SFNN2 packed FT activation arguments");
+        return fail_message("invalid SFNNv20 packed FT activation arguments");
     const size_t n = batch * width;
     if (validate_buffer(ctx,first,n,"packed FT first") || validate_buffer(ctx,second,n,"packed FT second") ||
         (forward ? validate_buffer(ctx,output,n,"packed FT activation") :
             (validate_buffer(ctx,upstream,n,"packed FT upstream") || validate_buffer(ctx,first_grad,n,"packed FT first gradient") ||
              validate_buffer(ctx,second_grad,n,"packed FT second gradient")))) return -1;
     int blocks = 0;
-    if (block_count_1d(n,256,&blocks,"SFNN2 packed FT activation")) return -1;
+    if (block_count_1d(n,256,&blocks,"SFNNv20 packed FT activation")) return -1;
     sfnn2_packed_ft_activation_kernel<<<blocks,256,0,ctx->stream>>>(first->ptr,second->ptr,
         upstream ? upstream->ptr : nullptr,output ? output->ptr : nullptr,first_grad ? first_grad->ptr : nullptr,
         second_grad ? second_grad->ptr : nullptr,batch,width,fake_quant,bytes);
-    return check_kernel_launch("SFNN2 packed FT activation");
+    return check_kernel_launch("SFNNv20 packed FT activation");
 }
 
 __global__ void sfnn2_packed_integer_cache_kernel(const float* first, const float* second,
@@ -1958,53 +1958,53 @@ static int sfnn2_threat_validate(BulletOuCudaCppContext* ctx, size_t first, size
     size_t width, size_t threat_width) {
     if (!ctx || !rows || first >= 216720 || rows > 216720 - first || !width || width > 4096 ||
         width % 2 || !threat_width || threat_width > width || threat_width % 2 || set_context_device(ctx))
-        return fail_message("invalid SFNN2 partial Threat shape");
+        return fail_message("invalid SFNNv20 partial Threat shape");
     return 0;
 }
 
 extern "C" int bulletou_sfnn2_threat_expand(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* physical, BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* output,
     size_t first, size_t rows, size_t width, size_t threat_width) {
-    if (physical == output || (shared && shared == output)) return fail_message("overlapping SFNN2 Threat buffers");
+    if (physical == output || (shared && shared == output)) return fail_message("overlapping SFNNv20 Threat buffers");
     if (sfnn2_threat_validate(ctx,first,rows,width,threat_width) ||
         validate_buffer(ctx,physical,rows*threat_width,"Threat physical") ||
         (shared && validate_buffer(ctx,shared,324*threat_width,"Threat shared")) ||
         validate_buffer(ctx,output,rows*width,"Threat output")) return -1;
     int blocks = 0;
-    if (block_count_1d(rows*width,256,&blocks,"SFNN2 Threat expansion")) return -1;
+    if (block_count_1d(rows*width,256,&blocks,"SFNNv20 Threat expansion")) return -1;
     sfnn2_threat_expand_kernel<<<blocks,256,0,ctx->stream>>>(physical->ptr,shared ? shared->ptr : nullptr,
         output->ptr,first,rows,width,threat_width);
-    return check_kernel_launch("SFNN2 Threat expansion");
+    return check_kernel_launch("SFNNv20 Threat expansion");
 }
 
 extern "C" int bulletou_sfnn2_threat_accumulate(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* physical, BulletOuCudaCppF32Buffer* shared,
     size_t first, size_t rows, size_t width, size_t threat_width) {
     if (upstream == physical || (shared && (shared == upstream || shared == physical)))
-        return fail_message("overlapping SFNN2 Threat gradient buffers");
+        return fail_message("overlapping SFNNv20 Threat gradient buffers");
     if (sfnn2_threat_validate(ctx,first,rows,width,threat_width) ||
         validate_buffer(ctx,upstream,rows*width,"Threat upstream") ||
         validate_buffer(ctx,physical,rows*threat_width,"Threat physical gradient") ||
         (shared && validate_buffer(ctx,shared,324*threat_width,"Threat shared gradient"))) return -1;
     int blocks = 0;
-    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 Threat gradient")) return -1;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNNv20 Threat gradient")) return -1;
     sfnn2_threat_gradient_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,physical->ptr,
         shared ? shared->ptr : nullptr,first,rows,width,threat_width);
-    return check_kernel_launch("SFNN2 Threat gradient");
+    return check_kernel_launch("SFNNv20 Threat gradient");
 }
 
 extern "C" int bulletou_sfnn2_threat_clip(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* physical, BulletOuCudaCppF32Buffer* shared,
     size_t first, size_t rows, size_t width, size_t threat_width) {
-    if (shared && shared == physical) return fail_message("overlapping SFNN2 Threat clip buffers");
+    if (shared && shared == physical) return fail_message("overlapping SFNNv20 Threat clip buffers");
     if (sfnn2_threat_validate(ctx,first,rows,width,threat_width) ||
         validate_buffer(ctx,physical,rows*threat_width,"Threat clip physical") ||
         (shared && validate_buffer(ctx,shared,324*threat_width,"Threat clip shared"))) return -1;
     int blocks = 0;
-    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 Threat clip")) return -1;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNNv20 Threat clip")) return -1;
     sfnn2_threat_clip_kernel<<<blocks,256,0,ctx->stream>>>(physical->ptr,
         shared ? shared->ptr : nullptr,first,rows,threat_width);
-    return check_kernel_launch("SFNN2 Threat clip");
+    return check_kernel_launch("SFNNv20 Threat clip");
 }
 
 // The trainer stores physical and shared rows in one packed parameter buffer.
@@ -2016,38 +2016,38 @@ static int sfnn2_threat_validate_packed(BulletOuCudaCppContext* ctx, BulletOuCud
     const size_t physical_count = rows * threat_width, shared_count = 324 * threat_width;
     if ((has_shared != 0 && has_shared != 1) || physical_offset > SIZE_MAX - physical_count ||
         (has_shared && shared_offset > SIZE_MAX - shared_count))
-        return fail_message("invalid SFNN2 packed Threat offsets");
+        return fail_message("invalid SFNNv20 packed Threat offsets");
     const size_t physical_end = physical_offset + physical_count;
     const size_t shared_end = has_shared ? shared_offset + shared_count : 0;
     if (has_shared && physical_offset < shared_end && shared_offset < physical_end)
-        return fail_message("overlapping SFNN2 packed Threat ranges");
+        return fail_message("overlapping SFNNv20 packed Threat ranges");
     return validate_buffer(ctx, packed, physical_end > shared_end ? physical_end : shared_end, "packed Threat");
 }
 
 extern "C" int bulletou_sfnn2_threat_expand_packed(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* packed, BulletOuCudaCppF32Buffer* output, size_t first, size_t rows,
     size_t width, size_t threat_width, size_t physical_offset, size_t shared_offset, int has_shared) {
-    if (packed == output) return fail_message("overlapping SFNN2 packed Threat output");
+    if (packed == output) return fail_message("overlapping SFNNv20 packed Threat output");
     if (sfnn2_threat_validate_packed(ctx,packed,first,rows,width,threat_width,physical_offset,shared_offset,has_shared) ||
         validate_buffer(ctx,output,rows*width,"Threat output")) return -1;
     int blocks = 0;
-    if (block_count_1d(rows*width,256,&blocks,"SFNN2 packed Threat expansion")) return -1;
+    if (block_count_1d(rows*width,256,&blocks,"SFNNv20 packed Threat expansion")) return -1;
     sfnn2_threat_expand_kernel<<<blocks,256,0,ctx->stream>>>(packed->ptr + physical_offset,
         has_shared ? packed->ptr + shared_offset : nullptr,output->ptr,first,rows,width,threat_width);
-    return check_kernel_launch("SFNN2 packed Threat expansion");
+    return check_kernel_launch("SFNNv20 packed Threat expansion");
 }
 
 extern "C" int bulletou_sfnn2_threat_accumulate_packed(BulletOuCudaCppContext* ctx,
     BulletOuCudaCppF32Buffer* upstream, BulletOuCudaCppF32Buffer* packed, size_t first, size_t rows,
     size_t width, size_t threat_width, size_t physical_offset, size_t shared_offset, int has_shared) {
-    if (packed == upstream) return fail_message("overlapping SFNN2 packed Threat upstream");
+    if (packed == upstream) return fail_message("overlapping SFNNv20 packed Threat upstream");
     if (sfnn2_threat_validate_packed(ctx,packed,first,rows,width,threat_width,physical_offset,shared_offset,has_shared) ||
         validate_buffer(ctx,upstream,rows*width,"Threat upstream")) return -1;
     int blocks = 0;
-    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 packed Threat gradient")) return -1;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNNv20 packed Threat gradient")) return -1;
     sfnn2_threat_gradient_kernel<<<blocks,256,0,ctx->stream>>>(upstream->ptr,packed->ptr + physical_offset,
         has_shared ? packed->ptr + shared_offset : nullptr,first,rows,width,threat_width);
-    return check_kernel_launch("SFNN2 packed Threat gradient");
+    return check_kernel_launch("SFNNv20 packed Threat gradient");
 }
 
 extern "C" int bulletou_sfnn2_threat_clip_packed(BulletOuCudaCppContext* ctx,
@@ -2055,10 +2055,10 @@ extern "C" int bulletou_sfnn2_threat_clip_packed(BulletOuCudaCppContext* ctx,
     size_t physical_offset, size_t shared_offset, int has_shared) {
     if (sfnn2_threat_validate_packed(ctx,packed,first,rows,width,threat_width,physical_offset,shared_offset,has_shared)) return -1;
     int blocks = 0;
-    if (block_count_1d(rows*threat_width,256,&blocks,"SFNN2 packed Threat clip")) return -1;
+    if (block_count_1d(rows*threat_width,256,&blocks,"SFNNv20 packed Threat clip")) return -1;
     sfnn2_threat_clip_kernel<<<blocks,256,0,ctx->stream>>>(packed->ptr + physical_offset,
         has_shared ? packed->ptr + shared_offset : nullptr,first,rows,threat_width);
-    return check_kernel_launch("SFNN2 packed Threat clip");
+    return check_kernel_launch("SFNNv20 packed Threat clip");
 }
 
 __global__ void sfnn2_packed_piece_ek_clip_kernel(float* weights, size_t width, size_t threat_width,
@@ -2081,15 +2081,15 @@ extern "C" int bulletou_sfnn2_packed_ft_clip(BulletOuCudaCppContext* ctx, Bullet
     if (!ctx || !width || width > 4096 || width % 2 || !threat_width || threat_width > width || threat_width % 2 ||
         !piece_rows || piece_rows > 783280 || ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
         (has_threat_shared != 0 && has_threat_shared != 1) || set_context_device(ctx))
-        return fail_message("invalid SFNN2 packed FT clip dimensions");
+        return fail_message("invalid SFNNv20 packed FT clip dimensions");
     const size_t threat_offset = piece_rows * width;
     const size_t shared_offset = threat_offset + 216720 * threat_width + ek_rows * width + shared_piece_rows * width;
     const size_t elements = shared_offset + (has_threat_shared ? 324 * threat_width : 0);
     if (validate_buffer(ctx,weights,elements,"packed FT clip weights")) return -1;
     int blocks = 0;
-    if (block_count_1d((piece_rows+ek_rows)*width,256,&blocks,"SFNN2 packed FT piece clip")) return -1;
+    if (block_count_1d((piece_rows+ek_rows)*width,256,&blocks,"SFNNv20 packed FT piece clip")) return -1;
     sfnn2_packed_piece_ek_clip_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,width,threat_width,piece_rows,ek_rows,shared_piece_rows);
-    if (check_kernel_launch("SFNN2 packed FT piece clip")) return -1;
+    if (check_kernel_launch("SFNNv20 packed FT piece clip")) return -1;
     return bulletou_sfnn2_threat_clip_packed(ctx,weights,0,216720,width,threat_width,threat_offset,shared_offset,has_threat_shared);
 }
 
