@@ -1007,7 +1007,8 @@ impl PackedFtRunner {
             || params.should_lookahead()? || params.radam.step % self.window.interval == 0;
         let windowed = self.window.steps != 0 || !close;
         if self.window.interval > 1 && close { self.reduce_shared(ctx)?; }
-        let fused = windowed || self.fused_norm(params, groups, adamw, rate);
+        let can_pack = self.fused_norm(params, groups, adamw, rate);
+        let fused = windowed || can_pack;
         if self.masked_gradients && (!fused || self.active_rows.is_none() || self.window.interval != 1) {
             return Err(CudaCppError::message("masked FT gradients require a masked update"));
         }
@@ -1034,12 +1035,12 @@ impl PackedFtRunner {
         }
         // The factorizer gradients were reduced before the update. Update
         // shared rows first so both physical groups see the new partners.
-        // Keep the old path for windows, non-aligned or frozen groups.
+        // An open window still reuses the previous pack. Only rebuild on close.
         self.window.updated_pack = None;
         // Match the actual forward cache, including the precision chosen
         // after a QAT transition. A fallback may have no pack at all.
         let next = self.clipped_cache.as_ref().zip(norm).zip(self.window.cache).filter(|((_, sums), key)| {
-            fused && !windowed && self.window.interval == 1 && key.1 == sums.as_ptr() as usize
+            can_pack && close && key.1 == sums.as_ptr() as usize
                 && live.is_some() && s.width % 128 == 0 && s.threat_width % 128 == 0
                 && std::env::var_os("BULLETOU_FT_UPDATE_PACK_REFERENCE").is_none()
         });
@@ -1464,7 +1465,7 @@ mod tests {
             (true, true, 128, 0), (false, false, 256, 0),
             (true, true, 128, 32), (false, false, 128, 32), (true, true, 128, 16),
         ] {
-            let batch = if bits == 0 { 1 } else { 4096 };
+            let batch = if bits == 0 { 1024 } else { 4096 };
             let shape = PackedFtShape { batch, active: 2, width: 256, threat_width: tw,
                 piece_rows: 513, ek_rows: 1, shared_piece_rows: if factor { 2 } else { 0 },
                 threat_factorizer: factor, fake_quant: bits == 0 };
@@ -1481,6 +1482,7 @@ mod tests {
                 runner.half_forward = bits == 16;
                 runner.set_half_gradients(bits == 16);
             }
+            let ref_norm = F32Buffer::new(&ctx, shape.width * 256).unwrap();
             let mut grad = vec![0.0; batch*shape.width];
             grad[..shape.width].fill(0.00001);
             let dy = F32Buffer::from_host(&ctx, &grad).unwrap();
@@ -1493,19 +1495,33 @@ mod tests {
                     None, false, Some(&norm), false, bits != 0).unwrap().download(&ctx).unwrap()
             };
             forward(&mut ft);
-            for step in 1..=3 {
+            for step in 1..=9 {
+                if step == 4 {
+                    for runner in [&mut ft, &mut reference] {
+                        runner.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
+                        runner.set_update_interval(3, false).unwrap();
+                    }
+                }
                 ft.backward(&ctx, &dy).unwrap();
-                unsafe { reference.forward_validated_packed24(&ctx, &a, &b, 2, None, false, None, false, bits != 0) }.unwrap();
+                let partial = (step >= 4).then_some(&ref_norm);
+                unsafe { reference.forward_validated_packed24(&ctx, &a, &b, 2, None, false, partial, false, bits != 0) }.unwrap();
                 reference.backward(&ctx, &dy).unwrap();
                 let params = RangerUpdateParams { radam: RAdamUpdateParams { step,
-                    learning_rate: 0.005, ..Default::default() }, lookahead_period: 2, ..Default::default() };
-                // No partial buffer forces the ordinary optimizer and a fresh reduction.
-                reference.step_with_norm(&ctx, params, groups, false, 0.001, None).unwrap();
+                    learning_rate: 0.005, ..Default::default() },
+                    lookahead_period: if step <= 3 { 2 } else { 6 }, ..Default::default() };
+                // Keep the same norm reduction for sampled updates, but force a separate pack.
+                reference.window.cache = None;
+                reference.step_with_norm(&ctx, params, groups, false, 0.001, partial).unwrap();
                 ft.step_with_norm(&ctx, params, groups, false, 0.001, Some(&norm)).unwrap();
+                if matches!(step, 7 | 8) {
+                    assert!(ft.window.updated_pack.is_none());
+                    forward(&mut ft);
+                    continue;
+                }
                 {
                     let a = ft.snapshot(&ctx).unwrap();
                     let b = reference.snapshot(&ctx).unwrap();
-                    assert!(a == b, "optimizer state differs at {step}, half={half}");
+                    assert!(a == b, "optimizer state differs at {step}, half={half}, bits={bits}");
                 }
                 if std::env::var_os("BULLETOU_FT_UPDATE_PACK_REFERENCE").is_none()
                     && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none()
@@ -1514,6 +1530,7 @@ mod tests {
                 }
                 if step == 3 {
                     ft.clip_weights(&ctx).unwrap();
+                    reference.clip_weights(&ctx).unwrap();
                     assert!(ft.window.updated_pack.is_none());
                 }
                 let actual = forward(&mut ft);

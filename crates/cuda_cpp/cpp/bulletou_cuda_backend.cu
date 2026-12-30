@@ -11019,7 +11019,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
         if (live_moments && (offset % 128 || count % 128 ||
             validate_i32_buffer(ctx,live_moments,total/128,"FT moment mask")))
             return fail_message("invalid packed FT moment mask");
-        if (cache && ((float_bits != 0 && float_bits != 16 && float_bits != 32) || window || !live_moments || norm_stride%128 || norm_width%128 ||
+        if (cache && ((float_bits != 0 && float_bits != 16 && float_bits != 32) || !live_moments || norm_stride%128 || norm_width%128 ||
             (!offset && norm_stride != norm_width) || (offset && (count/norm_stride != 216720 || (shared_rows && shared_rows != 324))) ||
             partner_start < offset+count || partner_start > total || partner_start%4 ||
             shared_rows > (total-partner_start)/norm_stride ||
@@ -11048,9 +11048,13 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
         const auto launch = [&](auto hp, auto masked) {
             if constexpr (decltype(masked)::value) {
                 if (cache) {
-                    if (float_bits == 32) return run(hp,masked,std::false_type{},reinterpret_cast<float4*>(cache->ptr));
-                    if (float_bits == 16) return run(hp,masked,std::false_type{},reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
-                    return run(hp,masked,std::false_type{},reinterpret_cast<char4*>(cache->ptr));
+                    const auto build = [&](auto grouped) {
+                        if (float_bits == 32) return run(hp,masked,grouped,reinterpret_cast<float4*>(cache->ptr));
+                        if (float_bits == 16) return run(hp,masked,grouped,reinterpret_cast<Sfnn2ForwardHalf4*>(cache->ptr));
+                        return run(hp,masked,grouped,reinterpret_cast<char4*>(cache->ptr));
+                    };
+                    if (window) return build(std::true_type{});
+                    return build(std::false_type{});
                 }
             }
             if (window) run(hp,masked,std::true_type{},nullptr);
