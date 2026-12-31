@@ -4560,12 +4560,17 @@ __global__ void sfnn_inverse_prefix_add_block_offsets_kernel(
     int* offsets,
     const int* block_offsets,
     size_t n_features,
-    size_t num_blocks, int* counts, int* active_rows, bool accumulate) {
+    size_t num_blocks, int* counts, int* active_rows, bool accumulate, bool mark_new) {
     size_t tid = threadIdx.x;
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
     if (idx < n_features) {
         // Record the union of both views before reusing counts as absolute cursors.
-        if (active_rows) active_rows[idx] = (counts[idx] != 0) || (accumulate && active_rows[idx]);
+        // A fresh row must overwrite stale data on this pass only. On the
+        // next pass any nonzero marker becomes an ordinary active row.
+        if (active_rows) {
+            const bool prior = accumulate && active_rows[idx];
+            active_rows[idx] = prior ? 1 : counts[idx] ? (mark_new ? 2 : 1) : 0;
+        }
         counts[idx] = offsets[idx] += block_offsets[blockIdx.x];
     }
     if (blockIdx.x == 0 && tid == 0) {
@@ -6125,7 +6130,7 @@ __global__ void dense_qat_l1_packed(const int* input, const int* weights, const 
     }
 }
 
-int launch_sfnn_build_inverse_index(BulletOuCudaCppContext*, const int*, size_t, size_t, size_t, int* = nullptr, bool = false);
+int launch_sfnn_build_inverse_index(BulletOuCudaCppContext*, const int*, size_t, size_t, size_t, int* = nullptr, bool = false, bool = false);
 
 // Index tiles rather than physically permuting the FT activations. The extra
 // capacity of one tile per bucket covers padding at bucket boundaries.
@@ -7855,7 +7860,7 @@ int launch_sfnn_build_inverse_index(
     const int* indices,
     size_t batch,
     size_t max_active,
-    size_t n_features, int* active_rows, bool accumulate) {
+    size_t n_features, int* active_rows, bool accumulate, bool mark_new) {
     constexpr int count_threads = 256;
     constexpr int scan_threads = 1024;
     const size_t total_entries = batch * max_active;
@@ -7901,7 +7906,7 @@ int launch_sfnn_build_inverse_index(
         ctx->sfnn_inverse_offsets,
         ctx->sfnn_inverse_block_offsets,
         n_features,
-        prefix_blocks, ctx->sfnn_inverse_counts, active_rows, accumulate);
+        prefix_blocks, ctx->sfnn_inverse_counts, active_rows, accumulate, mark_new);
     if (check_kernel_launch("sfnn_inverse_prefix_add_block_offsets_kernel launch") != 0) {
         return -1;
     }

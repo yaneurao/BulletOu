@@ -3130,14 +3130,15 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn paired_gradient_reuse_is_safe_across_inactive_rows_and_unpaired_fallback() {
-        for interval in [1, 3, 6] {
-            check_reused_window(interval);
+        // Exercise unsplit, inline long-row and partitioned long-row gathers.
+        for (interval, threat_width) in [(1, 8), (3, 64), (6, 256)] {
+            check_reused_window(interval, threat_width);
         }
     }
 
-    fn check_reused_window(interval: u64) {
+    fn check_reused_window(interval: u64, threat_width: usize) {
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch: 32768, active: 256, width: 1024, threat_width: 8,
+        let s = PackedFtShape { batch: 32768, active: 256, width: 1024, threat_width,
             piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0., shared_decay: 0. };
