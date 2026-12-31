@@ -18,7 +18,8 @@ pub fn pair_axes(stacks: usize) -> Option<usize> {
 unsafe extern "C" {
     fn bulletou_sfnn2_pair_l1(ctx: *mut ffi::BulletOuCudaCppContext, residual: *mut ffi::BulletOuCudaCppF32Buffer,
         shared: *mut ffi::BulletOuCudaCppF32Buffer, axis: *mut ffi::BulletOuCudaCppF32Buffer,
-        out: *mut ffi::BulletOuCudaCppF32Buffer, stride: usize, stacks: usize, mode: i32) -> i32;
+        out: *mut ffi::BulletOuCudaCppF32Buffer, stride: usize, stacks: usize, mode: i32,
+        quant: *mut ffi::BulletOuCudaCppF32Buffer) -> i32;
     fn bulletou_sfnn2_transpose_ft(ctx: *mut ffi::BulletOuCudaCppContext, input: *mut ffi::BulletOuCudaCppF32Buffer,
         output: *mut ffi::BulletOuCudaCppF32Buffer, batch: usize, width: usize) -> i32;
     fn bulletou_sfnn2_prepare_l1(ctx: *mut ffi::BulletOuCudaCppContext, weights: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -67,7 +68,14 @@ unsafe extern "C" {
 pub(crate) fn pair_l1(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, axis: &F32Buffer,
     out: Option<&F32Buffer>, stride: usize, stacks: usize, mode: i32) -> Result<()> {
     check(unsafe { bulletou_sfnn2_pair_l1(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), axis.as_ptr(),
-        out.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), stride, stacks, mode) })
+        out.map_or(std::ptr::null_mut(), F32Buffer::as_ptr), stride, stacks, mode, std::ptr::null_mut()) })
+}
+
+/// Fold pair weights once, retaining FP32 for the fake-quantization escape value.
+pub(crate) fn fold_pair_qat(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, axis: &F32Buffer,
+    out: &F32Buffer, stride: usize, stacks: usize, quant: &F32Buffer) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_pair_l1(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), axis.as_ptr(),
+        out.as_ptr(), stride, stacks, 0, quant.as_ptr()) })
 }
 
 pub struct SharedL1<'a> {
@@ -668,15 +676,24 @@ mod tests {
     fn pair_fold_gradients_and_effective_clip_match_reference() {
         let ctx = Context::new(0).unwrap();
         for stacks in [8usize, 9, 16, 25, 64, 81, 169, 441, 841, 72, 200, 512, 2048] {
-            let axes = pair_axes(stacks).unwrap(); let stride = 3;
+            let axes = pair_axes(stacks).unwrap(); let stride = 16;
             let residual: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 7.0 - 3.0) * 0.4).collect();
-            let shared = vec![0.1, -0.2, 0.3];
+            let shared: Vec<f32> = [0.1, -0.2, 0.3].into_iter().cycle().take(stride).collect();
             let axis: Vec<f32> = (0..axes*stride).map(|i| (i as f32 % 11.0 - 5.0) * 0.01).collect();
             let grad: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 13.0 - 6.0) * 0.02).collect();
             let r = F32Buffer::from_host(&ctx, &residual).unwrap(); let s = F32Buffer::from_host(&ctx, &shared).unwrap();
             let a = F32Buffer::from_host(&ctx, &axis).unwrap(); let out = F32Buffer::new(&ctx, stacks*stride).unwrap();
             pair_l1(&ctx,&r,&s,&a,Some(&out),stride,stacks,0).unwrap();
             let actual = out.download(&ctx).unwrap();
+            let bytes = F32Buffer::new(&ctx, stacks*stride/4).unwrap();
+            prepare_l1_mode(&ctx,&out,None,&bytes,1,stacks,true).unwrap();
+            let expected = bytes.download(&ctx).unwrap();
+            let fused = F32Buffer::new(&ctx, stacks*stride/4).unwrap();
+            fold_pair_qat(&ctx,&r,&s,&a,&out,stride,stacks,&fused).unwrap();
+            assert_eq!(actual, out.download(&ctx).unwrap());
+            for (x,y) in fused.download(&ctx).unwrap().iter().zip(expected) {
+                assert_eq!(x.to_bits(),y.to_bits(), "stacks={stacks}");
+            }
             let sg = F32Buffer::new(&ctx, stride).unwrap(); let ag = F32Buffer::new(&ctx, axes*stride).unwrap();
             let g = F32Buffer::from_host(&ctx, &grad).unwrap();
             pair_l1(&ctx,&g,&sg,&ag,None,stride,stacks,1).unwrap();

@@ -179,9 +179,14 @@ impl Runner {
         Ok(self)
     }
 
-    fn prepare_pair_l1(&self, ctx: &Context) -> Result<()> {
+    fn prepare_pair_l1(&self, ctx: &Context, qat: bool) -> Result<()> {
         if let Some((w, b)) = &self.pair_effective_l1 {
-            sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], Some(w), 16*self.width, self.stacks, 0)?;
+            if qat {
+                sfnn2_dense::fold_pair_qat(ctx, &self.weights[2], &self.weights[8], &self.weights[10],
+                    w, 16*self.width, self.stacks, &self.quant_l1)?;
+            } else {
+                sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], Some(w), 16*self.width, self.stacks, 0)?;
+            }
             sfnn2_dense::pair_l1(ctx, &self.weights[3], &self.weights[9], &self.weights[11], Some(b), 16, self.stacks, 0)?;
         }
         Ok(())
@@ -472,7 +477,7 @@ impl Runner {
     fn forward_checked(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool,
         packed_active: Option<usize>, repeat: bool) -> Result<Vec<f32>> {
         if !repeat {
-            self.prepare_pair_l1(ctx)?;
+            self.prepare_pair_l1(ctx, false)?;
             if self.packed_ft.is_none() {
                 self.stm.upload(ctx, batch.stm)?;
                 self.nstm.upload(ctx, batch.nstm)?;
@@ -729,7 +734,7 @@ impl Runner {
             Some(active) => Some(active),
             None => self.validate_batch_mode(&batch, packed24.is_some())?,
         };
-        self.prepare_pair_l1(ctx)?;
+        self.prepare_pair_l1(ctx, qat)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
             return Err(CudaCppError::message("SFNNv20 FP16 FT moments do not support SGD"));
@@ -890,9 +895,8 @@ impl Runner {
         let row_input = packed_rows.as_ref().map(|p| p.activation_output());
         let dense_input = if direct_rows { row_input.unwrap() } else if transpose { &self.ft_upstream } else { &self.ft_out };
         let ft_gradient = if transpose { &self.ft_out } else { &self.ft_upstream };
-        if qat {
-            sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1,
-                if self.pair_effective_l1.is_some() { None } else { self.weights.get(8) },
+        if qat && self.pair_effective_l1.is_none() {
+            sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1, self.weights.get(8),
                 &self.quant_l1, self.width, self.stacks, true)?;
         }
         sfnn2_dense::forward_backward_with_rows(
