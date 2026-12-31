@@ -448,6 +448,22 @@ __global__ void sampled_l1_retained(const float* first, const float* second, con
     }
 }
 
+// When an open update window switches to scatter or public gradients,
+// materialize only missing physical rows. Earlier batches must survive.
+__global__ void sfnn2_prepare_second_view(float4*, int*, const int*, unsigned, unsigned, unsigned, unsigned);
+extern "C" int bulletou_sfnn2_materialize_window(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* gradients, BulletOuCudaCppI32Buffer* active_rows,
+    size_t pieces, size_t ek, size_t width, size_t tw) {
+    const size_t rows = pieces + 216720 + ek;
+    if (!ctx || !pieces || pieces > 783280 || ek > 783280-pieces || !tw || tw > width ||
+        width > 4096 || width%4 || tw%4 || set_context_device(ctx) ||
+        validate_i32_buffer(ctx,active_rows,rows,"window active rows") ||
+        validate_buffer(ctx,gradients,(pieces+ek)*width+216720*tw,"window gradients")) return -1;
+    sfnn2_prepare_second_view<<<(rows+7)/8,256,0,ctx->stream>>>(
+        reinterpret_cast<float4*>(gradients->ptr),active_rows->ptr,nullptr,rows,pieces,width/4,tw/4);
+    return check_kernel_launch("materialize FT window");
+}
+
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, float*, float*, const float*,
     size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool, int2* = nullptr, bool merge_active = false);
 
@@ -502,10 +518,12 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     }
     // Both gather layouts overwrite active rows. Scatter needs a full
     // clear if the memory check above disabled gather.
-    if (reuse_dirty && (!active_rows || !gradients || accumulate ||
+    if (reuse_dirty && (!active_rows || !gradients ||
         validate_buffer(ctx,gradients,1,"FT gradient fallback")))
         return fail_message("invalid FT gradient fallback");
-    if (reuse_dirty && !gather) {
+    if (reuse_dirty && !gather && accumulate) {
+        if (bulletou_sfnn2_materialize_window(ctx,gradients,active_rows,pieces,ek,width,tw)) return -1;
+    } else if (reuse_dirty && !gather) {
         const auto err = cudaMemsetAsync(gradients->ptr, 0, gradients->len*sizeof(float), ctx->stream);
         if (err != cudaSuccess) return fail("clear FT gradients before scatter fallback",err);
     }
@@ -610,7 +628,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
                 indices,paired_factors,active);
             if (check_kernel_launch("pair sampled FT indices") ||
                 gather_sampled_ft(ctx,indices,a->ptr,gradients->ptr,paired_factors,batch,active,width,tw,pieces,ek,
-                    true,!accumulate,rows,true,reinterpret_cast<int2*>(indices))) return -1;
+                    true,!accumulate,rows,true,reinterpret_cast<int2*>(indices),reuse_dirty && accumulate)) return -1;
             *gathered = 2; // Paired: all active rows were written in one pass.
             return ok();
         }
@@ -627,7 +645,7 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
         const float* scale = (defer_fp32 || tiled) ? nullptr : factors->ptr;
         if (check_kernel_launch("mask sampled rows")) return -1;
-        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,!accumulate,rows,tiled) ||
+        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,!accumulate,rows,tiled,nullptr,reuse_dirty && accumulate) ||
             gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,false,rows,tiled,nullptr,reuse_dirty)) return -1;
         *gathered = 1;
         return ok();

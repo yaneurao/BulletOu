@@ -11040,7 +11040,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
                 beta1,beta2,epsilon,min_weight,max_weight,do_lookahead,lookahead_alpha,clip_after_lookahead,
                 half ? h.clipped : nullptr,
                 live_moments ? reinterpret_cast<unsigned*>(live_moments->ptr) + offset/128 : nullptr,
-                active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{}, retain_grad && active_rows && !window,
+                active_rows ? active_rows->ptr + row_start : nullptr, window ? *window : FtWindowUpdate{}, retain_grad && active_rows,
                 fused ? reinterpret_cast<Output*>(cache->ptr)+offset/4 : nullptr,
                 fused ? reinterpret_cast<float4*>(partial->ptr) : nullptr,
                 fused ? reinterpret_cast<const float4*>(weights->ptr+partner_start) : nullptr,shared_rows,offset!=0);

@@ -133,6 +133,9 @@ unsafe extern "C" {
         second: *mut ffi::BulletOuCudaCppF32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, pieces: usize, tw: usize, ek: usize, gathered: *mut i32, bytes: i32,
         active_rows: *mut ffi::BulletOuCudaCppI32Buffer, accumulate: i32, from_l1: i32, reuse_dirty: i32, deferred_stacks: i32) -> i32;
+    fn bulletou_sfnn2_materialize_window(ctx: *mut ffi::BulletOuCudaCppContext,
+        gradients: *mut ffi::BulletOuCudaCppF32Buffer, active_rows: *mut ffi::BulletOuCudaCppI32Buffer,
+        pieces: usize, ek: usize, width: usize, tw: usize) -> i32;
     fn bulletou_sfnn2_packed_ft_backward(ctx: *mut ffi::BulletOuCudaCppContext,
         indices: *mut ffi::BulletOuCudaCppI32Buffer, upstream: *mut ffi::BulletOuCudaCppF32Buffer,
         gradients: *mut ffi::BulletOuCudaCppF32Buffer, bias_gradient: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -869,19 +872,29 @@ impl PackedFtRunner {
             && std::env::var_os("BULLETOU_PACKED_PIECE_SCATTER").is_none()
             && std::env::var_os("BULLETOU_THREAT_SCATTER").is_none();
         // Keep the two-view union with this runner, independent of context scratch.
-        if (direct || gather_samples) && shape.batch >= 1024 && shape.width % 4 == 0
-            && shape.threat_width % 4 == 0 && std::env::var_os("BULLETOU_FT_ACTIVE_REFERENCE").is_none() {
+        let track = (direct || gather_samples) && shape.batch >= 1024 && shape.width % 4 == 0
+            && shape.threat_width % 4 == 0 && std::env::var_os("BULLETOU_FT_ACTIVE_REFERENCE").is_none();
+        if track {
             if self.active_rows.is_none() && self.window.steps == 0 {
                 self.active_rows = Some(I32Buffer::new(ctx, shape.piece_rows + 216720 + shape.ek_rows)?);
             }
-        } else { self.active_rows = None; }
+        }
         // Private training only: paired gather overwrites every active row.
         // Separate gathers clear second-only rows before adding that view.
         // Both the shared reduction and the optimizer must ignore inactive rows.
-        let reuse = masked_update && self.window.interval == 1 && self.active_rows.is_some()
+        let reuse = masked_update && track && self.active_rows.is_some()
             && (direct || (gather_samples && fused))
             && std::env::var_os("BULLETOU_FT_CLEAR_REFERENCE").is_none();
-        if dirty && !reuse { self.gradients.fill(ctx, 0.0)?; }
+        if dirty && !reuse {
+            if self.window.steps != 0 {
+                let rows = self.active_rows.as_ref().ok_or_else(|| CudaCppError::message("missing FT window activity"))?;
+                check(unsafe { bulletou_sfnn2_materialize_window(ctx.as_ptr(),self.gradients.as_ptr(),
+                    rows.as_ptr(),shape.piece_rows,shape.ek_rows,shape.width,shape.threat_width) })?;
+            } else {
+                self.gradients.fill(ctx, 0.0)?;
+            }
+        }
+        if !track { self.active_rows = None; }
         let sampled = if let Some((ratio, seed, factors, search)) = &self.sampling {
             let step = self.optimizer_step.checked_add(1).ok_or_else(|| CudaCppError::message("FT sampling step overflow"))?;
             check(unsafe { bulletou_sfnn2_sample_ft_gradients(ctx.as_ptr(), self.first_gradient.as_ptr(),
@@ -1009,7 +1022,7 @@ impl PackedFtRunner {
         if self.window.interval > 1 && close { self.reduce_shared(ctx)?; }
         let can_pack = self.fused_norm(params, groups, adamw, rate);
         let fused = windowed || can_pack;
-        if self.masked_gradients && (!fused || self.active_rows.is_none() || self.window.interval != 1) {
+        if self.masked_gradients && (!fused || self.active_rows.is_none()) {
             return Err(CudaCppError::message("masked FT gradients require a masked update"));
         }
         // A dropped or partially failed update must not leave stale bits.
@@ -3117,6 +3130,12 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn paired_gradient_reuse_is_safe_across_inactive_rows_and_unpaired_fallback() {
+        for interval in [1, 3, 6] {
+            check_reused_window(interval);
+        }
+    }
+
+    fn check_reused_window(interval: u64) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 256, width: 1024, threat_width: 8,
             piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
@@ -3131,15 +3150,17 @@ mod tests {
             runner.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
         }
         ft.gradients.fill(&ctx, f32::NAN).unwrap();
-        for (index, active) in [2, 2, 256, 2, 2, 2, 2].into_iter().enumerate() {
+        for (index, active) in [2, 2, 256, 2, 2, 2, 2, 256, 2, 2, 2, 2].into_iter().enumerate() {
+            ft.set_update_interval(interval, index == 11).unwrap();
+            reference.set_update_interval(interval, index == 11).unwrap();
             let piece = index % 2;
             let mut row = vec![-1; active];
             row[..2].copy_from_slice(&[piece as i32, (16+piece) as i32]);
             let rows = row.repeat(s.batch);
             unsafe { ft.forward_validated_packed24(&ctx,&rows,&rows,active,None,false,None,false,false) }.unwrap();
             // A stride of 256 no longer leaves enough space to pair the views.
-            // The last iteration returns gradients through the public API.
-            if index == 6 { ft.backward(&ctx, &dy).unwrap(); }
+            // Step 9 exposes public gradients inside an open multi-batch window.
+            if index == 6 || index == 8 { ft.backward(&ctx, &dy).unwrap(); }
             else { ft.backward_selected(&ctx, &dy, false, true).unwrap(); }
             let grad = ft.gradients.download(&ctx).unwrap();
             assert!(grad[piece*s.width] > 0.);
@@ -3155,7 +3176,10 @@ mod tests {
             unsafe { reference.forward_validated_packed24(&ctx,&rows,&rows,active,None,false,None,false,false) }.unwrap();
             reference.backward(&ctx, &dy).unwrap();
             reference.step_with_norm(&ctx, params, groups, false, 0.0001, None).unwrap();
-            assert!(ft.snapshot(&ctx).unwrap() == reference.snapshot(&ctx).unwrap(), "update {}", index + 1);
+            assert_eq!(ft.window.steps, reference.window.steps);
+            if ft.window.steps == 0 {
+                assert!(ft.snapshot(&ctx).unwrap() == reference.snapshot(&ctx).unwrap(), "interval {interval}, update {}", index + 1);
+            }
         }
     }
 
