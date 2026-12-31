@@ -413,7 +413,7 @@ def check_settings(settings: dict) -> None:
         arch = str(settings.get("arch", "")).upper()
         if not re.match(r"^(?:SFNNV20|SFNN2)_HALFKAHM2_(?:CYF_THREATFULL_NEE_CYF_EK|THREATFULL(?:SD)?)_[0-9]+_16_", arch):
             raise ValueError("Threat width/factorizer requires SFNNv20 ThreatFull, ThreatFullSD or CYF_ThreatFull_NEE_CYF_EK")
-        match = re.search(r"_(\d+)_16_(?:32_PROGRESS8|64_K4K4)$", arch)
+        match = re.search(r"_(\d+)_16_(?:32_PROGRESS8|64_K[0-9]+K[0-9]+Z?)$", arch)
         if match and threat_width is not None and threat_width > int(match.group(1)):
             raise ValueError("sfnn_threat_width cannot exceed the FT width")
     if settings.get("backend", "cuda-cpp") != "cuda-cpp":

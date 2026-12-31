@@ -3,7 +3,17 @@
 ## 学習用arch
 
 `ThreatFull` と `ThreatFullSD` では、FT幅を 1024、1536、2048、2304 から選び、
-後段に `16_64_k4k4` または `16_32_Progress8` を指定できる。
+後段に `16_64_玉分割` または `16_32_Progress8` を指定できる。
+玉分割は `k3k3`、`k4k4`、`k5k5`、`k8k8`、`k9k9`、`k9k9z`、`k13k13z`、
+`k21k21`、`k21k21z`、`k29k29`。玉分割では `"sfnn_l1_factorizer": "pair"` と
+packed Threat（`sfnn_threat_width` の指定または `"sfnn_threat_factorizer": true`）が必要。
+
+`SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k29k29` では各玉を自陣が9段目に
+なる向きに正規化する。1〜3段を0、4〜6段を1、7〜9段は筋別に2〜28とする。
+手番玉の番号×29＋相手玉の番号が出力先（0〜840）。L1の重みとbiasには共有項、
+手番玉と相手玉の各29項のうち該当する1項ずつ、bucket固有の残差を加算する。
+書き出し時にこれらを合成する。異なる分割のcheckpointからの再開はできない。
+
 例として `SFNNv20_halfkahm2_ThreatFullSD_2304_16_64_k4k4` に
 `"sfnn_threat_width": 512` を指定すると、FT の各半分1152列の先頭256列に
 Threat が加算される。従来の NEE + CYF_EK の k4k4 は FT1536 のみ対応する。

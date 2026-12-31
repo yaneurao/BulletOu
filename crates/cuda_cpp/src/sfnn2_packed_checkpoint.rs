@@ -139,8 +139,7 @@ fn validate_dense_frame(file: &mut File, len: u64) -> io::Result<()> {
     }
     sizes.extend([16 * shape.width, 16]);
     if pair {
-        let axes = match shape.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8,
-            _ => return Err(invalid("invalid dense pair layout")) };
+        let axes = crate::sfnn2_dense::pair_axes(shape.stacks).ok_or_else(|| invalid("invalid dense pair layout"))?;
         sizes.extend([axes * 16 * shape.width, axes * 16]);
     }
     let _epoch = number(file)?; let _superbatch = number(file)?; let _step = number(file)?;

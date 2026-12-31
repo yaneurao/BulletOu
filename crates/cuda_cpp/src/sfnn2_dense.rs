@@ -1,6 +1,20 @@
 //! Correctness-first SFNN2 dense CUDA path. Not yet used by the trainer.
 use super::*;
 
+/// Pure king-pair stacks use one axis per king. Progress and hand
+/// combinations retain their existing checkpoint layouts.
+pub fn pair_axes(stacks: usize) -> Option<usize> {
+    match stacks {
+        8 => Some(8),
+        72 => Some(86),
+        200 => Some(218),
+        512 => Some(536),
+        2048 => Some(828),
+        9 | 16 | 25 | 64 | 81 | 169 | 441 | 841 => Some(2 * stacks.isqrt()),
+        _ => None,
+    }
+}
+
 unsafe extern "C" {
     fn bulletou_sfnn2_pair_l1(ctx: *mut ffi::BulletOuCudaCppContext, residual: *mut ffi::BulletOuCudaCppF32Buffer,
         shared: *mut ffi::BulletOuCudaCppF32Buffer, axis: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -560,7 +574,7 @@ mod tests {
                         "FP32 L1 row {i} inputs={inputs} actual={a} expected={b}");
                 }
             }
-            if batch >= stacks*128 && std::env::var_os("BULLETOU_L1_NORM_REFERENCE").is_none() {
+            if batch >= stacks*64 && std::env::var_os("BULLETOU_L1_NORM_REFERENCE").is_none() {
                 let factors = F32Buffer::new(&ctx,batch).unwrap();
                 let scratch = F32Buffer::new(&ctx,stacks*256).unwrap();
                 let state = I32Buffer::new(&ctx,4*130).unwrap();
@@ -653,8 +667,8 @@ mod tests {
     #[test]
     fn pair_fold_gradients_and_effective_clip_match_reference() {
         let ctx = Context::new(0).unwrap();
-        for stacks in [8usize, 16, 72, 200, 512, 2048] {
-            let axes = if stacks == 72 { 86 } else if stacks == 200 { 218 } else if stacks == 512 { 536 } else if stacks == 2048 { 828 } else { 8 }; let stride = 3;
+        for stacks in [8usize, 9, 16, 25, 64, 81, 169, 441, 841, 72, 200, 512, 2048] {
+            let axes = pair_axes(stacks).unwrap(); let stride = 3;
             let residual: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 7.0 - 3.0) * 0.4).collect();
             let shared = vec![0.1, -0.2, 0.3];
             let axis: Vec<f32> = (0..axes*stride).map(|i| (i as f32 % 11.0 - 5.0) * 0.01).collect();
@@ -669,7 +683,7 @@ mod tests {
             let mut expected_s = vec![0.0; stride]; let mut expected_a = vec![0.0; axes*stride];
             for b in 0..stacks {
                 let p=b%8; let k=(b/8)%64; let h=b/512;
-                let terms = if stacks == 16 { vec![b/4,4+b%4] }
+                let terms = if stacks.isqrt().pow(2) == stacks { let n = stacks.isqrt(); vec![b/n,n+b%n] }
                     else if stacks == 72 { vec![k/3,3+k%3,6+p*9+k,78+p] }
                     else if stacks == 200 { vec![k/5,5+k%5,10+p*25+k,210+p] }
                     else if stacks == 512 { vec![k/8,8+k%8,16+p*64+k,528+p] }

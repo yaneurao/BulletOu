@@ -1168,7 +1168,7 @@ enum TrainArch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FullThreatArch {
     width: usize,
-    k4: bool,
+    king: Option<&'static str>,
     symdedup: bool,
 }
 
@@ -1185,17 +1185,23 @@ impl FullThreatArch {
             "2304" => 2304,
             _ => return None,
         };
-        let k4 = match head {
-            "16_64_K4K4" => true,
-            "16_32_PROGRESS8" => false,
-            _ => return None,
+        let king = match head {
+            "16_32_PROGRESS8" => None,
+            _ => {
+                let token = head.strip_prefix("16_64_")?;
+                Some(Self::KING_STACKS.into_iter().find(|k| k.eq_ignore_ascii_case(token))?)
+            }
         };
-        Some(Self { width, k4, symdedup })
+        Some(Self { width, king, symdedup })
     }
+
+    const KING_STACKS: [&'static str; 10] = [
+        "k3k3", "k4k4", "k5k5", "k8k8", "k9k9", "k9k9z", "k13k13z", "k21k21", "k21k21z", "k29k29",
+    ];
 
     fn cli_name(self) -> String {
         let profile = if self.symdedup { "SD" } else { "" };
-        let head = if self.k4 { "64_k4k4" } else { "32_Progress8" };
+        let head = self.king.map_or_else(|| "32_Progress8".to_string(), |king| format!("64_{king}"));
         format!("SFNNv20_halfkahm2_ThreatFull{profile}_{}_16_{head}", self.width)
     }
 }

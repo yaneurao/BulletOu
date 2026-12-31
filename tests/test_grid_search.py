@@ -32,6 +32,15 @@ class GridSearchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grid.check_settings({**settings, **extra})
 
+    def test_full_threat_king_pair_width_limits(self):
+        for king in ("k3k3", "k5k5", "k8k8", "k9k9z", "k13k13z", "k21k21", "k29k29"):
+            settings = {**self.common, "arch": f"SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_{king}",
+                        "sfnn_threat_width": 512, "optimizer": "ranger", "ft_grad_keep": 0.5,
+                        "ft_update_interval": 3, "ft_grad_keep_from_l1": True}
+            grid.check_settings(settings)
+            with self.assertRaisesRegex(ValueError, "cannot exceed"):
+                grid.check_settings({**settings, "sfnn_threat_width": 1538})
+
     def test_ft_grad_keep_from_l1_requires_packed_threat(self):
         settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_2304_16_64_k4k4",
                     "ft_grad_keep_from_l1": True, "ft_grad_keep": {"epoch1": 1.0, "epoch3": 0.5}}

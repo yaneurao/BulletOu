@@ -862,18 +862,27 @@ extern "C" int bulletou_sfnn2_dense_reference(
     if (check_kernel_launch("SFNNv20 dense reference")) return -1;
     if (tiled_l1) {
         if (launch_sfnn_build_inverse_index(ctx,buckets->ptr,batch,1,stacks)) return -1;
-        if (tiled_l2) {
-            const dim3 l2_grid((h2+15)/16, stacks, 32);
-            sfnn2_l2_grad_tiled<32><<<l2_grid,512,0,ctx->stream>>>(cache->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw2->ptr,h2,cache_stride);
-            if (check_kernel_launch("SFNNv20 tiled L2 gradients")) return -1;
-        }
-        if (tiled_l3) {
-            const dim3 l3_grid((32+2*h2+127)/128, stacks, 32);
-            sfnn2_l3_grad_tiled<32><<<l3_grid,128,0,ctx->stream>>>(cache->ptr,upstream->ptr,ctx->sfnn_inverse_offsets,
-                ctx->sfnn_inverse_positions,gw3->ptr,h2,cache_stride);
-            if (check_kernel_launch("SFNNv20 tiled L3 gradients")) return -1;
-        }
+        // Avoid launching 32 partitions per bucket when most are empty.
+        // Keep some parallelism for the heavily populated king pairs.
+        const auto tail_grads = [&](auto split) {
+            constexpr unsigned parts = decltype(split)::value;
+            if (tiled_l2) {
+                const dim3 l2_grid((h2+15)/16, stacks, parts);
+                sfnn2_l2_grad_tiled<parts><<<l2_grid,512,0,ctx->stream>>>(cache->ptr,ctx->sfnn_inverse_offsets,
+                    ctx->sfnn_inverse_positions,gw2->ptr,h2,cache_stride);
+                if (check_kernel_launch("SFNNv20 tiled L2 gradients")) return -1;
+            }
+            if (tiled_l3) {
+                const dim3 l3_grid((32+2*h2+127)/128, stacks, parts);
+                sfnn2_l3_grad_tiled<parts><<<l3_grid,128,0,ctx->stream>>>(cache->ptr,upstream->ptr,ctx->sfnn_inverse_offsets,
+                    ctx->sfnn_inverse_positions,gw3->ptr,h2,cache_stride);
+                if (check_kernel_launch("SFNNv20 tiled L3 gradients")) return -1;
+            }
+            return 0;
+        };
+        if (batch < 128*stacks) {
+            if (tail_grads(std::integral_constant<unsigned,8>{})) return -1;
+        } else if (tail_grads(std::integral_constant<unsigned,32>{})) return -1;
         // Divide long reductions by average rows per bucket, independently
         // of the FT width, L2 width and the bucket scheme.
         unsigned parts = batch >= 1024*stacks ? 32 : batch >= 256*stacks ? 8 :
@@ -916,7 +925,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
                 return fail_message("SFNNv20 gx bucket tiles reset failed");
             // An unsupported deferred product must materialize all rows.
             // Only an explicit L1 draw may change which samples are kept.
-            if (draw && !draw->defer_gx && batch <= 65536 && batch >= 128*stacks &&
+            if (draw && !draw->defer_gx && batch <= 65536 && batch >= 64*stacks &&
                 !std::getenv("BULLETOU_L1_NORM_REFERENCE")) {
                 if (!(draw->keep >= .05f && draw->keep < 1.f) ||
                     validate_buffer(ctx,draw->factors,batch,"L1 draw factors") ||
@@ -1132,16 +1141,61 @@ __global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_g
     else axis_grad[(a - 1) * stride + cell] = sum;
 }
 
+// Pure king pairs: grid.y selects the bucket, grid.x spans contiguous
+// weights. No per-weight division by stride or composite axis lookup.
+__global__ void sfnn2_king_fold(const float* residual, const float* shared,
+    const float* axis, float* out, size_t stride, unsigned n, bool clip) {
+    const size_t cell = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cell >= stride) return;
+    const unsigned b = blockIdx.y;
+    const size_t i = b * stride + cell;
+    const float f = shared[cell] + axis[(b/n)*stride+cell] + axis[(n+b%n)*stride+cell];
+    const float limit = 127.0f / 128.0f;
+    out[i] = clip ? fminf(__fsub_rn(limit,f), fmaxf(__fsub_rn(-limit,f), residual[i]))
+                  : residual[i] + f;
+}
+
+// Reduce both axes independently. The shared gradient then needs only
+// the n row sums, instead of another pass over n*n buckets.
+__global__ void sfnn2_king_sum(const float* src, float* dst, size_t stride, unsigned n) {
+    const size_t cell = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cell >= stride) return;
+    const unsigned a = blockIdx.y;
+    const size_t delta = a < n ? stride : n*stride;
+    const size_t base = (a < n ? a*n : a-n)*stride + cell;
+    float sum = 0.0f;
+    #pragma unroll 4
+    for (unsigned k=0; k<n; ++k) sum += src[base + k*delta];
+    dst[a*stride+cell] = sum;
+}
+
 extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* residual,
     BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* axis, BulletOuCudaCppF32Buffer* out,
     size_t stride, size_t stacks, int mode) {
-    if (!ctx || !stride || (stacks != 8 && stacks != 16 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048) || mode < 0 || mode > 2)
+    const unsigned n = stacks == 9 ? 3 : stacks == 16 ? 4 : stacks == 25 ? 5 : stacks == 64 ? 8 :
+        stacks == 81 ? 9 : stacks == 169 ? 13 : stacks == 441 ? 21 : stacks == 841 ? 29 : 0;
+    if (!ctx || !stride || (!n && stacks != 8 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048) || mode < 0 || mode > 2)
         return fail_message("invalid SFNNv20 pair layout");
-    const size_t axes = stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
+    const size_t axes = n ? 2*n : stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
     if (validate_buffer(ctx,residual,stacks*stride,"SFNNv20 pair residual") ||
         validate_buffer(ctx,shared,stride,"SFNNv20 pair shared") ||
         validate_buffer(ctx,axis,axes*stride,"SFNNv20 pair axes") ||
         (mode == 0 && validate_buffer(ctx,out,stacks*stride,"SFNNv20 pair output")) || set_context_device(ctx)) return -1;
+    // Preserve existing k4 reduction order. Never alias input and output
+    // across buckets: only the pointwise residual clip runs in place.
+    if (n && n != 4) {
+        int tiles = 0;
+        if (block_count_1d(stride,128,&tiles,"SFNNv20 king L1")) return -1;
+        if (mode == 1) {
+            sfnn2_king_sum<<<dim3(tiles,2*n),128,0,ctx->stream>>>(residual->ptr,axis->ptr,stride,n);
+            if (check_kernel_launch("SFNNv20 king axes")) return -1;
+            sfnn2_king_sum<<<tiles,128,0,ctx->stream>>>(axis->ptr,shared->ptr,stride,n);
+        } else {
+            sfnn2_king_fold<<<dim3(tiles,static_cast<unsigned>(stacks)),128,0,ctx->stream>>>(
+                residual->ptr,shared->ptr,axis->ptr,mode == 2 ? residual->ptr : out->ptr,stride,n,mode == 2);
+        }
+        return check_kernel_launch("SFNNv20 king L1");
+    }
     const size_t count = mode == 1 ? (axes+1)*stride : stacks*stride;
     int blocks=0;
     if (block_count_1d(count,256,&blocks,"SFNNv20 pair L1")) return -1;

@@ -164,7 +164,7 @@ impl Runner {
     pub fn h2(&self) -> usize { self.h2 }
     /// Adds the axis tensors after shared L1; stack layouts are 8 or 9×8.
     pub fn with_pair_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
-        let axes = match self.stacks { 72 => 86, 200 => 218, 512 => 536, 2048 => 828, 8 | 16 => 8, _ => return Err(CudaCppError::message("unsupported SFNNv20 pair layout")) };
+        let axes = crate::sfnn2_dense::pair_axes(self.stacks).ok_or_else(|| CudaCppError::message("unsupported SFNNv20 pair layout"))?;
         if self.weights.len() != 10 || weights.len() != axes * 16 * self.width || bias.len() != axes * 16
             || weights.iter().chain(bias).any(|v| !v.is_finite()) {
             return Err(CudaCppError::message("invalid SFNNv20 pair L1 tensors"));
