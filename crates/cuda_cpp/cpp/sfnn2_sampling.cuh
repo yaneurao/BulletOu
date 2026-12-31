@@ -604,8 +604,11 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
     if (from_l1) {
         const bool split = gather && batch >= 4096 && ctx->sfnn_inverse_positions_len >= 32*width;
         float* partial = split ? reinterpret_cast<float*>(ctx->sfnn_inverse_positions) : bias->ptr;
+        // Each lane differentiates a pair of FT columns. Use a wider block
+        // on large tiled batches, without adding idle lanes on narrow FTs.
+        const unsigned threads = (paired || tiled) && width >= 1024 ? 512 : 256;
         const auto launch = [&](auto packed, auto both, auto tile) {
-            sampled_l1_retained<decltype(packed)::value,decltype(both)::value,decltype(tile)::value><<<batch,256,0,ctx->stream>>>(
+            sampled_l1_retained<decltype(packed)::value,decltype(both)::value,decltype(tile)::value><<<batch,threads,0,ctx->stream>>>(
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,partial,factors->ptr,width,bytes,split,half_grad,
                 ctx->sfnn_ft_half_grad_clipped);
         };
