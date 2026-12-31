@@ -425,3 +425,23 @@ cargo test --release -p bulletou-cuda-cpp --lib packed_ft_phase_timing -- --igno
 両視点合計でFullは14,415,904件、SymDedupは13,160,412件。除いた1,255,492件の全てで
 同じ視点に逆方向が残ることを、駒の動きから独立に構成した対応表で照合した。
 この約8.71%は発火数の削減率で、探索速度や学習速度は別途測定が必要である。
+
+## k29k29 の書き出しと推論の照合（2027-01-01）
+
+BulletOu `757a34ea` とやねうら王 `532a60ff`（AVX2）で確認した。
+対象は `SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k29k29`、
+`ThreatWidth=512`、Threat factorizer 有効、L1 pair。1 epoch を9 batch
+（1 batch は65,536局面）として学習し、保存・再開後の epoch 2 末尾を使った。
+
+両玉を各区分に置き、残りの駒を両者の持ち駒にした841通りを先後両手番で調べた。
+玉が隣接する場合は区分内で位置を変えた。この1,682局面に既存の検証用局面から
+王手中を除いた5,433局面を加えた。合計7,115局面で全841 bucketを通した。
+
+- `state.bin` の重みから求めた GPU 量子化出力に16,384を掛けた値と、
+  `nn.bin` を読み戻した Rust の `integer_forward` の出力は全件一致。
+- `FV_SCALE=16` で、整数出力を600倍して16,384で割り、ゼロ方向に丸めた値と
+  やねうら王の `eval` の internal units は全件一致。
+- やねうら王の `test nn test_accumulator 10` も2,340手で成功。
+
+この検証は書き出しと推論の整合性を確認したもの。短時間学習のため棋力は未評価。
+検証用 `nn.bin` の SHA-256 は `861fbf639fe992e91e7d413e2b3bfcae85314f85445aafac7eb169603f15935e`。
