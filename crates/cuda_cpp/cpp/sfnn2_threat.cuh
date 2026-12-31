@@ -1321,6 +1321,25 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
                 k = end;
             }
         }
+        if constexpr (Weighted) {
+            // In paired, tiled gradients each warp owns one 64-column slice.
+            // Read 32 position/factor pairs together, then broadcast each pair
+            // in list order. The ordinary loads below handle the tail and
+            // layouts where a partial warp could have returned above.
+            if (tile_batch && tw % 64 == 0) {
+                for (; k + 31 < end; k += 32) {
+                    const int2 pair = reinterpret_cast<const int2*>(positions)[k + threadIdx.x];
+                    #pragma unroll
+                    for (int j = 0; j < 32; ++j) {
+                        const unsigned offset = __shfl_sync(0xffffffffu, pair.x, j);
+                        const float factor = __int_as_float(__shfl_sync(0xffffffffu, pair.y, j));
+                        const float2 g = __half22float2(half_input[offset + origin]);
+                        accum[j%4].x += __fmul_rn(g.x, factor);
+                        accum[j%4].y += __fmul_rn(g.y, factor);
+                    }
+                }
+            }
+        }
         for (; k + chunk - 1 < end; k += chunk) {
             #pragma unroll
             for (int j = 0; j < chunk; ++j) {
@@ -1484,7 +1503,7 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
         }
         if constexpr (Sampled && decltype(mode)::value) {
             if (weighted && start == 0) {
-                const unsigned warps = paired_rows ? 16 : 8;
+                constexpr unsigned warps = 8;
                 const dim3 blocks((rows+warps-1)/warps, (stride+63)/64);
                 sfnn2_gather_rows<true,true,false,false,true><<<blocks,dim3(32,warps),0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),

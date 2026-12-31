@@ -3534,7 +3534,9 @@ mod tests {
         let indices = |other: bool| {
             let mut rows = vec![-1; s.batch * active];
             for (i, row) in rows.chunks_exact_mut(active).enumerate() {
-                row[0] = (if other { (i * 37 + 3) % 1025 } else { i % 1025 }) as i32;
+                // Include long piece lists with several full warps and a tail
+                // even at keep=0.25, alongside the ordinary sparse rows.
+                row[0] = if i < 511 { 0 } else if other { (i * 37 + 3) % 1025 } else { i % 1025 } as i32;
                 let last = active - 1 - usize::from(active > 2 && i % 2 == 0);
                 for (j, x) in row[1..last].iter_mut().enumerate() {
                     *x = 1027 + j as i32;
