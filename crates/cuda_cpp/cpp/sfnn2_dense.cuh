@@ -594,10 +594,17 @@ __global__ void sfnn2_pack_gx(const float* weights, const signed char* quant,
 
 // The squared input gradient norm is g^T (W W^T) g. Only the upper triangle
 // is read, so double the off-diagonal entries here once per bucket.
-__global__ void sfnn2_l1_gram(const float* w, const signed char* q, float* gram, unsigned width) {
-    const unsigned k = blockIdx.x, row = (k/16)%16, col = k%16;
-    if (col < row) return;
-    const unsigned a = (k/16)*width, b = (k/256*16+col)*width;
+__global__ void sfnn2_l1_gram(const float* w, const signed char* q, float* gram, unsigned width,
+    const int* offsets) {
+    const unsigned bucket = blockIdx.y;
+    // Scores only read buckets present in this batch. Pair upper-triangle
+    // rows r and 15-r: their lengths sum to 17, with no idle blocks.
+    if (offsets[bucket] == offsets[bucket+1]) return;
+    const unsigned r = blockIdx.x / 17, i0 = blockIdx.x % 17;
+    const unsigned row = r + i0 < 16 ? r : 15-r;
+    const unsigned col = r + i0 < 16 ? r+i0 : i0-1;
+    const unsigned k = bucket*256 + row*16 + col;
+    const unsigned a = (bucket*16+row)*width, b = (bucket*16+col)*width;
     float sum = 0.f;
     for (unsigned i=threadIdx.x; i<width; i+=128)
         sum += sfnn2_gx_weight(w,q,a+i)*sfnn2_gx_weight(w,q,b+i);
@@ -951,9 +958,9 @@ extern "C" int bulletou_sfnn2_dense_reference(
                     validate_buffer(ctx,draw->factors,batch,"L1 draw factors") ||
                     validate_i32_buffer(ctx,draw->state,4*130,"L1 draw state") ||
                     validate_buffer(ctx,draw->scratch,256*stacks,"L1 Gram matrix")) return -1;
-                sfnn2_l1_gram<<<256*stacks,128,0,ctx->stream>>>(w1->ptr,
+                sfnn2_l1_gram<<<dim3(8*17,stacks),128,0,ctx->stream>>>(w1->ptr,
                     quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr,
-                    draw->scratch->ptr,inputs);
+                    draw->scratch->ptr,inputs,ctx->sfnn_inverse_offsets);
                 sfnn2_l1_scores<<<(batch+127)/128,128,0,ctx->stream>>>(cache->ptr,cache_stride,
                     draw->scratch->ptr,buckets->ptr,draw->factors->ptr,batch,stacks);
                 if (check_kernel_launch("L1 Gram scores") ||
