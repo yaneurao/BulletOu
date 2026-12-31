@@ -691,6 +691,17 @@ __global__ void sfnn2_l1_input_grad_tiled(const float* weights, const signed cha
     }
 }
 
+// The tiled kernel stores every cell (including zero for empty buckets)
+// unless the bucket is split. Only split buckets need an atomic-add baseline.
+constexpr int Sfnn2SplitThreshold = 64;
+__global__ void sfnn2_clear_split_l1(float* gw, const int* offsets, unsigned stride4) {
+    const unsigned b = blockIdx.y;
+    if (offsets[b+1] - offsets[b] <= Sfnn2SplitThreshold) return;
+    float4* row = reinterpret_cast<float4*>(gw) + b*stride4;
+    for (unsigned i = blockIdx.x*blockDim.x + threadIdx.x; i < stride4; i += blockDim.x*gridDim.x)
+        row[i] = make_float4(0.f,0.f,0.f,0.f);
+}
+
 // Matrix product for one bucket: all 16 units reuse a tile of 32 inputs
 // and 32 positions. Four accumulators per thread reuse each input load.
 // Read the position index directly to avoid a third barrier per tile.
@@ -704,7 +715,7 @@ __global__ void sfnn2_l1_grad_tiled(const float* x, const float* cache,
     const unsigned tid = threadIdx.x, unit = tid / 32, col = tid % 32;
     const size_t bucket = blockIdx.y, j = static_cast<size_t>(blockIdx.x)*32 + col;
     int start = offsets[bucket], end = offsets[bucket+1];
-    const bool split = Parts > 1 && end - start > 64;
+    const bool split = Parts > 1 && end - start > Sfnn2SplitThreshold;
     if (split) {
         if (Parts == 2) {
             const int middle = start + ((end - start + 63) / 64) * 32;
@@ -789,19 +800,22 @@ extern "C" int bulletou_sfnn2_dense_reference(
     if (cache && validate_buffer(ctx,cache,batch*cache_stride,"SFNNv20 dense cache")) return -1;
     if (quant_w1 && (!qat || validate_buffer(ctx,quant_w1,(stacks*16*inputs+3)/4,"SFNNv20 quantized L1"))) return -1;
     if (!!shared_w != !!shared_b || (shared_w && (validate_buffer(ctx,shared_w,16*inputs,"SFNNv20 shared w1") || validate_buffer(ctx,shared_b,16,"SFNNv20 shared b1")))) return -1;
+    const bool tiled_l1 = upstream && cache && (qat == 0 || qat == 2) && (transposed || rows) && !shared_w && !gshared_w &&
+        inputs >= 128 && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
+    const bool sparse_reset = tiled_l1 && batch < 128*stacks && gw1 && gw1->len == stacks*16*inputs;
     if (upstream) {
         if (validate_buffer(ctx,upstream,batch,"SFNNv20 upstream") || validate_buffer(ctx,gx,batch*inputs,"SFNNv20 gx") ||
             validate_buffer(ctx,gw1,stacks*16*inputs,"SFNNv20 gw1") || validate_buffer(ctx,gb1,stacks*16,"SFNNv20 gb1") ||
             validate_buffer(ctx,gw2,stacks*32*h2,"SFNNv20 gw2") || validate_buffer(ctx,gb2,stacks*h2,"SFNNv20 gb2") ||
             validate_buffer(ctx,gw3,stacks*(32+2*h2),"SFNNv20 gw3") || validate_buffer(ctx,gb3,stacks,"SFNNv20 gb3")) return -1;
-        for (auto* p : {gw1,gb1,gw2,gb2,gw3,gb3})
+        if (!sparse_reset && cudaMemsetAsync(gw1->ptr,0,gw1->len*sizeof(float),ctx->stream)!=cudaSuccess)
+            return fail_message("SFNNv20 L1 gradient reset failed");
+        for (auto* p : {gb1,gw2,gb2,gw3,gb3})
             if (cudaMemsetAsync(p->ptr,0,p->len*sizeof(float),ctx->stream)!=cudaSuccess) return fail_message("SFNNv20 gradient reset failed");
         if (shared_w && (validate_buffer(ctx,gshared_w,16*inputs,"SFNNv20 shared gw1") || validate_buffer(ctx,gshared_b,16,"SFNNv20 shared gb1") || cudaMemsetAsync(gshared_w->ptr,0,gshared_w->len*sizeof(float),ctx->stream)!=cudaSuccess || cudaMemsetAsync(gshared_b->ptr,0,gshared_b->len*sizeof(float),ctx->stream)!=cudaSuccess)) return -1;
     }
     int blocks=0;
     if (block_count_1d(batch,128,&blocks,"SFNNv20 dense reference")) return -1;
-    const bool tiled_l1 = upstream && cache && (qat == 0 || qat == 2) && (transposed || rows) && !shared_w && !gshared_w &&
-        inputs >= 128 && batch >= 1024 && std::getenv("BULLETOU_SFNN2_L1_REFERENCE") == nullptr;
     const bool tiled_gx = tiled_l1 && (qat == 0 || quant_w1) && (batch+15)/16+stacks <= 65535 &&
         std::getenv("BULLETOU_SFNN2_GX_REFERENCE") == nullptr;
     const bool tiled_l2 = tiled_l1 && batch >= 32 * stacks &&
@@ -892,6 +906,12 @@ extern "C" int bulletou_sfnn2_dense_reference(
         else if (std::getenv("BULLETOU_SFNN2_L1_SPLIT_FOUR")) parts = 4;
         else if (std::getenv("BULLETOU_SFNN2_L1_SPLIT")) parts = 2;
         else if (std::getenv("BULLETOU_SFNN2_L1_SPLIT_REFERENCE")) parts = 1;
+        if (sparse_reset && parts > 1) {
+            const unsigned stride4 = 4*inputs;
+            sfnn2_clear_split_l1<<<dim3((stride4+1023)/1024,stacks),256,0,ctx->stream>>>(
+                gw1->ptr,ctx->sfnn_inverse_offsets,stride4);
+            if (check_kernel_launch("SFNNv20 split L1 reset")) return -1;
+        }
         const dim3 grid(static_cast<unsigned>((inputs+31)/32),static_cast<unsigned>(stacks),parts);
         if (parts == 32)
             sfnn2_l1_grad_tiled<32><<<grid,128,0,ctx->stream>>>(x->ptr,cache->ptr,ctx->sfnn_inverse_offsets,

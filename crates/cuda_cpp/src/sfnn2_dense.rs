@@ -563,6 +563,8 @@ mod tests {
                 f(&words)
             });
             let run_draw = |grads: Option<&[F32Buffer; 7]>, cached: Option<&F32Buffer>, draw: Option<&mut L1Draw<'_>>| {
+                // A prior update may leave arbitrary data, even in empty buckets.
+                if let Some(g) = grads { g[1].fill(&ctx,123.).unwrap(); }
                 let bytes = packed.as_ref().filter(|_| cached.is_some());
                 let input = bytes.unwrap_or(&x);
                 forward_backward_draw(
