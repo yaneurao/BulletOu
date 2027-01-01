@@ -825,7 +825,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
     if (block_count_1d(batch,128,&blocks,"SFNNv20 dense reference")) return -1;
     const bool tiled_gx = tiled_l1 && (qat == 0 || quant_w1) && (batch+15)/16+stacks <= 65535 &&
         std::getenv("BULLETOU_SFNN2_GX_REFERENCE") == nullptr;
-    const bool tiled_l2 = tiled_l1 && batch >= 32 * stacks &&
+    const bool tiled_l2 = tiled_l1 && batch >= 16 * stacks &&
         std::getenv("BULLETOU_SFNN2_L2_REFERENCE") == nullptr;
     const bool tiled_l3 = tiled_l2 && std::getenv("BULLETOU_SFNN2_L3_REFERENCE") == nullptr;
     const bool float_rows = !upstream && !qat && rows && rows == x && !transposed && cache &&
@@ -952,7 +952,7 @@ extern "C" int bulletou_sfnn2_dense_reference(
                 return fail_message("SFNNv20 gx bucket tiles reset failed");
             // An unsupported deferred product must materialize all rows.
             // Only an explicit L1 draw may change which samples are kept.
-            if (draw && !draw->defer_gx && batch <= 65536 && batch >= 64*stacks &&
+            if (draw && !draw->defer_gx && batch <= 65536 && batch >= 16*stacks &&
                 !std::getenv("BULLETOU_L1_NORM_REFERENCE")) {
                 if (!(draw->keep >= .05f && draw->keep < 1.f) ||
                     validate_buffer(ctx,draw->factors,batch,"L1 draw factors") ||
@@ -1205,20 +1205,87 @@ __global__ void sfnn2_king_sum(const float* src, float* dst, size_t stride, unsi
     dst[a*stride+cell] = sum;
 }
 
+// No progress axis: share each king pair across hands, plus four
+// single-side axes. A separate hand x king tensor would duplicate residual.
+__global__ void sfnn2_hand_king_fold(const float* residual, const float* shared,
+    const float* axis, float* out, unsigned stride, unsigned n, unsigned h, bool clip, signed char* qat) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= stride) return;
+    const unsigned k = blockIdx.y, hand = blockIdx.z;
+    const unsigned i = (hand*n*n + k)*stride + c;
+    const float f = shared[c] + axis[(k/n)*stride+c] + axis[(n+k%n)*stride+c]
+        + axis[(2*n+hand/h)*stride+c] + axis[(2*n+h+hand%h)*stride+c]
+        + axis[(2*n+2*h+k)*stride+c];
+    constexpr float limit = 127.f/128.f;
+    const float v = clip ? fminf(__fsub_rn(limit,f),fmaxf(__fsub_rn(-limit,f),residual[i]))
+                         : residual[i] + f;
+    out[i] = v;
+    if (qat) qat[i] = sfnn2_l1_byte(v,true);
+}
+
+// Reduce over hands for each king pair, and over king pairs for each
+// hand. Reuse the existing per-side reducer on these much smaller arrays.
+__global__ void sfnn2_hand_king_sum(const float* src, float* kings, float* hands,
+    unsigned stride, unsigned nk, unsigned nh) {
+    const unsigned c = blockIdx.x*blockDim.x+threadIdx.x;
+    if (c >= stride) return;
+    const unsigned b = blockIdx.y;
+    const bool king = b < nk;
+    const unsigned row = king ? b : b-nk;
+    const unsigned step = king ? nk : 1;
+    const unsigned count = king ? nh : nk;
+    const float* p = src + (king ? row : row*nk)*stride + c;
+    float sum = 0.f;
+    #pragma unroll 8
+    for (unsigned j=0;j<count;++j) sum += p[j*step*stride];
+    (king ? kings : hands)[row*stride+c] = sum;
+}
+
 extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* residual,
     BulletOuCudaCppF32Buffer* shared, BulletOuCudaCppF32Buffer* axis, BulletOuCudaCppF32Buffer* out,
     size_t stride, size_t stacks, int mode, BulletOuCudaCppF32Buffer* quant) {
     const unsigned n = stacks == 9 ? 3 : stacks == 16 ? 4 : stacks == 25 ? 5 : stacks == 64 ? 8 :
         stacks == 81 ? 9 : stacks == 169 ? 13 : stacks == 441 ? 21 : stacks == 841 ? 29 : 0;
-    if (!ctx || !stride || (!n && stacks != 8 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048) || mode < 0 || mode > 2)
+    // Identify the factorization by both dimensions. E.g. 64 stacks
+    // can be k8k8 or k4k4_hand4.
+    if (!ctx || !stride || !axis || !stacks || stacks > 4096 || stride > 16*4096) return fail_message("invalid SFNNv20 pair shape");
+    unsigned hand_dim = 0, king_dim = 0;
+    for (unsigned h=2; h<=32; h*=2) {
+        const unsigned k = static_cast<unsigned>(sqrt(static_cast<double>(stacks))) / h;
+        if (k >= 3 && k*k*h*h == stacks && axis->len == (2*k+2*h+k*k)*stride) {
+            hand_dim=h;
+            king_dim=k;
+            break;
+        }
+    }
+    if (!hand_dim && (!n && stacks != 8 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048)) return fail_message("invalid SFNNv20 pair layout");
+    if (mode < 0 || mode > 2)
         return fail_message("invalid SFNNv20 pair layout");
-    const size_t axes = n ? 2*n : stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
+    const size_t axes = hand_dim ? 2*king_dim+2*hand_dim+king_dim*king_dim : n ? 2*n : stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
     if (validate_buffer(ctx,residual,stacks*stride,"SFNNv20 pair residual") ||
         validate_buffer(ctx,shared,stride,"SFNNv20 pair shared") ||
         validate_buffer(ctx,axis,axes*stride,"SFNNv20 pair axes") ||
         (mode == 0 && validate_buffer(ctx,out,stacks*stride,"SFNNv20 pair output")) || set_context_device(ctx)) return -1;
     if (quant && (mode != 0 || validate_buffer(ctx,quant,(stacks*stride+3)/4,"SFNNv20 pair QAT"))) return -1;
     auto* qat = quant ? reinterpret_cast<signed char*>(quant->ptr) : nullptr;
+    if (hand_dim) {
+        const unsigned k=king_dim, h=hand_dim, tiles=(stride+127)/128;
+        if (mode == 1) {
+            // The forward effective weights are dead after dense backward.
+            if (validate_buffer(ctx,out,h*h*stride,"SFNNv20 hand reduction scratch")) return -1;
+            float* kings = axis->ptr+(2*k+2*h)*stride;
+            sfnn2_hand_king_sum<<<dim3(tiles,k*k+h*h),128,0,ctx->stream>>>(
+                residual->ptr,kings,out->ptr,stride,k*k,h*h);
+            if (check_kernel_launch("SFNNv20 pair reductions")) return -1;
+            sfnn2_king_sum<<<dim3(tiles,2*k),128,0,ctx->stream>>>(kings,axis->ptr,stride,k);
+            sfnn2_king_sum<<<dim3(tiles,2*h),128,0,ctx->stream>>>(out->ptr,axis->ptr+2*k*stride,stride,h);
+            sfnn2_king_sum<<<tiles,128,0,ctx->stream>>>(axis->ptr,shared->ptr,stride,k);
+        } else {
+            sfnn2_hand_king_fold<<<dim3(tiles,k*k,h*h),128,0,ctx->stream>>>(
+                residual->ptr,shared->ptr,axis->ptr,mode == 2 ? residual->ptr : out->ptr,stride,k,h,mode == 2,qat);
+        }
+        return check_kernel_launch("SFNNv20 hand and king L1");
+    }
     // Preserve existing k4 reduction order. Never alias input and output
     // across buckets: only the pointwise residual clip runs in place.
     if (n && n != 4) {

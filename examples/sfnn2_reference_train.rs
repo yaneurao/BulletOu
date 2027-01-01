@@ -57,7 +57,7 @@ impl ReferenceArch {
     }
     fn is_k5(self) -> bool { matches!(self, Self::HalfkaK5 | Self::HalfkaK5Ft1536 | Self::HalfkaK5Ft2048 | Self::HalfkaK5Ft2304) }
     fn is_k8(self) -> bool { matches!(self, Self::HalfkaK8 | Self::HalfkaK8Ft1536 | Self::HalfkaK8Ft2048 | Self::HalfkaK8Ft2304) }
-    fn king_only(self) -> Option<&'static str> {
+    fn king_stack(self) -> Option<&'static str> {
         match self {
             Self::Cyf1536H64K4 => Some("k4k4"),
             Self::CyfFull(profile) => profile.king,
@@ -66,10 +66,10 @@ impl ReferenceArch {
     }
     fn ek_rows(self) -> usize { if self.is_cyf() && !matches!(self, Self::CyfFull(_)) { 1296 } else { 0 } }
     fn is_cyf(self) -> bool { matches!(self, Self::CyfFull(_) | Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304 | Self::Cyf1536H64K4) }
-    fn h2(self) -> usize { if self.king_only().is_some() { 64 } else { 32 } }
+    fn h2(self) -> usize { if self.king_stack().is_some() { 64 } else { 32 } }
     fn name(self) -> String {
         if let Self::CyfFull(profile) = self { return profile.cli_name().to_ascii_uppercase(); }
-        if self.king_only().is_some() { "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1536_16_64_K4K4".into() }
+        if self.king_stack().is_some() { "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1536_16_64_K4K4".into() }
         else if self == Self::HalfkaK8Hand4 { "SFNNV20_HALFKAHM2_1024_16_32_K8K8_PROGRESS8_HAND4".into() }
         else if self.is_cyf() { format!("SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
         else { format!("SFNNV20_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k8() { "K8K8" } else if self.is_k5() { "K5K5" } else { "K3K3" }) }
@@ -82,14 +82,27 @@ impl ReferenceArch {
     fn rows(self) -> usize {
         self.feature().base_input_size()
     }
+    fn hand_king(self) -> Option<(usize, usize)> {
+        let Self::CyfFull(profile) = self else { return None };
+        profile.hand?;
+        let spec = self.layerstack().ok()?;
+        Some((spec.factorizer_king_axis_dim(),spec.factorizer_hand_axis_dim()))
+    }
     fn pair_axes(self) -> Result<usize, String> {
+        if let Some((k,h)) = self.hand_king() {
+            return bulletou_cuda_cpp::sfnn2_dense::hand_king_axes(k,h)
+                .ok_or_else(|| "invalid SFNNv20 hand and king axes".into());
+        }
         bulletou_cuda_cpp::sfnn2_dense::pair_axes(self.stacks()).ok_or_else(|| "invalid SFNNv20 pair axes".into())
     }
     fn stacks(self) -> usize {
         self.layerstack().expect("validated SFNNv20 layer stack").num_stacks()
     }
     fn layerstack(self) -> Result<LayerStackMode, String> {
-        parse_sfnn_layerstack_spec(if let Some(king) = self.king_only() { king } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNNv20")
+        if let Self::CyfFull(FullThreatArch { king: Some(k), hand: Some(h), .. }) = self {
+            return parse_sfnn_layerstack_spec(&format!("{h}_{k}"), "SFNNv20");
+        }
+        parse_sfnn_layerstack_spec(if let Some(king) = self.king_stack() { king } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNNv20")
     }
 }
 
@@ -723,10 +736,10 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
     let mut args = args.clone();
     if args.resume.is_none() { args.resume = Some(false); }
     let arch = args.train_arch().ok_or("SFNNv20 architecture missing")?.cli_name();
-    let king_only = ReferenceArch::parse(&arch)?.king_only().is_some();
+    let king_stack = ReferenceArch::parse(&arch)?.king_stack().is_some();
     let identity = ReferenceArgs {
         arch,
-        teacher: args.teacher.clone(), progress_bin: if king_only {
+        teacher: args.teacher.clone(), progress_bin: if king_stack {
             PathBuf::new()
         } else { args.sfnn_progress_bin.clone().ok_or("SFNNv20 requires sfnn_progress_bin")? },
         steps: 1, batch_size: effective_batch_size(&args), lr: args.lr, device: args.cuda_cpp_device, seed: 1,
@@ -826,8 +839,8 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
     if args.ft_i8_clamp && packed_layout.is_none() {
         return Err("ft_i8_clamp requires sfnn_threat_width or sfnn_threat_factorizer".into());
     }
-    if arch.king_only().is_some() && (packed_layout.is_none() || !sfnn2_pair_setting(args)?) {
-        return Err("SFNNv20 king-only LayerStack requires packed Threat and pair L1 factorizer".into());
+    if arch.king_stack().is_some() && (packed_layout.is_none() || !sfnn2_pair_setting(args)?) {
+        return Err("SFNNv20 king LayerStack requires packed Threat and pair L1 factorizer".into());
     }
     if let Some((width, factorizer)) = packed_layout {
         let export = if width == arch.width() { "full-width nn.bin" } else { "partial-width nn.bin requires engine support" };
@@ -2465,14 +2478,19 @@ fn validate_reference(
 fn fold_sfnn2_pair_l1(arch: ReferenceArch, residual: &[f32], shared: &[f32], axis: &[f32], stride: usize) -> Result<Vec<f32>, String> {
         let stacks = arch.stacks();
         let axes = arch.pair_axes()?;
-        let king_side = arch.king_only().map(|_| stacks.isqrt());
+        let hand_king = arch.hand_king();
+        let king_side = arch.king_stack().map(|_| stacks.isqrt());
         if residual.len() != stacks*stride || shared.len() != stride || axis.len() != axes*stride {
             return Err("invalid SFNNv20 pair L1 export shape".into());
         }
         let mut out = vec![0.0; residual.len()];
         for b in 0..stacks {
             let p = b % 8; let king = (b / 8) % 64; let hand = b / 512;
-            let terms = if let Some(n) = king_side { vec![b/n, n+b%n] }
+            let terms = if let Some((n,h)) = hand_king {
+                let k = b%(n*n);
+                let hand = b/(n*n);
+                vec![k/n, n+k%n, 2*n+hand/h, 2*n+h+hand%h, 2*n+2*h+k]
+            } else if let Some(n) = king_side { vec![b/n, n+b%n] }
                 else if stacks == 72 { vec![king/3, 3+king%3, 6+p*9+king, 78+p] }
                 else if stacks == 200 { vec![king/5, 5+king%5, 10+p*25+king, 210+p] }
                 else if stacks == 512 { vec![king/8, 8+king%8, 16+p*64+king, 528+p] }
@@ -4300,6 +4318,29 @@ mod tests {
         assert_eq!(net.buckets[0].b1[0],8);
         assert_eq!(net.buckets[2047].b1[0],8);
         std::fs::remove_file(path).unwrap(); std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn hand_king_full_threat_layouts_and_export() {
+        for (king,n) in FullThreatArch::KING_STACKS.into_iter().zip([3usize,4,5,8,9,9,13,21,21,29]) {
+            for (hand,h) in [("hand4",2),("hand16",4),("hand64",8),("hand64z",8),("hand256",16),("hand1024",32)] {
+                for width in [1024,1536,2048,2304] {
+                    let name = format!("SFNNv20_halfkahm2_ThreatFullSD_{width}_16_64_{king}_{hand}");
+                    let stacks = n*n*h*h;
+                    if stacks > 4096 { assert!(ReferenceArch::parse(&name).is_err()); continue; }
+                    assert_eq!(name.parse::<TrainArch>().unwrap().cli_name(),name);
+                    let arch = ReferenceArch::parse(&name).unwrap();
+                    assert_eq!((arch.width(),arch.h2(),arch.stacks()),(width,64,stacks));
+                    assert_eq!(arch.hand_king(),Some((n,h)));
+                    let axis: Vec<f32> = (0..arch.pair_axes().unwrap()).map(|i| i as f32).collect();
+                    let values = fold_sfnn2_pair_l1(arch,&vec![1.;stacks],&[2.],&axis,1).unwrap();
+                    for (b, v) in values.into_iter().enumerate() {
+                        let (k,a)=(b%(n*n),b/(n*n));
+                        assert_eq!(v,(3+k/n+k%n+a/h+a%h+k+7*n+3*h) as f32);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

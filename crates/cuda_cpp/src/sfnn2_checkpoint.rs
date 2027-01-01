@@ -13,6 +13,7 @@ const MAGIC_FT_SHARED_L1: &[u8; 8] = b"BOSF2S04";
 const MAGIC_PAIR_L1: &[u8; 8] = b"BOSF2S05";
 const MAGIC_FT_PAIR_L1: &[u8; 8] = b"BOSF2S06";
 // Packed FT uses the dense-only checkpoint with pair factorization and 64 L2 units.
+const MAGIC_HAND_KING: &[u8; 8] = b"BOSF2S08";
 const MAGIC_PAIR_L1_H2_64: &[u8; 8] = b"BOSF2S07";
 // The SFNNv20 cursor includes a JSON manifest of all teacher shards.
 // Keep the allocation bounded on read and use the same limit in packed frames.
@@ -154,7 +155,12 @@ impl Checkpoint {
             lengths.extend([16 * self.shape.width, 16]);
         }
         if self.snapshot.weights.len() == 12 {
-            let axes = crate::sfnn2_dense::pair_axes(self.shape.stacks).ok_or_else(|| invalid("invalid SFNNv20 pair layout"))?;
+            let axes = self.snapshot.weights[11].len()/16;
+            if crate::sfnn2_dense::pair_axes(self.shape.stacks) != Some(axes)
+                && !(self.snapshot.weights[5].len() == self.shape.stacks*64
+                    && crate::sfnn2_dense::is_hand_king(self.shape.stacks,axes)) {
+                return Err(invalid("invalid SFNNv20 pair layout"));
+            }
             lengths.extend([axes * 16 * self.shape.width, axes * 16]);
         }
         // Epoch zero is the production scheduler's independent warmup epoch.
@@ -199,6 +205,7 @@ impl Checkpoint {
             (false, 10) => MAGIC_SHARED_L1,
             (true, 8) => MAGIC_FT,
             (true, 10) => MAGIC_FT_SHARED_L1,
+            (false, 12) if crate::sfnn2_dense::is_hand_king(self.shape.stacks,self.snapshot.weights[11].len()/16) => MAGIC_HAND_KING,
             (false, 12) if self.snapshot.weights[5].len() == self.shape.stacks * 64 => MAGIC_PAIR_L1_H2_64,
             (false, 12) => MAGIC_PAIR_L1,
             (true, 12) => MAGIC_FT_PAIR_L1,
@@ -208,6 +215,7 @@ impl Checkpoint {
         for v in [self.shape.batch, self.shape.active, self.shape.rows, self.shape.width, self.shape.stacks] {
             put_u64(&mut w, v as u64)?;
         }
+        if magic == MAGIC_HAND_KING { put_u64(&mut w, (self.snapshot.weights[11].len()/16) as u64)?; }
         for v in [self.epoch, self.superbatch, self.optimizer_step, self.teacher_cursor.len() as u64] {
             put_u64(&mut w, v)?;
         }
@@ -230,7 +238,7 @@ impl Checkpoint {
     pub fn read_from(mut r: impl Read) -> io::Result<Self> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1, MAGIC_PAIR_L1, MAGIC_FT_PAIR_L1, MAGIC_PAIR_L1_H2_64].contains(&&magic) {
+        if ![MAGIC, MAGIC_SHARED_L1, MAGIC_FT, MAGIC_FT_SHARED_L1, MAGIC_PAIR_L1, MAGIC_FT_PAIR_L1, MAGIC_PAIR_L1_H2_64, MAGIC_HAND_KING].contains(&&magic) {
             return Err(invalid("invalid SFNNv20 checkpoint magic"));
         }
         let mut dim = || -> io::Result<usize> {
@@ -238,16 +246,20 @@ impl Checkpoint {
         };
         let shape = Shape { batch: dim()?, active: dim()?, rows: dim()?, width: dim()?, stacks: dim()? };
         let mut lengths = shape.lengths()?.to_vec();
-        if &magic == MAGIC_PAIR_L1_H2_64 {
+        if &magic == MAGIC_PAIR_L1_H2_64 || &magic == MAGIC_HAND_KING {
             lengths[4] = shape.stacks * 32 * 64;
             lengths[5] = shape.stacks * 64;
             lengths[6] = shape.stacks * 160;
         }
-        if &magic == MAGIC_SHARED_L1 || &magic == MAGIC_FT_SHARED_L1 || &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 || &magic == MAGIC_PAIR_L1_H2_64 {
+        if &magic == MAGIC_SHARED_L1 || &magic == MAGIC_FT_SHARED_L1 || &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 || &magic == MAGIC_PAIR_L1_H2_64 || &magic == MAGIC_HAND_KING {
             lengths.extend([16 * shape.width, 16]);
         }
-        if &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 || &magic == MAGIC_PAIR_L1_H2_64 {
-            let axes = crate::sfnn2_dense::pair_axes(shape.stacks).ok_or_else(|| invalid("invalid SFNNv20 pair layout"))?;
+        if &magic == MAGIC_PAIR_L1 || &magic == MAGIC_FT_PAIR_L1 || &magic == MAGIC_PAIR_L1_H2_64 || &magic == MAGIC_HAND_KING {
+            let axes = if &magic == MAGIC_HAND_KING {
+                let axes = dim()?;
+                if !crate::sfnn2_dense::is_hand_king(shape.stacks,axes) { return Err(invalid("invalid hand king axes")); }
+                axes
+            } else { crate::sfnn2_dense::pair_axes(shape.stacks).ok_or_else(|| invalid("invalid SFNNv20 pair layout"))? };
             lengths.extend([axes * 16 * shape.width, axes * 16]);
         }
         let epoch = get_u64(&mut r)?;

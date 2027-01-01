@@ -1169,6 +1169,7 @@ enum TrainArch {
 struct FullThreatArch {
     width: usize,
     king: Option<&'static str>,
+    hand: Option<&'static str>,
     symdedup: bool,
 }
 
@@ -1185,6 +1186,14 @@ impl FullThreatArch {
             "2304" => 2304,
             _ => return None,
         };
+        let (head, hand) = match head.rsplit_once('_') {
+            Some((body, suffix)) if suffix.starts_with("HAND") => {
+                let token = ["hand4","hand16","hand64","hand64z","hand256","hand1024"]
+                    .into_iter().find(|h| h.eq_ignore_ascii_case(suffix))?;
+                (body, Some(token))
+            }
+            _ => (head,None),
+        };
         let king = match head {
             "16_32_PROGRESS8" => None,
             _ => {
@@ -1192,7 +1201,11 @@ impl FullThreatArch {
                 Some(Self::KING_STACKS.into_iter().find(|k| k.eq_ignore_ascii_case(token))?)
             }
         };
-        Some(Self { width, king, symdedup })
+        if let Some(hand) = hand {
+            let spec = parse_sfnn_layerstack_spec(&format!("{hand}_{}",king?),name).ok()?;
+            if spec.num_stacks() > 4096 { return None; }
+        }
+        Some(Self { width, king, hand, symdedup })
     }
 
     const KING_STACKS: [&'static str; 10] = [
@@ -1202,7 +1215,8 @@ impl FullThreatArch {
     fn cli_name(self) -> String {
         let profile = if self.symdedup { "SD" } else { "" };
         let head = self.king.map_or_else(|| "32_Progress8".to_string(), |king| format!("64_{king}"));
-        format!("SFNNv20_halfkahm2_ThreatFull{profile}_{}_16_{head}", self.width)
+        let suffix = self.hand.map_or_else(String::new, |hand| format!("_{hand}"));
+        format!("SFNNv20_halfkahm2_ThreatFull{profile}_{}_16_{head}{suffix}", self.width)
     }
 }
 

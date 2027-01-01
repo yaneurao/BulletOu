@@ -162,9 +162,13 @@ pub struct Runner {
 impl Runner {
     pub fn width(&self) -> usize { self.width }
     pub fn h2(&self) -> usize { self.h2 }
-    /// Adds the axis tensors after shared L1; stack layouts are 8 or 9×8.
+    /// Adds the axis tensors after shared L1.
     pub fn with_pair_l1(mut self, ctx: &Context, weights: &[f32], bias: &[f32]) -> Result<Self> {
-        let axes = crate::sfnn2_dense::pair_axes(self.stacks).ok_or_else(|| CudaCppError::message("unsupported SFNNv20 pair layout"))?;
+        let axes = bias.len()/16;
+        if sfnn2_dense::pair_axes(self.stacks) != Some(axes) &&
+            !(self.h2 == 64 && sfnn2_dense::is_hand_king(self.stacks,axes)) {
+            return Err(CudaCppError::message("unsupported SFNNv20 pair layout"));
+        }
         if self.weights.len() != 10 || weights.len() != axes * 16 * self.width || bias.len() != axes * 16
             || weights.iter().chain(bias).any(|v| !v.is_finite()) {
             return Err(CudaCppError::message("invalid SFNNv20 pair L1 tensors"));
@@ -993,9 +997,9 @@ impl Runner {
             ft_qat.then_some(&self.quant_ft),
             self.ft_half_gradients.get(),
         )?; }
-        if self.pair_effective_l1.is_some() {
-            sfnn2_dense::pair_l1(ctx, &self.gradients[2], &self.gradients[8], &self.gradients[10], None, 16*self.width, self.stacks, 1)?;
-            sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], None, 16, self.stacks, 1)?;
+        if let Some((w,b)) = &self.pair_effective_l1 {
+            sfnn2_dense::pair_l1(ctx, &self.gradients[2], &self.gradients[8], &self.gradients[10], Some(w), 16*self.width, self.stacks, 1)?;
+            sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], Some(b), 16, self.stacks, 1)?;
         }
         if norm_rate != 0.0 {
             // Packed FT computes its column norms immediately before the range updates.

@@ -15,6 +15,23 @@ pub fn pair_axes(stacks: usize) -> Option<usize> {
     }
 }
 
+/// A king pair shared over all hands plus each side's king and hand.
+/// Equal stack counts can represent different factorizations.
+pub fn hand_king_axes(k: usize, h: usize) -> Option<usize> {
+    if !matches!(k, 3|4|5|8|9|13|21|29) || !matches!(h, 2|4|8|16|32) || k*k*h*h > 4096 {
+        return None;
+    }
+    Some(2*k + 2*h + k*k)
+}
+
+pub(crate) fn is_hand_king(stacks: usize, axes: usize) -> bool {
+    let side = stacks.isqrt();
+    [2,4,8,16,32].into_iter().any(|h| {
+        let k = side/h;
+        hand_king_axes(k,h) == Some(axes) && k*k*h*h == stacks
+    })
+}
+
 unsafe extern "C" {
     fn bulletou_sfnn2_pair_l1(ctx: *mut ffi::BulletOuCudaCppContext, residual: *mut ffi::BulletOuCudaCppF32Buffer,
         shared: *mut ffi::BulletOuCudaCppF32Buffer, axis: *mut ffi::BulletOuCudaCppF32Buffer,
@@ -677,8 +694,11 @@ mod tests {
     #[test]
     fn pair_fold_gradients_and_effective_clip_match_reference() {
         let ctx = Context::new(0).unwrap();
-        for stacks in [8usize, 9, 16, 25, 64, 81, 169, 441, 841, 72, 200, 512, 2048] {
-            let axes = pair_axes(stacks).unwrap(); let stride = 16;
+        let old = [8usize, 9, 16, 25, 64, 81, 169, 441, 841, 72, 200, 512, 2048];
+        for (stacks, kdim, hdim) in old.map(|s| (s,0,0)).into_iter().chain([
+            (3364,29,2),(64,4,2),(256,4,4),(256,8,2),(4096,8,8)
+        ]) {
+            let axes = if hdim == 0 { pair_axes(stacks).unwrap() } else { hand_king_axes(kdim,hdim).unwrap() }; let stride = 16;
             let residual: Vec<f32> = (0..stacks*stride).map(|i| (i as f32 % 7.0 - 3.0) * 0.4).collect();
             let shared: Vec<f32> = [0.1, -0.2, 0.3].into_iter().cycle().take(stride).collect();
             let axis: Vec<f32> = (0..axes*stride).map(|i| (i as f32 % 11.0 - 5.0) * 0.01).collect();
@@ -698,11 +718,15 @@ mod tests {
             }
             let sg = F32Buffer::new(&ctx, stride).unwrap(); let ag = F32Buffer::new(&ctx, axes*stride).unwrap();
             let g = F32Buffer::from_host(&ctx, &grad).unwrap();
-            pair_l1(&ctx,&g,&sg,&ag,None,stride,stacks,1).unwrap();
+            pair_l1(&ctx,&g,&sg,&ag,Some(&out),stride,stacks,1).unwrap();
             let mut expected_s = vec![0.0; stride]; let mut expected_a = vec![0.0; axes*stride];
             for b in 0..stacks {
                 let p=b%8; let k=(b/8)%64; let h=b/512;
-                let terms = if stacks.isqrt().pow(2) == stacks { let n = stacks.isqrt(); vec![b/n,n+b%n] }
+                let terms = if hdim != 0 {
+                    let king = b%(kdim*kdim);
+                    let hand = b/(kdim*kdim);
+                    vec![king/kdim,kdim+king%kdim,2*kdim+hand/hdim,2*kdim+hdim+hand%hdim,2*kdim+2*hdim+king]
+                } else if stacks.isqrt().pow(2) == stacks { let n = stacks.isqrt(); vec![b/n,n+b%n] }
                     else if stacks == 72 { vec![k/3,3+k%3,6+p*9+k,78+p] }
                     else if stacks == 200 { vec![k/5,5+k%5,10+p*25+k,210+p] }
                     else if stacks == 512 { vec![k/8,8+k%8,16+p*64+k,528+p] }
