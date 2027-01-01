@@ -615,6 +615,48 @@ __global__ void sfnn2_l1_gram(const float* w, const signed char* q, float* gram,
     if (!threadIdx.x) gram[k] = ((partial[0]+partial[1])+(partial[2]+partial[3]))*(row==col ? 1.f : 2.f);
 }
 
+// A warp computes one upper-triangle entry. With no escape bytes and
+// sum(abs(x*y)) <= 2^24, every intermediate of the float tree is exact
+// in units of 1/16384. Otherwise reproduce its four warps in order.
+__global__ void sfnn2_l1_gram_i8(const float* w, const signed char* q, float* gram,
+    unsigned width, const int* offsets) {
+    const unsigned bucket = blockIdx.y;
+    if (offsets[bucket] == offsets[bucket+1]) return;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned pair = blockIdx.x * 8 + threadIdx.x / 32;
+    const unsigned r = pair / 17, i0 = pair % 17;
+    const unsigned row = r + i0 < 16 ? r : 15-r;
+    const unsigned col = r + i0 < 16 ? r+i0 : i0-1;
+    const unsigned a = (bucket*16+row)*width, b = (bucket*16+col)*width;
+    int dot = 0, bound = 0;
+    unsigned bad = 0;
+    const int* x = reinterpret_cast<const int*>(q+a);
+    const int* y = reinterpret_cast<const int*>(q+b);
+    for (unsigned i=lane; i<width/4; i+=32) {
+        const int u = x[i], v = y[i];
+        const unsigned au = __vabs4(u), av = __vabs4(v);
+        bad |= (au | av) & 0x80808080u;
+        dot = dense_qat_dp4a(u,v,dot);
+        bound = dense_qat_dp4a(au,av,bound);
+    }
+    for (int d=16; d; d/=2) {
+        dot += __shfl_down_sync(0xffffffffu,dot,d);
+        bound += __shfl_down_sync(0xffffffffu,bound,d);
+    }
+    float sum = dot / 16384.f;
+    if (__any_sync(0xffffffffu,bad || (!lane && bound > (1 << 24)))) {
+        float part[4] = {};
+        #pragma unroll
+        for (unsigned j=0; j<4; ++j) {
+            for (unsigned i=lane+32*j; i<width; i+=128)
+                part[j] += sfnn2_gx_weight(w,q,a+i)*sfnn2_gx_weight(w,q,b+i);
+            for (int d=16; d; d/=2) part[j] += __shfl_down_sync(0xffffffffu,part[j],d);
+        }
+        sum = (part[0]+part[1])+(part[2]+part[3]);
+    }
+    if (!lane) gram[bucket*256+row*16+col] = sum*(row==col ? 1.f : 2.f);
+}
+
 __global__ void sfnn2_l1_scores(const float* cache, unsigned stride, const float* gram,
     const int* buckets, float* norms, unsigned batch, unsigned stacks) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
@@ -958,9 +1000,14 @@ extern "C" int bulletou_sfnn2_dense_reference(
                     validate_buffer(ctx,draw->factors,batch,"L1 draw factors") ||
                     validate_i32_buffer(ctx,draw->state,4*130,"L1 draw state") ||
                     validate_buffer(ctx,draw->scratch,256*stacks,"L1 Gram matrix")) return -1;
-                sfnn2_l1_gram<<<dim3(8*17,stacks),128,0,ctx->stream>>>(w1->ptr,
-                    quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr,
-                    draw->scratch->ptr,inputs,ctx->sfnn_inverse_offsets);
+                const auto* q = quant_w1 ? reinterpret_cast<const signed char*>(quant_w1->ptr) : nullptr;
+                if (q && inputs % 4 == 0 && inputs <= 4096) {
+                    sfnn2_l1_gram_i8<<<dim3(17,stacks),256,0,ctx->stream>>>(w1->ptr,q,
+                        draw->scratch->ptr,inputs,ctx->sfnn_inverse_offsets);
+                } else {
+                    sfnn2_l1_gram<<<dim3(8*17,stacks),128,0,ctx->stream>>>(w1->ptr,q,
+                        draw->scratch->ptr,inputs,ctx->sfnn_inverse_offsets);
+                }
                 sfnn2_l1_scores<<<(batch+127)/128,128,0,ctx->stream>>>(cache->ptr,cache_stride,
                     draw->scratch->ptr,buckets->ptr,draw->factors->ptr,batch,stacks);
                 if (check_kernel_launch("L1 Gram scores") ||

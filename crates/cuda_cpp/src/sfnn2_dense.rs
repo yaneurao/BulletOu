@@ -556,6 +556,12 @@ mod tests {
             let buckets = I32Buffer::from_host(&ctx, &buckets).unwrap();
             let mut w1_host: Vec<f32> = (0..stacks*16*inputs).map(|i| ((i % 11) as f32 - 5.0) / 256.0).collect();
             w1_host[0] = 2.1;
+            if qat == 2 && inputs >= 1536 {
+                // Row 0 of bucket 2 exceeds the exact integer sum bound.
+                for (i, w) in w1_host[32*inputs..33*inputs].iter_mut().enumerate() {
+                    *w = (127 - i%13) as f32 / 128.0;
+                }
+            }
             let w1 = f(&w1_host);
             let b1 = f(&vec![0.1; stacks*16]);
             // Distinguish every lane, both L2 groups and both activation branches.
@@ -617,6 +623,31 @@ mod tests {
                 fast[0].fill(&ctx,123.).unwrap();
                 run_draw(Some(&fast),Some(&cache),Some(&mut draw));
                 assert!(draw.selected());
+                if qat == 2 {
+                    // Compare every used entry with the original 128-thread
+                    // tree, including the escape byte for w1_host[0].
+                    let gram = scratch.download(&ctx).unwrap();
+                    let q = |i: usize| (w1_host[i]*128.).round_ties_even()/128.;
+                    for bucket in 0..3 {
+                        for row in 0..16 {
+                            for col in row..16 {
+                                let mut sums = [0.0f32;128];
+                                for i in 0..inputs {
+                                    sums[i%128] += q((16*bucket+row)*inputs+i)*q((16*bucket+col)*inputs+i);
+                                }
+                                for d in [16,8,4,2,1] {
+                                    for warp in [0,32,64,96] {
+                                        for j in warp..warp+d { sums[j] += sums[j+d]; }
+                                    }
+                                }
+                                let dot = (sums[0]+sums[32])+(sums[64]+sums[96]);
+                                let expected = if row == col { dot } else { 2.*dot };
+                                assert_eq!(gram[256*bucket+16*row+col].to_bits(), expected.to_bits(),
+                                    "Gram inputs={inputs} bucket={bucket} row={row} col={col}");
+                            }
+                        }
+                    }
+                }
                 let kept = fast[0].download(&ctx).unwrap();
                 let factors = factors.download(&ctx).unwrap();
                 run(None, Some(&cache));
