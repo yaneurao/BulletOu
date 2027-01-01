@@ -350,6 +350,11 @@ impl Runner {
         self.train_ft_qat.set(enabled);
     }
 
+    pub fn configure_threat_factors(&self, ctx: &Context, partners: Option<&[[i32; 3]]>, pair: f32, square: f32) -> Result<()> {
+        self.packed_ft.as_ref().ok_or_else(|| CudaCppError::message("packed Threat FT required"))?
+            .borrow_mut().configure_threat_factors(ctx, partners, pair, square)
+    }
+
     pub fn set_ft_i8_clamp(&self, enabled: bool) -> Result<()> {
         if let Some(packed) = &self.packed_ft {
             packed.borrow_mut().set_i8_clamp(enabled);
@@ -853,7 +858,7 @@ impl Runner {
             packed.set_fake_quant(ft_qat)?;
             // Very narrow matrices lack enough independent columns to
             // hide the latency of walking all rows in the fused kernel.
-            if norm_rate != 0.0 && (packed.uses_i8_pack() || packed.prepare_float_pack(ctx, !self.train_ft_qat.get())) && self.width >= 512
+            if norm_rate != 0.0 && !packed.shape().threat_square_factorize && (packed.uses_i8_pack() || packed.prepare_float_pack(ctx, !self.train_ft_qat.get())) && self.width >= 512
                 && (self.width >= 1024 || packed.shape().threat_width >= 256)
                 && std::env::var_os("BULLETOU_FT_NORM_REFERENCE").is_none() {
                 if scratch.is_none() { *scratch = Some(F32Buffer::new(ctx, self.width * 256)?); }
@@ -1480,7 +1485,7 @@ mod tests {
     fn packed_threat_dense_forward_matches_full_ft() {
         let ctx = Context::new(0).unwrap();
         let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut packed = vec![0.0; shape.weight_elements().unwrap()];
         packed[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
         packed[4..6].copy_from_slice(&[0.05, 0.1]);
@@ -1535,7 +1540,7 @@ mod tests {
     fn packed_threat_runner_trains_all_layers() {
         let ctx = Context::new(0).unwrap();
         let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut packed = vec![0.0; shape.weight_elements().unwrap()];
         packed[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
         packed[4..6].copy_from_slice(&[0.05, 0.1]);
@@ -1610,7 +1615,7 @@ mod tests {
     fn packed_pair_resume(adamw: bool) {
         let ctx = Context::new(0).unwrap();
         let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let mut packed = vec![0.0; shape.weight_elements().unwrap()];
         packed[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
         packed[4..6].copy_from_slice(&[0.05, 0.1]);
@@ -1682,7 +1687,7 @@ mod tests {
     fn overlap_recycles_inputs_without_intervening_compute_sync() {
         let ctx = Context::new(0).unwrap();
         let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 4,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut ft = vec![0.0; shape.weight_elements().unwrap()];
         ft[..8].copy_from_slice(&[0.1, 0.05, 0.15, 0.05, 0.02, 0.03, 0.04, 0.05]);
         let bias = [0.2, 0.3, 0.25, 0.2];
@@ -1741,7 +1746,7 @@ mod tests {
     fn packed_and_full_width_updates_match_without_factorizers() {
         let ctx = Context::new(0).unwrap();
         let shape = sfnn2_threat::PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 4,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut ft = vec![0.0; shape.weight_elements().unwrap()];
         ft[..8].copy_from_slice(&[0.1, 0.05, 0.15, 0.05, 0.02, 0.03, 0.04, 0.05]);
         let bias = [0.2, 0.3, 0.25, 0.2];
@@ -2102,7 +2107,7 @@ mod tests {
     #[ignore = "CUDA packed Threat transpose comparison"]
     fn packed_k4_h2_64_transpose_matches_original_updates() {
         let ctx=Context::new(0).unwrap();
-        let shape=sfnn2_threat::PackedFtShape {batch:2,active:4,width:4,threat_width:2,piece_rows:1,ek_rows:0,shared_piece_rows:1,threat_factorizer:true,fake_quant:false};
+        let shape=sfnn2_threat::PackedFtShape {batch:2,active:4,width:4,threat_width:2,piece_rows:1,ek_rows:0,shared_piece_rows:1,threat_factorizer:true,threat_square_factorize: false, fake_quant:false};
         let ft=vec![0.01;shape.weight_elements().unwrap()]; let bias=vec![0.2;4];
         let l1=vec![0.01;16*16*4]; let b1=vec![0.1;16*16]; let l2=vec![0.02;16*32*64];
         let b2=vec![0.1;16*64]; let out=vec![0.01;16*160]; let b3=vec![0.0;16];

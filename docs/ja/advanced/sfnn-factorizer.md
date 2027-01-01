@@ -691,6 +691,23 @@ Threat幅は正の偶数で、FT幅以下にします。Threat特徴はFT前半�
 Threat幅とfactorizerの有無はcheckpointの形状に含まれます。異なる設定へ同じcheckpointから再開することはできません。部分幅の `nn.bin` はヘッダーに `,ThreatWidth=T` を追加し、Threatの重みを幅Tで保存します。対応したやねうら王側の読み込み実装が必要です。全幅の場合は従来形式です。
 
 
+### Threatの位置別factorizer
+
+`threat_square_factorize` の既定値は false です。true にする場合は駒種ペア共有を有効にし、Threat幅を8の倍数にします。各駒種ペア内で攻撃元のマス、攻撃先のマス、相対位置の重みを共有します。学習用に55,584行が加わります。
+
+駒種ペアの倍率（既定値1.0）は基本学習率に、位置別の倍率（既定値0.15）は `threat_lr_mult` 適用後の学習率に掛けます。下の例では基本学習率の1倍と0.075倍です。再開時は位置別factorizerの有無を変更できません。量子化の前に物理行と共有4行を合成するので、arch名と `nn.bin` のサイズは変わりません。
+
+```json
+{
+  "sfnn_threat_width": 512,
+  "sfnn_threat_factorizer": true,
+  "threat_square_factorize": true,
+  "threat_lr_mult": 0.5,
+  "threat_pair_virtual_lr_mult": 1.0,
+  "threat_square_virtual_lr_mult": 0.15
+}
+```
+
 ### FT重み勾配のサンプリング
 
 SFNNv20のpacked Threat経路では、`"ft_grad_keep": 0.5` のように指定すると、tataraの`--ft-grad-keep`と同様にFT重み勾配の計算対象局面を確率的に間引きます。指定範囲は0.05〜1.0で、既定の1.0では間引きません。値は各局面の固定確率ではなく、勾配の大きさに応じた確率の平均目標です。採用された勾配は実際の採用確率の逆数で補正します。駒・Threat・EKとそのfactorizerのFT重みが対象で、FT biasと後段の勾配は全局面を使います。

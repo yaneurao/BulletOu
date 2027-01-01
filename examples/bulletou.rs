@@ -5168,6 +5168,18 @@ struct Args {
     #[arg(long)]
     sfnn_threat_factorizer: bool,
 
+    /// Share Threat weights by piece pair and source, destination and displacement.
+    #[arg(long)]
+    threat_square_factorize: bool,
+
+    /// Learning rate for the piece-pair rows, relative to base LR.
+    #[arg(long, default_value = "1.0")]
+    threat_pair_virtual_lr_mult: f32,
+
+    /// Learning rate for the square rows, relative to physical Threat LR.
+    #[arg(long, default_value = "0.15")]
+    threat_square_virtual_lr_mult: f32,
+
     /// Additional L2 bias LR multiplier, relative to the base learning rate.
     #[arg(long, default_value = "1.0")]
     sfnn_l2_bias_lr_mult: f32,
@@ -6682,6 +6694,15 @@ impl Args {
         if (self.ft_grad_keep < 1.0 || self.ft_grad_keep_from_l1) && (!matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) ||
             !(self.sfnn_threat_width.is_some() || self.sfnn_threat_factorizer)) {
             return Err("FT gradient sampling requires SFNNv20 packed Threat FT".into());
+        }
+        if (self.threat_square_factorize || self.threat_pair_virtual_lr_mult != 1.0) && !self.sfnn_threat_factorizer {
+            return Err("Threat virtual rows require sfnn_threat_factorizer".into());
+        }
+        if !self.threat_square_factorize && self.threat_square_virtual_lr_mult != 0.15 {
+            return Err("threat_square_virtual_lr_mult requires threat_square_factorize".into());
+        }
+        if [self.threat_pair_virtual_lr_mult, self.threat_square_virtual_lr_mult].iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err("Threat virtual LR multipliers must be finite and non-negative".into());
         }
         if (self.sfnn_threat_width.is_some() || self.sfnn_threat_factorizer)
             && !matches!(self.train_arch(), Some(TrainArch::Sfnn2(_))) {

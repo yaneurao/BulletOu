@@ -2154,11 +2154,73 @@ __global__ void sfnn2_packed_piece_ek_clip_kernel(float* weights, size_t width, 
     weights[physical] = __fsub_rn(fminf(limit, fmaxf(-limit, effective)), factor);
 }
 
+// Full Threat: the map contains three ids per row followed by CSR
+// offsets and members. The pair and square terms are added before rounding.
+template<bool Clip>
+__global__ void sfnn2_square_fold(float* weights, float* out, const int* map,
+    size_t first, size_t pair_base, unsigned tw) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 216720u * tw) return;
+    const unsigned row = i / tw, col = i % tw;
+    const float* pair = weights + pair_base + col;
+    float shared = pair[sfnn2_threat_pair(row)*tw];
+    #pragma unroll
+    for (unsigned k=0;k<3;++k)
+        shared = __fadd_rn(shared, pair[(324u+map[3*row+k])*tw]);
+    const float v = __fadd_rn(weights[first+i],shared);
+    if constexpr (Clip) {
+        constexpr float limit=127.f/256.f;
+        if (fabsf(v)>limit) weights[first+i]=__fsub_rn(copysignf(limit,v),shared);
+    } else out[first+i]=v;
+}
+
+__global__ void sfnn2_square_reduce(float* g, const int* offsets, const int* active,
+    unsigned pieces, size_t first, size_t square_base, unsigned tw) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 55584u * tw) return;
+    const unsigned group = i / tw, col = i % tw;
+    const int* members = offsets + 55585;
+    float sum = 0;
+    for (int j=offsets[group];j<offsets[group+1];++j) {
+        const unsigned row = members[j];
+        if (!active || active[pieces+row]) sum += g[first+row*tw+col];
+    }
+    g[square_base+i]=sum;
+}
+
+extern "C" int bulletou_sfnn2_square(BulletOuCudaCppContext* ctx,
+    BulletOuCudaCppF32Buffer* data, BulletOuCudaCppF32Buffer* out, BulletOuCudaCppI32Buffer* map,
+    BulletOuCudaCppI32Buffer* active, size_t width, size_t tw, size_t pieces, size_t extra, int mode) {
+    if (!ctx || !width || width>4096 || !tw || tw%8 || tw>width || !pieces || pieces>783280 ||
+        extra>2000000 || mode<0 || mode>2 || set_context_device(ctx)) return fail_message("invalid Threat square shape");
+    const size_t first=pieces*width, end=first+216720*tw, pair=end+extra*width;
+    if (validate_buffer(ctx,data,pair+(324+55584)*tw,"Threat square data") ||
+        validate_i32_buffer(ctx,map,216720*6+55585,"Threat square map") ||
+        (active && validate_i32_buffer(ctx,active,pieces+216720,"Threat square mask"))) return -1;
+    const unsigned blocks=(216720*tw+255)/256;
+    if (mode==0) {
+        if (validate_buffer(ctx,out,pair,"Threat square folded rows")) return -1;
+        auto err=cudaMemcpyAsync(out->ptr,data->ptr,first*sizeof(float),cudaMemcpyDeviceToDevice,ctx->stream);
+        if (err!=cudaSuccess) return fail("copy FT rows",err);
+        if (extra) {
+            err=cudaMemcpyAsync(out->ptr+end,data->ptr+end,extra*width*sizeof(float),cudaMemcpyDeviceToDevice,ctx->stream);
+            if (err!=cudaSuccess) return fail("copy shared FT rows",err);
+        }
+        sfnn2_square_fold<false><<<blocks,256,0,ctx->stream>>>(data->ptr,out->ptr,map->ptr,first,pair,tw);
+    } else if (mode==1) {
+        sfnn2_square_fold<true><<<blocks,256,0,ctx->stream>>>(data->ptr,nullptr,map->ptr,first,pair,tw);
+    } else {
+        sfnn2_square_reduce<<<(55584*tw+255)/256,256,0,ctx->stream>>>(data->ptr,map->ptr+216720*3,
+            active ? active->ptr : nullptr,pieces,first,pair+324*tw,tw);
+    }
+    return check_kernel_launch("Threat square factors");
+}
+
 extern "C" int bulletou_sfnn2_packed_ft_clip(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* weights,
     size_t width, size_t threat_width, size_t piece_rows, size_t ek_rows, size_t shared_piece_rows, int has_threat_shared) {
     if (!ctx || !width || width > 4096 || width % 2 || !threat_width || threat_width > width || threat_width % 2 ||
         !piece_rows || piece_rows > 783280 || ek_rows > 783280 - piece_rows || shared_piece_rows > 1000000 ||
-        (has_threat_shared != 0 && has_threat_shared != 1) || set_context_device(ctx))
+        (has_threat_shared != 0 && has_threat_shared != 1 && has_threat_shared != 2) || set_context_device(ctx))
         return fail_message("invalid SFNNv20 packed FT clip dimensions");
     const size_t threat_offset = piece_rows * width;
     const size_t shared_offset = threat_offset + 216720 * threat_width + ek_rows * width + shared_piece_rows * width;
@@ -2168,6 +2230,7 @@ extern "C" int bulletou_sfnn2_packed_ft_clip(BulletOuCudaCppContext* ctx, Bullet
     if (block_count_1d((piece_rows+ek_rows)*width,256,&blocks,"SFNNv20 packed FT piece clip")) return -1;
     sfnn2_packed_piece_ek_clip_kernel<<<blocks,256,0,ctx->stream>>>(weights->ptr,width,threat_width,piece_rows,ek_rows,shared_piece_rows);
     if (check_kernel_launch("SFNNv20 packed FT piece clip")) return -1;
+    if (has_threat_shared == 2) return ok();
     return bulletou_sfnn2_threat_clip_packed(ctx,weights,0,216720,width,threat_width,threat_offset,shared_offset,has_threat_shared);
 }
 
@@ -2408,7 +2471,7 @@ extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCud
     }
     if (!width || width > 4096 || width % 2 || compact > width || compact % 2 ||
         (!compact && (threat || shared)) || piece > 1000000 || extra > 2000000 ||
-        threat > 216720 || shared > 324 ||
+        threat > 216720 || shared > 324 + 55584 ||
         validate_buffer(ctx,w,(piece+extra)*width+(threat+shared)*compact,"FT norm weights"))
         return fail_message("invalid FT norm shape");
     if (!ctx->sfnn2_norm_partials) {

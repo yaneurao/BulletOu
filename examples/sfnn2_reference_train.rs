@@ -332,7 +332,7 @@ fn make_sfnn2_runner(
 /// packed checkpoint.
 fn make_sfnn2_packed_runner(
     ctx: &Context, arch: ReferenceArch, batch: usize, active: usize, seed: u64,
-    threat_width: usize, threat_factorizer: bool, pair: bool,
+    threat_width: usize, threat_factorizer: bool, threat_square_factorize: bool, pair: bool,
     state: Option<&bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>,
 ) -> Result<sfnn2_runner::Runner, String> {
     use bulletou_cuda_cpp::sfnn2_threat::PackedFtShape;
@@ -343,7 +343,7 @@ fn make_sfnn2_packed_runner(
     let layout = PackedLayout::new(arch.width(), threat_width, piece_rows, ek_rows, 1629, threat_factorizer)
         .map_err(str::to_owned)?;
     let shape = PackedFtShape { batch, active, width: arch.width(), threat_width, piece_rows, ek_rows,
-        shared_piece_rows: 1629, threat_factorizer, fake_quant: false };
+        shared_piece_rows: 1629, threat_factorizer, threat_square_factorize, fake_quant: false };
     let initial;
     let groups = if let Some(state) = state {
         if state.dense.shape.batch != batch || state.dense.shape.active != active ||
@@ -359,6 +359,7 @@ fn make_sfnn2_packed_runner(
             physical_rows: arch.rows(), virtual_rows: 1629, width: arch.width(),
             stacks: arch.stacks(), shared_l1: true,
         }, layout, seed, arch.h2()).map_err(str::to_owned)?;
+        if threat_square_factorize { model.groups[0].resize(layout.elements + 55584 * threat_width, 0.0); }
         if pair {
             let axes = arch.pair_axes()?;
             model.groups.push(vec![0.0; axes * 16 * arch.width()]);
@@ -834,6 +835,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if width == 0 || width % 2 != 0 || width > arch.width() {
             return Err("sfnn_threat_width must be a positive even number at most the FT width".into());
         }
+        if args.threat_square_factorize && width % 8 != 0 {
+            return Err("threat_square_factorize requires a Threat width divisible by 8".into());
+        }
         Some((width, args.sfnn_threat_factorizer))
     } else { None };
     if args.ft_i8_clamp && packed_layout.is_none() {
@@ -898,6 +902,9 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         let mut checkpoint_identity = identity_args.clone();
         checkpoint_identity.teacher = saved_teacher_name.as_ref().unwrap().clone();
         let (state, packed) = load_numbered_checkpoint_impl(path, &checkpoint_identity, packed_layout)?;
+        if packed.as_ref().is_some_and(|p| p.ft.shape.threat_square_factorize != args.threat_square_factorize) {
+            return Err("SFNNv20 checkpoint threat_square_factorize differs".into());
+        }
         (Some(state), packed)
     } else { (None, None) };
     let prior_steps = restored.as_ref().map_or(0, |state| state.optimizer_step);
@@ -1075,11 +1082,16 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             runner = Some(if let Some((width, factorizer)) = packed_layout {
                 restored.take();
                 make_sfnn2_packed_runner(&ctx, arch, b.layout.batch_size, model_active,
-                    identity_args.seed, width, factorizer, sfnn2_pair_setting(args)?, packed_restored.take().as_ref())?
+                    identity_args.seed, width, factorizer, args.threat_square_factorize, sfnn2_pair_setting(args)?, packed_restored.take().as_ref())?
             } else {
                 make_sfnn2_runner(&ctx, arch, b.layout.batch_size, model_active,
                     identity_args.seed, restored.take().as_ref(), sfnn2_pair_setting(args)?)?
             });
+            if args.sfnn_threat_factorizer {
+                let partners = args.threat_square_factorize.then(bulletou_lib::game::inputs::threat_square_partners);
+                runner.as_ref().unwrap().configure_threat_factors(&ctx, partners,
+                    args.threat_pair_virtual_lr_mult, args.threat_square_virtual_lr_mult).map_err(|e| e.to_string())?;
+            }
         }
         let step = losses.len() + usize::from(pending_loss) + 1;
         let position = schedule.progress_for_step(step).ok_or("SFNNv20 schedule position missing")?;
@@ -1100,6 +1112,10 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
             r.set_ft_half_gradients(at.sfnn_ft_fp16_grad);
             eprintln!("  SFNNv20 epoch {}: exact integer qvalid, FP16 FT gradients={}, FP16 FT moments={}",
                 position.epoch, at.sfnn_ft_fp16_grad, at.sfnn_ft_fp16_moments);
+            if args.threat_square_factorize || args.threat_pair_virtual_lr_mult != 1.0 {
+                eprintln!("  SFNNv20 Threat factor LR multipliers (base): pair={} square={} enabled={}",
+                    args.threat_pair_virtual_lr_mult, at.threat_lr_mult * args.threat_square_virtual_lr_mult, args.threat_square_factorize);
+            }
             eprintln!("  SFNNv20 FT LR multipliers: bucket={} threat={} shared=1 bias=1", at.ft_bucket_lr_mult, at.threat_lr_mult);
             eprintln!("  SFNNv20 weight decay: ft={} virtual_ft={} dense={} factorized={} bias=0", at.ft_weight_decay, at.virtual_ft_weight_decay, at.dense_weight_decay, at.factorized_weight_decay);
             cached_epoch_args = Some((position.epoch, at));
@@ -1832,6 +1848,7 @@ fn write_numbered_checkpoint_impl(
     let requested_packed = args.sfnn_threat_width.is_some() || args.sfnn_threat_factorizer;
     if requested_packed != packed.is_some() || packed.is_some_and(|p|
         !reference_arch.is_cyf() || p.ft.shape.threat_width != args.sfnn_threat_width.unwrap_or(reference_arch.width()) ||
+        p.ft.shape.threat_square_factorize != args.threat_square_factorize ||
         p.ft.shape.threat_factorizer != args.sfnn_threat_factorizer || p.ft.shape.piece_rows != sfnn2_file::FT_ROWS ||
         p.ft.shape.ek_rows != reference_arch.ek_rows() || p.ft.shape.shared_piece_rows != 1629) {
         return Err("SFNNv20 checkpoint Threat layout differs from its settings".into());
@@ -2562,6 +2579,25 @@ fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Resul
     Ok(())
 }
 
+fn fold_square_weights(layout: bulletou_lib::sfnn2_threat::PackedLayout, raw: &[f32]) -> Result<Vec<f32>, String> {
+    use rayon::prelude::*;
+    let tw = layout.threat_width;
+    if layout.threat_factorizer || raw.len() != layout.elements + (324 + 55584) * tw {
+        return Err("invalid Threat square export shape".into());
+    }
+    let (base, shared) = raw.split_at(layout.elements);
+    let mut folded = base.to_vec();
+    let partners = bulletou_lib::game::inputs::threat_square_partners();
+    folded[layout.threat_offset..layout.ek_offset].par_chunks_mut(tw).enumerate().for_each(|(row, dst)| {
+        let pair = bulletou_lib::sfnn2_threat::threat_pair(row).unwrap();
+        let [a,b,c] = partners[row].map(|id| (324 + id as usize)*tw);
+        for col in 0..tw {
+            dst[col] += shared[pair*tw+col] + shared[a+col] + shared[b+col] + shared[c+col];
+        }
+    });
+    Ok(folded)
+}
+
 /// Export compact Threat rows, recording partial width in the network header.
 fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint,
     arch: ReferenceArch) -> Result<(), String> {
@@ -2574,12 +2610,18 @@ fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_che
     let groups = &state.dense.snapshot.weights;
     if !matches!(groups.len(), 10 | 12) { return Err("packed Threat export requires shared or pair L1".into()); }
     let (l1, l1_bias) = export_l1(arch, groups)?;
-    let weights = sfnn2_file::FloatWeights { ft: &state.ft.weights, ft_bias: &state.ft.bias,
+    let layout = bulletou_lib::sfnn2_threat::PackedLayout::new(s.width, s.threat_width,
+        s.piece_rows, s.ek_rows, s.shared_piece_rows, s.threat_factorizer && !s.threat_square_factorize).map_err(str::to_owned)?;
+    let folded;
+    let ft = if s.threat_square_factorize {
+        folded = fold_square_weights(layout, &state.ft.weights)?;
+        &folded
+    } else { &state.ft.weights };
+    let weights = sfnn2_file::FloatWeights { ft, ft_bias: &state.ft.bias,
         l1: &l1,
         l1_bias: &l1_bias, l2: &groups[4], l2_bias: &groups[5],
         output: &groups[6], output_bias: &groups[7] };
-    let layout = bulletou_lib::sfnn2_threat::PackedLayout::new(s.width, s.threat_width,
-        s.piece_rows, s.ek_rows, s.shared_piece_rows, s.threat_factorizer).map_err(str::to_owned)?;
+
     let mut name = path.file_name().ok_or("invalid nn.bin path")?.to_os_string(); name.push(".partial");
     let partial = path.with_file_name(name);
     let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|e| e.to_string())?;
@@ -2762,7 +2804,7 @@ mod tests {
         let positions=read_teacher_positions_prefix(&identity.teacher,4).unwrap();
         let mut features=build_sfnn_validation_fast_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None).unwrap();
         let ctx=Context::new(0).unwrap();
-        let runner=make_sfnn2_packed_runner(&ctx,ReferenceArch::Cyf1536H64K4,batch_size,features.layout.max_active,1,512,true,true,Some(&packed)).unwrap();
+        let runner=make_sfnn2_packed_runner(&ctx,ReferenceArch::Cyf1536H64K4,batch_size,features.layout.max_active,1,512,true,packed.ft.shape.threat_square_factorize,true,Some(&packed)).unwrap();
         let mut short=build_packed_validation_batch(ReferenceArch::Cyf1536H64K4.feature(),ReferenceArch::Cyf1536H64K4.layerstack().unwrap(),&positions,None,256).unwrap();
         for b in [&mut features, &mut short] {
             b.stm.resize(batch_size*b.layout.max_active,-1); b.nstm.resize(batch_size*b.layout.max_active,-1);
@@ -2818,8 +2860,31 @@ mod tests {
     #[test]
     #[ignore = "CUDA test allocates a full FT1024 CYF model"]
     fn packed_cyf_ft1024_runner_builds_and_updates() {
+        check_packed_export(ReferenceArch::Cyf, 32, false);
+    }
+
+    #[test]
+    #[ignore = "CUDA test allocates a full FT1024 CYF model"]
+    fn square_factor_export_matches_integer_forward() {
+        check_packed_export(ReferenceArch::Cyf, 32, true);
+    }
+
+    #[test]
+    #[ignore = "CUDA test allocates a full FT1536 Threat512 model"]
+    fn square_factor_export_matches_full_sd() {
+        let arch = ReferenceArch::parse("SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k29k29").unwrap();
+        check_packed_export(arch, 512, true);
+    }
+
+    fn check_packed_export(arch: ReferenceArch, tw: usize, square: bool) {
         let ctx = Context::new(0).unwrap();
-        let runner = make_sfnn2_packed_runner(&ctx, ReferenceArch::Cyf, 1, 2, 1, 32, true, true, None).unwrap();
+        let runner = make_sfnn2_packed_runner(&ctx, arch, 1, 2, 1, tw, true, square, true, None).unwrap();
+        if square {
+            runner.configure_threat_factors(&ctx, Some(bulletou_lib::game::inputs::threat_square_partners()), 1.0, 0.15).unwrap();
+            runner.set_ft_half_gradients(true);
+            runner.set_ft_half_moments(&ctx, true).unwrap();
+            runner.set_ft_i8_clamp(true).unwrap();
+        }
         let batch = || sfnn2_runner::Batch { stm: &[0, 73305], nstm: &[0, -1], buckets: &[0],
             targets: &[0.8], entry_weights: &[1.0] };
         let before = runner.forward(&ctx, batch(), true).unwrap()[0];
@@ -2833,15 +2898,22 @@ mod tests {
         let checkpoint = runner.packed_checkpoint(&ctx, 1, 1, 1, vec![1, 2, 3]).unwrap();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("bulletou-packed-cyf-{}-{nonce}.bin", std::process::id()));
-        export_packed_nn_bin(&path, &checkpoint, ReferenceArch::Cyf).unwrap();
+        if square {
+            let offset = checkpoint.ft.weights.len() - 55584 * tw;
+            assert!(checkpoint.ft.weights[offset..].iter().any(|&x| x != 0.0));
+            let restored = make_sfnn2_packed_runner(&ctx, arch, 1, 2, 1, tw, true, true, true, Some(&checkpoint)).unwrap();
+            restored.configure_threat_factors(&ctx, Some(bulletou_lib::game::inputs::threat_square_partners()), 1.0, 0.15).unwrap();
+            assert_eq!(after, restored.forward(&ctx, batch(), true).unwrap()[0]);
+        }
+        export_packed_nn_bin(&path, &checkpoint, arch).unwrap();
         let file = std::fs::File::open(&path).unwrap();
-        let network = sfnn2_file::Network::read_layout(std::io::BufReader::new(file),
-            &ReferenceArch::Cyf.name(), ReferenceArch::Cyf.rows(), 8, 1024).unwrap();
+        let network = sfnn2_file::Network::read_layout_with_h2(std::io::BufReader::new(file),
+            &arch.name(), arch.rows(), arch.stacks(), arch.width(), arch.h2()).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let a = bulletou_lib::sfnn2_reference::integer_ft(1024, &network.ft_weights, &network.ft_bias, &[0, 73305]).unwrap();
-        let b = bulletou_lib::sfnn2_reference::integer_ft(1024, &network.ft_weights, &network.ft_bias, &[0]).unwrap();
+        let a = bulletou_lib::sfnn2_reference::integer_ft(arch.width(), &network.ft_weights, &network.ft_bias, &[0, 73305]).unwrap();
+        let b = bulletou_lib::sfnn2_reference::integer_ft(arch.width(), &network.ft_weights, &network.ft_bias, &[0]).unwrap();
         let bucket = &network.buckets[0];
-        let raw = bulletou_lib::sfnn2_reference::integer_forward(&[a, b].concat(), 16, 32,
+        let raw = bulletou_lib::sfnn2_reference::integer_forward(&[a, b].concat(), 16, arch.h2(),
             &bucket.w1, &bucket.b1, &bucket.w2, &bucket.b2, &bucket.w3, bucket.b3).unwrap();
         assert_eq!(after, raw as f32 / 16384.0);
     }

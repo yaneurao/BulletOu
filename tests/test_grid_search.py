@@ -32,6 +32,18 @@ class GridSearchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grid.check_settings({**settings, **extra})
 
+    def test_threat_square_factor_settings(self):
+        settings = {**self.common, "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k29k29",
+                    "sfnn_threat_width": 512, "sfnn_threat_factorizer": True,
+                    "threat_square_factorize": True, "threat_pair_virtual_lr_mult": 1.0,
+                    "threat_square_virtual_lr_mult": 0.15}
+        grid.check_settings(settings)
+        for key, value in (("sfnn_threat_width", 510), ("sfnn_threat_factorizer", False),
+                           ("threat_square_factorize", 1), ("threat_pair_virtual_lr_mult", -1),
+                           ("threat_square_virtual_lr_mult", float("inf"))):
+            with self.assertRaises(ValueError):
+                grid.check_settings({**settings, key: value})
+
     def test_full_threat_king_pair_width_limits(self):
         for king in ("k3k3", "k5k5", "k8k8", "k9k9z", "k13k13z", "k21k21", "k29k29", "k29k29_hand4", "k8k8_hand64z"):
             settings = {**self.common, "arch": f"SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_{king}",

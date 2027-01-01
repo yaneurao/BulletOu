@@ -80,6 +80,9 @@ fn validate_sparse_row(row: &[i32], rows: usize) -> Option<usize> {
 }
 
 unsafe extern "C" {
+    fn bulletou_sfnn2_square(ctx: *mut ffi::BulletOuCudaCppContext, data: *mut ffi::BulletOuCudaCppF32Buffer,
+        out: *mut ffi::BulletOuCudaCppF32Buffer, map: *mut ffi::BulletOuCudaCppI32Buffer,
+        mask: *mut ffi::BulletOuCudaCppI32Buffer, width: usize, tw: usize, pieces: usize, extra: usize, mode: i32) -> i32;
     fn bulletou_sfnn2_dense_norm_groups(ctx: *mut ffi::BulletOuCudaCppContext,
         weights: *const *mut ffi::BulletOuCudaCppF32Buffer, lengths: *const usize, count: usize, rate: f32) -> i32;
     fn bulletou_sfnn2_norm_loss(ctx: *mut ffi::BulletOuCudaCppContext,
@@ -183,12 +186,14 @@ pub struct PackedFtShape {
     pub ek_rows: usize,
     pub shared_piece_rows: usize,
     pub threat_factorizer: bool,
+    pub threat_square_factorize: bool,
     pub fake_quant: bool,
 }
 
 impl PackedFtShape {
     pub(crate) fn weight_elements(self) -> Result<usize> {
-        if self.batch == 0 || self.batch > 65536 || self.active == 0 || self.active > 4096 ||
+        if (self.threat_square_factorize && (!self.threat_factorizer || self.threat_width % 8 != 0)) ||
+            self.batch == 0 || self.batch > 65536 || self.active == 0 || self.active > 4096 ||
             self.width == 0 || self.width > 4096 || self.width % 2 != 0 || self.threat_width == 0 ||
             self.threat_width > self.width || self.threat_width % 2 != 0 || self.piece_rows == 0 ||
             self.piece_rows > 783280 || self.ek_rows > 783280 - self.piece_rows || self.shared_piece_rows > 1_000_000 {
@@ -196,7 +201,7 @@ impl PackedFtShape {
         }
         let lengths = [(self.piece_rows, self.width), (216720, self.threat_width),
             (self.ek_rows, self.width), (self.shared_piece_rows, self.width),
-            (if self.threat_factorizer { 324 } else { 0 }, self.threat_width)];
+            (if self.threat_square_factorize { 324 + 55584 } else if self.threat_factorizer { 324 } else { 0 }, self.threat_width)];
         lengths.into_iter().try_fold(0usize, |n, (r, w)|
             r.checked_mul(w).and_then(|v| n.checked_add(v)).ok_or_else(|| CudaCppError::message("packed Threat FT size overflow")))
     }
@@ -226,6 +231,10 @@ pub struct PackedFtRunner {
     half_moments: Option<FtHalfMoments>,
     // Derived from stored moment bits, never checkpointed. One word covers 128 weights.
     live_moments: Option<I32Buffer>,
+    square: Option<(I32Buffer, F32Buffer)>,
+    folded_valid: std::cell::Cell<bool>,
+    pair_mult: f32,
+    square_mult: f32,
     active_rows: Option<I32Buffer>,
     half_gradients: bool,
     i8_clamp: bool,
@@ -303,8 +312,8 @@ struct FtWindow {
     interval: u64,
     force: bool,
     steps: u32,
-    rates: [f32; 5],
-    decay: [f32; 5],
+    rates: [f32; 6],
+    decay: [f32; 6],
     products: Option<F32Buffer>,
     cache: Option<(i32, usize)>,
     // Physical rows and column partials produced by the last optimizer step.
@@ -333,6 +342,70 @@ impl FtWindow {
 }
 
 impl PackedFtRunner {
+    pub fn configure_threat_factors(&mut self, ctx: &Context, partners: Option<&[[i32; 3]]>,
+        pair_mult: f32, square_mult: f32) -> Result<()> {
+        self.window.require_closed()?;
+        if self.shape.threat_square_factorize != partners.is_some() ||
+            [pair_mult, square_mult].iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return Err(CudaCppError::message("invalid Threat factor configuration"));
+        }
+        if let Some(rows) = partners {
+            if rows.len() != 216720 { return Err(CudaCppError::message("invalid Threat map length")); }
+            // Forward lookup followed by the reverse CSR for deterministic gradient sums.
+            let mut map = Vec::with_capacity(216720*6 + 55585);
+            let mut offsets = vec![0i32; 55585];
+            for row in rows {
+                for (&id, range) in row.iter().zip([0..24948, 24948..49896, 49896..55584]) {
+                    if !range.contains(&id) { return Err(CudaCppError::message("invalid Threat partner")); }
+                    map.push(id);
+                    offsets[id as usize + 1] += 1;
+                }
+            }
+            for i in 1..offsets.len() {
+                if offsets[i] == 0 { return Err(CudaCppError::message("unused Threat partner")); }
+                offsets[i] += offsets[i-1];
+            }
+            map.extend_from_slice(&offsets);
+            let base = map.len();
+            map.resize(base + rows.len()*3, 0);
+            for (row, ids) in rows.iter().enumerate() {
+                for &id in ids {
+                    let next = &mut offsets[id as usize];
+                    map[base + *next as usize] = row as i32;
+                    *next += 1;
+                }
+            }
+            let n = self.shape.weight_elements()? - (324 + 55584)*self.shape.threat_width;
+            self.square = Some((I32Buffer::from_host(ctx, &map)?, F32Buffer::new(ctx, n)?));
+        }
+        self.folded_valid.set(false);
+        self.pair_mult = pair_mult;
+        self.square_mult = square_mult;
+        Ok(())
+    }
+
+    fn square_op(&self, ctx: &Context, data: &F32Buffer, mode: i32) -> Result<()> {
+        let s = self.shape;
+        let (map, folded) = self.square.as_ref().ok_or_else(|| CudaCppError::message("missing Threat square map"))?;
+        let mask = self.active_rows.as_ref().filter(|_| mode == 2);
+        check(unsafe { bulletou_sfnn2_square(ctx.as_ptr(), data.as_ptr(), folded.as_ptr(), map.as_ptr(),
+            mask.map_or(std::ptr::null_mut(), I32Buffer::as_ptr), s.width, s.threat_width, s.piece_rows,
+            s.ek_rows + s.shared_piece_rows, mode) })
+    }
+
+    fn fold_square(&self, ctx: &Context, shape: &mut PackedFtShape) -> Result<()> {
+        if shape.threat_square_factorize {
+            // Validation and multi-step FT windows can share the same projection.
+            if !self.folded_valid.get() {
+                self.square_op(ctx, &self.weights, 0)?;
+                self.folded_valid.set(true);
+            }
+            shape.threat_square_factorize = false;
+            shape.threat_factorizer = false;
+        }
+        Ok(())
+    }
+
     pub(super) fn set_update_interval(&mut self, interval: u64, force: bool) -> Result<()> {
         if !matches!(interval, 1 | 2 | 3 | 6) || interval > 1 && (self.sampling.is_none()
             || self.shape.width % 8 != 0 || self.shape.threat_width % 8 != 0) {
@@ -430,6 +503,7 @@ impl PackedFtRunner {
             bias_gradient: F32Buffer::new(ctx, shape.width)?,
             weight_optimizer: RangerParamState::from_host_weights(ctx, weights)?,
             bias_optimizer: RangerParamState::from_host_weights(ctx, bias)?,
+            square: None, folded_valid: std::cell::Cell::new(false), pair_mult: 1.0, square_mult: 0.15,
             half_moments: None, live_moments: None, active_rows: None, half_gradients: false, i8_clamp: false,
             byte_pre_enabled: std::env::var_os("BULLETOU_FT_PRE_REFERENCE").is_none(),
             byte_pre: false, clipped_cache: None,
@@ -527,14 +601,24 @@ impl PackedFtRunner {
         }
         let s = self.shape;
         self.window.updated_pack = None;
+        self.folded_valid.set(false);
+        if s.threat_square_factorize {
+            self.square_op(ctx, &self.weights, 1)?;
+            if self.optimizer_kind == Some(PackedFtOptimizerKind::Ranger) {
+                // Lookahead can otherwise restore out-of-range effective Threat rows.
+                self.square_op(ctx, &self.weight_optimizer.slow_params, 1)?;
+            }
+        }
         check(unsafe { bulletou_sfnn2_packed_ft_clip(ctx.as_ptr(), self.weights.as_ptr(), s.width,
-            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })
+            s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, if s.threat_square_factorize { 2 } else { i32::from(s.threat_factorizer) }) })
     }
 
     pub fn range_stats(&self, ctx: &Context) -> Result<sfnn2_ft::FtRangeStats> {
-        let s = self.shape;
+        let mut s = self.shape;
+        self.fold_square(ctx, &mut s)?;
+        let weights = self.square.as_ref().map_or(&self.weights, |(_, buf)| buf);
         let out = F32Buffer::new(ctx, 5)?;
-        check(unsafe { bulletou_sfnn2_packed_ft_range_stats(ctx.as_ptr(), self.weights.as_ptr(), out.as_ptr(),
+        check(unsafe { bulletou_sfnn2_packed_ft_range_stats(ctx.as_ptr(), weights.as_ptr(), out.as_ptr(),
             s.width, s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer)) })?;
         let v = out.download(ctx)?;
         let u64_at = |i: usize| u64::from(v[i].to_bits()) | (u64::from(v[i + 1].to_bits()) << 32);
@@ -573,6 +657,7 @@ impl PackedFtRunner {
         let elements = state.shape.weight_elements()?;
         self.live_moments = None;
         self.window.updated_pack = None;
+        self.folded_valid.set(false);
         self.weights.upload(ctx, &state.weights)?;
         self.bias.upload(ctx, &state.bias)?;
         self.weight_optimizer.upload(ctx, elements, RangerParamHostState {
@@ -706,10 +791,13 @@ impl PackedFtRunner {
 
     fn forward_uploaded(&mut self, ctx: &Context, norm: Option<&F32Buffer>, byte_rows: bool, clip_float: bool) -> Result<&F32Buffer> {
         let active = self.last_active;
-        let shape = PackedFtShape { active, ..self.shape };
+        let mut shape = PackedFtShape { active, ..self.shape };
+        let float_pack = self.prepare_float_pack(ctx, clip_float);
+        self.fold_square(ctx, &mut shape)?;
+        let weights = self.square.as_ref().map_or(&self.weights, |(_, buf)| buf);
         let cached = self.window.cache.take();
         let updated = self.window.updated_pack.take();
-        let float_pack = self.prepare_float_pack(ctx, clip_float);
+
         let float_bits = if !float_pack { 0 } else if self.half_forward && self.half_gradients { 16 } else { 32 };
         if float_pack || (shape.fake_quant && self.i8_clamp) {
             if shape.width % 8 == 0 && shape.threat_width % 8 == 0 {
@@ -728,7 +816,7 @@ impl PackedFtRunner {
                 } else {
                     i32::from(self.window.steps != 0 && cached == Some(key))
                 };
-                check(unsafe { bulletou_sfnn2_clipped_forward(ctx.as_ptr(), self.weights.as_ptr(), self.bias.as_ptr(),
+                check(unsafe { bulletou_sfnn2_clipped_forward(ctx.as_ptr(), weights.as_ptr(), self.bias.as_ptr(),
                     self.output.as_ptr(), self.clipped_cache.as_ref().unwrap().as_ptr(), self.first_indices.as_ptr(), self.second_indices.as_ptr(),
                     self.first.as_ptr(), self.second.as_ptr(), shape.batch, active, shape.width, shape.threat_width,
                     shape.piece_rows, shape.ek_rows, shape.shared_piece_rows, i32::from(shape.threat_factorizer),
@@ -736,8 +824,8 @@ impl PackedFtRunner {
                 self.window.cache = Some(key);
             } else {
                 // The scalar engine path handles non-vector-aligned Threat widths.
-                ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, 2, true)?;
-                ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, 2, true)?;
+                ft_accumulate_mode(ctx, &self.first_indices, weights, &self.bias, &self.first, shape, 2, true)?;
+                ft_accumulate_mode(ctx, &self.second_indices, weights, &self.bias, &self.second, shape, 2, true)?;
             }
             if shape.width % 8 != 0 || shape.threat_width % 8 != 0 || (!float_pack && active > 257) {
                 activate(ctx, &self.first, &self.second, &self.output, shape.batch, shape.width, true)?;
@@ -750,19 +838,19 @@ impl PackedFtRunner {
         if !clamp_only && !shape.fake_quant && shape.batch == 65536 && shape.piece_rows == 73305 &&
             shape.width == 1536 && shape.threat_width == 512 && shape.shared_piece_rows != 0 {
             let mut enabled = 0;
-            check(unsafe { bulletou_sfnn2_packed_prepare_f32_piece_cache(ctx.as_ptr(), self.weights.as_ptr(), shape.batch,
+            check(unsafe { bulletou_sfnn2_packed_prepare_f32_piece_cache(ctx.as_ptr(), weights.as_ptr(), shape.batch,
                 shape.piece_rows, shape.width, shape.threat_width, shape.ek_rows, shape.shared_piece_rows,
                 i32::from(shape.threat_factorizer), &mut enabled) })?;
             if enabled != 0 { cache_flags |= 4; }
         }
         if shape.fake_quant {
-            check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(), self.weights.as_ptr(), shape.batch,
+            check(unsafe { bulletou_sfnn2_packed_prepare_piece_cache(ctx.as_ptr(), weights.as_ptr(), shape.batch,
                 shape.piece_rows, shape.width, shape.threat_width, shape.ek_rows, shape.shared_piece_rows,
                 i32::from(shape.threat_factorizer), &mut cache_flags) })?;
         }
         let mode = if clamp_only { 3 } else { i32::from(shape.fake_quant) };
-        ft_accumulate_mode_cached(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, mode, true, cache_flags)?;
-        ft_accumulate_mode_cached(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, mode, true, cache_flags)?;
+        ft_accumulate_mode_cached(ctx, &self.first_indices, weights, &self.bias, &self.first, shape, mode, true, cache_flags)?;
+        ft_accumulate_mode_cached(ctx, &self.second_indices, weights, &self.bias, &self.second, shape, mode, true, cache_flags)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, self.shape.fake_quant)?;
         self.ready = true;
         Ok(&self.output)
@@ -785,9 +873,11 @@ impl PackedFtRunner {
     }
 
     fn integer_uploaded(&mut self, ctx: &Context) -> Result<&F32Buffer> {
-        let shape = PackedFtShape { active: self.last_active, ..self.shape };
-        ft_accumulate_mode(ctx, &self.first_indices, &self.weights, &self.bias, &self.first, shape, 2, true)?;
-        ft_accumulate_mode(ctx, &self.second_indices, &self.weights, &self.bias, &self.second, shape, 2, true)?;
+        let mut shape = PackedFtShape { active: self.last_active, ..self.shape };
+        self.fold_square(ctx, &mut shape)?;
+        let weights = self.square.as_ref().map_or(&self.weights, |(_, buf)| buf);
+        ft_accumulate_mode(ctx, &self.first_indices, weights, &self.bias, &self.first, shape, 2, true)?;
+        ft_accumulate_mode(ctx, &self.second_indices, weights, &self.bias, &self.second, shape, 2, true)?;
         activate(ctx, &self.first, &self.second, &self.output, self.shape.batch, self.shape.width, true)?;
         Ok(&self.output)
     }
@@ -935,6 +1025,7 @@ impl PackedFtRunner {
         check(unsafe { bulletou_sfnn2_packed_shared_gradient(ctx.as_ptr(), self.gradients.as_ptr(), s.width,
             s.threat_width, s.piece_rows, s.ek_rows, s.shared_piece_rows, i32::from(s.threat_factorizer),
             self.active_rows.as_ref().map_or(std::ptr::null_mut(), I32Buffer::as_ptr)) })?;
+        if s.threat_square_factorize { self.square_op(ctx, &self.gradients, 2)?; }
         Ok(())
     }
 
@@ -945,9 +1036,10 @@ impl PackedFtRunner {
 
     fn prepare_norm(&self, ctx: &Context, rate: f32, defer: bool, norm: Option<&F32Buffer>) -> Result<()> {
         let s = self.shape;
+        if !defer { self.folded_valid.set(false); }
         check(unsafe { bulletou_sfnn2_norm_loss(ctx.as_ptr(), self.weights.as_ptr(), 0,
             s.width, s.threat_width, s.piece_rows, 216720, s.ek_rows + s.shared_piece_rows,
-            if s.threat_factorizer { 324 } else { 0 }, rate, i32::from(defer),
+            if s.threat_square_factorize { 324 + 55584 } else if s.threat_factorizer { 324 } else { 0 }, rate, i32::from(defer),
             norm.map_or(std::ptr::null_mut(), F32Buffer::as_ptr)) })?;
         regularize_dense(ctx, &self.bias, s.width, rate)
     }
@@ -976,10 +1068,12 @@ impl PackedFtRunner {
         let e = t + s.ek_rows * s.width;
         let v = e + s.shared_piece_rows * s.width;
         let end = s.weight_elements()?;
+        let q = if s.threat_square_factorize { v + 324*s.threat_width } else { end };
         let ranges = [(0, p, groups.piece_lr_mult, groups.physical_decay),
             (p, t, groups.threat_lr_mult, groups.physical_decay),
             (t, e, 1.0, groups.physical_decay), (e, v, 1.0, groups.shared_decay),
-            (v, end, 1.0, groups.shared_decay)];
+            (v, q, self.pair_mult, groups.shared_decay),
+            (q, end, groups.threat_lr_mult * self.square_mult, groups.shared_decay)];
         // Validate all ranges before the first device mutation.
         for &(start, end, multiplier, decay) in &ranges {
             if start == end { continue; }
@@ -1018,10 +1112,12 @@ impl PackedFtRunner {
         let e = t + s.ek_rows * s.width;
         let v = e + s.shared_piece_rows * s.width;
         let end = s.weight_elements()?;
+        let q = if s.threat_square_factorize { v + 324*s.threat_width } else { end };
         let ranges = [(0, p, groups.piece_lr_mult, groups.physical_decay),
             (p, t, groups.threat_lr_mult, groups.physical_decay),
             (t, e, 1.0, groups.physical_decay), (e, v, 1.0, groups.shared_decay),
-            (v, end, 1.0, groups.shared_decay)];
+            (v, q, self.pair_mult, groups.shared_decay),
+            (q, end, groups.threat_lr_mult * self.square_mult, groups.shared_decay)];
         let piece_end = p;
         let scale = params.update_scale()?;
         let close = self.window.interval == 1 || self.window.force || !scale.use_denom
@@ -1042,6 +1138,7 @@ impl PackedFtRunner {
             // All ones forces a full read on the first step, also after restore.
             live = Some(I32Buffer::from_host(ctx, &vec![-1; end / 128])?);
         }
+        if close { self.folded_valid.set(false); }
         if rate != 0.0 { self.prepare_norm(ctx, rate, fused, norm)?; }
         self.gradient_ready = false;
         if windowed {
@@ -1065,7 +1162,7 @@ impl PackedFtRunner {
                 && live.is_some() && s.width % 128 == 0 && s.threat_width % 128 == 0
                 && std::env::var_os("BULLETOU_FT_UPDATE_PACK_REFERENCE").is_none()
         });
-        let order = if next.is_some() { [3, 4, 2, 0, 1] } else { [0, 1, 2, 3, 4] };
+        let order = if next.is_some() { [3, 4, 5, 2, 0, 1] } else { [0, 1, 2, 3, 4, 5] };
         for id in order {
             let (start, end, multiplier, decay) = ranges[id];
             if start == end { continue; }
@@ -1117,6 +1214,7 @@ impl PackedFtRunner {
 /// Preactivation for one perspective, optionally using SFNNv20 fake quantization.
 pub fn ft_accumulate(ctx: &Context, indices: &I32Buffer, weights: &F32Buffer, bias: &F32Buffer,
     output: &F32Buffer, s: PackedFtShape) -> Result<()> {
+    if s.threat_square_factorize { return Err(CudaCppError::message("square factors require PackedFtRunner")); }
     ft_accumulate_mode(ctx, indices, weights, bias, output, s, i32::from(s.fake_quant), false)
 }
 
@@ -1136,6 +1234,7 @@ fn ft_accumulate_mode_cached(ctx: &Context, indices: &I32Buffer, weights: &F32Bu
 /// Accumulate unquantized preactivation gradients; caller clears both outputs.
 pub fn ft_backward(ctx: &Context, indices: &I32Buffer, upstream: &F32Buffer, gradients: &F32Buffer,
     bias_gradient: &F32Buffer, s: PackedFtShape) -> Result<()> {
+    if s.threat_square_factorize { return Err(CudaCppError::message("square factors require PackedFtRunner")); }
     ft_backward_mode(ctx, indices, upstream, gradients, bias_gradient, s, false, false, false, true)
 }
 
@@ -1282,7 +1381,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for (width, tw, factor, active) in [(256, 56, true, 4), (128, 128, false, 4), (384, 136, true, 67)] {
             let s = PackedFtShape { batch: 4097, active, width, threat_width: tw, piece_rows: 5,
-                ek_rows: 1, shared_piece_rows: 1, threat_factorizer: factor, fake_quant: false };
+                ek_rows: 1, shared_piece_rows: 1, threat_factorizer: factor, threat_square_factorize: false, fake_quant: false };
             let w: Vec<_> = (0..s.weight_elements().unwrap()).map(|i| ((i*37 % 101) as f32 - 50.0)*0.0123).collect();
             let mut r = PackedFtRunner::new(&ctx, s, &w, &vec![0.013; width]).unwrap();
             r.set_i8_clamp(true);
@@ -1320,7 +1419,7 @@ mod tests {
     fn king_groups_preserve_both_views_before_and_during_qat() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 8193, active: 4, width: 256, threat_width: 56,
-            piece_rows: 73305, ek_rows: 1, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: false };
+            piece_rows: 73305, ek_rows: 1, shared_piece_rows: 1629, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let weights: Vec<_> = (0..s.weight_elements().unwrap())
             .map(|i| ((i * 37 % 101) as f32 - 50.) * 0.0123).collect();
         let mut r = PackedFtRunner::new(&ctx, s, &weights, &[0.013; 256]).unwrap();
@@ -1375,7 +1474,7 @@ mod tests {
     fn delayed_ft_qat_half_cache_rounds_only_merged_weights() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 4096, active: 2, width: 128, threat_width: 8, piece_rows: 1,
-            ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut w = vec![0.; s.weight_elements().unwrap()];
         let shared = 128 + 216720*8;
         // 0.25 plus 0.625 ulp rounds up after merging. 0.75 is clipped.
@@ -1416,7 +1515,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for tw in [8, 16] {
             let shape = PackedFtShape { batch: 1, active: 1, width: 16, threat_width: tw,
-                piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: false, fake_quant: false };
+                piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
             let mut w = vec![0.0; shape.weight_elements().unwrap()];
             w[0] = 0.3;
             w[1] = 0.001;
@@ -1444,7 +1543,7 @@ mod tests {
         // inside the second tile, and tiles with no Threat columns.
         for (width, threat_width) in [(256, 256), (1024, 264), (1024, 8), (1536, 8), (2048, 8), (2304, 8)] {
             let shape = PackedFtShape { batch: 8, active: 97, width, threat_width,
-                piece_rows: 40, ek_rows: 1, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+                piece_rows: 40, ek_rows: 1, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
             let mut weights = vec![0.; shape.weight_elements().unwrap()];
             for (i, x) in weights.iter_mut().enumerate() {
                 *x = ((i * 37 % 253) as f32 - 126.) / 256.;
@@ -1489,7 +1588,7 @@ mod tests {
             let batch = if bits == 0 { 1024 } else { 4096 };
             let shape = PackedFtShape { batch, active: 2, width: 256, threat_width: tw,
                 piece_rows: 513, ek_rows: 1, shared_piece_rows: if factor { 2 } else { 0 },
-                threat_factorizer: factor, fake_quant: bits == 0 };
+                threat_factorizer: factor, threat_square_factorize: false, fake_quant: bits == 0 };
             let host: Vec<_> = (0..shape.weight_elements().unwrap())
                 .map(|i| (i%37) as f32 * 0.001 - 0.015).collect();
             let mut ft = PackedFtRunner::new(&ctx, shape, &host, &[0.25; 256]).unwrap();
@@ -1578,7 +1677,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         let shape = PackedFtShape { batch: 1, active: 2, width: 16, threat_width: if factor { 8 } else { 16 },
             piece_rows: if pack { 513 } else { 512 }, ek_rows: 1, shared_piece_rows: if factor { 2 } else { 0 },
-            threat_factorizer: factor, fake_quant: pack };
+            threat_factorizer: factor, threat_square_factorize: false, fake_quant: pack };
         let sums = pack.then(|| F32Buffer::new(&ctx, shape.width * 256).unwrap());
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0.02, shared_decay: 0.01 };
@@ -1686,7 +1785,7 @@ mod tests {
     fn packed_ranger_and_norm_match_scalar_reference() {
         let ctx = Context::new(0).unwrap();
         let shape = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         // Five input rows contributing to the same output column.
         let ek = 4 + 216720 * 2;
         let indices = [0, 4, ek, ek + 4, ek + 8];
@@ -1748,7 +1847,7 @@ mod tests {
     fn norm_loss_uses_output_groups_including_compact_and_shared_rows() {
         let ctx = Context::new(0).unwrap();
         let shape = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut w = vec![0.; shape.weight_elements().unwrap()];
         w[..6].copy_from_slice(&[3., 2., 0., 0., 4., 3.]);
         let ek = 4 + 216720 * 2;
@@ -1871,7 +1970,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for batch in [1025, 1026] {
             let s = PackedFtShape { batch, active: 1, width: 384, threat_width: 8,
-                piece_rows: batch, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+                piece_rows: batch, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
             let bias: Vec<_> = (0..s.width).map(|c| [0., 1., 127., 254., 255.][c%5] / 256.).collect();
             let ids: Vec<_> = (0..batch as i32).collect();
             let mut packed = vec![0.0; batch*s.width];
@@ -1912,7 +2011,7 @@ mod tests {
     fn check_deferred_ft_update(sampled: bool, half: bool) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 2, width: 1536, threat_width: 8,
-            piece_rows: 256, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            piece_rows: 256, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0.0, shared_decay: 0.0 };
         let a: Vec<i32> = (0..s.batch as i32).flat_map(|i| [i%256,256+i]).collect();
@@ -2034,7 +2133,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for (shared, width, threat_width) in [(false,16,4),(true,16,4),(false,16,8),(true,16,8),(false,32,16),(true,32,16)] {
             let s = PackedFtShape { batch: if width == 32 { 1031 } else { 3 }, active: 4, width, threat_width,
-                piece_rows: 2, ek_rows: 1, shared_piece_rows: usize::from(shared), threat_factorizer: shared, fake_quant: true };
+                piece_rows: 2, ek_rows: 1, shared_piece_rows: usize::from(shared), threat_factorizer: shared, threat_square_factorize: false, fake_quant: true };
             let mut host: Vec<f32> = (0..s.weight_elements().unwrap()).map(|i| ((i % 271) as f32-135.0)/173.0).collect();
             host[0] = 9.00390625; host[1] = 1e8; host[2] = f32::NAN; host[3] = f32::INFINITY;
             host[4] = -0.0;
@@ -2101,7 +2200,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         let width = std::env::var("BULLETOU_PACKED_PROFILE_FT").ok().map(|v| v.parse().unwrap()).unwrap_or(1536);
         let s = PackedFtShape { batch: 65536, active: 80, width, threat_width: 512,
-            piece_rows: 73305, ek_rows: 1296, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: true };
+            piece_rows: 73305, ek_rows: 1296, shared_piece_rows: 1629, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let mut host = vec![0; s.batch*s.active];
         for (sample,row) in host.chunks_exact_mut(s.active).enumerate() {
             for (i,entry) in row[..40].iter_mut().enumerate() { *entry = ((sample*37 + i*97) % s.piece_rows) as i32; }
@@ -2206,7 +2305,7 @@ mod tests {
         assert!([1024, 1536, 2048, 2304].contains(&width));
         let threat_width = if std::env::var_os("BULLETOU_SPLIT_TEST_THREAT512").is_some() { 512 } else { default_threat_width };
         let s = PackedFtShape { batch, active: 5, width, threat_width,
-            piece_rows: 73305, ek_rows, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: false };
+            piece_rows: 73305, ek_rows, shared_piece_rows: 1629, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut indices = Vec::with_capacity(s.batch * s.active);
         let mut upstream = Vec::with_capacity(s.batch * s.width);
         for sample in 0..s.batch {
@@ -2277,7 +2376,7 @@ mod tests {
     fn packed_shared_reduction_covers_every_threat_pair() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 1, width: 4, threat_width: 2,
-            piece_rows: 7, ek_rows: 1, shared_piece_rows: 3, threat_factorizer: true, fake_quant: false };
+            piece_rows: 7, ek_rows: 1, shared_piece_rows: 3, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let threat_offset = s.piece_rows * s.width;
         let shared_piece = threat_offset + 216720 * s.threat_width + s.ek_rows * s.width;
         let shared_threat = shared_piece + s.shared_piece_rows * s.width;
@@ -2322,7 +2421,7 @@ mod tests {
     fn compact_sparse_batch_matches_unpadded_forward_and_backward() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 2, active: 6, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let mut weights = vec![0.0; s.weight_elements().unwrap()];
         weights[..4].fill(0.1); weights[4..6].fill(0.05);
         let mut wide = PackedFtRunner::new(&ctx, s, &weights, &[0.2; 4]).unwrap();
@@ -2384,7 +2483,7 @@ mod tests {
     fn packed_trailing_padding_forward_timing() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 256, active: 1602, width: 1024, threat_width: 32,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut host = vec![-1; s.batch * s.active];
         for sample in host.chunks_exact_mut(s.active) {
             for (i, value) in sample[..80].iter_mut().enumerate() { *value = (i % 70) as i32; }
@@ -2417,7 +2516,7 @@ mod tests {
         let threat_width = std::env::var("BULLETOU_PACKED_PROFILE_THREAT").ok().map(|v| v.parse().unwrap()).unwrap_or(256);
         let half = std::env::var("BULLETOU_PACKED_PROFILE_HALF").map_or(true, |v| v != "false");
         let s = PackedFtShape { batch, active: 1602, width, threat_width,
-            piece_rows: 73305, ek_rows: 1296, shared_piece_rows: 1629, threat_factorizer: true, fake_quant: true };
+            piece_rows: 73305, ek_rows: 1296, shared_piece_rows: 1629, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let input_active = std::env::var("BULLETOU_PACKED_PROFILE_INPUT_ACTIVE").ok()
             .map(|v| v.parse().unwrap()).unwrap_or(256);
         let pieces = std::env::var("BULLETOU_PACKED_PROFILE_PIECES").ok().map(|v| v.parse().unwrap()).unwrap_or(40);
@@ -2552,7 +2651,7 @@ mod tests {
                 for fake_quant in [false, true] {
                   for half_grad in [false, true] {
                     let s = PackedFtShape { batch: 2, active: 4, width: 4, threat_width,
-                        piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer, fake_quant };
+                        piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer, threat_square_factorize: false, fake_quant };
                     let threat_offset = 8;
                     let ek_offset = threat_offset + 216720 * threat_width;
                     let piece_shared_offset = ek_offset + 4;
@@ -2662,7 +2761,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for width in [16, 1024] {
             let s = PackedFtShape { batch: 1024, active: 2, width, threat_width: 8,
-                piece_rows: 3, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+                piece_rows: 3, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
             let mut weights = vec![0.; s.weight_elements().unwrap()];
             for (i, w) in weights[..3*width].iter_mut().enumerate() {
                 *w = ((i*13 % 129) as f32 - 64.) / 256.;
@@ -2709,7 +2808,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for active in [257,258,300] {
             let s = PackedFtShape { batch: 2, active, width: 16, threat_width: 8,
-                piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+                piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
             let mut w = vec![0.; s.weight_elements().unwrap()];
             for (i,x) in w[..24].iter_mut().enumerate() {
                 *x = [-1.,-0.25,0.,0.125,1.,0.25,0.0625,-0.125][i%8];
@@ -2733,7 +2832,7 @@ mod tests {
     fn packed_training_i8_pairs_match_integer_reference() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape {batch: 5, active: 257, width:1536, threat_width:512, piece_rows:73305,
-            ek_rows:1296, shared_piece_rows:1629, threat_factorizer:true, fake_quant:true};
+            ek_rows:1296, shared_piece_rows:1629, threat_factorizer:true, threat_square_factorize: false, fake_quant:true};
         let mut w = vec![0.0; s.weight_elements().unwrap()];
         for i in 0..4*1536 { w[i] = ((i*73%521) as f32-260.0)/256.0; }
         for i in 0..6*512 { w[73305*1536+i]=((i*17%355) as f32-177.0)/256.0; }
@@ -2774,7 +2873,7 @@ mod tests {
         // A partial Threat width can split a warp in the tiled int8 path.
         for (width, tw) in [(16, 8), (16, 6), (16, 16), (256, 24)] {
             let s = PackedFtShape { batch: 2, active: 4, width, threat_width: tw, piece_rows: 3,
-                ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+                ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
             let mut weights = vec![0.0; s.weight_elements().unwrap()];
             let ek = 3 * width + 216720 * tw;
             weights[..width].fill(0.75);
@@ -2815,7 +2914,7 @@ mod tests {
     fn packed_integer_ft_matches_weight_clip_and_accumulator_wrap() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 300, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut packed = vec![0.0; s.weight_elements().unwrap()];
         packed[..4].copy_from_slice(&[1.0, -1.0, 0.75, -0.75]);
         let mut full = vec![0.0; (1 + 216720) * 4];
@@ -2841,7 +2940,7 @@ mod tests {
     fn packed_ft_and_dense_loss_train_together() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut ft = vec![0.0; s.weight_elements().unwrap()];
         ft[..4].copy_from_slice(&[0.1, 0.05, 0.15, 0.05]);
         ft[4..6].copy_from_slice(&[0.05, 0.1]);
@@ -2968,7 +3067,7 @@ mod tests {
     fn packed_ft_accumulates_piece_threat_and_ek() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 6, width: 4, threat_width: 2,
-            piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 2, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let threat = 8;
         let ek = threat + 216720*2;
         let shared_piece = ek + 4;
@@ -3068,14 +3167,29 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn sampled_ranger_windows_keep_early_rows_and_flush_before_save() {
+        check_ranger_window(false);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn square_factors_window_gradients() {
+        check_ranger_window(true);
+    }
+
+    fn test_square_map() -> Vec<[i32; 3]> {
+        (0..216720).map(|i| [i%24948, 24948+i%24948, 49896+i%5688]).collect::<Vec<_>>()
+    }
+
+    fn check_ranger_window(square: bool) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1024, active: 2, width: 1024, threat_width: 8,
-            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: square, fake_quant: true };
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0.02, shared_decay: 0.01 };
         let dy = F32Buffer::from_host(&ctx, &vec![1.0 / 65536.0; s.batch * s.width]).unwrap();
         for half in [false, true] {
             let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.25; 1024]).unwrap();
+            if square { ft.configure_threat_factors(&ctx, Some(&test_square_map()), 1.0, 0.15).unwrap(); }
             ft.set_i8_clamp(true);
             ft.set_half_gradients(half);
             ft.set_half_moments(&ctx, half).unwrap();
@@ -3099,6 +3213,13 @@ mod tests {
                     assert!(ft.snapshot(&ctx).is_err());
                     assert!(ft.clip_weights(&ctx).is_err());
                     assert!(weights == old);
+                }
+                if step == 9 && square {
+                    let start = weights.len() - 55584*s.threat_width;
+                    for group in [3, 24948+3, 49896+3] {
+                        let i = start + group*s.threat_width;
+                        assert_ne!(weights[i], old[i], "missing square update at {i}, half={half}");
+                    }
                 }
                 if step == 9 {
                     for i in [3*s.width, 16*s.width + 3*s.threat_width, (16*s.width + 216720*s.threat_width)] {
@@ -3130,7 +3251,7 @@ mod tests {
     fn check_second_view_reuse(width: usize, keep: f32) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1024, active: 257, width, threat_width: 8,
-            piece_rows: 16, ek_rows: 2, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            piece_rows: 16, ek_rows: 2, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0., shared_decay: 0. };
         let dy = F32Buffer::from_host(&ctx, &vec![1.0 / 65536.0; s.batch * s.width]).unwrap();
@@ -3182,7 +3303,7 @@ mod tests {
     fn check_reused_window(interval: u64, threat_width: usize) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 256, width: 1024, threat_width,
-            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0., shared_decay: 0. };
         let dy = F32Buffer::from_host(&ctx, &vec![1.0 / 65536.0; s.batch * s.width]).unwrap();
@@ -3232,7 +3353,7 @@ mod tests {
     fn packed_gather_reuses_ranger_gradients_across_view_changes() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1024, active: 4, width: 1024, threat_width: 8,
-            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            piece_rows: 16, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let groups = PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5,
             physical_decay: 0., shared_decay: 0. };
         let dy = F32Buffer::from_host(&ctx, &vec![1.0 / 65536.0; s.batch * s.width]).unwrap();
@@ -3277,7 +3398,7 @@ mod tests {
     fn check_overlapping_views(batch: usize) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch, active: 4, width: 8, threat_width: 4,
-            piece_rows: 5, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 5, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut runner = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 8]).unwrap();
         // Power-of-two inputs make each FP32 bias sum exact.
         let g = 1.0 / 65536.0;
@@ -3326,7 +3447,7 @@ mod tests {
     fn packed_gather_reuses_blocks_for_long_threat_rows() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 6, width: 128, threat_width: 64,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 128]).unwrap();
         // Five groups of 256 rows with 128 hits each exceed the 1024-block
         // launch cap. The last slot exercises both sides of the threshold.
@@ -3366,7 +3487,7 @@ mod tests {
     fn packed_threat_lists_cover_short_long_and_empty_rows() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 4, width: 256, threat_width: 256,
-            piece_rows: 1024, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 1024, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 256]).unwrap();
         let g = 1. / 65536.;
         let dy = F32Buffer::from_host(&ctx, &vec![g; s.batch*s.width]).unwrap();
@@ -3403,7 +3524,7 @@ mod tests {
     fn packed_gather_handles_long_threat_tails_in_both_views() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 8192, active: 7, width: 1024, threat_width: 64,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         let mut a = vec![-1; s.batch * s.active];
         // The first row stays on the ordinary path. The remaining four
@@ -3460,7 +3581,7 @@ mod tests {
     fn check_gather_columns(half_gradients: bool) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 2, width: 384, threat_width: 128,
-            piece_rows: 2, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 2, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 384]).unwrap();
         r.set_half_gradients(half_gradients);
         let first = [0, 2].repeat(s.batch);
@@ -3494,7 +3615,7 @@ mod tests {
         // Two complete groups and a partial group, including empty rows.
         // A long Threat row also reuses the same inverse-count workspace.
         let s = PackedFtShape { batch: 65536, active: 2, width: 128, threat_width: 64,
-            piece_rows: 2051, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: false };
+            piece_rows: 2051, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: false };
         let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 128]).unwrap();
         let a: Vec<i32> = (0..s.batch).flat_map(|i| {
             let row = if i < 8192 { 1023 } else if i % 3 == 0 { 2050 } else { i % 2049 };
@@ -3542,7 +3663,7 @@ mod tests {
         let ctx = Context::new(0).unwrap();
         for (batch, half) in [(128, false), (1024, false), (32768, true)] {
             let s = PackedFtShape { batch, active: 1, width: 1024, threat_width: 8,
-                piece_rows: 2, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+                piece_rows: 2, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
             let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
             ft.set_i8_clamp(true);
             ft.set_half_gradients(half);
@@ -3595,7 +3716,7 @@ mod tests {
     fn check_sampled_fp16_inverse_factors(threat_width: usize, active: usize) {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active, width: 1024, threat_width,
-            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
         let mut ft = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         ft.set_i8_clamp(true);
         ft.set_half_gradients(true);
@@ -3689,7 +3810,7 @@ mod tests {
     fn fp32_piece_gather_handles_full_warps_and_tails() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 32768, active: 1, width: 512, threat_width: 128,
-            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 512]).unwrap();
         r.set_i8_clamp(true);
         r.set_half_gradients(false);
@@ -3724,7 +3845,7 @@ mod tests {
         // Exercise the second iteration of the direct inverse scan.
         let active = if from_l1 && batch >= 32768 { 129 } else { 2 };
         let s = PackedFtShape { batch, active, width: 1024, threat_width: 256,
-            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, threat_square_factorize: false, fake_quant: true };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         let bytes = vec![0; batch*3];
         assert_eq!(r.sparse24_count(0, &bytes, &bytes).unwrap(), batch);
@@ -3787,7 +3908,7 @@ mod tests {
         ] {
             for ek_rows in [0, 3] {
                 let s = PackedFtShape { batch, active: 5, width, threat_width: 8,
-                    piece_rows: 5, ek_rows, shared_piece_rows: 1, threat_factorizer: true, fake_quant: bytes };
+                    piece_rows: 5, ek_rows, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: bytes };
                 let w = vec![0.03125; s.weight_elements().unwrap()];
                 let a: Vec<_> = (0..batch as i32).flat_map(|i|
                     [0, 1, 5+i%109, 5, if ek_rows == 0 { -1 } else { 216725+i%3 }]).collect();
@@ -3849,7 +3970,7 @@ mod tests {
     fn sampled_packed_backward_weights_and_bias() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 512, active: 3, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let threat = 4; let ek = threat + 216720 * 2; let shared_piece = ek + 4; let shared_threat = shared_piece + 4;
         let mut weights = vec![0.0; s.weight_elements().unwrap()];
         weights[..4].fill(0.125); weights[threat..threat+2].fill(0.125);
@@ -3925,11 +4046,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires CUDA"]
+    fn square_factors_sum_clip_reduce_and_roundtrip() {
+        let ctx = Context::new(0).unwrap();
+        let s = PackedFtShape { batch: 1, active: 2, width: 8, threat_width: 8,
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true,
+            threat_square_factorize: true, fake_quant: false };
+        let partners = test_square_map();
+        let mut weights = vec![0.0; s.weight_elements().unwrap()];
+        let pair = 8 + 216720*8 + 8;
+        let offsets = partners[0].map(|id| pair + (324+id as usize)*8);
+        for i in [8, pair, offsets[0], offsets[1], offsets[2]] {
+            weights[i..i+8].fill(0.0625);
+        }
+        weights[9] = 0.5;
+        let mut r = PackedFtRunner::new(&ctx, s, &weights, &[0.0; 8]).unwrap();
+        assert!(r.configure_threat_factors(&ctx, None, 1.0, 0.15).is_err());
+        r.configure_threat_factors(&ctx, Some(&partners), 1.0, 0.15).unwrap();
+        assert_eq!(r.range_stats(&ctx).unwrap().max_abs, 0.75);
+        r.optimizer_kind = Some(PackedFtOptimizerKind::Ranger);
+        r.weight_optimizer.slow_params.upload(&ctx, &weights).unwrap();
+        r.clip_weights(&ctx).unwrap();
+        assert_eq!(r.range_stats(&ctx).unwrap().max_abs, 127.0/256.0);
+        assert_eq!(r.weight_optimizer.slow_params.download(&ctx).unwrap()[9], 127.0/256.0 - 0.25);
+        r.optimizer_kind = None;
+        let out = r.forward(&ctx, &[0, 1], &[0, -1]).unwrap().download(&ctx).unwrap();
+        assert_eq!(out[0], 0.3125 * 0.3125);
+        let up = F32Buffer::from_host(&ctx, &[1.0; 8]).unwrap();
+        let g = r.backward(&ctx, &up).unwrap().0.download(&ctx).unwrap();
+        assert_eq!(g[8], 0.3125);
+        for i in offsets { assert_eq!(&g[i..i+8], &g[8..16]); }
+        assert_eq!(g[pair], g[8]);
+        r.step(&ctx, RAdamUpdateParams { learning_rate: 0.01, ..Default::default() },
+            PackedFtOptimizerGroups { piece_lr_mult: 0.25, threat_lr_mult: 0.5, physical_decay: 0.0, shared_decay: 0.0 }, false).unwrap();
+        let saved = r.snapshot(&ctx).unwrap();
+        let delta = |i: usize| weights[i] - saved.weights[i];
+        assert!(delta(pair) > 0.0);
+        assert!((delta(8)/delta(pair)-0.5).abs() < 1e-5);
+        for i in offsets { assert!((delta(i)/delta(pair)-0.075).abs() < 1e-5); }
+        let mut bytes = vec![];
+        crate::sfnn2_threat_checkpoint::write_validated_to(&mut bytes, &saved).unwrap();
+        let loaded = crate::sfnn2_threat_checkpoint::read_from(&bytes[..], bytes.len() as u64).unwrap();
+        assert_eq!(loaded, saved);
+        let mut restored = PackedFtRunner::from_snapshot(&ctx, &loaded).unwrap();
+        restored.configure_threat_factors(&ctx, Some(&partners), 1.0, 0.15).unwrap();
+        let eval = |r: &mut PackedFtRunner| r.forward_integer(&ctx, &[0,1], &[0,-1]).unwrap().download(&ctx).unwrap();
+        assert_eq!(eval(&mut r), eval(&mut restored));
+    }
+
+    #[test]
     #[ignore = "requires CUDA; run after the active training process has stopped"]
     fn packed_ft_runner_chains_forward_and_backward() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let threat = 4; let shared_piece = threat + 216720 * 2; let shared_threat = shared_piece + 4;
         let mut weights = vec![0.0; s.weight_elements().unwrap()];
         weights[..4].fill(0.125); weights[threat..threat+2].fill(0.125);
@@ -3988,7 +4158,7 @@ mod tests {
     fn packed_ft_half_moments_switch_and_resume() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut weights = vec![0.0; s.weight_elements().unwrap()];
         weights[..4].fill(0.125);
         weights[4..6].fill(0.125);
@@ -4044,7 +4214,7 @@ mod tests {
             sfnn2_runner::Snapshot};
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 2, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let mut weights = vec![0.0; s.weight_elements().unwrap()];
         weights[..4].fill(0.125); weights[4..6].fill(0.125);
         let mut original = PackedFtRunner::new(&ctx, s, &weights, &[0.125; 4]).unwrap();
@@ -4085,7 +4255,7 @@ mod tests {
     fn packed_ft_runner_clip_preserves_shared_rows() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape { batch: 1, active: 1, width: 4, threat_width: 2,
-            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, fake_quant: false };
+            piece_rows: 1, ek_rows: 1, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: false };
         let threat = 4; let ek = threat + 216720*2; let shared_piece = ek + 4; let shared_threat = shared_piece + 4;
         let mut weights = vec![0.0; s.weight_elements().unwrap()];
         weights[0] = 1.0; weights[threat] = -1.0; weights[ek] = 1.0;

@@ -58,7 +58,8 @@ COMMON_COLUMNS = (
     "sfnn_init_ft_glorot", "sfnn_init_ft_shared_zero", "sfnn_init_l2_glorot", "sfnn_init_l3_glorot",
     "ft_weight_decay", "virtual_ft_weight_decay", "dense_weight_decay", "factorized_weight_decay",
     "ft_bucket_lr_mult", "threat_lr_mult", "sfnn_l2_bias_lr_mult", "sfnn_l3_lr_mult",
-    "sfnn_threat_width", "sfnn_threat_factorizer", "ft_grad_keep", "ft_grad_keep_from_l1", "ft_update_interval",
+    "sfnn_threat_width", "sfnn_threat_factorizer", "threat_square_factorize",
+    "threat_pair_virtual_lr_mult", "threat_square_virtual_lr_mult", "ft_grad_keep", "ft_grad_keep_from_l1", "ft_update_interval",
     "score_drop_abs", "validation_score_drop_abs", "skip_in_check",
     "sfnn_bn_affine_lr_multiplier",
     "sfnn_l2_revive",
@@ -409,6 +410,16 @@ def check_settings(settings: dict) -> None:
         raise ValueError("sfnn_threat_width must be a positive even integer")
     if type(threat_factorizer) is not bool:
         raise ValueError("sfnn_threat_factorizer must be true/false")
+    square = settings.get("threat_square_factorize", False)
+    if type(square) is not bool or (square and not threat_factorizer):
+        raise ValueError("threat_square_factorize must be boolean and requires sfnn_threat_factorizer when enabled")
+    if square and threat_width is not None and threat_width % 8:
+        raise ValueError("threat_square_factorize requires a Threat width divisible by 8")
+    for key, default, enabled in (("threat_pair_virtual_lr_mult", 1.0, threat_factorizer),
+                                  ("threat_square_virtual_lr_mult", 0.15, square)):
+        value = settings.get(key, default)
+        if type(value) not in (float, int) or not math.isfinite(value) or value < 0 or (value != default and not enabled):
+            raise ValueError(f"invalid {key} or corresponding factorizer disabled")
     if threat_width is not None or threat_factorizer:
         arch = str(settings.get("arch", "")).upper()
         if not re.match(r"^(?:SFNNV20|SFNN2)_HALFKAHM2_(?:CYF_THREATFULL_NEE_CYF_EK|THREATFULL(?:SD)?)_[0-9]+_16_", arch):
@@ -1160,8 +1171,8 @@ def plan_resume(root: Path, stored: dict, requested: dict) -> tuple[dict, set[in
             raise ValueError(f"existing grid manifest differs: no unique existing condition for {candidate['parameters']}")
         trial = matches[0]
         old, new = trial["settings"]["max_epochs"], candidate["settings"]["max_epochs"]
-        defaults = {"backend": "cuda-cpp", "sfnn_ft_factorizer": True, "sfnn_threat_factorizer": False}
-        layout_keys = ["arch", "backend", "sfnn_threat_width", "sfnn_threat_factorizer"]
+        defaults = {"backend": "cuda-cpp", "sfnn_ft_factorizer": True, "sfnn_threat_factorizer": False, "threat_square_factorize": False}
+        layout_keys = ["arch", "backend", "sfnn_threat_width", "sfnn_threat_factorizer", "threat_square_factorize"]
         if not str(candidate["settings"].get("arch", "")).startswith("SFNN_halfka2_"):
             layout_keys.append("sfnn_ft_factorizer")
         directory = trial_dir(root, trial)

@@ -6,6 +6,55 @@ use super::shogi_halfka_hm2::{fill_halfka_hm2_grouped, group_board_squares, HALF
 use super::shogi_halfka_hm_threat::{attack_pattern_id, for_each_attack, normalize_sq, Occupied, ThreatClass, NUM_ATTACK_PATTERNS, ATTACK_ORDER_TABLE, FROM_OFFSET_TABLE};
 use crate::shogi::{PackedSfenValue, ShogiBoard, types::{Color, PieceType, Square}};
 
+/// Training-only row IDs, independently interned per ordered piece pair.
+pub fn threat_square_partners() -> &'static [[i32; 3]] {
+    use super::shogi_halfka_hm_threat::attacks_empty_board;
+    use ThreatClass::*;
+    static TABLE: std::sync::LazyLock<Vec<[i32; 3]>> = std::sync::LazyLock::new(|| {
+        let mut table = vec![[-1; 3]; THREAT_INPUTS];
+        let mut next = [0, 24948, 49896];
+        let mut base = 0;
+        for color in [Color::Black, Color::White] {
+            for class in [Pawn, Lance, Knight, Silver, GoldLike, Bishop, Rook, Horse, Dragon] {
+                let pattern = attack_pattern_id(class, color);
+                for _ in 0..18 {
+                    let mut ids = [[-1; 289]; 3];
+                    for a in 0..81u8 {
+                        let (targets, count) = attacks_empty_board(class, color, Square(a));
+                        for &b in &targets[..count] {
+                            let row = base + FROM_OFFSET_TABLE.get(pattern, Square(a))
+                                + ATTACK_ORDER_TABLE.get(pattern, Square(a), Square(b)) as usize;
+                            let dx = 8 + b / 9 - a / 9;
+                            let dy = 8 + b % 9 - a % 9;
+                            let keys = [a as usize, b as usize, dx as usize * 17 + dy as usize];
+                            for k in 0..3 {
+                                let id = &mut ids[k][keys[k]];
+                                if *id < 0 { *id = next[k]; next[k] += 1; }
+                                table[row][k] = *id;
+                            }
+                        }
+                    }
+                    base += THREAT_WIDTHS[class as usize];
+                }
+            }
+        }
+        assert_eq!(next, [24948, 49896, 55584]);
+        assert!(table.iter().flatten().all(|&id| id >= 0));
+        table
+    });
+    &TABLE
+}
+
+#[test]
+fn threat_square_map_covers_all_pairs() {
+    let map = threat_square_partners();
+    assert_eq!(map.len(), THREAT_INPUTS);
+    // Pawn moves share a displacement only within the same pair.
+    assert_eq!(map[0][2], map[71][2]);
+    assert_ne!(map[0][2], map[72][2]);
+    assert_ne!(map[0][0], map[1][0]);
+}
+
 const THREAT_WIDTHS: [usize; 9] = crate::sfnn2_threat::ATTACK_COUNTS;
 const THREAT_PREFIX: [usize; 9] = {
     let mut offsets = [0; 9];

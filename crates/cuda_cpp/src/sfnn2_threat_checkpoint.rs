@@ -77,7 +77,7 @@ pub(crate) fn write_validated_to(mut w: impl Write, state: &PackedFtSnapshot) ->
     let s = state.shape;
     for value in [s.batch as u64,s.active as u64,s.width as u64,s.threat_width as u64,
         s.piece_rows as u64,s.ek_rows as u64,s.shared_piece_rows as u64,
-        u64::from(s.threat_factorizer),u64::from(s.fake_quant),state.optimizer_step,
+        if s.threat_square_factorize { 2 } else { u64::from(s.threat_factorizer) },u64::from(s.fake_quant),state.optimizer_step,
         match state.optimizer_kind { None => 0, Some(PackedFtOptimizerKind::RAdam) => 1, Some(PackedFtOptimizerKind::AdamW) => 2, Some(PackedFtOptimizerKind::Ranger) => 3 }] {
         put_u64(&mut w,&mut hash,value)?;
     }
@@ -148,7 +148,7 @@ pub(crate) fn read_from(mut r: impl Read, actual_size: u64) -> io::Result<Packed
     let boolean = |i| match fields[i] { 0 => Ok(false), 1 => Ok(true), _ => Err(invalid("invalid snapshot flag")) };
     let shape = PackedFtShape { batch:usize_at(0)?, active:usize_at(1)?, width:usize_at(2)?,
         threat_width:usize_at(3)?, piece_rows:usize_at(4)?, ek_rows:usize_at(5)?, shared_piece_rows:usize_at(6)?,
-        threat_factorizer:boolean(7)?, fake_quant:boolean(8)? };
+        threat_factorizer: fields[7] == 2 || boolean(7)?, threat_square_factorize: fields[7] == 2, fake_quant:boolean(8)? };
     let optimizer_kind = match fields[10] { 0 => None, 1 => Some(PackedFtOptimizerKind::RAdam),
         2 => Some(PackedFtOptimizerKind::AdamW), 3 => Some(PackedFtOptimizerKind::Ranger), _ => return Err(invalid("invalid snapshot optimizer")) };
     if fields[9] == u64::MAX || (fields[9] == 0) != optimizer_kind.is_none() { return Err(invalid("invalid snapshot optimizer step")); }
@@ -197,7 +197,7 @@ mod tests {
     #[test]
     fn snapshot_roundtrip_rejects_overwrite_corruption_and_truncation() {
         let shape = PackedFtShape { batch:1, active:2, width:2, threat_width:2,
-            piece_rows:1, ek_rows:1, shared_piece_rows:1, threat_factorizer:true, fake_quant:true };
+            piece_rows:1, ek_rows:1, shared_piece_rows:1, threat_factorizer:true, threat_square_factorize: false, fake_quant:true };
         let n = shape.weight_elements().unwrap();
         let group = |n| RangerParamStateReadback { momentum:vec![0.125;n], velocity:vec![0.25;n], slow_params:vec![0.5;n] };
         let state = PackedFtSnapshot { shape, weights:vec![0.125;n], bias:vec![0.25;2],

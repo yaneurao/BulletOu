@@ -33,7 +33,7 @@ pub fn peek_ft_shape(path: &Path) -> io::Result<crate::sfnn2_threat::PackedFtSha
     let flag = |i| match fields[i] { 0 => Ok(false), 1 => Ok(true), _ => Err(invalid("invalid packed FT flag")) };
     let shape = crate::sfnn2_threat::PackedFtShape { batch: dim(0)?, active: dim(1)?, width: dim(2)?,
         threat_width: dim(3)?, piece_rows: dim(4)?, ek_rows: dim(5)?, shared_piece_rows: dim(6)?,
-        threat_factorizer: flag(7)?, fake_quant: flag(8)? };
+        threat_factorizer: fields[7] == 2 || flag(7)?, threat_square_factorize: fields[7] == 2, fake_quant: flag(8)? };
     let n = shape.weight_elements().map_err(|_| invalid("invalid packed FT shape"))?;
     if sfnn2_threat_checkpoint::file_size(n, shape.width)? != ft_len {
         return Err(invalid("packed FT frame length mismatch"));
@@ -174,7 +174,7 @@ mod tests {
         let dense = Checkpoint { shape, epoch: 2, superbatch: 3, optimizer_step: 7, teacher_cursor: vec![4, 5, 6],
             snapshot: Snapshot { weights, optimizer, ft_factorizer: None } };
         let ft_shape = PackedFtShape { batch: 1, active: 2, width: 2, threat_width: 2, piece_rows: 1,
-            ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, fake_quant: true };
+            ek_rows: 0, shared_piece_rows: 1, threat_factorizer: true, threat_square_factorize: false, fake_quant: true };
         let n = ft_shape.weight_elements().unwrap();
         let ft = PackedFtSnapshot { shape: ft_shape, weights: vec![0.25; n], bias: vec![0.125; 2],
             weight_optimizer: state(n), bias_optimizer: state(2), optimizer_step: 7,

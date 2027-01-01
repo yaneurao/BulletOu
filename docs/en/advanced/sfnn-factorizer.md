@@ -676,6 +676,23 @@ The Threat width must be positive, even, and no larger than the FT width. Threat
 The width and factorizer are part of the checkpoint layout and cannot be changed when resuming that checkpoint. For partial width, `nn.bin` records `,ThreatWidth=T` in its architecture string and stores compact Threat rows. Loading it requires corresponding YaneuraOu support; full-width export retains the existing format.
 
 
+### Threat square factorization
+
+`threat_square_factorize` defaults to false. Enable pair sharing and use a Threat width divisible by eight. Within each ordered piece pair, rows share weights by source square, destination square and displacement. This adds 55,584 training rows.
+
+The pair multiplier (default 1.0) scales the base LR. The square multiplier (default 0.15) scales the Threat LR after `threat_lr_mult`. The example gives 1.0 and 0.075 times the base LR respectively. Keep the square flag unchanged on resume. The four shared rows are folded into the physical weight before quantization, preserving the arch name and `nn.bin` size.
+
+```json
+{
+  "sfnn_threat_width": 512,
+  "sfnn_threat_factorizer": true,
+  "threat_square_factorize": true,
+  "threat_lr_mult": 0.5,
+  "threat_pair_virtual_lr_mult": 1.0,
+  "threat_square_virtual_lr_mult": 0.15
+}
+```
+
 ### Sampling FT weight gradients
 
 For the SFNNv20 packed Threat path, `"ft_grad_keep": 0.5` enables tatara-style stochastic sampling of positions for FT weight gradients. The range is 0.05-1.0; the default 1.0 disables sampling. The value is a target mean probability, with probabilities chosen according to per-position gradient norms. Kept gradients are corrected by the inverse of the actual sampling probability. Piece, Threat and EK weights and their FT factorizers are sampled; FT bias and later layers use all positions.
