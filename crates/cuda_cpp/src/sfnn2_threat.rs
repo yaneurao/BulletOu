@@ -3585,7 +3585,9 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn sampled_fp16_piece_factors_follow_both_inverse_indices() {
         // Unsplit, inline long-row list, and separate row partition.
-        for (width, active) in [(8, 2), (64, 35), (256, 97)] {
+        // Stride 129 puts the last valid index on either side of the
+        // paired inverse-index kernel's 128-thread loop boundary.
+        for (width, active) in [(8, 2), (64, 35), (256, 97), (64, 129)] {
             check_sampled_fp16_inverse_factors(width, active);
         }
     }

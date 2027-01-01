@@ -370,17 +370,6 @@ __global__ void sample_mask_indices(int* a, int* b, const float* factors, unsign
         a[sample*active+j] = b[sample*active+j] = -1;
 }
 
-__global__ void sample_pair_indices(const int* a, const int* b, const float* factors,
-    int* indices, float* paired_factors, unsigned active) {
-    const unsigned sample = blockIdx.x;
-    const float factor = factors[sample];
-    if (threadIdx.x < 2) paired_factors[2*sample+threadIdx.x] = factor;
-    for (unsigned i = threadIdx.x; i < active; i += blockDim.x) {
-        indices[2*sample*active+i] = factor ? a[sample*active+i] : -1;
-        indices[(2*sample+1)*active+i] = factor ? b[sample*active+i] : -1;
-    }
-}
-
 // The dense backward pass has already materialized W^T g for each position.
 // Use its norm directly, before applying the FT activation derivative.
 __global__ void sampled_l1_norm(const float* gx, float* norms, unsigned width) {
@@ -465,7 +454,8 @@ extern "C" int bulletou_sfnn2_materialize_window(BulletOuCudaCppContext* ctx,
 }
 
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, float*, float*, const float*,
-    size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool, int2* = nullptr, bool merge_active = false);
+    size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool, int2* = nullptr, bool merge_active = false,
+    const int* second = nullptr, float* paired_factors = nullptr);
 
 int sfnn2_draw_ft(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* factors,
     BulletOuCudaCppI32Buffer* state, size_t batch, float ratio, unsigned long long seed,
@@ -623,15 +613,11 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         if (active_rows && validate_i32_buffer(ctx,active_rows,pieces+216720+ek,"sampled FT active rows")) return -1;
         int* rows = active_rows ? active_rows->ptr : nullptr;
         if (paired) {
-            // b is free until the next batch. Reuse its indices as int2
-            // (half2 offset, scaled factor) entries after building the inverse index.
-            auto* indices = reinterpret_cast<int*>(b->ptr);
+            // b holds 2*batch*active int2 pairs followed by one factor per view.
             float* paired_factors = b->ptr+4*batch*active;
-            sample_pair_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,
-                indices,paired_factors,active);
-            if (check_kernel_launch("pair sampled FT indices") ||
-                gather_sampled_ft(ctx,indices,a->ptr,gradients->ptr,paired_factors,batch,active,width,tw,pieces,ek,
-                    true,!accumulate,rows,true,reinterpret_cast<int2*>(indices),reuse_dirty && accumulate)) return -1;
+            if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,factors->ptr,batch,active,width,tw,pieces,ek,
+                    true,!accumulate,rows,true,reinterpret_cast<int2*>(b->ptr),reuse_dirty && accumulate,
+                    ib->ptr,paired_factors)) return -1;
             *gathered = 2; // Paired: all active rows were written in one pass.
             return ok();
         }
