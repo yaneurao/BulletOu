@@ -1059,7 +1059,10 @@ impl Runner {
                 }
                 continue;
             }
-            ranger_update_device_with_half_moments_mode(
+            // Dense backward overwrites every row (including empty buckets)
+            // or clears it before atomic accumulation. The pair reductions
+            // also assign every element. FT has separate accumulation rules.
+            ranger_update_with_gradient_policy(
                 ctx,
                 group_params[i],
                 RangerDeviceStateMut {
@@ -1070,7 +1073,7 @@ impl Runner {
                     slow_params: &s.slow_params,
                 },
                 if i == 0 { half.as_ref() } else { None },
-                adamw,
+                adamw, i >= 2,
             )?;
         }
         if let (Some(packed), Some((ft_params, groups))) = (&self.packed_ft, packed_update) {
@@ -2026,6 +2029,9 @@ mod tests {
                 assert_eq!(cached.prepared_pair_qat.get(),None);
             }
             fresh.prepared_pair_qat.set(None);
+            // Include shared and pair axes. No dense gradient should depend
+            // on a previous optimizer clearing the buffer.
+            for grad in &fresh.gradients[2..] { grad.fill(&ctx,123.).unwrap(); }
             for runner in [&cached,&fresh] {
                 let p = RangerUpdateParams { radam: RAdamUpdateParams { step:i as u64+1, learning_rate:0.01,
                     ..Default::default() }, ..Default::default() };

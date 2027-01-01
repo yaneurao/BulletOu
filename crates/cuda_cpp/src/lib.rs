@@ -9941,6 +9941,12 @@ fn ranger_update_device_with_half_moments(ctx: &Context, params: RangerUpdatePar
 
 fn ranger_update_device_with_half_moments_mode(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool) -> Result<()> {
+    ranger_update_with_gradient_policy(ctx, params, state, half, adamw, false)
+}
+
+fn ranger_update_with_gradient_policy(ctx: &Context, params: RangerUpdateParams,
+    state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool,
+    overwrite_gradients: bool) -> Result<()> {
     params.validate()?;
     if adamw && (params.sgd_momentum.is_some() || params.tatara_sgd || params.norm_loss_strength != 0.0) {
         return Err(CudaCppError::message("AdamW is incompatible with SGD and norm loss"));
@@ -9996,6 +10002,7 @@ fn ranger_update_device_with_half_moments_mode(ctx: &Context, params: RangerUpda
             state.velocity.as_ptr(),
             state.slow_params.as_ptr(),
             half.map_or(std::ptr::null_mut(), |s| s.raw.as_ptr()),
+            i32::from(overwrite_gradients),
         )
     })
 }
@@ -11139,6 +11146,7 @@ mod ffi {
             velocity: *mut BulletOuCudaCppF32Buffer,
             slow_params: *mut BulletOuCudaCppF32Buffer,
             half_moments: *mut BulletOuCudaCppHalfMoments,
+            overwrite_gradients: i32,
         ) -> i32;
         pub fn bulletou_cuda_cpp_ranger_update_range_device(
             ctx: *mut BulletOuCudaCppContext, total: usize, offset: usize, count: usize,

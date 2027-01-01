@@ -2230,6 +2230,18 @@ __global__ void dense_groups(DenseGroups batch, float rate) {
     }
 }
 
+// Each warp owns a full 32-input row. The first two stages of the
+// 128-thread reduction would only add zero; keep the remaining tree.
+__global__ void dense_short_rows(float* weights, unsigned rows, float rate) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i / 32 >= rows) return;
+    const float w = weights[i];
+    float sum = w*w;
+    #pragma unroll
+    for (int d=16; d; d/=2) sum += __shfl_down_sync(0xffffffff, sum, d);
+    weights[i] = w * scale(__shfl_sync(0xffffffff, sum, 0), rate);
+}
+
 struct Layout {
     unsigned width, compact;
     size_t piece, threat, extra, shared;
@@ -2316,6 +2328,15 @@ extern "C" int bulletou_sfnn2_dense_norm_groups(BulletOuCudaCppContext* ctx,
         batch.groups[i] = {w->ptr,static_cast<unsigned>(length),rows};
         blocks += rows;
     }
+    for (auto& group : batch.groups) {
+        if (group.length == 32 && group.rows >= 1024 && group.rows <= UINT_MAX/32) {
+            sfnn2_norm::dense_short_rows<<<(group.rows+7)/8,256,0,ctx->stream>>>(group.weights,group.rows,rate);
+            if (check_kernel_launch("short dense norm loss")) return -1;
+            blocks -= group.rows;
+            group.rows = 0;
+        }
+    }
+    if (!blocks) return 0;
     sfnn2_norm::dense_groups<<<blocks,128,0,ctx->stream>>>(batch, rate);
     return check_kernel_launch("grouped dense norm loss");
 }

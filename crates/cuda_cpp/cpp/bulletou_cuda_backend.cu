@@ -631,7 +631,7 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
     float epsilon,
     float min_weight,
     float max_weight,
-    bool skip_unchanged_zero) {
+    bool skip_unchanged_zero, bool reset_gradients) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= len4) {
         return;
@@ -711,7 +711,8 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
         &momentum4.w,
         &velocity4.w);
 
-    reinterpret_cast<float4*>(gradients)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (reset_gradients)
+        reinterpret_cast<float4*>(gradients)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     reinterpret_cast<float4*>(weights)[idx] = weight4;
     reinterpret_cast<float4*>(momentum)[idx] = momentum4;
     reinterpret_cast<float4*>(velocity)[idx] = velocity4;
@@ -10716,7 +10717,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
     BulletOuCudaCppF32Buffer* momentum,
     BulletOuCudaCppF32Buffer* velocity,
     BulletOuCudaCppF32Buffer* slow_params,
-    BulletOuCudaCppHalfMoments* half_moments) {
+    BulletOuCudaCppHalfMoments* half_moments, int overwrite_gradients) {
     if (validate_buffer(ctx, gradients, len, "gradients") != 0 || validate_buffer(ctx, weights, len, "weights") != 0 ||
         (!half_moments && (validate_buffer(ctx, momentum, len, "momentum") != 0 || validate_buffer(ctx, velocity, len, "velocity") != 0)) ||
         validate_buffer(ctx, slow_params, len, "slow_params") != 0) {
@@ -10769,7 +10770,8 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
                 std::isfinite(learning_rate) && learning_rate > 0.0f && std::isfinite(step_size) && step_size > 0.0f &&
                 std::isfinite(learning_rate * step_size) && beta1 >= 0.0f && beta1 <= 1.0f && !std::signbit(beta1) &&
                 beta2 >= 0.0f && beta2 <= 1.0f && !std::signbit(beta2) &&
-                (!use_denom || (std::isfinite(epsilon) && epsilon >= FLT_MIN)));
+                (!use_denom || (std::isfinite(epsilon) && epsilon >= FLT_MIN)),
+            !overwrite_gradients);
         if (check_kernel_launch("radam_update_reset_gradients_vec4_kernel launch") != 0) {
             return -1;
         }
@@ -11076,7 +11078,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     return bulletou_cuda_cpp_ranger_update_device(ctx, 0.0f, norm_loss_before, count,
         gradient_factor, learning_rate, step_size, use_denom, decay, beta1, beta2, epsilon,
         min_weight, max_weight, do_lookahead, lookahead_alpha, clip_after_lookahead,
-        &g, &w, &m, &v, &s, half ? &h : nullptr);
+        &g, &w, &m, &v, &s, half ? &h : nullptr, 0);
 }
 
 extern "C" int bulletou_cuda_cpp_ranger_update_stacked_dirty_device(
