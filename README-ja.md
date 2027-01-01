@@ -26,25 +26,19 @@
 - SFNN_HALFKA2HM
 - SFNN_HALFKA2
 - SFNN_KA2
+- `SFNNv20_halfkahm2` (`ThreatFull`, `ThreatFullSD`, `CYF`)
 
-対応するLayerStack:
+### arch で指定できる LayerStack
 
-- k3k3(king3-by-king3)
-- k9k9(king9-by-king9)
-- k29k29(king29-by-king29)
-- hand64
-- hand64_k3k3
-- hand64_k9k9
-- hand64_k29k29
-- hand256
-- hand256_k3k3
-- hand256_k9k9
-- hand256_k29k29
-- hand1024
-- hand1024_k3k3
-- hand1024_k9k9
-- hand1024_k29k29
+| 分類 | 指定名 |
+|---|---|
+| 持ち駒 | `hand4`, `hand16`, `hand64`, `hand64z`, `hand256`, `hand1024` |
+| 玉位置 | `k3k3`, `k4k4`, `k5k5`, `k8k8`, `k9k9`, `k9k9z`, `k13k13z`, `k21k21`, `k21k21z`, `k29k29` |
+| 進行度 | `progress2`, `progress3`, `progress4`, `progress8`, `progress16`, `progress32` |
 
+`SFNN` では各分類から最大1つを選び、`arch` の末尾に `_` 区切りで付けます。省略した分類は1通りとし、各分類の分割数の積が stack 数になります。
+
+`SFNNv20` では入力特徴と層のサイズによって指定できる分類が異なります。詳しくは [LayerStack の指定方法](docs/ja/advanced/layerstack.md) を参照してください。
 
 ### 使い方
 

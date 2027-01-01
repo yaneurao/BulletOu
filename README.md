@@ -26,25 +26,19 @@ Target evaluation functions:
 - SFNN_HALFKA2HM
 - SFNN_HALFKA2
 - SFNN_KA2
+- `SFNNv20_halfkahm2` (`ThreatFull`, `ThreatFullSD`, `CYF`)
 
-Target LayerStacks:
+### LayerStack options for arch
 
-- k3k3(king3-by-king3)
-- k9k9(king9-by-king9)
-- k29k29(king29-by-king29)
-- hand64
-- hand64_k3k3
-- hand64_k9k9
-- hand64_k29k29
-- hand256
-- hand256_k3k3
-- hand256_k9k9
-- hand256_k29k29
-- hand1024
-- hand1024_k3k3
-- hand1024_k9k9
-- hand1024_k29k29
+| Axis | Names |
+|---|---|
+| Pieces in hand | `hand4`, `hand16`, `hand64`, `hand64z`, `hand256`, `hand1024` |
+| King positions | `k3k3`, `k4k4`, `k5k5`, `k8k8`, `k9k9`, `k9k9z`, `k13k13z`, `k21k21`, `k21k21z`, `k29k29` |
+| Game progress | `progress2`, `progress3`, `progress4`, `progress8`, `progress16`, `progress32` |
 
+For `SFNN`, choose at most one name per axis and append the names to `arch`, separated by `_`. Multiply the bucket counts to get the number of stacks. An omitted axis counts as one.
+
+For `SFNNv20`, the available axes depend on the input features and layer sizes. See [LayerStack options](docs/en/advanced/layerstack.md).
 
 ### Usage
 

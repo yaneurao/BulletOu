@@ -36,8 +36,10 @@ BulletOu's SFNN LayerStack selection is the product of three independent axes.
 | Split | What it looks at | Architecture-name parts | Bucket count |
 |---|---|---|---:|
 | hand | side-to-move / non-side hand pieces | omitted, `hand4`, `hand16`, `hand64`, `hand64z`, `hand256`, `hand1024` | 1 / 4 / 16 / 64 / 64 / 256 / 1024 |
-| king | side-to-move / non-side king positions | omitted, `k3k3`, `k5k5`, `k8k8`, `k9k9`, `k9k9z`, `k13k13z`, `k21k21`, `k21k21z`, `k29k29` | 1 / 9 / 25 / 64 / 81 / 81 / 169 / 441 / 441 / 841 |
+| king | side-to-move / non-side king positions | omitted, `k3k3`, `k4k4`, `k5k5`, `k8k8`, `k9k9`, `k9k9z`, `k13k13z`, `k21k21`, `k21k21z`, `k29k29` | 1 / 9 / 16 / 25 / 64 / 81 / 81 / 169 / 441 / 441 / 841 |
 | progress | game progress | omitted, `progress2`, `progress3`, `progress4`, `progress8`, `progress16`, `progress32` | 1 / 2 / 3 / 4 / 8 / 16 / 32 |
+
+**SFNNv20 restrictions**  For `ThreatFull` and `ThreatFullSD` with `16_64`, specify one king axis, optionally followed by one hand axis, up to 4096 stacks. With `16_32`, only `progress8` is supported. Other feature sets have their own supported configurations.
 
 The final stack count is a product.
 
@@ -154,6 +156,7 @@ King bucket variants choose how much position detail to keep.
 |---|---:|---:|---|
 | omitted | 1 | 1 | no king-position split |
 | `k3k3` | 3 | 9 | coarse rank grouping |
+| `k4k4` | 4 | 16 | ranks 1–3, 4–7, 8 and 9 from each king's own side |
 | `k5k5` | 5 | 25 | ranks 1-3, 4-6, 7, 8 and 9 |
 | `k8k8` | 8 | 64 | selected home-rank squares and ranks |
 | `k9k9` | 9 | 81 | exact king rank, no file information |
