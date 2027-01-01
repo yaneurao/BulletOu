@@ -1084,8 +1084,28 @@ __device__ __forceinline__ int sfnn2_pair_term(size_t bucket, size_t stacks, int
     }
 }
 
-__global__ void sfnn2_pair_fold_kernel(const float* residual, const float* shared,
-    const float* axis, float* out, size_t stride, size_t stacks, bool clip, signed char* qat) {
+// Mode 3 clips the residual and prepares the next training step in one pass.
+// QAT reads FP32 only at the -128 escape code. Validation always folds afresh.
+__device__ __forceinline__ void sfnn2_pair_store(float* residual, float* out, signed char* qat,
+    size_t i, float factor, int mode) {
+    float r = residual[i];
+    if (mode >= 2) {
+        constexpr float limit = 127.f / 128.f;
+        r = fminf(__fsub_rn(limit, factor), fmaxf(__fsub_rn(-limit, factor), r));
+        residual[i] = r;
+        if (mode == 2) return;
+    }
+    const float v = r + factor;
+    if (qat) {
+        const signed char q = sfnn2_l1_byte(v, true);
+        qat[i] = q;
+        if (mode == 3 && q != -128) return;
+    }
+    out[i] = v;
+}
+
+__global__ void sfnn2_pair_fold_kernel(float* residual, const float* shared,
+    const float* axis, float* out, size_t stride, size_t stacks, int mode, signed char* qat) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= stacks * stride) return;
     const size_t b = i / stride, cell = i % stride;
@@ -1094,14 +1114,7 @@ __global__ void sfnn2_pair_fold_kernel(const float* residual, const float* share
         const int a = sfnn2_pair_term(b, stacks, t);
         if (a >= 0) factor += axis[static_cast<size_t>(a) * stride + cell];
     }
-    if (clip) {
-        const float limit = 127.0f / 128.0f;
-        out[i] = fminf(__fsub_rn(limit, factor), fmaxf(__fsub_rn(-limit, factor), residual[i]));
-    } else {
-        const float v = residual[i] + factor;
-        out[i] = v;
-        if (qat) qat[i] = sfnn2_l1_byte(v,true);
-    }
+    sfnn2_pair_store(residual, out, qat, i, factor, mode);
 }
 
 __global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_grad,
@@ -1178,17 +1191,14 @@ __global__ void sfnn2_pair_grad_kernel(const float* bucket_grad, float* shared_g
 
 // Pure king pairs: grid.y selects the bucket, grid.x spans contiguous
 // weights. No per-weight division by stride or composite axis lookup.
-__global__ void sfnn2_king_fold(const float* residual, const float* shared,
-    const float* axis, float* out, size_t stride, unsigned n, bool clip, signed char* qat) {
+__global__ void sfnn2_king_fold(float* residual, const float* shared,
+    const float* axis, float* out, size_t stride, unsigned n, int mode, signed char* qat) {
     const size_t cell = blockIdx.x * blockDim.x + threadIdx.x;
     if (cell >= stride) return;
     const unsigned b = blockIdx.y;
     const size_t i = b * stride + cell;
     const float f = shared[cell] + axis[(b/n)*stride+cell] + axis[(n+b%n)*stride+cell];
-    const float limit = 127.0f / 128.0f;
-    out[i] = clip ? fminf(__fsub_rn(limit,f), fmaxf(__fsub_rn(-limit,f), residual[i]))
-                  : residual[i] + f;
-    if (qat) qat[i] = sfnn2_l1_byte(out[i],true);
+    sfnn2_pair_store(residual, out, qat, i, f, mode);
 }
 
 // Reduce both axes independently. The shared gradient then needs only
@@ -1207,8 +1217,8 @@ __global__ void sfnn2_king_sum(const float* src, float* dst, size_t stride, unsi
 
 // No progress axis: share each king pair across hands, plus four
 // single-side axes. A separate hand x king tensor would duplicate residual.
-__global__ void sfnn2_hand_king_fold(const float* residual, const float* shared,
-    const float* axis, float* out, unsigned stride, unsigned n, unsigned h, bool clip, signed char* qat) {
+__global__ void sfnn2_hand_king_fold(float* residual, const float* shared,
+    const float* axis, float* out, unsigned stride, unsigned n, unsigned h, int mode, signed char* qat) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= stride) return;
     const unsigned k = blockIdx.y, hand = blockIdx.z;
@@ -1216,11 +1226,7 @@ __global__ void sfnn2_hand_king_fold(const float* residual, const float* shared,
     const float f = shared[c] + axis[(k/n)*stride+c] + axis[(n+k%n)*stride+c]
         + axis[(2*n+hand/h)*stride+c] + axis[(2*n+h+hand%h)*stride+c]
         + axis[(2*n+2*h+k)*stride+c];
-    constexpr float limit = 127.f/128.f;
-    const float v = clip ? fminf(__fsub_rn(limit,f),fmaxf(__fsub_rn(-limit,f),residual[i]))
-                         : residual[i] + f;
-    out[i] = v;
-    if (qat) qat[i] = sfnn2_l1_byte(v,true);
+    sfnn2_pair_store(residual, out, qat, i, f, mode);
 }
 
 // Reduce over hands for each king pair, and over king pairs for each
@@ -1259,14 +1265,14 @@ extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaC
         }
     }
     if (!hand_dim && (!n && stacks != 8 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048)) return fail_message("invalid SFNNv20 pair layout");
-    if (mode < 0 || mode > 2)
+    if (mode < 0 || mode > 3)
         return fail_message("invalid SFNNv20 pair layout");
     const size_t axes = hand_dim ? 2*king_dim+2*hand_dim+king_dim*king_dim : n ? 2*n : stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
     if (validate_buffer(ctx,residual,stacks*stride,"SFNNv20 pair residual") ||
         validate_buffer(ctx,shared,stride,"SFNNv20 pair shared") ||
         validate_buffer(ctx,axis,axes*stride,"SFNNv20 pair axes") ||
-        (mode == 0 && validate_buffer(ctx,out,stacks*stride,"SFNNv20 pair output")) || set_context_device(ctx)) return -1;
-    if (quant && (mode != 0 || validate_buffer(ctx,quant,(stacks*stride+3)/4,"SFNNv20 pair QAT"))) return -1;
+        ((mode == 0 || mode == 3) && validate_buffer(ctx,out,stacks*stride,"SFNNv20 pair output")) || set_context_device(ctx)) return -1;
+    if (quant && ((mode != 0 && mode != 3) || validate_buffer(ctx,quant,(stacks*stride+3)/4,"SFNNv20 pair QAT"))) return -1;
     auto* qat = quant ? reinterpret_cast<signed char*>(quant->ptr) : nullptr;
     if (hand_dim) {
         const unsigned k=king_dim, h=hand_dim, tiles=(stride+127)/128;
@@ -1282,7 +1288,7 @@ extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaC
             sfnn2_king_sum<<<tiles,128,0,ctx->stream>>>(axis->ptr,shared->ptr,stride,k);
         } else {
             sfnn2_hand_king_fold<<<dim3(tiles,k*k,h*h),128,0,ctx->stream>>>(
-                residual->ptr,shared->ptr,axis->ptr,mode == 2 ? residual->ptr : out->ptr,stride,k,h,mode == 2,qat);
+                residual->ptr,shared->ptr,axis->ptr,mode == 2 ? residual->ptr : out->ptr,stride,k,h,mode,qat);
         }
         return check_kernel_launch("SFNNv20 hand and king L1");
     }
@@ -1297,7 +1303,7 @@ extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaC
             sfnn2_king_sum<<<tiles,128,0,ctx->stream>>>(axis->ptr,shared->ptr,stride,n);
         } else {
             sfnn2_king_fold<<<dim3(tiles,static_cast<unsigned>(stacks)),128,0,ctx->stream>>>(
-                residual->ptr,shared->ptr,axis->ptr,mode == 2 ? residual->ptr : out->ptr,stride,n,mode == 2,qat);
+                residual->ptr,shared->ptr,axis->ptr,mode == 2 ? residual->ptr : out->ptr,stride,n,mode,qat);
         }
         return check_kernel_launch("SFNNv20 king L1");
     }
@@ -1306,7 +1312,7 @@ extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaC
     if (block_count_1d(count,256,&blocks,"SFNNv20 pair L1")) return -1;
     if (mode == 1) sfnn2_pair_grad_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,axis->ptr,stride,stacks,axes);
     else sfnn2_pair_fold_kernel<<<blocks,256,0,ctx->stream>>>(residual->ptr,shared->ptr,axis->ptr,
-        mode == 2 ? residual->ptr : out->ptr,stride,stacks,mode == 2,qat);
+        mode == 2 ? residual->ptr : out->ptr,stride,stacks,mode,qat);
     return check_kernel_launch("SFNNv20 pair L1");
 }
 

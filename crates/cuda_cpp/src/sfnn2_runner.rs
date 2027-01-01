@@ -139,6 +139,7 @@ pub struct Runner {
     entry: F32Buffer,
     staged_metadata: RefCell<Option<StagedMetadata>>,
     weights: Vec<F32Buffer>,
+    prepared_pair_qat: Cell<Option<bool>>,
     pair_effective_l1: Option<(F32Buffer, F32Buffer)>,
     optimizer: Vec<RefCell<RangerParamState>>,
     ft_half_moments: RefCell<Option<FtHalfMoments>>,
@@ -183,9 +184,14 @@ impl Runner {
         Ok(self)
     }
 
-    fn prepare_pair_l1(&self, ctx: &Context, qat: bool) -> Result<()> {
+    fn prepare_pair_l1(&self, ctx: &Context, qat: bool, training: bool) -> Result<()> {
         if let Some((w, b)) = &self.pair_effective_l1 {
-            if qat {
+            // Validation can overwrite both buffers. Consume the cache once,
+            // before backward reuses the effective weights as scratch.
+            let ready = self.prepared_pair_qat.take();
+            if training && ready == Some(qat) {
+                // Bias is folded separately below.
+            } else if qat {
                 sfnn2_dense::fold_pair_qat(ctx, &self.weights[2], &self.weights[8], &self.weights[10],
                     w, 16*self.width, self.stacks, &self.quant_l1)?;
             } else {
@@ -289,6 +295,7 @@ impl Runner {
             entry: F32Buffer::new(ctx, batch)?,
             staged_metadata: RefCell::new(None),
             weights,
+            prepared_pair_qat: Cell::new(None),
             pair_effective_l1: None,
             optimizer,
             ft_half_moments: RefCell::new(None),
@@ -481,7 +488,7 @@ impl Runner {
     fn forward_checked(&self, ctx: &Context, batch: Batch<'_>, mode: i32, cache: bool,
         packed_active: Option<usize>, repeat: bool) -> Result<Vec<f32>> {
         if !repeat {
-            self.prepare_pair_l1(ctx, false)?;
+            self.prepare_pair_l1(ctx, false, false)?;
             if self.packed_ft.is_none() {
                 self.stm.upload(ctx, batch.stm)?;
                 self.nstm.upload(ctx, batch.nstm)?;
@@ -738,7 +745,7 @@ impl Runner {
             Some(active) => Some(active),
             None => self.validate_batch_mode(&batch, packed24.is_some())?,
         };
-        self.prepare_pair_l1(ctx, qat)?;
+        self.prepare_pair_l1(ctx, qat, true)?;
         params.validate()?;
         if self.ft_half_moments.borrow().is_some() && (params.sgd_momentum.is_some() || params.tatara_sgd) {
             return Err(CudaCppError::message("SFNNv20 FP16 FT moments do not support SGD"));
@@ -1069,8 +1076,10 @@ impl Runner {
         if let (Some(packed), Some((ft_params, groups))) = (&self.packed_ft, packed_update) {
             packed.borrow_mut().step_with_norm(ctx, ft_params, groups, adamw, norm_rate, norm)?;
         }
-        if self.pair_effective_l1.is_some() {
-            sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], None, 16*self.width, self.stacks, 2)?;
+        if let Some((w,_)) = &self.pair_effective_l1 {
+            sfnn2_dense::clip_and_fold_pair(ctx, &self.weights[2], &self.weights[8], &self.weights[10],
+                w, 16*self.width, self.stacks, qat.then_some(&self.quant_l1))?;
+            self.prepared_pair_qat.set(Some(qat));
         } else if self.weights.len() == 10 {
             sfnn2_dense::clip_l1_shared(ctx, &self.weights[2], &self.weights[8], self.width, self.stacks)?;
         }
@@ -1264,6 +1273,7 @@ impl Runner {
 
     fn restore_dense(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
         self.validate_dense_snapshot(snapshot)?;
+        self.prepared_pair_qat.set(None);
         let half_enabled = self.ft_half_moments.borrow().is_some();
         if half_enabled { self.set_ft_half_moments(ctx, false)?; }
         for i in 0..self.weights.len() {
@@ -1999,6 +2009,32 @@ mod tests {
         }).unwrap().with_shared_l1(&ctx, &[0.02;64], &[0.01;16]).unwrap()
             .with_pair_l1(&ctx, &[0.01;512], &[0.01;128]).unwrap();
         let batch = || Batch { stm: &[0,1], nstm: &[1,0], buckets: &[0,7], targets: &[0.8,0.7], entry_weights: &[1.0;2] };
+        // Force a fresh fold on one runner and exercise both QAT transitions,
+        // validation and restore on the other, including two consecutive steps
+        // per mode that actually reuse the clipped weights.
+        let cached = create();
+        let fresh = create();
+        let initial = cached.snapshot(&ctx).unwrap();
+        for (i,qat) in [true,true,false,false,true,true,true,true].into_iter().enumerate() {
+            if i == 5 {
+                cached.forward(&ctx, batch(), true).unwrap();
+                assert_eq!(cached.prepared_pair_qat.get(),None);
+            }
+            if i == 6 {
+                cached.restore(&ctx,&initial).unwrap();
+                fresh.restore(&ctx,&initial).unwrap();
+                assert_eq!(cached.prepared_pair_qat.get(),None);
+            }
+            fresh.prepared_pair_qat.set(None);
+            for runner in [&cached,&fresh] {
+                let p = RangerUpdateParams { radam: RAdamUpdateParams { step:i as u64+1, learning_rate:0.01,
+                    ..Default::default() }, ..Default::default() };
+                runner.step_with_qat_lrs_optimizer(&ctx,batch(),p,ScalarLossKind::BceWithLogits,1.0,qat,
+                    LayerLrMultipliers::default(),false).unwrap();
+                assert_eq!(runner.prepared_pair_qat.get(),Some(qat));
+            }
+            assert_eq!(cached.snapshot(&ctx).unwrap(),fresh.snapshot(&ctx).unwrap());
+        }
         for (half, adamw) in [(false,false), (true,false), (false,true), (true,true)] {
             let continuous=create(); continuous.set_ft_half_moments(&ctx,half).unwrap();
             let step = |r: &Runner, n| {

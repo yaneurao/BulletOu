@@ -95,6 +95,12 @@ pub(crate) fn fold_pair_qat(ctx: &Context, residual: &F32Buffer, shared: &F32Buf
         out.as_ptr(), stride, stacks, 0, quant.as_ptr()) })
 }
 
+pub(crate) fn clip_and_fold_pair(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, axis: &F32Buffer,
+    out: &F32Buffer, stride: usize, stacks: usize, quant: Option<&F32Buffer>) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_pair_l1(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), axis.as_ptr(),
+        out.as_ptr(), stride, stacks, 3, quant.map_or(std::ptr::null_mut(), F32Buffer::as_ptr)) })
+}
+
 pub struct SharedL1<'a> {
     pub weights: &'a F32Buffer,
     pub bias: &'a F32Buffer,
@@ -742,7 +748,23 @@ mod tests {
             for (x,y) in ag.download(&ctx).unwrap().iter().zip(expected_a) { assert!((x-y).abs() < 1e-5); }
             pair_l1(&ctx,&r,&s,&a,None,stride,stacks,2).unwrap();
             pair_l1(&ctx,&r,&s,&a,Some(&out),stride,stacks,0).unwrap();
-            for value in out.download(&ctx).unwrap() { assert!(value.abs() <= 127.0/128.0 + 1e-6); }
+            let clipped = r.download(&ctx).unwrap();
+            let effective = out.download(&ctx).unwrap();
+            for value in &effective { assert!(value.abs() <= 127.0/128.0 + 1e-6); }
+            prepare_l1_mode(&ctx,&out,None,&bytes,1,stacks,true).unwrap();
+            for qat in [false,true] {
+                r.upload(&ctx,&residual).unwrap();
+                out.upload(&ctx,&grad).unwrap();
+                clip_and_fold_pair(&ctx,&r,&s,&a,&out,stride,stacks,qat.then_some(&fused)).unwrap();
+                assert_eq!(clipped,r.download(&ctx).unwrap());
+                if qat {
+                    for (x,y) in fused.download(&ctx).unwrap().iter().zip(bytes.download(&ctx).unwrap()) {
+                        assert_eq!(x.to_bits(),y.to_bits(), "stacks={stacks}");
+                    }
+                } else {
+                    assert_eq!(effective,out.download(&ctx).unwrap());
+                }
+            }
         }
     }
     #[test]
