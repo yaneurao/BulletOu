@@ -16989,70 +16989,19 @@ fn for_each_cuda_cpp_sfnn_teacher_batch_with_epoch_mode<F>(
     config: &bulletou_lib::value::SfnnTeacherBatchConfig<'_>,
     batch_count: usize,
     single_epoch: bool,
-    visitor: F,
+    mut visitor: F,
 ) -> Result<usize, String>
 where
     F: FnMut(bulletou_lib::value::SfnnTeacherBatch) -> Result<(), String>,
 {
-    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_packed as for_each_sfnn_teacher_fast_batch;
-    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_single_epoch;
-
-    match (feature_kind, single_epoch) {
-        (CudaCppSfnnFeatureKind::CyfFull { symdedup }, false) => for_each_sfnn_teacher_fast_batch(
-            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, batch_count, visitor),
-        (CudaCppSfnnFeatureKind::CyfVariant(a), false) => for_each_sfnn_teacher_fast_batch(
-            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
-        (CudaCppSfnnFeatureKind::CyfFull { symdedup }, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
-            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, batch_count, visitor),
-        (CudaCppSfnnFeatureKind::CyfVariant(a), true) => for_each_sfnn_teacher_fast_batch_single_epoch(
-            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
-        (CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, false) =>
-            for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, batch_count, visitor),
-        (CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, true) =>
-            for_each_sfnn_teacher_fast_batch_single_epoch(ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, batch_count, visitor),
-        (CudaCppSfnnFeatureKind::Halfka1hm, false) => {
-            for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm1, feature_kind.input_label(), config, batch_count, visitor)
-        }
-        (CudaCppSfnnFeatureKind::Halfka2hm, false) => {
-            for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2, feature_kind.input_label(), config, batch_count, visitor)
-        }
-        (CudaCppSfnnFeatureKind::Halfka2, false) => {
-            for_each_sfnn_teacher_fast_batch(ShogiHalfKa2, feature_kind.input_label(), config, batch_count, visitor)
-        }
-        (CudaCppSfnnFeatureKind::Ka2, false) => {
-            for_each_sfnn_teacher_fast_batch(ShogiKa2, feature_kind.input_label(), config, batch_count, visitor)
-        }
-        (CudaCppSfnnFeatureKind::Halfka1hm, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
-            ShogiHalfKaHm1,
-            feature_kind.input_label(),
-            config,
-            batch_count,
-            visitor,
-        ),
-        (CudaCppSfnnFeatureKind::Halfka2hm, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
-            ShogiHalfKaHm2,
-            feature_kind.input_label(),
-            config,
-            batch_count,
-            visitor,
-        ),
-        (CudaCppSfnnFeatureKind::Halfka2, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
-            ShogiHalfKa2,
-            feature_kind.input_label(),
-            config,
-            batch_count,
-            visitor,
-        ),
-        (CudaCppSfnnFeatureKind::Ka2, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
-            ShogiKa2,
-            feature_kind.input_label(),
-            config,
-            batch_count,
-            visitor,
-        ),
-    }
-    .map_err(|e| e.to_string())
+    dispatch_sfnn_teacher_batches(feature_kind, config, batch_count, single_epoch, &mut visitor)
 }
+
+#[cfg(feature = "cuda-cpp-backend")]
+#[path = "bulletou/teacher_dispatch.rs"]
+mod teacher_dispatch;
+#[cfg(feature = "cuda-cpp-backend")]
+use teacher_dispatch::dispatch_sfnn_teacher_batches;
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn bucket_stats_percentile(values: &[usize], pct: f64) -> usize {
