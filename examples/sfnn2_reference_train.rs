@@ -747,7 +747,7 @@ pub(super) fn run_cli(args: &Args, raw: &[std::ffi::OsString]) -> Result<(), Str
         test_teacher: None, test_positions: 1, validation_every: 0, checkpoint_every: 0, checkpoint_dir: None,
         trace_updates: false,
     };
-    eprintln!("  SFNNv20: {}, Stockfish-style fake quantization, {} L1 factorizer; qvalid uses integer inference",
+    eprintln!("  SFNNv20: {}, {} L1 factorizer, independent L1 weight clipping; qvalid uses integer inference",
         args.optimizer.cli_name(), if sfnn2_pair_setting(&args)? { "pair" } else { "shared" });
     run_scheduled_batches(&args, &identity)?;
     Ok(())
@@ -2504,27 +2504,44 @@ fn fold_sfnn2_pair_l1(arch: ReferenceArch, residual: &[f32], shared: &[f32], axi
         Ok(out)
 }
 
+/// The optimizer bounds components independently. Saturate the sum only for
+/// the int8 view, exactly as in QAT and qvalid. Bias stays in the i32 path.
+fn export_l1(arch: ReferenceArch, groups: &[Vec<f32>]) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let fold = |i: usize, stride: usize| {
+        if groups.len() == 12 {
+            return fold_sfnn2_pair_l1(arch, &groups[i], &groups[i+6], &groups[i+8], stride);
+        }
+        let shared = &groups[i+6];
+        if shared.len() != stride || groups[i].len() != arch.stacks()*stride {
+            return Err("invalid SFNNv20 shared L1 export shape".to_string());
+        }
+        Ok(groups[i].iter().zip(shared.iter().cycle()).map(|(r,s)| r + s).collect())
+    };
+    let mut weights = fold(2, 16*arch.width())?;
+    for w in &mut weights {
+        if !w.is_finite() { return Err("non-finite SFNNv20 L1 weight".into()); }
+        *w = w.clamp(-127.0/128.0, 127.0/128.0);
+    }
+    Ok((weights, fold(3, 16)?))
+}
+
 fn export_nn_bin(path: &Path, groups: &[Vec<f32>], arch: ReferenceArch) -> Result<(), String> {
     use std::io::Write;
     if !matches!(groups.len(), 10 | 12) {
         return Err("SFNNv20 reference expects FT and L1 factorizers".into());
     }
-    let folded = if groups.len() == 12 {
-        Some((fold_sfnn2_pair_l1(arch, &groups[2], &groups[8], &groups[10], 16*arch.width())?,
-            fold_sfnn2_pair_l1(arch, &groups[3], &groups[9], &groups[11], 16)?))
-    } else { None };
+    let (l1, l1_bias) = export_l1(arch, groups)?;
     let w = sfnn2_file::FloatWeights {
         ft: &groups[0],
         ft_bias: &groups[1],
-        l1: folded.as_ref().map_or(&groups[2], |v| &v.0),
-        l1_bias: folded.as_ref().map_or(&groups[3], |v| &v.1),
+        l1: &l1,
+        l1_bias: &l1_bias,
         l2: &groups[4],
         l2_bias: &groups[5],
         output: &groups[6],
         output_bias: &groups[7],
     };
-    let shared = sfnn2_file::SharedL1 { weights: &groups[8], bias: &groups[9] };
-    let network = sfnn2_file::Network::from_float_layout(&w, Some(1.0), folded.is_none().then_some(&shared),
+    let network = sfnn2_file::Network::from_float_layout(&w, Some(1.0), None,
         arch.rows(), arch.stacks(), if arch.is_cyf() { sfnn2_file::FT_ROWS } else { arch.rows() }, arch.width())
         .map_err(|e| e.to_string())?;
     let mut partial_name = path.file_name().ok_or("invalid nn.bin path")?.to_os_string();
@@ -2556,15 +2573,11 @@ fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_che
     }
     let groups = &state.dense.snapshot.weights;
     if !matches!(groups.len(), 10 | 12) { return Err("packed Threat export requires shared or pair L1".into()); }
-    let folded = if groups.len() == 12 {
-        Some((fold_sfnn2_pair_l1(arch, &groups[2], &groups[8], &groups[10], 16*arch.width())?,
-            fold_sfnn2_pair_l1(arch, &groups[3], &groups[9], &groups[11], 16)?))
-    } else { None };
+    let (l1, l1_bias) = export_l1(arch, groups)?;
     let weights = sfnn2_file::FloatWeights { ft: &state.ft.weights, ft_bias: &state.ft.bias,
-        l1: folded.as_ref().map_or(&groups[2], |v| &v.0),
-        l1_bias: folded.as_ref().map_or(&groups[3], |v| &v.1), l2: &groups[4], l2_bias: &groups[5],
+        l1: &l1,
+        l1_bias: &l1_bias, l2: &groups[4], l2_bias: &groups[5],
         output: &groups[6], output_bias: &groups[7] };
-    let shared = sfnn2_file::SharedL1 { weights: &groups[8], bias: &groups[9] };
     let layout = bulletou_lib::sfnn2_threat::PackedLayout::new(s.width, s.threat_width,
         s.piece_rows, s.ek_rows, s.shared_piece_rows, s.threat_factorizer).map_err(str::to_owned)?;
     let mut name = path.file_name().ok_or("invalid nn.bin path")?.to_os_string(); name.push(".partial");
@@ -2573,7 +2586,7 @@ fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed_che
     let result = (|| -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(file);
         sfnn2_file::write_compact_threat_network_from_float_clipped(&mut out, &arch.name(), layout, &weights,
-            folded.is_none().then_some(&shared), arch.stacks())?;
+            None, arch.stacks())?;
         out.flush()?;
         out.get_ref().sync_all()?;
         drop(out);

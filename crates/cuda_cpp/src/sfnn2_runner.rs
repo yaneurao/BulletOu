@@ -192,8 +192,8 @@ impl Runner {
             if training && ready == Some(qat) {
                 // Bias is folded separately below.
             } else if qat {
-                sfnn2_dense::fold_pair_qat(ctx, &self.weights[2], &self.weights[8], &self.weights[10],
-                    w, 16*self.width, self.stacks, &self.quant_l1)?;
+                sfnn2_dense::fold_bounded_pair(ctx, &self.weights[2], &self.weights[8], &self.weights[10],
+                    w, 16*self.width, self.stacks, Some(&self.quant_l1))?;
             } else {
                 sfnn2_dense::pair_l1(ctx, &self.weights[2], &self.weights[8], &self.weights[10], Some(w), 16*self.width, self.stacks, 0)?;
             }
@@ -503,7 +503,7 @@ impl Runner {
             }
             sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1,
                 if self.pair_effective_l1.is_some() { None } else { self.weights.get(8) },
-                &self.quant_l1, self.width, self.stacks, mode == 2)?;
+                &self.quant_l1, self.width, self.stacks, mode == 2 && self.weights.len() < 10)?;
         }
         if let Some(packed) = &self.packed_ft {
             let mut packed = packed.borrow_mut();
@@ -780,11 +780,14 @@ impl Runner {
             p.radam.learning_rate *= multiplier;
             p.validate()?;
         }
-        for (i, limit) in [(2, 127.0 / 128.0), (4, 127.0 / 64.0), (6, 127.0 / 128.0)] {
-            if i == 2 && self.weights.len() >= 10 {
-                continue;
-            }
-            let p = &mut group_params[i];
+        // Bound L1 residual, shared and axis weights independently, including
+        // Lookahead updates. Never push the sum's excess back into residual.
+        for (i, p) in group_params.iter_mut().enumerate() {
+            let limit = match i {
+                2 | 6 | 8 | 10 => 127.0 / 128.0,
+                4 => 127.0 / 64.0,
+                _ => continue,
+            };
             p.radam.min_weight = p.radam.min_weight.max(-limit);
             p.radam.max_weight = p.radam.max_weight.min(limit);
             p.clip_after_lookahead = true;
@@ -908,7 +911,7 @@ impl Runner {
         let ft_gradient = if transpose { &self.ft_out } else { &self.ft_upstream };
         if qat && self.pair_effective_l1.is_none() {
             sfnn2_dense::prepare_l1_mode(ctx, self.dense_weights().w1, self.weights.get(8),
-                &self.quant_l1, self.width, self.stacks, true)?;
+                &self.quant_l1, self.width, self.stacks, self.weights.len() < 10)?;
         }
         sfnn2_dense::forward_backward_with_rows(
             ctx,
@@ -1009,7 +1012,7 @@ impl Runner {
             sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], Some(b), 16, self.stacks, 1)?;
         }
         // Pair reductions are finished. The effective L1 buffer is scratch
-        // until clip_and_fold_pair; each update consumes its own row scales.
+        // until fold_bounded_pair; each update consumes its own row scales.
         let row_norm = |i: usize| self.pair_effective_l1.as_ref()
             .filter(|_| norm_rate > 0.0 && matches!(i, 2 | 10) && self.width % 4 == 0
                 && self.width <= 4096 && self.weights[i].len() >= 1 << 20)
@@ -1086,11 +1089,9 @@ impl Runner {
             packed.borrow_mut().step_with_norm(ctx, ft_params, groups, adamw, norm_rate, norm)?;
         }
         if let Some((w,_)) = &self.pair_effective_l1 {
-            sfnn2_dense::clip_and_fold_pair(ctx, &self.weights[2], &self.weights[8], &self.weights[10],
+            sfnn2_dense::fold_bounded_pair(ctx, &self.weights[2], &self.weights[8], &self.weights[10],
                 w, 16*self.width, self.stacks, qat.then_some(&self.quant_l1))?;
             self.prepared_pair_qat.set(Some(qat));
-        } else if self.weights.len() == 10 {
-            sfnn2_dense::clip_l1_shared(ctx, &self.weights[2], &self.weights[8], self.width, self.stacks)?;
         }
         Ok(())
     }
@@ -1280,6 +1281,61 @@ impl Runner {
         Ok(())
     }
 
+    // Old checkpoints could store arbitrarily large cancelling components.
+    // Fold only affected columns, using the same axis order as inference. Apply
+    // the same translation to Lookahead's slow representation; moments stay put.
+    fn rebase_legacy_l1(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
+        if self.weights.len() < 10 { return Ok(()); }
+        let stride = 16 * self.width;
+        let mut mask = vec![false; stride];
+        for i in (2..self.weights.len()).step_by(2).filter(|&i| i == 2 || i >= 8) {
+            for rows in [&snapshot.weights[i], &snapshot.optimizer[i].slow_params] {
+                for row in rows.chunks_exact(stride) {
+                    for (flag, &v) in mask.iter_mut().zip(row) {
+                        *flag |= v.abs() > 127.0 / 128.0;
+                    }
+                }
+            }
+        }
+        if !mask.contains(&true) { return Ok(()); }
+        let rebase = |r: &F32Buffer, s: &F32Buffer, axis: Option<&F32Buffer>| -> Result<()> {
+            let mut residual = r.download(ctx)?;
+            let mut shared = s.download(ctx)?;
+            let folded = if let Some(a) = axis {
+                let out = &self.pair_effective_l1.as_ref().unwrap().0;
+                sfnn2_dense::pair_l1(ctx, r, s, a, Some(out), stride, self.stacks, 0)?;
+                let mut axes = a.download(ctx)?;
+                for row in axes.chunks_exact_mut(stride) {
+                    for (v, &reset) in row.iter_mut().zip(&mask) {
+                        if reset { *v = 0.0; }
+                    }
+                }
+                a.upload(ctx, &axes)?;
+                Some(out.download(ctx)?)
+            } else { None };
+            for (i, row) in residual.chunks_exact_mut(stride).enumerate() {
+                for j in 0..stride {
+                    if mask[j] {
+                        let v = folded.as_ref().map_or_else(|| row[j] + shared[j], |w| w[i*stride+j]);
+                        row[j] = v.clamp(-127.0/128.0, 127.0/128.0);
+                    }
+                }
+            }
+            for (v, &reset) in shared.iter_mut().zip(&mask) {
+                if reset { *v = 0.0; }
+            }
+            r.upload(ctx, &residual)?;
+            s.upload(ctx, &shared)
+        };
+        rebase(&self.weights[2], &self.weights[8], self.weights.get(10))?;
+        let axes = self.optimizer.get(10).map(|o| o.borrow());
+        rebase(&self.optimizer[2].borrow().slow_params, &self.optimizer[8].borrow().slow_params,
+            axes.as_ref().map(|o| &o.slow_params))?;
+        eprintln!("SFNNv20: rebased {} of {stride} L1 weight columns from legacy checkpoint",
+            mask.iter().filter(|&&v| v).count());
+        Ok(())
+    }
+
     fn restore_dense(&self, ctx: &Context, snapshot: &Snapshot) -> Result<()> {
         self.validate_dense_snapshot(snapshot)?;
         self.prepared_pair_qat.set(None);
@@ -1294,6 +1350,7 @@ impl Runner {
                 RangerParamHostState { momentum: &o.momentum, velocity: &o.velocity, slow_params: &o.slow_params },
             )?;
         }
+        self.rebase_legacy_l1(ctx, snapshot)?;
         if half_enabled { self.set_ft_half_moments(ctx, true)?; }
         Ok(())
     }
@@ -2097,6 +2154,57 @@ mod tests {
     }
 
     #[test]
+    fn bounded_l1_components_preserve_legacy_and_saturate_only_quantized_sum() {
+        let ctx = Context::new(0).unwrap();
+        for pair in [false, true] {
+            let runner = Runner::new(&ctx, 2, 1, 2, 4, 8, InitialWeights {
+                ft: &[0.1; 8], ft_bias: &[0.2; 4], l1: &[0.75; 512], l1_bias: &[0.; 128],
+                l2: &[0.02; 8192], l2_bias: &[0.1; 256], output: &[0.01; 768], output_bias: &[0.; 8],
+            }).unwrap().with_shared_l1(&ctx, &[0.75; 64], &[0.; 16]).unwrap();
+            let runner = if pair {
+                runner.with_pair_l1(&ctx, &[0.25; 512], &[0.; 128]).unwrap()
+            } else { runner };
+            let batch = || Batch { stm: &[0,1], nstm: &[1,0], buckets: &[0,7],
+                targets: &[0.8,0.7], entry_weights: &[1.;2] };
+            let mut legacy = runner.snapshot(&ctx).unwrap();
+            for (i, v) in [(2, 249.5), (8, -249.0)] {
+                for j in (0..legacy.weights[i].len()).step_by(64) {
+                    legacy.weights[i][j] = v;
+                    legacy.optimizer[i].slow_params[j] = v;
+                }
+            }
+            runner.restore(&ctx, &legacy).unwrap();
+            let restored = runner.snapshot(&ctx).unwrap();
+            let expected = if pair { 0.75 } else { 0.5 };
+            assert_eq!(restored.weights[2][0], expected);
+            assert_eq!(restored.optimizer[2].slow_params[0], expected);
+            assert_eq!(restored.weights[8][0], 0.);
+            assert_eq!(restored.weights[8][1], 0.75);
+            if pair { assert_eq!(restored.weights[10][0], 0.); }
+            runner.forward_fake_quant(&ctx, batch()).unwrap();
+            let packed = runner.quant_l1.download(&ctx).unwrap();
+            assert_eq!(packed[0].to_ne_bytes()[1], 127);
+            // At zero LR the old clip would have moved the residual despite no update.
+            let mut params = RangerUpdateParams::default();
+            params.radam.learning_rate = 0.;
+            params.radam.step = 1;
+            runner.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1., true).unwrap();
+            assert_eq!(runner.download_weights(&ctx).unwrap()[2][1], 0.75);
+            for i in [2, 8, 10].into_iter().filter(|&i| i < runner.weights.len()) {
+                runner.weights[i].fill(&ctx, 3.).unwrap();
+            }
+            params.radam.step = 2;
+            runner.step_with_qat(&ctx, batch(), params, ScalarLossKind::BceWithLogits, 1., false).unwrap();
+            let bounded = runner.snapshot(&ctx).unwrap();
+            for i in [2, 8, 10].into_iter().filter(|&i| i < runner.weights.len()) {
+                assert!(bounded.weights[i].iter().all(|&x| x == 127./128.), "group {i}");
+            }
+            runner.restore(&ctx, &bounded).unwrap();
+            assert_eq!(bounded, runner.snapshot(&ctx).unwrap());
+        }
+    }
+
+    #[test]
     fn pair_l1_updates_and_resumes_with_fp32_and_fp16_ft_moments() {
         let ctx = Context::new(0).unwrap();
         let ft = [0.1; 8]; let ft_bias = [0.2; 4];
@@ -2830,8 +2938,8 @@ mod tests {
         }
         if shared {
             assert!(after[8].iter().zip(&before[8]).any(|(a, b)| (a - b).abs() > 1e-7));
-            for i in 0..64 {
-                assert!((after[2][i] + after[8][i]).abs() <= 127.0 / 128.0 + 1e-7);
+            for i in [2, 8] {
+                assert!(after[i].iter().all(|w| w.abs() <= 127.0 / 128.0));
             }
         }
         let saved = runner.snapshot(&ctx).unwrap();

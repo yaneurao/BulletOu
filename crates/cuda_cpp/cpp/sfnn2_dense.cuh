@@ -1150,7 +1150,8 @@ __device__ __forceinline__ int sfnn2_pair_term(size_t bucket, size_t stacks, int
 __device__ __forceinline__ void sfnn2_pair_store(float* residual, float* out, signed char* qat,
     size_t i, float factor, int mode) {
     float r = residual[i];
-    if (mode >= 2) {
+    // Mode 4 folds individually bounded components without changing optimizer weights.
+    if (mode == 2 || mode == 3) {
         constexpr float limit = 127.f / 128.f;
         r = fminf(__fsub_rn(limit, factor), fmaxf(__fsub_rn(-limit, factor), r));
         // A clipped residual usually already lies within the bounds.
@@ -1160,9 +1161,9 @@ __device__ __forceinline__ void sfnn2_pair_store(float* residual, float* out, si
     }
     const float v = r + factor;
     if (qat) {
-        const signed char q = sfnn2_l1_byte(v, true);
+        const signed char q = sfnn2_l1_byte(v, mode != 4);
         qat[i] = q;
-        if (mode == 3 && q != -128) return;
+        if ((mode == 3 || mode == 4) && q != -128) return;
     }
     out[i] = v;
 }
@@ -1353,14 +1354,14 @@ extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaC
         }
     }
     if (!hand_dim && (!n && stacks != 8 && stacks != 72 && stacks != 200 && stacks != 512 && stacks != 2048)) return fail_message("invalid SFNNv20 pair layout");
-    if (mode < 0 || mode > 3)
+    if (mode < 0 || mode > 4)
         return fail_message("invalid SFNNv20 pair layout");
     const size_t axes = hand_dim ? 2*king_dim+2*hand_dim+king_dim*king_dim : n ? 2*n : stacks == 72 ? 86 : stacks == 200 ? 218 : stacks == 512 ? 536 : stacks == 2048 ? 828 : 8;
     if (validate_buffer(ctx,residual,stacks*stride,"SFNNv20 pair residual") ||
         validate_buffer(ctx,shared,stride,"SFNNv20 pair shared") ||
         validate_buffer(ctx,axis,axes*stride,"SFNNv20 pair axes") ||
-        ((mode == 0 || mode == 3) && validate_buffer(ctx,out,stacks*stride,"SFNNv20 pair output")) || set_context_device(ctx)) return -1;
-    if (quant && ((mode != 0 && mode != 3) || validate_buffer(ctx,quant,(stacks*stride+3)/4,"SFNNv20 pair QAT"))) return -1;
+        ((mode == 0 || mode >= 3) && validate_buffer(ctx,out,stacks*stride,"SFNNv20 pair output")) || set_context_device(ctx)) return -1;
+    if (quant && ((mode != 0 && mode != 3 && mode != 4) || validate_buffer(ctx,quant,(stacks*stride+3)/4,"SFNNv20 pair QAT"))) return -1;
     auto* qat = quant ? reinterpret_cast<signed char*>(quant->ptr) : nullptr;
     if (hand_dim) {
         const unsigned k=king_dim, h=hand_dim, tiles=(stride+127)/128;

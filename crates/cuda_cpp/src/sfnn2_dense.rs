@@ -89,12 +89,21 @@ pub(crate) fn pair_l1(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, a
 }
 
 /// Fold pair weights once, retaining FP32 for the fake-quantization escape value.
+#[cfg(test)]
 pub(crate) fn fold_pair_qat(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, axis: &F32Buffer,
     out: &F32Buffer, stride: usize, stacks: usize, quant: &F32Buffer) -> Result<()> {
     check(unsafe { bulletou_sfnn2_pair_l1(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), axis.as_ptr(),
         out.as_ptr(), stride, stacks, 0, quant.as_ptr()) })
 }
 
+/// Fold individually clipped L1 weights. Saturate only the quantized view.
+pub(crate) fn fold_bounded_pair(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, axis: &F32Buffer,
+    out: &F32Buffer, stride: usize, stacks: usize, quant: Option<&F32Buffer>) -> Result<()> {
+    check(unsafe { bulletou_sfnn2_pair_l1(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), axis.as_ptr(),
+        out.as_ptr(), stride, stacks, 4, quant.map_or(std::ptr::null_mut(), F32Buffer::as_ptr)) })
+}
+
+#[cfg(test)]
 pub(crate) fn clip_and_fold_pair(ctx: &Context, residual: &F32Buffer, shared: &F32Buffer, axis: &F32Buffer,
     out: &F32Buffer, stride: usize, stacks: usize, quant: Option<&F32Buffer>) -> Result<()> {
     check(unsafe { bulletou_sfnn2_pair_l1(ctx.as_ptr(), residual.as_ptr(), shared.as_ptr(), axis.as_ptr(),
