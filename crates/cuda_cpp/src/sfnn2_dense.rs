@@ -700,6 +700,39 @@ mod tests {
     }
 
     #[test]
+    fn wide_hand_king_reductions_match_two_pass_bitwise() {
+        let ctx = Context::new(0).unwrap();
+        // Repeat a narrow input across all tiles so the existing two-pass
+        // path supplies the reference for every output, including scratch.
+        for (k,h) in [(8,2),(5,4)] {
+            let stacks = k*k*h*h;
+            let axes = hand_king_axes(k,h).unwrap();
+            let run = |stride: usize| {
+                let src: Vec<f32> = (0..stacks*stride).map(|i| {
+                    let j = (i/stride*16+i%16) as u32;
+                    (j.wrapping_mul(2654435761) as i32 as f32) * 1.0e-9
+                }).collect();
+                let src = F32Buffer::from_host(&ctx,&src).unwrap();
+                let global = F32Buffer::new(&ctx,stride).unwrap();
+                let axis = F32Buffer::new(&ctx,axes*stride).unwrap();
+                let scratch = F32Buffer::new(&ctx,stacks*stride).unwrap();
+                pair_l1(&ctx,&src,&global,&axis,Some(&scratch),stride,stacks,1).unwrap();
+                let mut out = global.download(&ctx).unwrap();
+                out.extend(axis.download(&ctx).unwrap());
+                out.extend_from_slice(&scratch.download(&ctx).unwrap()[..h*h*stride]);
+                out
+            };
+            let reference = run(16);
+            for stride in [16384,24576] {
+                for (i,x) in run(stride).into_iter().enumerate() {
+                    assert_eq!(x.to_bits(),reference[i/stride*16+i%16].to_bits(),
+                        "k={k} h={h} stride={stride} index={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pair_fold_gradients_and_effective_clip_match_reference() {
         let ctx = Context::new(0).unwrap();
         let old = [8usize, 9, 16, 25, 64, 81, 169, 441, 841, 72, 200, 512, 2048];

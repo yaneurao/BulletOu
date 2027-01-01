@@ -1092,7 +1092,9 @@ __device__ __forceinline__ void sfnn2_pair_store(float* residual, float* out, si
     if (mode >= 2) {
         constexpr float limit = 127.f / 128.f;
         r = fminf(__fsub_rn(limit, factor), fmaxf(__fsub_rn(-limit, factor), r));
-        residual[i] = r;
+        // A clipped residual usually already lies within the bounds.
+        // Compare bits so signed zero and subnormals follow the original store.
+        if (__float_as_uint(residual[i]) != __float_as_uint(r)) residual[i] = r;
         if (mode == 2) return;
     }
     const float v = r + factor;
@@ -1221,12 +1223,37 @@ __global__ void sfnn2_hand_king_fold(float* residual, const float* shared,
     const float* axis, float* out, unsigned stride, unsigned n, unsigned h, int mode, signed char* qat) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= stride) return;
-    const unsigned k = blockIdx.y, hand = blockIdx.z;
+    // Adjacent hand slices reuse the same king-pair rows in L2.
+    const unsigned k = blockIdx.z, hand = blockIdx.y;
     const unsigned i = (hand*n*n + k)*stride + c;
     const float f = shared[c] + axis[(k/n)*stride+c] + axis[(n+k%n)*stride+c]
         + axis[(2*n+hand/h)*stride+c] + axis[(2*n+h+hand%h)*stride+c]
         + axis[(2*n+2*h+k)*stride+c];
     sfnn2_pair_store(residual, out, qat, i, f, mode);
+}
+
+// When the column dimension provides enough parallelism, keep the hand
+// totals in registers while accumulating each king pair. Both reductions
+// visit each of their inputs in exactly the original order.
+template<unsigned Hands>
+__global__ void sfnn2_hand_king_sum_once(const float* src, float* kings, float* hands,
+    unsigned stride, unsigned nk) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= stride) return;
+    float totals[Hands] = {};
+    #pragma unroll 2
+    for (unsigned k=0; k<nk; ++k) {
+        float sum = 0.f;
+        #pragma unroll
+        for (unsigned h=0; h<Hands; ++h) {
+            const float g = src[(h*nk+k)*stride+c];
+            sum += g;
+            totals[h] += g;
+        }
+        kings[k*stride+c] = sum;
+    }
+    #pragma unroll
+    for (unsigned h=0; h<Hands; ++h) hands[h*stride+c] = totals[h];
 }
 
 // Reduce over hands for each king pair, and over king pairs for each
@@ -1280,14 +1307,24 @@ extern "C" int bulletou_sfnn2_pair_l1(BulletOuCudaCppContext* ctx, BulletOuCudaC
             // The forward effective weights are dead after dense backward.
             if (validate_buffer(ctx,out,h*h*stride,"SFNNv20 hand reduction scratch")) return -1;
             float* kings = axis->ptr+(2*k+2*h)*stride;
-            sfnn2_hand_king_sum<<<dim3(tiles,k*k+h*h),128,0,ctx->stream>>>(
-                residual->ptr,kings,out->ptr,stride,k*k,h*h);
+            // Bias and narrow tensors need row parallelism. For larger
+            // hand axes the one-pass kernel would require too many registers.
+            if (stride >= 16384 && h*h == 4) {
+                sfnn2_hand_king_sum_once<4><<<tiles,128,0,ctx->stream>>>(
+                    residual->ptr,kings,out->ptr,stride,k*k);
+            } else if (stride >= 16384 && h*h == 16) {
+                sfnn2_hand_king_sum_once<16><<<tiles,128,0,ctx->stream>>>(
+                    residual->ptr,kings,out->ptr,stride,k*k);
+            } else {
+                sfnn2_hand_king_sum<<<dim3(tiles,k*k+h*h),128,0,ctx->stream>>>(
+                    residual->ptr,kings,out->ptr,stride,k*k,h*h);
+            }
             if (check_kernel_launch("SFNNv20 pair reductions")) return -1;
             sfnn2_king_sum<<<dim3(tiles,2*k),128,0,ctx->stream>>>(kings,axis->ptr,stride,k);
             sfnn2_king_sum<<<dim3(tiles,2*h),128,0,ctx->stream>>>(out->ptr,axis->ptr+2*k*stride,stride,h);
             sfnn2_king_sum<<<tiles,128,0,ctx->stream>>>(axis->ptr,shared->ptr,stride,k);
         } else {
-            sfnn2_hand_king_fold<<<dim3(tiles,k*k,h*h),128,0,ctx->stream>>>(
+            sfnn2_hand_king_fold<<<dim3(tiles,h*h,k*k),128,0,ctx->stream>>>(
                 residual->ptr,shared->ptr,axis->ptr,mode == 2 ? residual->ptr : out->ptr,stride,k,h,mode,qat);
         }
         return check_kernel_launch("SFNNv20 hand and king L1");
