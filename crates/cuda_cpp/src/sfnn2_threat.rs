@@ -2691,6 +2691,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn offset_binary_pack_matches_integer_at_accumulator_boundary() {
+        let ctx = Context::new(0).unwrap();
+        for active in [257,258,300] {
+            let s = PackedFtShape { batch: 2, active, width: 16, threat_width: 8,
+                piece_rows: 1, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
+            let mut w = vec![0.; s.weight_elements().unwrap()];
+            for (i,x) in w[..24].iter_mut().enumerate() {
+                *x = [-1.,-0.25,0.,0.125,1.,0.25,0.0625,-0.125][i%8];
+            }
+            let mut runner = PackedFtRunner::new(&ctx,s,&w,&[0.;16]).unwrap();
+            let mut a = vec![0; 2*active];
+            a[active..].fill(1);
+            let mut b = a.clone();
+            b.rotate_left(active);
+            let expected = runner.forward_integer(&ctx,&a,&b).unwrap().download(&ctx).unwrap();
+            let pre = runner.first.download(&ctx).unwrap();
+            runner.set_i8_clamp(true);
+            runner.byte_pre_enabled = false;
+            assert_eq!(expected,runner.forward(&ctx,&a,&b).unwrap().download(&ctx).unwrap());
+            assert_eq!(pre,runner.first.download(&ctx).unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn packed_training_i8_pairs_match_integer_reference() {
         let ctx = Context::new(0).unwrap();
         let s = PackedFtShape {batch: 5, active: 257, width:1536, threat_width:512, piece_rows:73305,
@@ -2706,6 +2731,10 @@ mod tests {
         a[257..514].fill(1);
         a[514..771].fill(73306);
         a[771..774].copy_from_slice(&[290025,2,73307]);
+        // Eight live tail rows outside the Threat prefix followed by
+        // interleaved Threat, piece and EK rows, then padding.
+        a[1028..1068].fill(2);
+        a[1068..1072].copy_from_slice(&[73305,1,73306,290025]);
         let mut b=a.clone(); b.rotate_left(257);
         let reference=r.forward_integer(&ctx,&a,&b).unwrap().download(&ctx).unwrap();
         let pre=r.first.download(&ctx).unwrap();

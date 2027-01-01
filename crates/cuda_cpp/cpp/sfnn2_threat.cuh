@@ -73,11 +73,22 @@ __device__ __forceinline__ float sfnn2_packed_weight(float value, int mode) {
 // compute the shared-row address only once per vector.
 
 
+// Only the in-memory forward cache uses offset binary. Flip all four
+// sign bits when packing, instead of on every active-feature fetch.
+__device__ __forceinline__ char4 sfnn2_flip_signs(char4 value) {
+    unsigned bits;
+    static_assert(sizeof(bits) == sizeof(value));
+    memcpy(&bits, &value, sizeof(bits));
+    bits ^= 0x80808080u;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 template<typename Output>
 __device__ __forceinline__ Output sfnn2_forward_copy(float4 x) {
     if constexpr (std::is_same_v<Output,char4>) {
         const auto q = [](float v) { return static_cast<signed char>(sfnn2_packed_weight(v,2)); };
-        return make_char4(q(x.x), q(x.y), q(x.z), q(x.w));
+        return sfnn2_flip_signs(make_char4(q(x.x), q(x.y), q(x.z), q(x.w)));
     } else {
         const auto clip = [](float v) { return sfnn2_packed_weight(v,3); };
         if constexpr (std::is_same_v<Output,float4>)
@@ -256,7 +267,8 @@ __global__ void sfnn2_sum_i8(const int* indices, const char4* cache, const float
         } else if (row < pieces + 216720 + ek)
             offset = pieces * w + 216720 * tw + (row - pieces - 216720) * w + col;
         else { output[i] = make_float4(NAN,NAN,NAN,NAN); return; }
-        const char4 v = cache[offset];
+        // Above 257 features use separate signed accumulators.
+        const char4 v = sfnn2_flip_signs(cache[offset]);
         sum.x += v.x; sum.y += v.y; sum.z += v.z; sum.w += v.w;
     }
     float4 result;
@@ -273,10 +285,9 @@ __global__ void sfnn2_sum_i8(const int* indices, const char4* cache, const float
     output[i] = result;
 }
 
-// Accumulate four pairs of FT columns per thread. Bias each byte by 128
-// so two unsigned sums fit in one word without carries (257 * 255 = 65535).
+// Each cached byte already includes 128. Two unsigned sums therefore
+// fit in one word without carries for up to 257 features (257 * 255 = 65535).
 __device__ __forceinline__ void add_i8x4(unsigned v, unsigned& even, unsigned& odd) {
-    v ^= 0x80808080u;
     even += v & 0x00ff00ffu;
     // Select bytes 1 and 3, zero-extending both with a single PRMT.
     odd += __byte_perm(v, 0u, 0x4341);
@@ -341,7 +352,19 @@ __global__ void sfnn2_sum_i8_pairs(const int* indices, const unsigned* cache,
                     }
                     shift += n*128;
                 } else {
-                    const unsigned keep = __ballot_sync(0xffffffffu, !threat) & live;
+                    unsigned keep = __ballot_sync(0xffffffffu, !threat) & live;
+                    // Load a contiguous prefix in parallel only when every
+                    // row contributes. Scan remaining set bits in list order.
+                    if ((keep & 255u) == 255u) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const unsigned base = __shfl_sync(0xffffffffu, x, j) + col;
+                            add_i8x4(cache[base], xe, xo);
+                            add_i8x4(cache[base + half], ye, yo);
+                        }
+                        shift += 8 * 128;
+                        keep &= ~255u;
+                    }
                     for (unsigned bits = keep; bits; bits &= bits - 1) {
                         const unsigned base = __shfl_sync(0xffffffffu, x, __ffs(bits) - 1) + col;
                         add_i8x4(cache[base], xe, xo);
