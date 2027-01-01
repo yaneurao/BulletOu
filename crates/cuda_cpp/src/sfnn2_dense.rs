@@ -535,12 +535,14 @@ mod tests {
         // a partial final tile and the largest bucket reduction split.
         for (inputs, rows) in if full_batch { vec![(1536, false), (1536, true)] } else {
             vec![(132, false), (132, true), (256, true), (768, true), (1024, false),
+                 // Sparse row tiles, including an odd number of 64-column blocks.
+                 (1600, true), (4096, true),
                  (1536, true), (1536, false), (2048, false), (2304, true)]
         } {
         for h2 in if full_batch { vec![64] } else if inputs == 1536 { vec![32,64] } else { vec![32] } {
             let (batch, stacks) = if full_batch { (65536,16) } else if inputs == 256 { (65*128,65) } else {
                 // Exercise each reduction split, including sparse bucket sets.
-                (1025, match inputs { 132 => 72, 768 => 16, 1024 => 8, _ => 4 })
+                (1025, match inputs { 132 | 1600 | 4096 => 72, 768 => 16, 1024 => 8, _ => 4 })
             };
             let f = |v: &[f32]| F32Buffer::from_host(&ctx, v).unwrap();
             let mut host_x: Vec<f32> = (0..batch * inputs).map(|i| (i % 17) as f32 / 128.0).collect();
