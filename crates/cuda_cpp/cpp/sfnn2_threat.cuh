@@ -1646,11 +1646,11 @@ __global__ void sfnn2_prepare_second_view(float4*, int*, const int*, unsigned, u
 
 int gather_sampled_ft(BulletOuCudaCppContext* ctx, const int* indices, float* input, float* gradients,
     const float* factors, size_t batch, size_t active, size_t width, size_t tw, size_t pieces, size_t ek, bool half, bool first_view, int* active_rows, bool tiled, int2* pairs, bool merge_active,
-    const int* second, float* paired_factors) {
+    const int* second, float* paired_factors, const float* keep) {
     const size_t index_rows = pairs ? 2*batch : batch;
     const size_t rows = pieces+216720+ek;
     if (launch_sfnn_build_inverse_index(ctx,indices,index_rows,active,rows,active_rows,!first_view,merge_active,
-            second,factors,paired_factors)) return -1;
+            second,second ? factors : keep,paired_factors)) return -1;
     if (second) factors = paired_factors;
     const int* merged = merge_active ? active_rows : nullptr;
     // A null factor array means the retained rows were already scaled.

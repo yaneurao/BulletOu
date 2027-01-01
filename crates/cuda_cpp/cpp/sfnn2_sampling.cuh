@@ -455,7 +455,7 @@ extern "C" int bulletou_sfnn2_materialize_window(BulletOuCudaCppContext* ctx,
 
 int gather_sampled_ft(BulletOuCudaCppContext*, const int*, float*, float*, const float*,
     size_t, size_t, size_t, size_t, size_t, size_t, bool, bool, int*, bool, int2* = nullptr, bool merge_active = false,
-    const int* second = nullptr, float* paired_factors = nullptr);
+    const int* second = nullptr, float* paired_factors = nullptr, const float* keep = nullptr);
 
 int sfnn2_draw_ft(BulletOuCudaCppContext* ctx, BulletOuCudaCppF32Buffer* factors,
     BulletOuCudaCppI32Buffer* state, size_t batch, float ratio, unsigned long long seed,
@@ -621,6 +621,9 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
             *gathered = 2; // Paired: all active rows were written in one pass.
             return ok();
         }
+        // Tiled L1 derivatives already include the sampling scale. Use
+        // factors only for filtering the two separate inverse indices.
+        const float* keep = from_l1 && tiled ? factors->ptr : nullptr;
         if (defer_half)
             sampled_retained_rows<true><<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
@@ -630,12 +633,12 @@ extern "C" int bulletou_sfnn2_sample_ft_gradients(BulletOuCudaCppContext* ctx,
         else if (defer_fp32)
             sampled_retained_rows<false><<<batch,256,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active,
                 first->ptr,second->ptr,upstream->ptr,a->ptr,b->ptr,width);
-        else
+        else if (!keep)
             sample_mask_indices<<<batch,128,0,ctx->stream>>>(ia->ptr,ib->ptr,factors->ptr,active);
         const float* scale = (defer_fp32 || tiled) ? nullptr : factors->ptr;
         if (check_kernel_launch("mask sampled rows")) return -1;
-        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,!accumulate,rows,tiled,nullptr,reuse_dirty && accumulate) ||
-            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,false,rows,tiled,nullptr,reuse_dirty)) return -1;
+        if (gather_sampled_ft(ctx,ia->ptr,a->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,!accumulate,rows,tiled,nullptr,reuse_dirty && accumulate,nullptr,nullptr,keep) ||
+            gather_sampled_ft(ctx,ib->ptr,b->ptr,gradients->ptr,scale,batch,active,width,tw,pieces,ek,pack_half,false,rows,tiled,nullptr,reuse_dirty,nullptr,nullptr,keep)) return -1;
         *gathered = 1;
         return ok();
     }

@@ -3721,7 +3721,9 @@ mod tests {
         // Distinct upstream derivatives for each tile and perspective.
         // Include both a long row and a sparse row in the Threat section.
         let ctx = Context::new(0).unwrap();
-        let s = PackedFtShape { batch, active: 2, width: 1024, threat_width: 256,
+        // Exercise the second iteration of the direct inverse scan.
+        let active = if from_l1 && batch >= 32768 { 129 } else { 2 };
+        let s = PackedFtShape { batch, active, width: 1024, threat_width: 256,
             piece_rows: 1025, ek_rows: 0, shared_piece_rows: 0, threat_factorizer: false, fake_quant: true };
         let mut r = PackedFtRunner::new(&ctx, s, &vec![0.; s.weight_elements().unwrap()], &[0.5; 1024]).unwrap();
         let bytes = vec![0; batch*3];
@@ -3729,7 +3731,7 @@ mod tests {
         assert!(r.sparse24_count(0, &[], &[]).is_err());
         assert!(r.sparse24_count(0, &bytes, &bytes[1..]).is_err());
         assert!(r.sparse24_count(0, &bytes[1..], &bytes[1..]).is_err());
-        let oversized = vec![0; batch*9];
+        let oversized = vec![0; batch*(active+1)*3];
         assert!(r.sparse24_count(0, &oversized, &oversized).is_err());
         r.set_i8_clamp(true);
         r.set_half_gradients(false);
@@ -3737,11 +3739,22 @@ mod tests {
         r.set_gradient_sampling(&ctx, 0.5, 42).unwrap();
         // Place the piece in a partial final block after a full row-order group.
         let last = (s.piece_rows - 1) as i32;
-        let a = [last, last + 1].repeat(s.batch);
-        let b: Vec<_> = (0..s.batch).flat_map(|i| [last, if i < 257 { last + 216720 } else { -1 }]).collect();
+        let mut a = vec![-1; batch*active];
+        let mut b = vec![-1; batch*active];
+        for i in 0..batch {
+            let start = i*active;
+            a[start] = last;
+            b[start] = last;
+            for j in 1..active-1 { a[start+j] = last + 1 + j as i32; }
+            a[start+active-1] = last + 1;
+            if i < 257 { b[start+1] = last + 216720; }
+        }
         let row: Vec<f32> = (0..s.width).map(|i| (1 + i / 64 + i % 4) as f32 / 65536.).collect();
         let dy = F32Buffer::from_host(&ctx, &row.repeat(s.batch)).unwrap();
         r.forward(&ctx, &a, &b).unwrap();
+        // Skipped rows must not contribute even if their buffers are stale.
+        r.first_gradient.fill(&ctx, f32::NAN).unwrap();
+        r.second_gradient.fill(&ctx, f32::NAN).unwrap();
         let grad = r.backward(&ctx, &dy).unwrap().0.download(&ctx).unwrap();
         let factors = r.sampling.as_ref().unwrap().2.download(&ctx).unwrap();
         let half = s.width / 2;

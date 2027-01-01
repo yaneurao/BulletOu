@@ -4519,28 +4519,30 @@ __global__ void sfnn_pairwise_l0_pregrad_kernel(
     }
 }
 
-// Build the two-perspective inverse index directly from the source rows.
-// Encoded positions 2*i and 2*i+1 still address the same gradient tiles.
-template<bool Scatter>
-__global__ void sfnn_inverse_sampled_pair_kernel(const int* first, const int* second,
+// Read retained samples directly, without overwriting discarded feature rows.
+// For paired inputs, encoded positions 2*i and 2*i+1 still address the same gradient tiles.
+template<bool Scatter, bool Paired>
+__global__ void sfnn_inverse_sampled_kernel(const int* first, const int* second,
     const float* factors, float* paired_factors, int* counts, int* positions,
     unsigned active, unsigned features) {
     const unsigned sample = blockIdx.x;
     const float factor = factors[sample];
-    if constexpr (!Scatter) {
+    if constexpr (Paired && !Scatter) {
         if (threadIdx.x < 2) paired_factors[2*sample+threadIdx.x] = factor;
     }
     if (!factor) return;
     for (unsigned i = threadIdx.x; i < active; i += blockDim.x) {
         const unsigned j = sample * active + i;
-        const int a = first[j], b = second[j];
+        const int a = first[j], b = Paired ? second[j] : -1;
         if (static_cast<unsigned>(a) < features) {
             const int slot = atomicAdd(counts+a, 1);
-            if constexpr (Scatter) positions[slot] = 2*sample;
+            if constexpr (Scatter) positions[slot] = Paired ? 2*sample : sample;
         }
-        if (static_cast<unsigned>(b) < features) {
-            const int slot = atomicAdd(counts+b, 1);
-            if constexpr (Scatter) positions[slot] = 2*sample+1;
+        if constexpr (Paired) {
+            if (static_cast<unsigned>(b) < features) {
+                const int slot = atomicAdd(counts+b, 1);
+                if constexpr (Scatter) positions[slot] = 2*sample+1;
+            }
         }
     }
 }
@@ -7920,9 +7922,9 @@ int launch_sfnn_build_inverse_index(
     size_t max_active,
     size_t n_features, int* active_rows, bool accumulate, bool mark_new,
     const int* second, const float* factors, float* paired_factors) {
-    if (second && (!factors || !paired_factors || !batch || batch % 2 || batch > INT_MAX ||
-        !max_active || max_active > UINT_MAX/batch || n_features > INT_MAX))
-        return fail_message("invalid paired inverse index");
+    if ((second && (!factors || !paired_factors || batch % 2)) ||
+        (factors && (!batch || batch > INT_MAX || !max_active || max_active > UINT_MAX/batch || n_features > INT_MAX)))
+        return fail_message("invalid sampled inverse index");
     constexpr int count_threads = 256;
     constexpr int scan_threads = 1024;
     const size_t total_entries = batch * max_active;
@@ -7940,8 +7942,12 @@ int launch_sfnn_build_inverse_index(
         return -1;
     }
     if (second) {
-        sfnn_inverse_sampled_pair_kernel<false><<<batch/2,128,0,ctx->stream>>>(
+        sfnn_inverse_sampled_kernel<false,true><<<batch/2,128,0,ctx->stream>>>(
             indices,second,factors,paired_factors,ctx->sfnn_inverse_counts,
+            ctx->sfnn_inverse_positions,max_active,n_features);
+    } else if (factors) {
+        sfnn_inverse_sampled_kernel<false,false><<<batch,128,0,ctx->stream>>>(
+            indices,nullptr,factors,nullptr,ctx->sfnn_inverse_counts,
             ctx->sfnn_inverse_positions,max_active,n_features);
     } else {
         sfnn_inverse_feature_counts_kernel<<<blocks, count_threads, 0, ctx->stream>>>(
@@ -7980,8 +7986,12 @@ int launch_sfnn_build_inverse_index(
     }
 
     if (second) {
-        sfnn_inverse_sampled_pair_kernel<true><<<batch/2,128,0,ctx->stream>>>(
+        sfnn_inverse_sampled_kernel<true,true><<<batch/2,128,0,ctx->stream>>>(
             indices,second,factors,paired_factors,ctx->sfnn_inverse_counts,
+            ctx->sfnn_inverse_positions,max_active,n_features);
+    } else if (factors) {
+        sfnn_inverse_sampled_kernel<true,false><<<batch,128,0,ctx->stream>>>(
+            indices,nullptr,factors,nullptr,ctx->sfnn_inverse_counts,
             ctx->sfnn_inverse_positions,max_active,n_features);
     } else {
         sfnn_inverse_scatter_positions_kernel<<<blocks, count_threads, 0, ctx->stream>>>(
