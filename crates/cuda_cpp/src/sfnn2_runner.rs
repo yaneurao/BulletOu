@@ -1008,6 +1008,12 @@ impl Runner {
             sfnn2_dense::pair_l1(ctx, &self.gradients[2], &self.gradients[8], &self.gradients[10], Some(w), 16*self.width, self.stacks, 1)?;
             sfnn2_dense::pair_l1(ctx, &self.gradients[3], &self.gradients[9], &self.gradients[11], Some(b), 16, self.stacks, 1)?;
         }
+        // Pair reductions are finished. The effective L1 buffer is scratch
+        // until clip_and_fold_pair; each update consumes its own row scales.
+        let row_norm = |i: usize| self.pair_effective_l1.as_ref()
+            .filter(|_| norm_rate > 0.0 && matches!(i, 2 | 10) && self.width % 4 == 0
+                && self.width <= 4096 && self.weights[i].len() >= 1 << 20)
+            .map(|(w,_)| (w, self.width, norm_rate));
         if norm_rate != 0.0 {
             // Packed FT computes its column norms immediately before the range updates.
             if self.packed_ft.is_none() {
@@ -1024,7 +1030,7 @@ impl Runner {
                     _ => w.len(), // each bias tensor is one group
                 };
             }
-            sfnn2_threat::regularize_dense_groups(ctx, dense, &lengths[..dense.len()], norm_rate)?;
+            sfnn2_threat::regularize_dense_groups(ctx, dense, &lengths[..dense.len()], norm_rate, |i| row_norm(i+2).is_some())?;
         }
         for i in 0..self.weights.len() {
             if self.packed_ft.is_some() && i < 2 { continue; }
@@ -1073,7 +1079,7 @@ impl Runner {
                     slow_params: &s.slow_params,
                 },
                 if i == 0 { half.as_ref() } else { None },
-                adamw, i >= 2,
+                adamw, i >= 2, row_norm(i),
             )?;
         }
         if let (Some(packed), Some((ft_params, groups))) = (&self.packed_ft, packed_update) {
@@ -1320,6 +1326,52 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn deferred_l1_norm_matches_separate_updates() {
+        let ctx = Context::new(0).unwrap();
+        for width in [1024usize,1536,2048,2304,4096] {
+            let values = |seed: usize| (0..width*17).map(|i|
+                (((i+seed)*131%257) as f32-128.0)/1024.0).collect::<Vec<_>>();
+            let make = || [0,5,9,12,23].map(|seed| {
+                let mut v = values(seed);
+                if seed == 12 { for x in &mut v { *x = x.abs(); } }
+                if seed != 5 { v[..width].fill(0.0); }
+                F32Buffer::from_host(&ctx,&v).unwrap()
+            });
+            let scratch = F32Buffer::new(&ctx,17).unwrap();
+            let a = make();
+            let b = make();
+            for step in [1,7,12,18] {
+                let p = RangerUpdateParams {
+                    radam: RAdamUpdateParams { step, gradient_factor:0.125, learning_rate:0.001,
+                        decay:if step == 7 {0.0} else {0.002}, min_weight:-0.1, max_weight:0.1,
+                        ..Default::default() },
+                    lookahead_alpha:0.45, clip_after_lookahead:step != 12, ..Default::default()
+                };
+                let rate = if step == 1 { 0.002 } else { 1.75e-7 };
+                let mut grad = values(step as usize);
+                grad[..width].fill(0.0);
+                for group in [&a,&b] { group[0].upload(&ctx,&grad).unwrap(); }
+                let state = |i:usize| {
+                    let g = if i == 0 { &a } else { &b };
+                    RangerDeviceStateMut { gradients:&g[0], weights:&g[1], momentum:&g[2],
+                        velocity:&g[3], slow_params:&g[4] }
+                };
+                sfnn2_threat::regularize_dense(&ctx,&a[1],width,rate).unwrap();
+                ranger_update_device_with_half_moments_mode(&ctx,p,state(0),None,false).unwrap();
+                ranger_update_with_gradient_policy(&ctx, p, state(1), None, false, false, Some((&scratch,width,rate))).unwrap();
+                for i in 0..5 {
+                    let lhs=a[i].download(&ctx).unwrap();
+                    let rhs=b[i].download(&ctx).unwrap();
+                    for (j,(x,y)) in lhs.iter().zip(&rhs).enumerate() {
+                        assert_eq!(x.to_bits(),y.to_bits(),"width={width} step={step} buffer={i} idx={j} {x} vs {y}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires CUDA; experimental packed Threat runner"]

@@ -631,7 +631,7 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
     float epsilon,
     float min_weight,
     float max_weight,
-    bool skip_unchanged_zero, bool reset_gradients) {
+    bool skip_unchanged_zero, bool reset_gradients, const float* row_scales, unsigned row4) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= len4) {
         return;
@@ -641,6 +641,16 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
     float4 weight4 = reinterpret_cast<const float4*>(weights)[idx];
     float4 momentum4 = reinterpret_cast<const float4*>(momentum)[idx];
     float4 velocity4 = reinterpret_cast<const float4*>(velocity)[idx];
+
+    if (row_scales) {
+        const float mult = row_scales[static_cast<unsigned>(idx)/row4];
+        weight4.x = __fmul_rn(weight4.x, mult);
+        weight4.y = __fmul_rn(weight4.y, mult);
+        weight4.z = __fmul_rn(weight4.z, mult);
+        weight4.w = __fmul_rn(weight4.w, mult);
+        // The fast return below must not discard a norm correction.
+        skip_unchanged_zero = skip_unchanged_zero && mult == 1.f;
+    }
 
     // All four values are strictly unchanged under the guarded zero-decay
     // RAdam update. Check bit patterns to preserve signed-zero behaviour.
@@ -10694,6 +10704,10 @@ extern "C" int bulletou_cuda_cpp_sgd_momentum_update_device(
     return check_kernel_launch("SGD momentum update");
 }
 
+namespace sfnn2_norm {
+    __global__ void dense(float*, unsigned, float, float*);
+}
+
 extern "C" int bulletou_cuda_cpp_ranger_update_device(
     BulletOuCudaCppContext* ctx,
     float norm_loss_rate,
@@ -10717,7 +10731,8 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
     BulletOuCudaCppF32Buffer* momentum,
     BulletOuCudaCppF32Buffer* velocity,
     BulletOuCudaCppF32Buffer* slow_params,
-    BulletOuCudaCppHalfMoments* half_moments, int overwrite_gradients) {
+    BulletOuCudaCppHalfMoments* half_moments, int overwrite_gradients,
+    BulletOuCudaCppF32Buffer* row_scales, size_t row_width, float row_rate) {
     if (validate_buffer(ctx, gradients, len, "gradients") != 0 || validate_buffer(ctx, weights, len, "weights") != 0 ||
         (!half_moments && (validate_buffer(ctx, momentum, len, "momentum") != 0 || validate_buffer(ctx, velocity, len, "velocity") != 0)) ||
         validate_buffer(ctx, slow_params, len, "slow_params") != 0) {
@@ -10739,6 +10754,15 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
     int blocks = 0;
     if (block_count_1d(update_threads, threads, &blocks, "radam_update_reset_gradients_kernel") != 0) {
         return -1;
+    }
+    if (row_scales) {
+        if (!row_width || row_width % 4 || row_width > 4096 || len % row_width ||
+            len / 4 > UINT_MAX || len / row_width > INT_MAX || half_moments || norm_loss_rate != 0.f ||
+            !std::isfinite(row_rate) || row_rate <= 0.f ||
+            validate_buffer(ctx,row_scales,len/row_width,"Ranger row scales"))
+            return fail_message("invalid Ranger per-row norm correction");
+        sfnn2_norm::dense<<<len/row_width,128,0,ctx->stream>>>(weights->ptr,row_width,row_rate,row_scales->ptr);
+        if (check_kernel_launch("Ranger row norm calculation")) return -1;
     }
     if (norm_loss_before && apply_norm_loss(ctx, weights, len, norm_loss_rate) != 0) return -1;
     if (half_moments) {
@@ -10771,7 +10795,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
                 std::isfinite(learning_rate * step_size) && beta1 >= 0.0f && beta1 <= 1.0f && !std::signbit(beta1) &&
                 beta2 >= 0.0f && beta2 <= 1.0f && !std::signbit(beta2) &&
                 (!use_denom || (std::isfinite(epsilon) && epsilon >= FLT_MIN)),
-            !overwrite_gradients);
+            !overwrite_gradients, row_scales ? row_scales->ptr : nullptr, row_width / 4);
         if (check_kernel_launch("radam_update_reset_gradients_vec4_kernel launch") != 0) {
             return -1;
         }
@@ -11078,7 +11102,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_range_device(
     return bulletou_cuda_cpp_ranger_update_device(ctx, 0.0f, norm_loss_before, count,
         gradient_factor, learning_rate, step_size, use_denom, decay, beta1, beta2, epsilon,
         min_weight, max_weight, do_lookahead, lookahead_alpha, clip_after_lookahead,
-        &g, &w, &m, &v, &s, half ? &h : nullptr, 0);
+        &g, &w, &m, &v, &s, half ? &h : nullptr, 0, nullptr, 0, 0.f);
 }
 
 extern "C" int bulletou_cuda_cpp_ranger_update_stacked_dirty_device(

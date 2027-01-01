@@ -6,14 +6,22 @@ pub(super) fn regularize_dense(ctx: &Context, weights: &F32Buffer, length: usize
         0, 0, 0, 0, 0, 0, rate, 0, std::ptr::null_mut()) })
 }
 
-pub(super) fn regularize_dense_groups(ctx: &Context, weights: &[F32Buffer], lengths: &[usize], rate: f32) -> Result<()> {
+pub(super) fn regularize_dense_groups(ctx: &Context, weights: &[F32Buffer], lengths: &[usize], rate: f32,
+    deferred: impl Fn(usize) -> bool) -> Result<()> {
     if weights.len() != lengths.len() || weights.is_empty() || weights.len() > 10 {
         return Err(CudaCppError::message("invalid SFNNv20 dense norm group count"));
     }
     let mut buffers = [std::ptr::null_mut(); 10];
-    for (dst, w) in buffers.iter_mut().zip(weights) { *dst = w.as_ptr(); }
+    let mut dims = [0; 10];
+    let mut count = 0;
+    for (i,w) in weights.iter().enumerate() {
+        if deferred(i) { continue; }
+        buffers[count] = w.as_ptr();
+        dims[count] = lengths[i];
+        count += 1;
+    }
     // The backend copies descriptors into the launch arguments before returning.
-    check(unsafe { bulletou_sfnn2_dense_norm_groups(ctx.as_ptr(), buffers.as_ptr(), lengths.as_ptr(), weights.len(), rate) })
+    check(unsafe { bulletou_sfnn2_dense_norm_groups(ctx.as_ptr(), buffers.as_ptr(), dims.as_ptr(), count, rate) })
 }
 
 pub(super) fn regularize_ft(ctx: &Context, weights: &F32Buffer, rows: usize, width: usize, rate: f32) -> Result<()> {
@@ -1775,7 +1783,7 @@ mod tests {
                 reference.push(F32Buffer::from_host(&ctx, &data).unwrap());
             }
             for count in [6, 8, 10] {
-                regularize_dense_groups(&ctx, &groups[..count], &lengths[..count], 0.001).unwrap();
+                regularize_dense_groups(&ctx, &groups[..count], &lengths[..count], 0.001, |_| false).unwrap();
                 for i in 0..count {
                     regularize_dense(&ctx, &reference[i], lengths[i], 0.001).unwrap();
                 }
@@ -1783,8 +1791,14 @@ mod tests {
                     assert!(a.download(&ctx).unwrap() == b.download(&ctx).unwrap(), "width={width} group={i}");
                 }
             }
-            assert!(regularize_dense_groups(&ctx, &groups, &lengths[..8], 0.001).is_err());
-            assert!(regularize_dense_groups(&ctx, &groups[..1], &[0], 0.001).is_err());
+            let deferred = |i| matches!(i, 0 | 8);
+            regularize_dense_groups(&ctx, &groups, &lengths, 0.001, deferred).unwrap();
+            for (i, (a,b)) in groups.iter().zip(&reference).enumerate() {
+                if !deferred(i) { regularize_dense(&ctx, b, lengths[i], 0.001).unwrap(); }
+                assert!(a.download(&ctx).unwrap() == b.download(&ctx).unwrap(), "deferred width={width} group={i}");
+            }
+            assert!(regularize_dense_groups(&ctx, &groups, &lengths[..8], 0.001, |_| false).is_err());
+            assert!(regularize_dense_groups(&ctx, &groups[..1], &[0], 0.001, |_| false).is_err());
         }
     }
 

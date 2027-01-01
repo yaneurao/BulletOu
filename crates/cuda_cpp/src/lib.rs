@@ -9941,12 +9941,12 @@ fn ranger_update_device_with_half_moments(ctx: &Context, params: RangerUpdatePar
 
 fn ranger_update_device_with_half_moments_mode(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool) -> Result<()> {
-    ranger_update_with_gradient_policy(ctx, params, state, half, adamw, false)
+    ranger_update_with_gradient_policy(ctx, params, state, half, adamw, false, None)
 }
 
 fn ranger_update_with_gradient_policy(ctx: &Context, params: RangerUpdateParams,
     state: RangerDeviceStateMut<'_>, half: Option<&FtHalfMoments>, adamw: bool,
-    overwrite_gradients: bool) -> Result<()> {
+    overwrite_gradients: bool, row_norm: Option<(&F32Buffer, usize, f32)>) -> Result<()> {
     params.validate()?;
     if adamw && (params.sgd_momentum.is_some() || params.tatara_sgd || params.norm_loss_strength != 0.0) {
         return Err(CudaCppError::message("AdamW is incompatible with SGD and norm loss"));
@@ -10003,6 +10003,9 @@ fn ranger_update_with_gradient_policy(ctx: &Context, params: RangerUpdateParams,
             state.slow_params.as_ptr(),
             half.map_or(std::ptr::null_mut(), |s| s.raw.as_ptr()),
             i32::from(overwrite_gradients),
+            row_norm.map_or(std::ptr::null_mut(), |(scratch,_,_)| scratch.as_ptr()),
+            row_norm.map_or(0, |(_,width,_)| width),
+            row_norm.map_or(0.0, |(_,_,rate)| rate),
         )
     })
 }
@@ -11147,6 +11150,7 @@ mod ffi {
             slow_params: *mut BulletOuCudaCppF32Buffer,
             half_moments: *mut BulletOuCudaCppHalfMoments,
             overwrite_gradients: i32,
+            row_scales: *mut BulletOuCudaCppF32Buffer, row_width: usize, row_rate: f32,
         ) -> i32;
         pub fn bulletou_cuda_cpp_ranger_update_range_device(
             ctx: *mut BulletOuCudaCppContext, total: usize, offset: usize, count: usize,

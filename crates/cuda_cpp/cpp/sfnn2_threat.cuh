@@ -2237,7 +2237,7 @@ __device__ float scale(float sum, float rate) {
     return 1.f - rate * (1.f - 1.f / (sqrtf(sum) + 1.e-8f));
 }
 
-__device__ __forceinline__ void dense_row(float* row, unsigned length, float rate) {
+__device__ __forceinline__ void dense_row(float* row, unsigned length, float rate, float* scales = nullptr) {
     __shared__ float sums[128];
     const unsigned lane = threadIdx.x;
     float sum = 0.f;
@@ -2249,11 +2249,15 @@ __device__ __forceinline__ void dense_row(float* row, unsigned length, float rat
         __syncthreads();
     }
     const float multiplier = scale(sums[0], rate);
-    for (unsigned i = lane; i < length; i += 128) row[i] *= multiplier;
+    if (scales) {
+        if (!lane) scales[blockIdx.x] = multiplier;
+    } else {
+        for (unsigned i = lane; i < length; i += 128) row[i] *= multiplier;
+    }
 }
 
-__global__ void dense(float* weights, unsigned length, float rate) {
-    dense_row(weights + static_cast<size_t>(blockIdx.x) * length, length, rate);
+__global__ void dense(float* weights, unsigned length, float rate, float* scales) {
+    dense_row(weights + static_cast<size_t>(blockIdx.x) * length, length, rate, scales);
 }
 
 // Pass the small descriptor list by value. Each block still reduces one
@@ -2396,7 +2400,7 @@ extern "C" int bulletou_sfnn2_norm_loss(BulletOuCudaCppContext* ctx, BulletOuCud
         if (length > 16777216 || w->len % length || !w->len || w->len / length > 2147483647 ||
             validate_buffer(ctx,w,w->len,"dense norm weights")) return fail_message("invalid dense norm shape");
         sfnn2_norm::dense<<<static_cast<unsigned>(w->len / length),128,0,ctx->stream>>>(
-            w->ptr,static_cast<unsigned>(length),rate);
+            w->ptr,static_cast<unsigned>(length),rate,nullptr);
         return check_kernel_launch("dense norm loss");
     }
     if (!width || width > 4096 || width % 2 || compact > width || compact % 2 ||
