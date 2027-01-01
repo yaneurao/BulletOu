@@ -1256,6 +1256,21 @@ __device__ __forceinline__ void sfnn2_gather_row(unsigned block, const float* in
         const int stop = end - (end - begin) % 4;
         float2 sum = {};
         int k = begin + chain;
+        if constexpr (Weighted) {
+            // A full warp supplies 32 position/scale pairs from its own
+            // chain. Test the common span so all four chains stay in bounds.
+            for (; stop - (k - static_cast<int>(chain)) >= 128; k += 128) {
+                const int2 pair = reinterpret_cast<const int2*>(positions)[k + 4*threadIdx.x];
+                #pragma unroll
+                for (int j=0; j<32; ++j) {
+                    const unsigned offset = __shfl_sync(0xffffffffu, pair.x, j);
+                    const float factor = __int_as_float(__shfl_sync(0xffffffffu, pair.y, j));
+                    const float2 g = __half22float2(half_input[offset + origin]);
+                    sum.x += __fmul_rn(g.x, factor);
+                    sum.y += __fmul_rn(g.y, factor);
+                }
+            }
+        }
         if constexpr (!Half && !Sampled && !Scalar) {
             // Long rows launch four full warps, one per reduction chain.
             // Test the common span, not the lane index of the last element.
@@ -1542,8 +1557,16 @@ int gather_ft_sections(BulletOuCudaCppContext* ctx, const float* input, const __
             if (split && !single && batch >= 8192 && stride >= 256 && ctx->sfnn_inverse_counts_len >= rows + 2) {
                 sfnn2_partition_threat_rows<<<(rows+255)/256,256,0,ctx->stream>>>(
                     ctx->sfnn_inverse_offsets+start,list,rows,view);
-                const dim3 groups(std::min(4096u,blocks.x),blocks.y);
-                sfnn2_gather_short_rows<decltype(mode)::value,Sampled><<<groups,threads,0,ctx->stream>>>(
+                // One warp per 64-column tile for sampled half gradients.
+                // Keep the narrow position list and avoid coupling two warps
+                // on a short row. The long kernel uses its own geometry.
+                dim3 short_threads = threads;
+                if constexpr (Sampled && decltype(mode)::value) {
+                    if (weighted) short_threads = dim3(32,12);
+                }
+                const dim3 groups(std::min(4096u,static_cast<unsigned>((rows+short_threads.y-1)/short_threads.y)),
+                    (cols+short_threads.x-1)/short_threads.x);
+                sfnn2_gather_short_rows<decltype(mode)::value,Sampled><<<groups,short_threads,0,ctx->stream>>>(
                     input,reinterpret_cast<const __half2*>(rounded),
                     ctx->sfnn_inverse_positions,ctx->sfnn_inverse_offsets+start,
                     gradients+offset,width,stride,rows,scale,factors,view,tile_rows,list);

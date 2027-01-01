@@ -3566,6 +3566,8 @@ mod tests {
                 for (j, x) in row[1..last].iter_mut().enumerate() {
                     *x = 1027 + j as i32;
                 }
+                // Keep one active Threat row short even before sampling.
+                if active > 3 && i < 63 { row[1] = 1027 + active as i32; }
                 row[last] = if other { 1026 } else { 1025 };
             }
             rows
@@ -3589,6 +3591,7 @@ mod tests {
             // Check the view, tile and sampling-factor offsets independently.
             let mut expected = vec![[0_f64; 8]; s.piece_rows];
             let mut threat = [[0_f64; 2]; 2];
+            let mut short = [0_f64; 2];
             for (i, &factor) in factors.iter().enumerate() {
                 let delta = 0.5 * f64::from(g(i)) * f64::from(factor);
                 for tile in 0..8 {
@@ -3598,6 +3601,7 @@ mod tests {
                 for tile in 0..2 {
                     threat[0][tile] += (1 + tile) as f64 * delta;
                     threat[1][tile] += (9 + tile) as f64 * delta;
+                    if i < 63 { short[tile] += (10 + 2*tile) as f64 * delta; }
                 }
             }
             for (i, values) in expected.iter().enumerate() {
@@ -3605,6 +3609,13 @@ mod tests {
                     let value = values[col % 512 / 64];
                     assert!((f64::from(x)-value).abs() <= 2e-5 * value,
                         "keep={keep} row={i} col={col} expected={value} got={x}");
+                }
+            }
+            if active > 3 {
+                let start = s.piece_rows*s.width + (2+active)*s.threat_width;
+                for (col, &x) in actual[start..start+s.threat_width].iter().enumerate() {
+                    let value = short[col % (s.threat_width / 2) / 64];
+                    assert!((f64::from(x)-value).abs() <= 5e-5*value, "short threat col={col} expected={value} got={x}");
                 }
             }
             for (row, values) in threat.into_iter().enumerate() {
