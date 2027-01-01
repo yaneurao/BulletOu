@@ -10,16 +10,27 @@ fn git_output(args: &[&str]) -> Option<String> {
     Some(text.trim().to_string())
 }
 
+fn git_path(name: &str) -> Option<PathBuf> {
+    git_output(&["rev-parse", "--path-format=absolute", "--git-path", name]).map(PathBuf::from)
+}
+
 fn emit_git_rerun_hints() {
-    let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") else {
-        return;
-    };
-    let root = PathBuf::from(manifest_dir).join("../..");
-    let git_dir = root.join(".git");
-    println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
-    if let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) {
-        if let Some(reference) = head.trim().strip_prefix("ref: ") {
-            println!("cargo:rerun-if-changed={}", git_dir.join(reference).display());
+    // In a submodule or linked worktree .git is a file. A missing Cargo
+    // input makes every build dirty, so resolve paths through Git itself.
+    let Some(head) = git_path("HEAD").filter(|p| p.is_file()) else { return };
+    println!("cargo:rerun-if-changed={}", head.display());
+    let Ok(contents) = fs::read_to_string(head) else { return };
+    let Some(reference) = contents.trim().strip_prefix("ref: ") else { return };
+    let Some(path) = git_path(reference) else { return };
+    if path.is_file() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    } else {
+        // A commit on a packed branch creates a loose ref in this directory.
+        if let Some(dir) = path.ancestors().find(|p| p.is_dir()) {
+            println!("cargo:rerun-if-changed={}", dir.display());
+        }
+        if let Some(packed) = git_path("packed-refs").filter(|p| p.is_file()) {
+            println!("cargo:rerun-if-changed={}", packed.display());
         }
     }
 }
