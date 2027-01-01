@@ -615,6 +615,17 @@ __global__ void radam_update_reset_gradients_half_moments_kernel(
     reinterpret_cast<__half2*>(velocity)[2*i+1] = __floats2half2_rn(ft_half_moment_scaled(v.z,FT_VELOCITY_SCALE,clipped),ft_half_moment_scaled(v.w,FT_VELOCITY_SCALE,clipped));
 }
 
+__device__ __forceinline__ float4 ranger_interpolate4(float4 weight4, const float* slow_params,
+    size_t idx, float alpha, float min_weight, float max_weight) {
+    const float4 slow4 = reinterpret_cast<const float4*>(slow_params)[idx];
+    weight4.x = clip_updated_weight(alpha * weight4.x + (1.0f - alpha) * slow4.x, min_weight, max_weight);
+    weight4.y = clip_updated_weight(alpha * weight4.y + (1.0f - alpha) * slow4.y, min_weight, max_weight);
+    weight4.z = clip_updated_weight(alpha * weight4.z + (1.0f - alpha) * slow4.z, min_weight, max_weight);
+    weight4.w = clip_updated_weight(alpha * weight4.w + (1.0f - alpha) * slow4.w, min_weight, max_weight);
+    return weight4;
+}
+
+template<bool Lookahead>
 __global__ void radam_update_reset_gradients_vec4_kernel(
     float* gradients,
     float* weights,
@@ -631,7 +642,8 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
     float epsilon,
     float min_weight,
     float max_weight,
-    bool skip_unchanged_zero, bool reset_gradients, const float* row_scales, unsigned row4) {
+    bool skip_unchanged_zero, bool reset_gradients, const float* row_scales, unsigned row4,
+    float* slow_params, float alpha, float lookahead_min, float lookahead_max) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= len4) {
         return;
@@ -654,6 +666,7 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
 
     // All four values are strictly unchanged under the guarded zero-decay
     // RAdam update. Check bit patterns to preserve signed-zero behaviour.
+    // Even unchanged fast weights may differ from the slow weights.
     if (skip_unchanged_zero &&
         (__float_as_uint(gradient4.x) | __float_as_uint(gradient4.y) | __float_as_uint(gradient4.z) | __float_as_uint(gradient4.w) |
          __float_as_uint(momentum4.x) | __float_as_uint(momentum4.y) | __float_as_uint(momentum4.z) | __float_as_uint(momentum4.w) |
@@ -662,7 +675,14 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
         fabsf(weight4.x) >= FLT_MIN && fabsf(weight4.y) >= FLT_MIN &&
         fabsf(weight4.z) >= FLT_MIN && fabsf(weight4.w) >= FLT_MIN &&
         weight4.x >= min_weight && weight4.x <= max_weight && weight4.y >= min_weight && weight4.y <= max_weight &&
-        weight4.z >= min_weight && weight4.z <= max_weight && weight4.w >= min_weight && weight4.w <= max_weight) return;
+        weight4.z >= min_weight && weight4.z <= max_weight && weight4.w >= min_weight && weight4.w <= max_weight) {
+        if constexpr (Lookahead) {
+            weight4 = ranger_interpolate4(weight4, slow_params, idx, alpha, lookahead_min, lookahead_max);
+            reinterpret_cast<float4*>(weights)[idx] = weight4;
+            reinterpret_cast<float4*>(slow_params)[idx] = weight4;
+        }
+        return;
+    }
 
     radam_update_one(
         gradient_factor * gradient4.x,
@@ -721,6 +741,10 @@ __global__ void radam_update_reset_gradients_vec4_kernel(
         &momentum4.w,
         &velocity4.w);
 
+    if constexpr (Lookahead) {
+        weight4 = ranger_interpolate4(weight4, slow_params, idx, alpha, lookahead_min, lookahead_max);
+        reinterpret_cast<float4*>(slow_params)[idx] = weight4;
+    }
     if (reset_gradients)
         reinterpret_cast<float4*>(gradients)[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     reinterpret_cast<float4*>(weights)[idx] = weight4;
@@ -749,11 +773,7 @@ __global__ void ranger_lookahead_vec4_kernel(
     }
 
     float4 weight4 = reinterpret_cast<const float4*>(weights)[idx];
-    const float4 slow4 = reinterpret_cast<const float4*>(slow_params)[idx];
-    weight4.x = clip_updated_weight(alpha * weight4.x + (1.0f - alpha) * slow4.x, min_weight, max_weight);
-    weight4.y = clip_updated_weight(alpha * weight4.y + (1.0f - alpha) * slow4.y, min_weight, max_weight);
-    weight4.z = clip_updated_weight(alpha * weight4.z + (1.0f - alpha) * slow4.z, min_weight, max_weight);
-    weight4.w = clip_updated_weight(alpha * weight4.w + (1.0f - alpha) * slow4.w, min_weight, max_weight);
+    weight4 = ranger_interpolate4(weight4, slow_params, idx, alpha, min_weight, max_weight);
     reinterpret_cast<float4*>(weights)[idx] = weight4;
     reinterpret_cast<float4*>(slow_params)[idx] = weight4;
 }
@@ -10765,6 +10785,12 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
         if (check_kernel_launch("Ranger row norm calculation")) return -1;
     }
     if (norm_loss_before && apply_norm_loss(ctx, weights, len, norm_loss_rate) != 0) return -1;
+    // Dense SFNNv20 gradients are overwritten on the next pass. Keep the
+    // separate path whenever a post-update norm operation could intervene.
+    const bool fuse_lookahead = do_lookahead && overwrite_gradients && use_vec4 &&
+        !half_moments && norm_loss_rate == 0.f;
+    const float lookahead_min = clip_after_lookahead ? min_weight : -FLT_MAX;
+    const float lookahead_max = clip_after_lookahead ? max_weight : FLT_MAX;
     if (half_moments) {
         radam_update_reset_gradients_half_moments_kernel<<<blocks, threads, 0, ctx->stream>>>(
             gradients->ptr, weights->ptr, half_moments->momentum, half_moments->velocity, len / 4,
@@ -10772,30 +10798,35 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
             min_weight, max_weight, half_moments->clipped);
         if (check_kernel_launch("radam FT FP16 moments update")) return -1;
     } else if (use_vec4) {
-        radam_update_reset_gradients_vec4_kernel<<<blocks, threads, 0, ctx->stream>>>(
-            gradients->ptr,
-            weights->ptr,
-            momentum->ptr,
-            velocity->ptr,
-            len / 4,
-            gradient_factor,
-            learning_rate,
-            step_size,
-            use_denom,
-            decay,
-            beta1,
-            beta2,
-            epsilon,
-            min_weight,
-            max_weight,
-            (len >= (1u << 24) || std::getenv("BULLETOU_ZERO_UPDATE_TEST") != nullptr) &&
-                std::getenv("BULLETOU_ZERO_UPDATE_REFERENCE") == nullptr && decay == 0.0f &&
-                std::isfinite(gradient_factor) && gradient_factor > 0.0f &&
-                std::isfinite(learning_rate) && learning_rate > 0.0f && std::isfinite(step_size) && step_size > 0.0f &&
-                std::isfinite(learning_rate * step_size) && beta1 >= 0.0f && beta1 <= 1.0f && !std::signbit(beta1) &&
-                beta2 >= 0.0f && beta2 <= 1.0f && !std::signbit(beta2) &&
-                (!use_denom || (std::isfinite(epsilon) && epsilon >= FLT_MIN)),
-            !overwrite_gradients, row_scales ? row_scales->ptr : nullptr, row_width / 4);
+        auto launch = [&](auto fuse) {
+            radam_update_reset_gradients_vec4_kernel<decltype(fuse)::value><<<blocks, threads, 0, ctx->stream>>>(
+                gradients->ptr,
+                weights->ptr,
+                momentum->ptr,
+                velocity->ptr,
+                len / 4,
+                gradient_factor,
+                learning_rate,
+                step_size,
+                use_denom,
+                decay,
+                beta1,
+                beta2,
+                epsilon,
+                min_weight,
+                max_weight,
+                (len >= (1u << 24) || std::getenv("BULLETOU_ZERO_UPDATE_TEST") != nullptr) &&
+                    std::getenv("BULLETOU_ZERO_UPDATE_REFERENCE") == nullptr && decay == 0.0f &&
+                    std::isfinite(gradient_factor) && gradient_factor > 0.0f &&
+                    std::isfinite(learning_rate) && learning_rate > 0.0f && std::isfinite(step_size) && step_size > 0.0f &&
+                    std::isfinite(learning_rate * step_size) && beta1 >= 0.0f && beta1 <= 1.0f && !std::signbit(beta1) &&
+                    beta2 >= 0.0f && beta2 <= 1.0f && !std::signbit(beta2) &&
+                    (!use_denom || (std::isfinite(epsilon) && epsilon >= FLT_MIN)),
+                !overwrite_gradients, row_scales ? row_scales->ptr : nullptr, row_width / 4,
+                slow_params->ptr, lookahead_alpha, lookahead_min, lookahead_max);
+        };
+        if (fuse_lookahead) launch(std::true_type{});
+        else launch(std::false_type{});
         if (check_kernel_launch("radam_update_reset_gradients_vec4_kernel launch") != 0) {
             return -1;
         }
@@ -10822,9 +10853,7 @@ extern "C" int bulletou_cuda_cpp_ranger_update_device(
     }
 
     if (!norm_loss_before && apply_norm_loss(ctx, weights, len, norm_loss_rate) != 0) return -1;
-    if (do_lookahead != 0) {
-        const float lookahead_min = clip_after_lookahead ? min_weight : -FLT_MAX;
-        const float lookahead_max = clip_after_lookahead ? max_weight : FLT_MAX;
+    if (do_lookahead != 0 && !fuse_lookahead) {
         if (use_vec4) {
             ranger_lookahead_vec4_kernel<<<blocks, threads, 0, ctx->stream>>>(
                 weights->ptr, slow_params->ptr, len / 4, lookahead_alpha, lookahead_min, lookahead_max);

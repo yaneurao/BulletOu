@@ -1329,6 +1329,51 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn fused_dense_lookahead_matches_separate_updates() {
+        let ctx = Context::new(0).unwrap();
+        let width = 1536;
+        let n = width*9;
+        let values = |seed: usize| (0..n).map(|i|
+            (((i+seed)*131%257) as f32-128.0)/931.0).collect::<Vec<_>>();
+        for norm in [false, true] {
+            let make = || [0,5,9,12,23].map(|seed| {
+                let mut v = values(seed);
+                if seed == 12 { for x in &mut v { *x = x.abs(); } }
+                if seed == 9 || seed == 12 { v[..width].fill(0.0); }
+                F32Buffer::from_host(&ctx,&v).unwrap()
+            });
+            let scratch = F32Buffer::new(&ctx,9).unwrap();
+            let a = make();
+            let b = make();
+            for step in [1, 6, 7, 12, 18] {
+                let p = RangerUpdateParams {
+                    radam: RAdamUpdateParams { step, gradient_factor:0.125, learning_rate:0.001,
+                        decay:if step == 6 {0.0} else {0.002}, min_weight:-0.1, max_weight:0.1,
+                        ..Default::default() },
+                    lookahead_alpha:0.45, clip_after_lookahead:step != 12, ..Default::default()
+                };
+                let mut grad = values(step as usize);
+                grad[..width].fill(0.0);
+                for group in [&a,&b] { group[0].upload(&ctx,&grad).unwrap(); }
+                fn state(g: &[F32Buffer;5]) -> RangerDeviceStateMut<'_> { RangerDeviceStateMut {
+                    gradients:&g[0], weights:&g[1], momentum:&g[2], velocity:&g[3], slow_params:&g[4] } }
+                let scales = norm.then_some((&scratch,width,1.75e-7));
+                ranger_update_with_gradient_policy(&ctx,p,state(&a),None,false,false,scales).unwrap();
+                ranger_update_with_gradient_policy(&ctx,p,state(&b),None,false,true,scales).unwrap();
+                assert!(b[0].download(&ctx).unwrap() == grad);
+                for i in 1..5 {
+                    let lhs=a[i].download(&ctx).unwrap();
+                    let rhs=b[i].download(&ctx).unwrap();
+                    for (j,(x,y)) in lhs.iter().zip(&rhs).enumerate() {
+                        assert_eq!(x.to_bits(),y.to_bits(),"norm={norm} step={step} buffer={i} idx={j} {x} vs {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn deferred_l1_norm_matches_separate_updates() {
         let ctx = Context::new(0).unwrap();
         for width in [1024usize,1536,2048,2304,4096] {
