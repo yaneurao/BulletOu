@@ -9,7 +9,6 @@ use bulletou_lib::{sfnn2_cursor, sfnn2_file, value::SfnnTeacherBatchConfig};
 use bulletou_lib::sfnn2_file::CYF_ARCH;
 #[cfg(test)]
 const OLD_CYF_ARCH: &str = "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_16_32_PROGRESS8";
-const CHECKPOINT_BATCHES_PER_SUPERBATCH: &str = "sfnn2-batches-per-superbatch.txt";
 
 use bulletou_sfnn_arch::ReferenceArch;
 
@@ -332,64 +331,7 @@ fn preceding_superbatches(args: &Args, epoch: usize) -> u64 {
     (0..epoch).fold(0u64, |n, e| n.saturating_add(configured_epoch_superbatches(args, e) as u64))
 }
 
-const CHECKPOINT_COMPLETED_SB: &str = "sfnn2-completed-superbatches.txt";
-
-// Epoch lengths may change on resume. A local SB and the new schedule do
-// not tell us how many superbatches the optimizer has actually seen.
-fn restored_superbatches(dir: &Path, steps: u64, local: u64, fallback: impl FnOnce() -> u64) -> Result<u64, String> {
-    let path = dir.join(CHECKPOINT_COMPLETED_SB);
-    let count = match std::fs::read_to_string(&path) {
-        Ok(text) => text.trim().parse::<u64>().map_err(|e| format!("{}: {e}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Legacy saves have one optimizer step per batch. This recovers
-            // the exact count for fixed-size SBs, including a short last epoch.
-            let batches = std::fs::read_to_string(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH))
-                .map_err(|e| format!("missing SFNNv20 superbatch length: {e}"))?
-                .trim().parse::<u64>().map_err(|e| e.to_string())?;
-            if batches == 0 { return Err("zero SFNNv20 superbatch length".into()); }
-            if steps % batches == 0 && steps / batches >= local { steps / batches }
-            else { fallback() }
-        }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if count < local || count > steps {
-        return Err(format!("invalid SFNNv20 completed superbatches {count} at local sb {local}, update {steps}"));
-    }
-    Ok(count)
-}
-
-fn check_cycle_metadata(path: &Path, requested: Option<GlobalCycle>) -> Result<(), String> {
-    let mut saved = None;
-    for (name, wsd) in [("wsd.json", true), ("one-cycle.json", false)] {
-        let bytes = match std::fs::read(path.join(name)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("{name}: {e}")),
-        };
-        let cycle: GlobalCycle = serde_json::from_slice(&bytes).map_err(|e| format!("{name}: {e}"))?;
-        if saved.is_some() || cycle.wsd.is_some() != wsd {
-            return Err(format!("conflicting LR cycle metadata in {name}"));
-        }
-        saved = Some(cycle);
-    }
-    // A lost schedule file must not turn a global schedule into an epoch reset.
-    if saved.is_none() && requested.is_none() {
-        let file = path.join("bulletou-settings.json");
-        if file.try_exists().map_err(|e| e.to_string())? {
-            let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
-            let settings: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("checkpoint settings: {e}"))?;
-            let kind = settings.get("lr_schedule").or_else(|| settings.get("lr-schedule"));
-            if matches!(kind.and_then(|v| v.as_str()), Some("one-cycle" | "one_cycle" | "wsd")) {
-                return Err("checkpoint is missing LR cycle metadata".into());
-            }
-        }
-    }
-    if saved != requested {
-        return Err(format!("LR cycle settings differ on resume: saved={saved:?}, requested={requested:?}"));
-    }
-    Ok(())
-}
+use bulletou_sfnn_train::checkpoint_resume::{CHECKPOINT_BATCHES_PER_SUPERBATCH, CHECKPOINT_COMPLETED_SB, restored_superbatches, check_cycle_metadata};
 
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
     let cycle = cycle_from_args(args)?;

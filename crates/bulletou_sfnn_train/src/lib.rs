@@ -1,4 +1,6 @@
 //! SFNNv20 training runner initialization and checkpoint restoration.
+
+pub mod checkpoint_resume;
 use bulletou_cuda_cpp::{Context, sfnn2_checkpoint, sfnn2_ft, sfnn2_runner};
 use bulletou_lib::{sfnn2_file, sfnn2_init};
 use bulletou_sfnn_arch::ReferenceArch;

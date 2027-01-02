@@ -221,6 +221,7 @@ name = "bulletou-sfnn-train"
 version = "0.1.0"
 dependencies = [
  "bulletou-cuda-cpp",
+ "bulletou-schedule",
  "bulletou-sfnn-arch",
  "bulletou_lib",
  "clap 4.5.60",
