@@ -12365,6 +12365,7 @@ pub fn main() {
         }
         #[cfg(not(feature = "cuda-cpp-backend"))]
         { eprintln!("error: sfnn2-reference requires --features cuda-cpp-backend"); std::process::exit(2); }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("worker")) {
@@ -12385,6 +12386,7 @@ pub fn main() {
             eprintln!("error: worker requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("calibrate-nn-bin")) {
@@ -12447,6 +12449,7 @@ pub fn main() {
             eprintln!("error: calibrate-nn-bin requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("export-gptq")) {
@@ -12459,6 +12462,7 @@ pub fn main() {
         }
         #[cfg(not(feature = "cuda-cpp-backend"))]
         { eprintln!("error: export-gptq requires --features cuda-cpp-backend"); std::process::exit(2); }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("export-nn16")) {
@@ -12479,6 +12483,7 @@ pub fn main() {
             eprintln!("error: export-nn16 requires --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("average-sfnn-state")) {
@@ -12521,6 +12526,7 @@ pub fn main() {
             eprintln!("error: average-sfnn-state requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("progress-train")) {
@@ -12553,6 +12559,7 @@ pub fn main() {
             eprintln!("error: export-progress-bin requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("bucket-stats")) {
@@ -12573,6 +12580,7 @@ pub fn main() {
             eprintln!("error: bucket-stats requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("bucket-count")) {
@@ -12593,6 +12601,7 @@ pub fn main() {
             eprintln!("error: bucket-count requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("quantized-test")) {
@@ -12657,6 +12666,7 @@ pub fn main() {
             eprintln!("error: quantized-test requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("quantized-weight-stats")) {
@@ -12690,6 +12700,7 @@ pub fn main() {
             eprintln!("error: quantized-weight-stats requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("compare-sfnn-quantization")) {
@@ -12807,6 +12818,7 @@ pub fn main() {
             eprintln!("error: compare-sfnn-quantization requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if raw_args.get(1).is_some_and(|arg| arg == std::ffi::OsStr::new("nerf")) {
@@ -12875,6 +12887,7 @@ pub fn main() {
             eprintln!("error: SFNNv20 requires building with --features cuda-cpp-backend");
             std::process::exit(2);
         }
+        #[cfg(feature = "cuda-cpp-backend")]
         return;
     }
     if matches!(args.lr_schedule, LrScheduleKind::OneCycle | LrScheduleKind::Wsd) || args.lr_total_steps.is_some() || args.lr_decay_pct.is_some()
