@@ -1,3 +1,5 @@
+mod factorizer;
+pub use factorizer::{SfnnFactorizerSpec, SfnnFactorizerAlphaSpec};
 mod bucket_stats;
 mod bucket_counting;
 pub use bucket_stats::{bucket_stats_percentile, bucket_stats_mean, bucket_stats_stddev, bucket_count_percentile, bucket_count_mean, bucket_count_stddev};
