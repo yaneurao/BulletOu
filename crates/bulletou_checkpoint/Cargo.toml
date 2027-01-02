@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bulletou-io = { path = "../bulletou_io" }
 bulletou-config = { path = "../bulletou_config" }
 serde_json = "1"
 bulletou_lib = { path = "../bulletou_lib" }

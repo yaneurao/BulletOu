@@ -51,6 +51,8 @@ Usage:
 #![cfg_attr(not(feature = "cuda-cpp-backend"), allow(dead_code, unused_imports))]
 
 use bulletou_config::epoch_setting_value;
+use bulletou_io::{atomic_replace_file, lock_summary_for_update};
+use bulletou_checkpoint::{truncate_summary_log_after_checkpoint, SUMMARY_LEARN_LOG_NAME};
 use bulletou_checkpoint::{ensure_no_unusable_checkpoint_payloads, latest_complete_checkpoint_dir_raw, find_latest_state_bin_raw, latest_checkpoint_dir, read_checkpoint_epoch_superbatch, latest_checkpoint_epoch_superbatch};
 use bulletou_checkpoint::{is_complete_checkpoint_dir, checkpoint_dir_name, parse_checkpoint_dir_name, split_log_csv_row, read_dataloader_pos_file, parse_dataloader_pos_text, LEARN_LOG_HEADER, saved_epoch_superbatches, CHECKPOINT_EPOCH_SUPERBATCHES_NAME};
 
@@ -9028,70 +9030,6 @@ fn log_line_with_quantized_metrics(line: &str, index: usize, accuracy: f32, loss
     fields.join(",")
 }
 
-// Write a complete replacement next to the destination so interruption never
-// truncates the previous log. On Windows rename cannot replace an existing file.
-#[cfg(windows)]
-fn lock_summary_for_update(output_dir: &Path) -> std::io::Result<Option<std::fs::File>> {
-    use std::os::windows::io::AsRawHandle;
-    #[repr(C)]
-    struct Overlapped { internal: usize, internal_high: usize, offset: u32, offset_high: u32, event: *mut std::ffi::c_void }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LockFileEx(handle: *mut std::ffi::c_void, flags: u32, reserved: u32, low: u32, high: u32, overlapped: *mut Overlapped) -> i32;
-    }
-    let file = std::fs::OpenOptions::new().read(true).write(true).create(true)
-        .open(output_dir.join("summary-learn.lock"))?;
-    let mut overlapped = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: std::ptr::null_mut() };
-    if unsafe { LockFileEx(file.as_raw_handle(), 2, 0, 1, 0, &mut overlapped) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(Some(file)) // Closing the handle releases the lock.
-}
-
-#[cfg(not(windows))]
-fn lock_summary_for_update(_output_dir: &Path) -> std::io::Result<Option<std::fs::File>> { Ok(None) }
-
-fn atomic_replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename"))?;
-    let mut temp_name = name.to_os_string();
-    temp_name.push(format!(".tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let temp = parent.join(temp_name);
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)] {
-            use std::os::windows::ffi::OsStrExt;
-            #[link(name = "kernel32")]
-            unsafe extern "system" { fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32; }
-            let from: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH; both paths are on the same volume.
-            let mut attempt = 0;
-            loop {
-                if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } != 0 { break; }
-                let err = std::io::Error::last_os_error();
-                // Readers or other processes may temporarily prevent replacement.
-                if attempt >= 10 {
-                    return Err(err);
-                }
-                attempt += 1;
-                eprintln!("  WARN: failed to replace {}: {err}; retry {attempt}/10 in 5 seconds", path.display());
-                std::thread::sleep(std::time::Duration::from_secs(5));
-            }
-        }
-        #[cfg(not(windows))]
-        std::fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() { let _ = std::fs::remove_file(&temp); }
-    result
-}
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn update_checkpoint_learn_log_quantized_metrics(
@@ -28188,55 +28126,6 @@ fn numbered_checkpoint_dirs_desc(output_dir: &std::path::Path) -> Vec<(usize, st
 
 
 
-fn truncate_summary_log_after_checkpoint(
-    output_dir: &std::path::Path,
-    checkpoint_epoch_superbatch: (usize, usize),
-) -> std::io::Result<usize> {
-    use std::io::Write as _;
-    let top = output_dir.join(SUMMARY_LEARN_LOG_NAME);
-    let content = match std::fs::read_to_string(&top) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    };
-    let mut kept = Vec::new();
-    let mut removed = 0usize;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("eval,") {
-            kept.push(line.to_string());
-            continue;
-        }
-        let parts: Vec<&str> = line.splitn(4, ',').collect();
-        let keep = if parts.len() >= 3 {
-            match (parts[1].parse::<usize>(), parts[2].parse::<usize>()) {
-                (Ok(epoch), Ok(superbatch)) => (epoch, superbatch) <= checkpoint_epoch_superbatch,
-                _ => true,
-            }
-        } else {
-            true
-        };
-        if keep {
-            kept.push(line.to_string());
-        } else {
-            removed += 1;
-        }
-    }
-    if removed > 0 {
-        // Keep the original even when later state decoding or GPU setup fails.
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_nanos();
-        let backup = output_dir.join(format!("summary-learn.before-rollback-{stamp}-{}.csv", std::process::id()));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&backup)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        eprintln!("  summary before rollback saved to {}", backup.display());
-        let mut output = kept.join("\n");
-        output.push('\n');
-        atomic_replace_file(&top, output.as_bytes())?;
-    }
-    Ok(removed)
-}
 
 fn mark_latest_checkpoint_epoch_done(output_dir: &std::path::Path) {
     match latest_checkpoint_dir(output_dir) {
@@ -28405,7 +28294,7 @@ const QUANTIZED_DIAGNOSTIC_COLUMNS: [&str; 5] = [
 /// Filename of the top-level summary log inside `<output>/`. Per-save
 /// dirs (`<output>/<NNNN>/`) keep the original per-batch `learn.log`;
 /// the summary lives next to them so they don't shadow each other.
-const SUMMARY_LEARN_LOG_NAME: &str = "summary-learn.csv";
+
 
 /// One-time rename before reading resume history or creating a new summary.
 /// Never overwrite or merge two potentially different training histories.

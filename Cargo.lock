@@ -147,6 +147,7 @@ dependencies = [
  "bulletou-checkpoint",
  "bulletou-config",
  "bulletou-cuda-cpp",
+ "bulletou-io",
  "bulletou-layerstack",
  "bulletou-progress",
  "bulletou-schedule",
@@ -166,6 +167,7 @@ name = "bulletou-checkpoint"
 version = "0.1.0"
 dependencies = [
  "bulletou-config",
+ "bulletou-io",
  "bulletou_lib",
  "serde_json",
 ]
@@ -183,6 +185,10 @@ version = "0.1.0"
 dependencies = [
  "cc",
 ]
+
+[[package]]
+name = "bulletou-io"
+version = "0.1.0"
 
 [[package]]
 name = "bulletou-layerstack"

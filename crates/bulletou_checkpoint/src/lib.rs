@@ -231,3 +231,57 @@ pub fn read_checkpoint_epoch_superbatch(dir: &std::path::Path) -> Option<(usize,
 pub fn latest_checkpoint_epoch_superbatch(output_dir: &std::path::Path) -> Option<(usize, usize)> {
     latest_complete_checkpoint_dir_raw(output_dir).and_then(|dir| read_checkpoint_epoch_superbatch(&dir))
 }
+
+pub const SUMMARY_LEARN_LOG_NAME: &str = "summary-learn.csv";
+
+use bulletou_io::atomic_replace_file;
+
+pub fn truncate_summary_log_after_checkpoint(
+    output_dir: &std::path::Path,
+    checkpoint_epoch_superbatch: (usize, usize),
+) -> std::io::Result<usize> {
+    use std::io::Write as _;
+    let top = output_dir.join(SUMMARY_LEARN_LOG_NAME);
+    let content = match std::fs::read_to_string(&top) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let mut kept = Vec::new();
+    let mut removed = 0usize;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("eval,") {
+            kept.push(line.to_string());
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(4, ',').collect();
+        let keep = if parts.len() >= 3 {
+            match (parts[1].parse::<usize>(), parts[2].parse::<usize>()) {
+                (Ok(epoch), Ok(superbatch)) => (epoch, superbatch) <= checkpoint_epoch_superbatch,
+                _ => true,
+            }
+        } else {
+            true
+        };
+        if keep {
+            kept.push(line.to_string());
+        } else {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        // Keep the original even when later state decoding or GPU setup fails.
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos();
+        let backup = output_dir.join(format!("summary-learn.before-rollback-{stamp}-{}.csv", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&backup)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        eprintln!("  summary before rollback saved to {}", backup.display());
+        let mut output = kept.join("\n");
+        output.push('\n');
+        atomic_replace_file(&top, output.as_bytes())?;
+    }
+    Ok(removed)
+}
