@@ -82,3 +82,10 @@ pub fn bulletou_settings_json_value_to_args(
     }
 }
 
+/// Resolve an epoch-indexed settings value.
+pub fn epoch_setting_value(value: &serde_json::Value, epoch: usize) -> Result<&serde_json::Value, String> {
+    value.as_object().ok_or("epoch schedule must be an object")?.iter()
+        .filter_map(|(key, value)| key.strip_prefix("epoch")?.parse::<usize>().ok().map(|e| (e, value)))
+        .filter(|(e, _)| *e <= epoch).max_by_key(|(e, _)| *e).map(|(_, value)| value)
+        .ok_or_else(|| format!("epoch schedule has no value at epoch {epoch}"))
+}

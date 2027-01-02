@@ -118,3 +118,21 @@ pub fn parse_dataloader_pos_text(content: &str) -> Result<bulletou_lib::value::T
     };
     Ok(bulletou_lib::value::TeacherDataloaderPos { byte_offset, plies })
 }
+
+pub const CHECKPOINT_EPOCH_SUPERBATCHES_NAME: &str = "epoch_superbatches.txt";
+
+pub fn saved_epoch_superbatches(dir: &std::path::Path, epoch: usize) -> Option<usize> {
+    if let Ok(text) = std::fs::read_to_string(dir.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME)) {
+        if let Ok(n) = text.trim().parse::<usize>() { return Some(n); }
+    }
+    // Older checkpoints already preserve the settings used at save time.
+    let settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("bulletou-settings.json")).ok()?).ok()?;
+    let value = if epoch == 0 {
+        settings.get("warmup_sb").or_else(|| settings.get("warmup-sb"))?
+    } else {
+        settings.get("superbatches")?
+    };
+    let value = if value.is_object() { bulletou_config::epoch_setting_value(value, epoch.max(1)).ok()? } else { value };
+    usize::try_from(value.as_u64()?).ok()
+}

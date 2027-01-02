@@ -1,13 +1,13 @@
 //! Validate and load SFNNv20 numbered checkpoints.
 use std::path::Path;
-use bulletou_checkpoint::{is_complete_checkpoint_dir, parse_checkpoint_dir_name, read_dataloader_pos_file, split_log_csv_row};
+use bulletou_checkpoint::{is_complete_checkpoint_dir, parse_checkpoint_dir_name, read_dataloader_pos_file, split_log_csv_row, saved_epoch_superbatches};
 use bulletou_cuda_cpp::{sfnn2_checkpoint, sfnn2_ft};
 use bulletou_lib::{sfnn2_cursor, sfnn2_file};
 use bulletou_sfnn_arch::ReferenceArch;
 use crate::{ReferenceArgs, SavedCursor, input_identity, progress_fingerprint};
 use crate::checkpoint_resume::CHECKPOINT_BATCHES_PER_SUPERBATCH;
 
-pub fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout: Option<(usize, bool)>, saved_epoch_superbatches: impl Fn(&Path, usize) -> Option<usize>)
+pub fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout: Option<(usize, bool)>)
     -> Result<(sfnn2_checkpoint::Checkpoint, Option<bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>), String> {
     if !is_complete_checkpoint_dir(dir) {
         return Err(format!("incomplete SFNNv20 checkpoint {}", dir.display()));

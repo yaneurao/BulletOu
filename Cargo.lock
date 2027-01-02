@@ -165,7 +165,9 @@ dependencies = [
 name = "bulletou-checkpoint"
 version = "0.1.0"
 dependencies = [
+ "bulletou-config",
  "bulletou_lib",
+ "serde_json",
 ]
 
 [[package]]

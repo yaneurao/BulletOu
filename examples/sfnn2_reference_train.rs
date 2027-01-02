@@ -1395,7 +1395,7 @@ fn load_numbered_checkpoint(dir: &Path, args: &ReferenceArgs) -> Result<sfnn2_ch
 
 fn load_numbered_checkpoint_impl(dir: &Path, args: &ReferenceArgs, packed_layout: Option<(usize, bool)>)
     -> Result<(sfnn2_checkpoint::Checkpoint, Option<bulletou_cuda_cpp::sfnn2_packed_checkpoint::PackedCheckpoint>), String> {
-    bulletou_sfnn_train::checkpoint_load::load_numbered_checkpoint_impl(dir, args, packed_layout, saved_epoch_superbatches)
+    bulletou_sfnn_train::checkpoint_load::load_numbered_checkpoint_impl(dir, args, packed_layout)
 }
 
 fn print_reference_validation(step: u64, v: ReferenceValidation) {

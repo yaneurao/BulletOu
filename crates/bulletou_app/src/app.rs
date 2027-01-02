@@ -50,7 +50,8 @@ Usage:
 
 #![cfg_attr(not(feature = "cuda-cpp-backend"), allow(dead_code, unused_imports))]
 
-use bulletou_checkpoint::{is_complete_checkpoint_dir, checkpoint_dir_name, parse_checkpoint_dir_name, split_log_csv_row, read_dataloader_pos_file, parse_dataloader_pos_text, LEARN_LOG_HEADER};
+use bulletou_config::epoch_setting_value;
+use bulletou_checkpoint::{is_complete_checkpoint_dir, checkpoint_dir_name, parse_checkpoint_dir_name, split_log_csv_row, read_dataloader_pos_file, parse_dataloader_pos_text, LEARN_LOG_HEADER, saved_epoch_superbatches, CHECKPOINT_EPOCH_SUPERBATCHES_NAME};
 
 
 #[cfg(feature = "cuda-cpp-backend")]
@@ -3493,14 +3494,8 @@ fn epoch_setting_value_for<'a>(key: &str, value: &'a serde_json::Value, epoch: u
     }
 }
 
-fn epoch_setting_value(value: &serde_json::Value, epoch: usize) -> Result<&serde_json::Value, String> {
-    value.as_object().ok_or("epoch schedule must be an object")?.iter()
-        .filter_map(|(key, value)| key.strip_prefix("epoch")?.parse::<usize>().ok().map(|e| (e, value)))
-        .filter(|(e, _)| *e <= epoch).max_by_key(|(e, _)| *e).map(|(_, value)| value)
-        .ok_or_else(|| format!("epoch schedule has no value at epoch {epoch}"))
-}
 
-const CHECKPOINT_EPOCH_SUPERBATCHES_NAME: &str = "epoch_superbatches.txt";
+
 
 // Read just the epoch length, avoiding recursive startup/resume resolution.
 fn configured_epoch_superbatches(args: &Args, epoch: usize) -> usize {
@@ -3513,21 +3508,6 @@ fn configured_epoch_superbatches(args: &Args, epoch: usize) -> usize {
         .unwrap_or(args.superbatches.unwrap_or(1))
 }
 
-fn saved_epoch_superbatches(dir: &std::path::Path, epoch: usize) -> Option<usize> {
-    if let Ok(text) = std::fs::read_to_string(dir.join(CHECKPOINT_EPOCH_SUPERBATCHES_NAME)) {
-        if let Ok(n) = text.trim().parse::<usize>() { return Some(n); }
-    }
-    // Older checkpoints already preserve the settings used at save time.
-    let settings: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.join("bulletou-settings.json")).ok()?).ok()?;
-    let value = if epoch == 0 {
-        settings.get("warmup_sb").or_else(|| settings.get("warmup-sb"))?
-    } else {
-        settings.get("superbatches")?
-    };
-    let value = if value.is_object() { epoch_setting_value(value, epoch.max(1)).ok()? } else { value };
-    usize::try_from(value.as_u64()?).ok()
-}
 
 /// Shared by startup validation and schedule construction; inspect saved progress,
 /// never rows from an interrupted, unsaved epoch in the top-level summary.
