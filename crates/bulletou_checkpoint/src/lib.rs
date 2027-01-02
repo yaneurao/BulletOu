@@ -1,5 +1,8 @@
 //! Checkpoint validation and metadata parsing shared across trainers.
 
+mod resume_signature;
+pub use resume_signature::{resume_signature_without_line, resume_signature_normalize_defaults, resume_signature_for_match};
+
 /// CSV header for per-save `0NNN/learn.log`. The top-level
 /// `<output>/summary-learn.csv` uses `SUMMARY_LEARN_LOG_HEADER` because
 /// it drops `curr_batch`. Column meanings (13 total):
