@@ -26237,52 +26237,15 @@ fn print_cuda_cpp_no_remaining_work(args: &Args) {
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-#[derive(Clone, Debug)]
-struct CudaCppScheduleChunk {
-    epoch: usize,
-    // Derived once from this epoch's LR endpoints and superbatch count.
-    lr_step_gamma: f32,
-    superbatch: usize,
-    batches_per_superbatch: usize,
-    batches_per_update: usize,
-    steps: usize,
-    cumulative_steps: usize,
-    save_checkpoint: bool,
-    run_validation: bool,
-    run_quantized_validation: bool,
-    lr_start: f32,
-    lr_end: f32,
+use bulletou_schedule::{CudaCppScheduleChunk, CudaCppRunSchedule, CudaCppScheduleProgress};
+
+#[cfg(feature = "cuda-cpp-backend")]
+trait CudaCppScheduleLearningRate {
+    fn lr_for_step(&self, args: &Args, step_index: usize, batch_size: usize) -> f32;
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-#[derive(Clone, Debug)]
-struct CudaCppRunSchedule {
-    cycle: Option<sfnn2_reference_train::GlobalCycle>,
-    production: bool,
-    total_steps: usize,
-    batches_per_superbatch: usize,
-    batches_per_update: usize,
-    superbatches_per_epoch: usize,
-    prior_positions: usize,
-    lr_position_offset: usize,
-    lr_period: u64,
-    lr_step_gamma: f32,
-    lr_step_positions: u64,
-    chunks: Vec<CudaCppScheduleChunk>,
-}
-
-#[cfg(feature = "cuda-cpp-backend")]
-impl CudaCppRunSchedule {
-    // Display the lifetime total, but keep timing/progress meters invocation-local.
-    fn display_positions(&self, run_positions: usize) -> usize {
-        self.prior_positions.saturating_add(run_positions)
-    }
-
-    fn epoch_superbatches(&self, epoch: usize) -> usize {
-        let end = self.chunks.partition_point(|chunk| chunk.epoch <= epoch);
-        end.checked_sub(1).and_then(|i| self.chunks.get(i)).filter(|chunk| chunk.epoch == epoch)
-            .map(|chunk| chunk.superbatch).unwrap_or(if epoch == 0 { 0 } else { self.superbatches_per_epoch })
-    }
+impl CudaCppScheduleLearningRate for CudaCppRunSchedule {
     fn lr_for_step(&self, args: &Args, step_index: usize, batch_size: usize) -> f32 {
         if let Some(cycle) = self.cycle {
             return cycle.lr((self.prior_positions / batch_size) as u64 + step_index as u64);
@@ -26312,57 +26275,6 @@ impl CudaCppRunSchedule {
         }
     }
 
-    fn progress_for_step(&self, seen_steps: usize) -> Option<CudaCppScheduleProgress> {
-        self.progress_and_chunk(seen_steps).map(|(progress, _)| progress)
-    }
-
-    fn progress_and_chunk(&self, seen_steps: usize) -> Option<(CudaCppScheduleProgress, &CudaCppScheduleChunk)> {
-        if seen_steps == 0 {
-            return None;
-        }
-        let index = self.chunks.partition_point(|chunk| chunk.cumulative_steps < seen_steps);
-        let chunk = self.chunks.get(index)?;
-        let batches_per_superbatch = chunk.batches_per_superbatch.max(1);
-        let chunk_start = chunk.cumulative_steps.saturating_sub(chunk.steps);
-        if seen_steps <= chunk_start { return None; }
-        let offset = seen_steps - chunk_start - 1;
-        let superbatch_count = chunk.steps.div_ceil(batches_per_superbatch);
-        let first_superbatch = chunk.superbatch.saturating_sub(superbatch_count).saturating_add(1);
-        Some((CudaCppScheduleProgress {
-            epoch: chunk.epoch,
-            superbatch: first_superbatch + offset / batches_per_superbatch,
-            superbatches_per_epoch: self.epoch_superbatches(chunk.epoch),
-            batch_in_superbatch: offset % batches_per_superbatch + 1,
-            batches_per_superbatch,
-            batches_per_update: chunk.batches_per_update.max(1),
-        }, chunk))
-    }
-}
-
-#[cfg(feature = "cuda-cpp-backend")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CudaCppScheduleProgress {
-    epoch: usize,
-    superbatch: usize,
-    superbatches_per_epoch: usize,
-    batch_in_superbatch: usize,
-    batches_per_superbatch: usize,
-    batches_per_update: usize,
-}
-
-#[cfg(feature = "cuda-cpp-backend")]
-impl CudaCppScheduleProgress {
-    #[cfg(test)]
-    fn display(self) -> String {
-        format!(
-            "epoch={} sb={}/{} batch={}/{}",
-            self.epoch,
-            self.superbatch,
-            self.superbatches_per_epoch,
-            self.batch_in_superbatch,
-            self.batches_per_superbatch
-        )
-    }
 }
 
 #[cfg(all(feature = "cuda-cpp-backend", test))]
