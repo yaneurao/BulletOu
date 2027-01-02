@@ -11,6 +11,7 @@ threat-profile-same-class = ["bulletou_lib/threat-profile-same-class"]
 threat-profile-same-class-major-pawn = ["bulletou_lib/threat-profile-same-class-major-pawn"]
 
 [dependencies]
+bulletou-checkpoint = { path = "../bulletou_checkpoint" }
 bulletou-sfnn-train = { path = "../bulletou_sfnn_train", optional = true }
 bulletou-sfnn-validation = { path = "../bulletou_sfnn_validation", optional = true }
 bulletou-sfnn-export = { path = "../bulletou_sfnn_export", optional = true }

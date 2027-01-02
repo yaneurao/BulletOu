@@ -144,6 +144,7 @@ checksum = "6d171953264e8dc3aa62757255e602e507fdd358a94e3cdacb9e481ff3a1c6b0"
 name = "bulletou-app"
 version = "1.0.0"
 dependencies = [
+ "bulletou-checkpoint",
  "bulletou-config",
  "bulletou-cuda-cpp",
  "bulletou-layerstack",
@@ -158,6 +159,13 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "bulletou-checkpoint"
+version = "0.1.0"
+dependencies = [
+ "bulletou_lib",
 ]
 
 [[package]]
