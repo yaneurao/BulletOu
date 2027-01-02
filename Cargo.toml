@@ -14,6 +14,7 @@ members = [
     "crates/bulletou_checkpoint",
     "crates/bulletou_io",
     "crates/bulletou_teacher",
+    "crates/bulletou_position_lr",
     "crates/bulletou_sfnn_arch",
     "crates/bulletou_sfnn_train",
     "crates/bulletou_sfnn_export",
