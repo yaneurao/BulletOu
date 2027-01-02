@@ -62,3 +62,53 @@ pub fn check_cycle_metadata(path: &Path, requested: Option<GlobalCycle>) -> Resu
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bulletou_schedule::WsdPhases;
+
+    #[test]
+    fn ft_qat_resume_keeps_completed_count_when_epoch_lengths_change() {
+        let dir = std::env::temp_dir().join(format!("bulletou-qat-count-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH), "6104").unwrap();
+        // Epoch 1 ended at 4 SB. The edited schedule would now count 8.
+        assert_eq!(restored_superbatches(&dir, 4 * 6104, 4, || 8).unwrap() + 1, 5);
+        // Older mixed-size runs can lack an integral quotient.
+        assert_eq!(restored_superbatches(&dir, 4 * 6104 + 1, 1, || 5).unwrap(), 5);
+        let count = dir.join(CHECKPOINT_COMPLETED_SB);
+        std::fs::write(&count, "6\n").unwrap();
+        assert_eq!(restored_superbatches(&dir, 8 * 6104, 2, || 10).unwrap() + 1, 7);
+        for bad in ["", "x", "1", "999999"] {
+            std::fs::write(&count, bad).unwrap();
+            assert!(restored_superbatches(&dir, 100, 2, || 10).is_err());
+        }
+        std::fs::remove_file(count).unwrap();
+        std::fs::remove_file(dir.join(CHECKPOINT_BATCHES_PER_SUPERBATCH)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cycle_metadata_rejects_missing_mislabeled_and_conflicting_schedules() {
+        let root = std::env::temp_dir().join(format!("wsd-meta-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let c = GlobalCycle { steps: 12, peak: 0.001, warmup: 0.25, div: 10., final_div: 100.,
+            wsd: Some(WsdPhases::new(12, 0.25, 0.5)) };
+        check_cycle_metadata(&root, None).unwrap();
+        std::fs::write(root.join("bulletou-settings.json"), r#"{"lr_schedule":"wsd"}"#).unwrap();
+        assert!(check_cycle_metadata(&root, None).is_err());
+        assert!(check_cycle_metadata(&root, Some(c)).is_err());
+        let bytes = serde_json::to_vec(&c).unwrap();
+        std::fs::write(root.join("one-cycle.json"), &bytes).unwrap();
+        assert!(check_cycle_metadata(&root, Some(c)).is_err());
+        std::fs::write(root.join("wsd.json"), &bytes).unwrap();
+        assert!(check_cycle_metadata(&root, Some(c)).is_err());
+        std::fs::remove_file(root.join("one-cycle.json")).unwrap();
+        check_cycle_metadata(&root, Some(c)).unwrap();
+        assert!(check_cycle_metadata(&root, Some(GlobalCycle { steps: 14, ..c })).is_err());
+        std::fs::remove_file(root.join("wsd.json")).unwrap();
+        std::fs::remove_file(root.join("bulletou-settings.json")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}
