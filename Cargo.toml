@@ -12,6 +12,7 @@ members = [
     "crates/bulletou_lib",
     "crates/bulletou_app",
     "crates/bulletou_sfnn_arch",
+    "crates/bulletou_sfnn_train",
     "crates/bulletou_sfnn_export",
     "crates/bulletou_sfnn_validation",
     "crates/bulletou_schedule",
