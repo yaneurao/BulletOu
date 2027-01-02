@@ -124,14 +124,14 @@ impl NerfArgs {
 // ----- nerf ---------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NerfLayerId {
+enum NerfLayerId {
     Fc0,
     Fc1,
     Fc2,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct NerfCandidate {
+struct NerfCandidate {
     pub offset: usize,
     pub layer: NerfLayerId,
 }
@@ -204,7 +204,7 @@ fn skip_leb128_block(bytes: &[u8], pos: usize, label: &str) -> Result<usize, Str
     Ok(payload_end)
 }
 
-pub fn sfnn_network_base_offset(bytes: &[u8]) -> Result<usize, String> {
+fn sfnn_network_base_offset(bytes: &[u8]) -> Result<usize, String> {
     if bytes.len() < 12 {
         return Err("input is too small to contain an NNUE header".to_string());
     }
@@ -229,7 +229,7 @@ pub fn sfnn_network_base_offset(bytes: &[u8]) -> Result<usize, String> {
     Ok(pos)
 }
 
-pub fn collect_sfnn_nerf_candidates(
+fn collect_sfnn_nerf_candidates(
     bytes: &[u8],
     arch: NnueArch,
     layerstack: LayerStackMode,
@@ -312,7 +312,7 @@ pub fn collect_sfnn_nerf_candidates(
     Ok((out, report))
 }
 
-pub fn collect_sfnn_l3b_offsets(bytes: &[u8], arch: NnueArch, layerstack: LayerStackMode) -> Result<Vec<usize>, String> {
+fn collect_sfnn_l3b_offsets(bytes: &[u8], arch: NnueArch, layerstack: LayerStackMode) -> Result<Vec<usize>, String> {
     let network_base = sfnn_network_base_offset(bytes)?;
     let (ft_size, hidden1, hidden2) = arch.dims();
     let l1_out = hidden1 + 1;
@@ -382,7 +382,7 @@ pub fn patch_sfnn_l3b_delta(
     Ok(bytes)
 }
 
-pub fn nerf_sfnn_bytes(mut bytes: Vec<u8>, args: &NerfArgs) -> Result<(Vec<u8>, NerfReport), String> {
+fn nerf_sfnn_bytes(mut bytes: Vec<u8>, args: &NerfArgs) -> Result<(Vec<u8>, NerfReport), String> {
     let layerstack = args.effective_layerstack();
     let (candidates, mut report) = collect_sfnn_nerf_candidates(&bytes, args.arch, layerstack, args.layers)?;
     if args.count > 0 && candidates.is_empty() {
@@ -468,4 +468,159 @@ pub fn run_nerf(args: &NerfArgs) -> Result<NerfReport, String> {
     std::fs::write(&args.output, nerfed).map_err(|e| format!("failed to write {}: {e}", args.output.display()))?;
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bulletou_layerstack::NnueArchFeature;
+    use bulletou_lib::game::outputs::ShogiSfnnProgressQ16Params;
+
+    fn empty_leb128_block() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(LEB128_MAGIC);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    fn fake_sfnn_nn_bin(arch: NnueArch, stacks: usize) -> Vec<u8> {
+        let (ft_size, hidden1, hidden2) = arch.dims();
+        let mut bytes = Vec::new();
+        let desc = b"test-sfnn";
+        bytes.extend_from_slice(&SFNN_NNUE_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&0x3C20_3B32u32.to_le_bytes());
+        bytes.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(desc);
+        bytes.extend_from_slice(&0x5F13_4AB8u32.to_le_bytes());
+        bytes.extend_from_slice(&empty_leb128_block());
+        bytes.extend_from_slice(&empty_leb128_block());
+
+        let l1_out = hidden1 + 1;
+        let fc0_pad_in = nnue_pad32(ft_size);
+        let fc1_real_in = hidden1 * 2;
+        let fc1_pad_in = nnue_pad32(fc1_real_in);
+        let fc2_pad_in = nnue_pad32(hidden2);
+        for _ in 0..stacks {
+            bytes.extend_from_slice(&0x6333_718Au32.to_le_bytes());
+            bytes.resize(bytes.len() + l1_out * 4, 0);
+            bytes.resize(bytes.len() + l1_out * fc0_pad_in, 0);
+            bytes.resize(bytes.len() + hidden2 * 4, 0);
+            bytes.resize(bytes.len() + hidden2 * fc1_pad_in, 0);
+            bytes.resize(bytes.len() + 4, 0);
+            bytes.resize(bytes.len() + fc2_pad_in, 0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn nerf_layer_set_parses_comma_list() {
+        let layers: NerfLayerSet = "fc2,fc1".parse().unwrap();
+        assert!(!layers.fc0);
+        assert!(layers.fc1);
+        assert!(layers.fc2);
+
+        let layers: NerfLayerSet = "all".parse().unwrap();
+        assert!(layers.fc0);
+        assert!(layers.fc1);
+        assert!(layers.fc2);
+
+        assert!("fc3".parse::<NerfLayerSet>().is_err());
+    }
+
+    #[test]
+    fn sfnn_nerf_collects_only_real_weight_bytes() {
+        let arch =
+            NnueArch::new(NnueArchFamily::Sfnn, NnueArchFeature::Halfka2, 32, 1, 4, Some(LayerStackMode::Kingrank3by3));
+        let bytes = fake_sfnn_nn_bin(arch, LayerStackMode::Kingrank3by3.num_stacks());
+        let (candidates, report) =
+            collect_sfnn_nerf_candidates(&bytes, arch, LayerStackMode::Kingrank3by3, "fc1,fc2".parse().unwrap())
+                .unwrap();
+
+        // fc1: 9 stacks * hidden2(4) * real input(hidden1*2 = 2)
+        // fc2: 9 stacks * hidden2(4)
+        assert_eq!(report.fc0_candidates, 0);
+        assert_eq!(report.fc1_candidates, 9 * 4 * 2);
+        assert_eq!(report.fc2_candidates, 9 * 4);
+        assert_eq!(candidates.len(), report.fc1_candidates + report.fc2_candidates);
+    }
+
+    #[test]
+    fn sfnn_l3b_patch_adds_delta_to_every_stack_without_resizing() {
+        let arch =
+            NnueArch::new(NnueArchFamily::Sfnn, NnueArchFeature::Halfka2, 32, 1, 4, Some(LayerStackMode::Kingrank3by3));
+        let layerstack = LayerStackMode::Kingrank3by3;
+        let mut bytes = fake_sfnn_nn_bin(arch, layerstack.num_stacks());
+        let offsets = collect_sfnn_l3b_offsets(&bytes, arch, layerstack).unwrap();
+        assert_eq!(offsets.len(), layerstack.num_stacks());
+        for (stack, &offset) in offsets.iter().enumerate() {
+            let value = 1000 + stack as i32;
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let patched = patch_sfnn_l3b_delta(bytes.clone(), arch, layerstack, 77).unwrap();
+        assert_eq!(patched.len(), bytes.len());
+        for (stack, &offset) in offsets.iter().enumerate() {
+            assert_eq!(read_i32_le(&patched, offset, "l3b").unwrap(), 1077 + stack as i32);
+        }
+    }
+
+    #[test]
+    fn sfnn_network_base_offset_has_no_embedded_progress() {
+        let arch =
+            NnueArch::new(NnueArchFamily::Sfnn, NnueArchFeature::Halfka2, 32, 1, 4, Some(LayerStackMode::Kingrank3by3));
+        let layerstack = LayerStackMode::Kingrank3by3;
+        let bytes = fake_sfnn_nn_bin(arch, layerstack.num_stacks());
+        let base = sfnn_network_base_offset(&bytes).unwrap();
+        assert_eq!(read_u32_le(&bytes, base, "network").unwrap(), NETWORK_HASH_SFNN);
+
+        let offsets = collect_sfnn_l3b_offsets(&bytes, arch, layerstack).unwrap();
+        assert_eq!(offsets.len(), layerstack.num_stacks());
+        assert!(offsets[0] > base);
+    }
+
+    #[test]
+    fn progress_sidecar_follows_postprocessed_nn_without_overwriting_other_classifier() {
+        let arch: NnueArch = "SFNN_halfka2_1024_8_64_progress8".parse().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "bulletou-progress-copy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let bytes = ShogiSfnnProgressQ16Params::zero().to_bin_bytes();
+        std::fs::write(root.join("progress.bin"), &bytes).unwrap();
+        let input = root.join("nn.bin");
+        let output = root.join("new").join("nn.bin");
+        copy_progress_sidecar_for_nn_bin(&input, &output, arch).unwrap();
+        assert_eq!(std::fs::read(output.with_file_name("progress.bin")).unwrap(), bytes);
+        copy_progress_sidecar_for_nn_bin(&input, &input, arch).unwrap();
+        std::fs::write(output.with_file_name("progress.bin"), b"other classifier").unwrap();
+        assert!(copy_progress_sidecar_for_nn_bin(&input, &output, arch).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sfnn_nerf_allows_repeated_weight_edits() {
+        let arch =
+            NnueArch::new(NnueArchFamily::Sfnn, NnueArchFeature::Halfka2, 32, 1, 4, Some(LayerStackMode::Kingrank3by3));
+        let input = fake_sfnn_nn_bin(arch, LayerStackMode::Kingrank3by3.num_stacks());
+        let args = NerfArgs {
+            input: PathBuf::from("in.nn"),
+            output: PathBuf::from("out.nn"),
+            arch,
+            layers: "fc2".parse().unwrap(),
+            count: 50,
+            seed: 123,
+        };
+        let (output, report) = nerf_sfnn_bytes(input.clone(), &args).unwrap();
+        assert_eq!(report.fc2_candidates, 9 * 4);
+        assert!(report.selected > report.fc2_candidates, "test should exercise repeated selection");
+        assert_eq!(report.selected, 50);
+        assert_eq!(report.changed, 50);
+        assert_eq!(report.saturated_noops, 0);
+
+        let diffs = input.iter().zip(output.iter()).filter(|(a, b)| a != b).count();
+        assert!(diffs <= report.fc2_candidates, "final differing bytes cannot exceed the candidate set");
+        assert!(diffs > 0, "at least one byte should differ after repeated edits");
+    }
 }
