@@ -1,3 +1,6 @@
+mod bucket_counts;
+pub use bucket_counts::SfnnBucketCounts;
+
 use bulletou_lib::value::yaneuraou_kppt::KppFormat;
 use clap::ValueEnum;
 use bulletou_lib::game::outputs::{ShogiSfnnHandBucketKind, ShogiSfnnKingBucketKind, ShogiSfnnLayerStackBucketKind, ShogiSfnnProgressBucketKind};
