@@ -169,3 +169,163 @@ pub fn dispatch_sfnn_teacher_batches(
     .map_err(|e| e.to_string())
 }
 
+
+use std::path::{Path, PathBuf};
+use clap::Parser;
+use serde::{Serialize, Deserialize};
+use bulletou_lib::sfnn2_cursor;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "bulletou sfnn2-reference",
+    about = "Run SFNNv20 reference steps with optional validation and reference checkpoint"
+)]
+pub struct ReferenceArgs {
+    #[arg(long)]
+    pub arch: String,
+    #[arg(long)]
+    pub teacher: String,
+    #[arg(long)]
+    pub progress_bin: PathBuf,
+    #[arg(long)]
+    pub steps: usize,
+    #[arg(long, default_value_t = 16)]
+    pub batch_size: usize,
+    #[arg(long, default_value_t = 0.001)]
+    pub lr: f32,
+    #[arg(long, default_value_t = 0)]
+    pub device: i32,
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Exclude teacher positions whose absolute score reaches this value; 0 disables filtering.
+    #[arg(long, default_value_t = 0)]
+    pub score_drop_abs: u16,
+    /// Independent validation score filter. Zero disables it.
+    #[arg(long, default_value_t = 0)]
+    pub validation_score_drop_abs: u16,
+    /// Fresh reference checkpoint path. Existing files are never overwritten.
+    #[arg(long)]
+    pub checkpoint_out: Option<PathBuf>,
+    /// Fresh nn.bin path; requires a checkpoint so state survives export errors.
+    #[arg(long, requires = "checkpoint_out")]
+    pub nn_bin_out: Option<PathBuf>,
+    /// Resume a checkpoint created by this reference command with matching input metadata.
+    #[arg(long)]
+    pub resume_from: Option<PathBuf>,
+    /// Fixed validation teacher, sampled sequentially from its beginning.
+    #[arg(long)]
+    pub test_teacher: Option<String>,
+    /// Maximum validation positions from the fixed prefix.
+    #[arg(long, default_value_t = 1024)]
+    pub test_positions: usize,
+    /// Validate every N optimizer steps, plus the final step; 0 means final only.
+    #[arg(long, default_value_t = 0)]
+    pub validation_every: u64,
+    /// Save a new reference checkpoint every N optimizer steps; 0 disables periodic saves.
+    #[arg(long, default_value_t = 0)]
+    pub checkpoint_every: u64,
+    /// Existing directory for periodic reference checkpoints.
+    #[arg(long)]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Report changes in a sample of active FT rows and dense weights.
+    #[arg(long)]
+    pub trace_updates: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub path: String,
+    pub size: u64,
+    pub modified_ns: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReferenceIdentity {
+    pub version: u32,
+    pub teacher: Vec<FileIdentity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parallel_group_sizes: Vec<usize>,
+    pub progress_size: u64,
+    pub progress_hash: u64,
+    pub batch_size: usize,
+    pub lr_bits: u32,
+    pub seed: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub score_drop_abs: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+}
+
+fn is_zero_u16(value: &u16) -> bool { *value == 0 }
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SavedCursor {
+    pub identity: ReferenceIdentity,
+    pub cursor: Vec<u8>,
+}
+
+// JSON encodes the cursor as decimal bytes. Reserve for three digits per
+// variable byte, even when the initial position would fit in a single digit.
+pub fn check_checkpoint_cursor_size(identity: &ReferenceIdentity) -> Result<(), String> {
+    let cursor = sfnn2_cursor::encode(bulletou_lib::value::TeacherDataloaderPos {
+        byte_offset: u64::MAX, plies: usize::MAX,
+    }).map_err(str::to_owned)?;
+    let probe = SavedCursor { identity: identity.clone(), cursor: cursor.to_vec() };
+    let bytes = serde_json::to_vec(&probe).map_err(|e| e.to_string())?.len();
+    if bytes > sfnn2_checkpoint::MAX_CURSOR {
+        return Err(format!("SFNNv20 teacher manifest for {} files requires up to {bytes} bytes, checkpoint limit is {} bytes",
+            identity.teacher.len(), sfnn2_checkpoint::MAX_CURSOR));
+    }
+    Ok(())
+}
+
+/// Teacher identity uses canonical path, file size, and modification time; it is not a content hash.
+pub fn input_identity(args: &ReferenceArgs) -> Result<ReferenceIdentity, String> {
+    let groups = bulletou_lib::teacher_path::teacher_groups(&args.teacher)?;
+    let parallel_group_sizes = if groups.len() > 1 { groups.iter().map(Vec::len).collect() } else { Vec::new() };
+    let paths: Vec<_> = groups.into_iter().flatten().collect();
+    let mut teacher = Vec::with_capacity(paths.len());
+    for path in paths {
+        let canonical = std::fs::canonicalize(&path).map_err(|e| format!("teacher {path}: {e}"))?;
+        let metadata = std::fs::metadata(&canonical).map_err(|e| format!("teacher {path}: {e}"))?;
+        let modified_ns = metadata
+            .modified()
+            .map_err(|e| format!("teacher timestamp {path}: {e}"))?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("teacher timestamp {path}: {e}"))?
+            .as_nanos();
+        teacher.push(FileIdentity {
+            path: canonical.to_string_lossy().into_owned(),
+            size: metadata.len(),
+            modified_ns,
+        });
+    }
+    let (progress_size, progress_hash) = progress_fingerprint(&args.progress_bin)?;
+    Ok(ReferenceIdentity {
+        version: 1,
+        teacher,
+        parallel_group_sizes,
+        progress_size,
+        progress_hash,
+        batch_size: args.batch_size,
+        lr_bits: args.lr.to_bits(),
+        seed: args.seed,
+        score_drop_abs: args.score_drop_abs,
+        // Keep the checkpoint identity spelling stable across the public arch rename.
+        arch: match ReferenceArch::parse(&args.arch)? {
+            ReferenceArch::Halfka => None,
+            arch => Some(arch.name().replacen("SFNNV20_", "SFNN2_", 1)),
+        },
+    })
+}
+
+pub fn progress_fingerprint(path: &Path) -> Result<(u64, u64), String> {
+    if path.as_os_str().is_empty() { return Ok((0, 0)); }
+    let bytes = std::fs::read(path).map_err(|e| format!("progress.bin {}: {e}", path.display()))?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in &bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok((bytes.len() as u64, hash))
+}
+
