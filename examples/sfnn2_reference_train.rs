@@ -1639,13 +1639,9 @@ fn update_sfnn2_checkpoint_metrics(
     Ok(())
 }
 
-fn score_is_included(score: i16, cap: u16) -> bool {
-    cap == 0 || score.unsigned_abs() < cap
-}
-
-fn filter_validation_scores(positions: &mut Vec<bulletou_lib::shogi::PackedSfenValue>, cap: u16) {
-    if cap != 0 { positions.retain(|p| score_is_included(p.score(), cap)); }
-}
+use bulletou_sfnn_validation::filter_validation_scores;
+#[cfg(test)]
+use bulletou_sfnn_validation::score_is_included;
 
 #[cfg(test)]
 use bulletou_sfnn_validation::{build_packed_validation_batch, reference_metrics};

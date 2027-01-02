@@ -525,3 +525,10 @@ pub fn validate_reference(
     reference_metrics(&float, &quantized, &scores, &outcomes, loss_config, collect_diagnostics)
 }
 
+pub fn score_is_included(score: i16, cap: u16) -> bool {
+    cap == 0 || score.unsigned_abs() < cap
+}
+
+pub fn filter_validation_scores(positions: &mut Vec<bulletou_lib::shogi::PackedSfenValue>, cap: u16) {
+    if cap != 0 { positions.retain(|p| score_is_included(p.score(), cap)); }
+}
