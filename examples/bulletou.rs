@@ -50,8 +50,6 @@ Usage:
 
 #![cfg_attr(not(feature = "cuda-cpp-backend"), allow(dead_code, unused_imports))]
 
-#[path = "bulletou/progress_train.rs"]
-mod progress_train;
 
 #[cfg(feature = "cuda-cpp-backend")]
 #[path = "bulletou/export_nn16.rs"]
@@ -113,7 +111,7 @@ use bulletou_lib::{
     },
 };
 use clap::{ArgAction, Parser, ValueEnum};
-use progress_train::{ProgressTrainArgs, run_progress_train};
+use bulletou_progress::{ProgressTrainArgs, run_progress_train};
 #[cfg(feature = "cuda-cpp-backend")]
 use rayon::prelude::*;
 

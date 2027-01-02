@@ -148,6 +148,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bulletou-progress"
+version = "0.1.0"
+dependencies = [
+ "bulletou_lib",
+ "clap 4.5.60",
+]
+
+[[package]]
 name = "bulletou_lib"
 version = "1.0.0"
 dependencies = [
@@ -156,6 +164,7 @@ dependencies = [
  "bullet-trainer",
  "bulletformat",
  "bulletou-cuda-cpp",
+ "bulletou-progress",
  "clap 4.5.60",
  "montyformat",
  "rayon",

@@ -10,6 +10,7 @@ edition = "2024"
 resolver = "2"
 members = [
     "crates/bulletou_lib",
+    "crates/bulletou_progress",
     "crates/compiler",
     "crates/cuda_cpp",
     "crates/gpu",
