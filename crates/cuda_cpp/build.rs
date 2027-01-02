@@ -51,5 +51,21 @@ fn main() {
     build.flag("-std=c++17");
     build.flag("-O3");
     build.flag("--use_fast_math");
+    // cc's generic flag probe invokes nvcc as its own host compiler on Windows.
+    // Query the actual compiler instead and retain compatibility with older toolkits.
+    println!("cargo:rerun-if-env-changed=BULLETOU_NVCC_SPLIT_COMPILE");
+    println!("cargo:rerun-if-env-changed=NVCC_PREPEND_FLAGS");
+    println!("cargo:rerun-if-env-changed=NVCC_APPEND_FLAGS");
+    let split = env::var("BULLETOU_NVCC_SPLIT_COMPILE").unwrap_or_else(|_| "0".to_string());
+    if split != "off" {
+        let threads = split.parse::<usize>().expect("BULLETOU_NVCC_SPLIT_COMPILE must be 'off' or a non-negative integer");
+        let mut probe = build.get_compiler().to_command();
+        let supports_split = probe.arg("--help").output().ok().is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("--split-compile <")
+        });
+        if supports_split {
+            build.flag(format!("--split-compile={threads}"));
+        }
+    }
     build.compile("bulletou_cuda_cpp_backend");
 }

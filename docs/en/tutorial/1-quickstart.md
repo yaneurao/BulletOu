@@ -35,6 +35,8 @@ Skip this if you already have a checkout.
 cargo build --release --features cuda-cpp-backend --example bulletou
 ```
 
+When supported by nvcc, CUDA optimization runs in parallel using the available CPU threads. Set `BULLETOU_NVCC_SPLIT_COMPILE` to a positive integer to limit the thread count, or `off` to disable it. An unset value or `0` selects automatic parallelism. Older nvcc versions fall back to the existing compilation mode.
+
 On Windows, the executable is:
 
 ```text

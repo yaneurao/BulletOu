@@ -35,6 +35,8 @@ cd BulletOu
 cargo build --release --features cuda-cpp-backend --example bulletou
 ```
 
+nvccが対応している場合、CUDAの最適化を利用可能なCPUスレッドで並列化します。環境変数 `BULLETOU_NVCC_SPLIT_COMPILE` に正の整数を設定すると使用スレッド数を制限でき、`off` で無効にできます。未設定または `0` は自動です。未対応のnvccでは従来どおりコンパイルします。
+
 Windows では、実行ファイルは次にできます。
 
 ```text
