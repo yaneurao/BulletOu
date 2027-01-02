@@ -229,6 +229,7 @@ dependencies = [
 name = "bulletou-sfnn-validation"
 version = "0.1.0"
 dependencies = [
+ "bulletou-cuda-cpp",
  "bulletou-layerstack",
  "bulletou-sfnn-arch",
  "bulletou_lib",
