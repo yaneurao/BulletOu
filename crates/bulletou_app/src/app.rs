@@ -15604,7 +15604,9 @@ where
 #[path = "../../../examples/bulletou/teacher_dispatch.rs"]
 mod teacher_dispatch;
 #[cfg(feature = "cuda-cpp-backend")]
-use teacher_dispatch::{dispatch_sfnn_teacher_batches, dispatch_nnue_teacher_batch, dispatch_kppt_teacher_batch};
+use teacher_dispatch::{dispatch_nnue_teacher_batch, dispatch_kppt_teacher_batch};
+#[cfg(feature = "cuda-cpp-backend")]
+use bulletou_sfnn_train::dispatch_sfnn_teacher_batches;
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn bucket_stats_percentile(values: &[usize], pct: f64) -> usize {

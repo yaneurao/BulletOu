@@ -96,3 +96,76 @@ pub fn make_sfnn2_packed_runner(
     Ok(runner)
 }
 
+
+use bulletou_lib::game::inputs::{ShogiHalfKaHm1, ShogiHalfKaHm2, ShogiHalfKaHm2Cyf, ShogiHalfKaHm2CyfOptions, ShogiHalfKa2, ShogiKa2};
+use bulletou_sfnn_arch::CudaCppSfnnFeatureKind;
+
+// Compile the loader once per input type. Only the callback once per batch
+// is dynamically dispatched; feature extraction stays statically dispatched.
+pub fn dispatch_sfnn_teacher_batches(
+    feature_kind: CudaCppSfnnFeatureKind,
+    config: &bulletou_lib::value::SfnnTeacherBatchConfig<'_>,
+    batch_count: usize,
+    single_epoch: bool,
+    visitor: &mut dyn FnMut(bulletou_lib::value::SfnnTeacherBatch) -> Result<(), String>,
+) -> Result<usize, String> {
+    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_packed as for_each_sfnn_teacher_fast_batch;
+    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_single_epoch;
+
+    match (feature_kind, single_epoch) {
+        (CudaCppSfnnFeatureKind::CyfFull { symdedup }, false) => for_each_sfnn_teacher_fast_batch(
+            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::CyfVariant(a), false) => for_each_sfnn_teacher_fast_batch(
+            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::CyfFull { symdedup }, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::CyfVariant(a), true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, false) =>
+            for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed, true) =>
+            for_each_sfnn_teacher_fast_batch_single_epoch(ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, batch_count, visitor),
+        (CudaCppSfnnFeatureKind::Halfka1hm, false) => {
+            for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm1, feature_kind.input_label(), config, batch_count, visitor)
+        }
+        (CudaCppSfnnFeatureKind::Halfka2hm, false) => {
+            for_each_sfnn_teacher_fast_batch(ShogiHalfKaHm2, feature_kind.input_label(), config, batch_count, visitor)
+        }
+        (CudaCppSfnnFeatureKind::Halfka2, false) => {
+            for_each_sfnn_teacher_fast_batch(ShogiHalfKa2, feature_kind.input_label(), config, batch_count, visitor)
+        }
+        (CudaCppSfnnFeatureKind::Ka2, false) => {
+            for_each_sfnn_teacher_fast_batch(ShogiKa2, feature_kind.input_label(), config, batch_count, visitor)
+        }
+        (CudaCppSfnnFeatureKind::Halfka1hm, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            ShogiHalfKaHm1,
+            feature_kind.input_label(),
+            config,
+            batch_count,
+            visitor,
+        ),
+        (CudaCppSfnnFeatureKind::Halfka2hm, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            ShogiHalfKaHm2,
+            feature_kind.input_label(),
+            config,
+            batch_count,
+            visitor,
+        ),
+        (CudaCppSfnnFeatureKind::Halfka2, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            ShogiHalfKa2,
+            feature_kind.input_label(),
+            config,
+            batch_count,
+            visitor,
+        ),
+        (CudaCppSfnnFeatureKind::Ka2, true) => for_each_sfnn_teacher_fast_batch_single_epoch(
+            ShogiKa2,
+            feature_kind.input_label(),
+            config,
+            batch_count,
+            visitor,
+        ),
+    }
+    .map_err(|e| e.to_string())
+}
+
