@@ -6,105 +6,13 @@ use bulletou_cuda_cpp::{
 use bulletou_lib::{sfnn2_cursor, sfnn2_file, sfnn2_init, value::SfnnTeacherBatchConfig};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 use bulletou_lib::sfnn2_file::CYF_ARCH;
+#[cfg(test)]
 const OLD_CYF_ARCH: &str = "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_EK_1024_16_32_PROGRESS8";
 const CHECKPOINT_BATCHES_PER_SUPERBATCH: &str = "sfnn2-batches-per-superbatch.txt";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReferenceArch {
-    CyfFull(FullThreatArch),
-    Halfka,
-    HalfkaK5,
-    HalfkaK5Ft1536,
-    HalfkaK5Ft2048,
-    HalfkaK5Ft2304,
-    HalfkaK8,
-    HalfkaK8Ft1536,
-    HalfkaK8Ft2048,
-    HalfkaK8Ft2304,
-    HalfkaK8Hand4,
-    Cyf,
-    Halfka1536,
-    Halfka2048,
-    Halfka2304,
-    Cyf1536,
-    Cyf2048,
-    Cyf2304,
-    Cyf1536H64K4,
-}
-impl ReferenceArch {
-    fn parse(s: &str) -> Result<Self, String> {
-        let upper = s.to_ascii_uppercase();
-        let canonical = if let Some(suffix) = upper.strip_prefix("SFNN2_") {
-            format!("SFNNV20_{suffix}")
-        } else { upper };
-        if let Some(profile) = FullThreatArch::parse(&canonical) {
-            return Ok(Self::CyfFull(profile));
-        }
-        if canonical == OLD_CYF_ARCH {
-            Err(format!("use the explicit CYF_EK spelling: {CYF_ARCH}"))
-        } else {
-            for arch in [Self::Halfka,Self::HalfkaK5,Self::HalfkaK5Ft1536,Self::HalfkaK5Ft2048,Self::HalfkaK5Ft2304,Self::HalfkaK8,Self::HalfkaK8Ft1536,Self::HalfkaK8Ft2048,Self::HalfkaK8Ft2304,Self::HalfkaK8Hand4,Self::Halfka1536,Self::Halfka2048,Self::Halfka2304,
-                Self::Cyf,Self::Cyf1536,Self::Cyf2048,Self::Cyf2304,Self::Cyf1536H64K4] {
-                if canonical.eq_ignore_ascii_case(&arch.name()) { return Ok(arch); }
-            }
-            Err(format!("unsupported SFNNv20 reference arch: {s}"))
-        }
-    }
-    fn width(self) -> usize {
-        match self { Self::CyfFull(profile) => profile.width, Self::Halfka | Self::HalfkaK5 | Self::HalfkaK8 | Self::HalfkaK8Hand4 | Self::Cyf => 1024, Self::Halfka1536 | Self::HalfkaK5Ft1536 | Self::HalfkaK8Ft1536 | Self::Cyf1536 | Self::Cyf1536H64K4 => 1536,
-            Self::Halfka2048 | Self::HalfkaK5Ft2048 | Self::HalfkaK8Ft2048 | Self::Cyf2048 => 2048, Self::Halfka2304 | Self::HalfkaK5Ft2304 | Self::HalfkaK8Ft2304 | Self::Cyf2304 => 2304 }
-    }
-    fn is_k5(self) -> bool { matches!(self, Self::HalfkaK5 | Self::HalfkaK5Ft1536 | Self::HalfkaK5Ft2048 | Self::HalfkaK5Ft2304) }
-    fn is_k8(self) -> bool { matches!(self, Self::HalfkaK8 | Self::HalfkaK8Ft1536 | Self::HalfkaK8Ft2048 | Self::HalfkaK8Ft2304) }
-    fn king_stack(self) -> Option<&'static str> {
-        match self {
-            Self::Cyf1536H64K4 => Some("k4k4"),
-            Self::CyfFull(profile) => profile.king,
-            _ => None,
-        }
-    }
-    fn ek_rows(self) -> usize { if self.is_cyf() && !matches!(self, Self::CyfFull(_)) { 1296 } else { 0 } }
-    fn is_cyf(self) -> bool { matches!(self, Self::CyfFull(_) | Self::Cyf | Self::Cyf1536 | Self::Cyf2048 | Self::Cyf2304 | Self::Cyf1536H64K4) }
-    fn h2(self) -> usize { if self.king_stack().is_some() { 64 } else { 32 } }
-    fn name(self) -> String {
-        if let Self::CyfFull(profile) = self { return profile.cli_name().to_ascii_uppercase(); }
-        if self.king_stack().is_some() { "SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_1536_16_64_K4K4".into() }
-        else if self == Self::HalfkaK8Hand4 { "SFNNV20_HALFKAHM2_1024_16_32_K8K8_PROGRESS8_HAND4".into() }
-        else if self.is_cyf() { format!("SFNNV20_HALFKAHM2_CYF_THREATFULL_NEE_CYF_EK_{}_16_32_PROGRESS8",self.width()) }
-        else { format!("SFNNV20_HALFKAHM2_{}_16_32_{}_PROGRESS8",self.width(),if self.is_k8() { "K8K8" } else if self.is_k5() { "K5K5" } else { "K3K3" }) }
-    }
-    fn feature(self) -> CudaCppSfnnFeatureKind {
-        if let Self::CyfFull(profile) = self {
-            CudaCppSfnnFeatureKind::CyfFull { symdedup: profile.symdedup }
-        } else if self.is_cyf() { CudaCppSfnnFeatureKind::Halfka2hmCyf } else { CudaCppSfnnFeatureKind::Halfka2hm }
-    }
-    fn rows(self) -> usize {
-        self.feature().base_input_size()
-    }
-    fn hand_king(self) -> Option<(usize, usize)> {
-        let Self::CyfFull(profile) = self else { return None };
-        profile.hand?;
-        let spec = self.layerstack().ok()?;
-        Some((spec.factorizer_king_axis_dim(),spec.factorizer_hand_axis_dim()))
-    }
-    fn pair_axes(self) -> Result<usize, String> {
-        if let Some((k,h)) = self.hand_king() {
-            return bulletou_cuda_cpp::sfnn2_dense::hand_king_axes(k,h)
-                .ok_or_else(|| "invalid SFNNv20 hand and king axes".into());
-        }
-        bulletou_cuda_cpp::sfnn2_dense::pair_axes(self.stacks()).ok_or_else(|| "invalid SFNNv20 pair axes".into())
-    }
-    fn stacks(self) -> usize {
-        self.layerstack().expect("validated SFNNv20 layer stack").num_stacks()
-    }
-    fn layerstack(self) -> Result<LayerStackMode, String> {
-        if let Self::CyfFull(FullThreatArch { king: Some(k), hand: Some(h), .. }) = self {
-            return parse_sfnn_layerstack_spec(&format!("{h}_{k}"), "SFNNv20");
-        }
-        parse_sfnn_layerstack_spec(if let Some(king) = self.king_stack() { king } else if self == Self::HalfkaK8Hand4 { "hand4_k8k8_progress8" } else if self.is_cyf() { "progress8" } else if self.is_k8() { "k8k8_progress8" } else if self.is_k5() { "k5k5_progress8" } else { "k3k3_progress8" }, "SFNNv20")
-    }
-}
+use bulletou_sfnn_arch::ReferenceArch;
 
 #[derive(Parser, Debug, Clone)]
 #[command(

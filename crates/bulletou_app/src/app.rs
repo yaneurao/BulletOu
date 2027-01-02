@@ -13598,110 +13598,13 @@ fn validate_cuda_cpp_nnue_owned_weights(
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CudaCppSfnnFeatureKind {
-    Halfka1hm,
-    Halfka2hm,
-    Halfka2hmCyf,
-    Halfka2hmCyfMixed,
-    CyfVariant(NnueArch),
-    CyfFull { symdedup: bool },
-    Halfka2,
-    Ka2,
-}
-
+use bulletou_sfnn_arch::CudaCppSfnnFeatureKind;
 #[cfg(feature = "cuda-cpp-backend")]
-impl CudaCppSfnnFeatureKind {
-    fn options(a: NnueArch) -> ShogiHalfKaHm2CyfOptions {
-        ShogiHalfKaHm2CyfOptions::new(a.cyf_flags & 1 != 0, a.cyf_flags & 2 != 0, a.cyf_flags & 4 != 0)
-    }
-    fn train_label(self) -> &'static str {
-        match self {
-            Self::Halfka1hm => "SFNN_HALFKA1HM",
-            Self::Halfka2hm => "SFNN_HALFKA2HM",
-            Self::Halfka2hmCyf => "SFNN_HALFKA2HM_CYF_FT8",
-            Self::Halfka2hmCyfMixed => "SFNN_HALFKA2HM_CYF_MIXED",
-            Self::CyfVariant(_) | Self::CyfFull { .. } => "SFNN_HALFKA2HM_CYF",
-            Self::Halfka2 => "SFNN_HALFKA2",
-            Self::Ka2 => "SFNN_KA2",
-        }
-    }
-
-    fn source_label(self) -> &'static str {
-        match self {
-            Self::Halfka1hm => "HalfKA_hm1",
-            Self::Halfka2hm => "HalfKA_hm2",
-            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => "HalfKA_hm2 CYF ThreatFull NEE EK",
-            Self::CyfVariant(_) | Self::CyfFull { .. } => "HalfKA_hm2 CYF",
-            Self::Halfka2 => "HalfKA2",
-            Self::Ka2 => "KA2",
-        }
-    }
-
-    fn input_label(self) -> &'static str {
-        match self {
-            Self::Halfka1hm => "halfkahm1",
-            Self::Halfka2hm => "halfkahm2",
-            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => "halfkahm2_cyf",
-            Self::CyfFull { symdedup: true } => "halfkahm2_cyf_threat_symdedup",
-            Self::CyfFull { symdedup: false } => "halfkahm2_cyf_threat",
-            Self::CyfVariant(a) => match a.cyf_flags {
-                0 => "halfkahm2_cyf_base", 1 => "halfkahm2_cyf_threat", 3 => "halfkahm2_cyf_threat_nee",
-                4 => "halfkahm2_cyf_ek", 5 => "halfkahm2_cyf_threat_ek", 7 => "halfkahm2_cyf",
-                _ => unreachable!("invalid CYF flags"),
-            },
-            Self::Halfka2 => "halfka2",
-            Self::Ka2 => "ka2",
-        }
-    }
-
-    fn feature_set(self) -> NnueFeatureSet {
-        match self {
-            Self::Halfka1hm => NnueFeatureSet::HalfKaHm1,
-            Self::Halfka2hm => NnueFeatureSet::HalfKaHm2,
-            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) | Self::CyfFull { .. } => NnueFeatureSet::HalfKaHm2,
-            Self::Halfka2 => NnueFeatureSet::HalfKa2,
-            Self::Ka2 => NnueFeatureSet::Ka2,
-        }
-    }
-
-    fn base_input_size(self) -> usize {
-        match self {
-            Self::Halfka1hm => ShogiHalfKaHm1.num_inputs(),
-            Self::Halfka2hm => ShogiHalfKaHm2.num_inputs(),
-            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => ShogiHalfKaHm2Cyf.num_inputs(),
-            Self::CyfFull { symdedup } => ShogiHalfKaHm2CyfOptions::full_threat(symdedup).input_size(),
-            Self::CyfVariant(a) => Self::options(a).input_size(),
-            Self::Halfka2 => ShogiHalfKa2.num_inputs(),
-            Self::Ka2 => ShogiKa2.num_inputs(),
-        }
-    }
-
-    fn virtual_rows(self) -> usize {
-        match self {
-            Self::Halfka2 | Self::Halfka2hm | Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed | Self::CyfVariant(_) | Self::CyfFull { .. } => bulletou_lib::game::inputs::PIECE_INPUTS,
-            Self::Halfka1hm | Self::Ka2 => 0,
-        }
-    }
-
-    fn training_input_size(self) -> usize {
-        self.base_input_size() + self.virtual_rows()
-    }
-
+trait SfnnInputSizeForArgs { fn input_size_for_args(self, args: &Args) -> usize; }
+#[cfg(feature = "cuda-cpp-backend")]
+impl SfnnInputSizeForArgs for CudaCppSfnnFeatureKind {
     fn input_size_for_args(self, args: &Args) -> usize {
         if !args.ft_factorizer { self.base_input_size() } else { self.training_input_size() }
-    }
-
-    fn max_active(self) -> usize {
-        match self {
-            Self::Halfka1hm => ShogiHalfKaHm1.max_active(),
-            Self::Halfka2hm => ShogiHalfKaHm2.max_active(),
-            Self::Halfka2hmCyf | Self::Halfka2hmCyfMixed => ShogiHalfKaHm2Cyf.max_active(),
-            Self::CyfFull { symdedup } => ShogiHalfKaHm2CyfOptions::full_threat(symdedup).active_bound(),
-            Self::CyfVariant(a) => Self::options(a).active_bound(),
-            Self::Halfka2 => ShogiHalfKa2.max_active(),
-            Self::Ka2 => ShogiKa2.max_active(),
-        }
     }
 }
 
