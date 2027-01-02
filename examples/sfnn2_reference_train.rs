@@ -1865,55 +1865,7 @@ fn filter_validation_scores(positions: &mut Vec<bulletou_lib::shogi::PackedSfenV
     if cap != 0 { positions.retain(|p| score_is_included(p.score(), cap)); }
 }
 
-fn build_packed_validation_batch(
-    feature: CudaCppSfnnFeatureKind, layerstack: LayerStackMode,
-    positions: &[bulletou_lib::shogi::PackedSfenValue],
-    progress: Option<&ShogiSfnnProgressQ16Params>, limit: usize,
-) -> Result<bulletou_lib::value::FastBatchHost, String> {
-    use bulletou_lib::value::{FastBatchHost, FastBatchLayout};
-    let options = match feature {
-        CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed =>
-            ShogiHalfKaHm2CyfOptions::new(true, true, true),
-        CudaCppSfnnFeatureKind::CyfFull { symdedup } => ShogiHalfKaHm2CyfOptions::full_threat(symdedup),
-        CudaCppSfnnFeatureKind::CyfVariant(a) => CudaCppSfnnFeatureKind::options(a),
-        _ => return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress),
-    };
-    if positions.is_empty() || limit == 0 { return Err("invalid packed validation batch size".into()); }
-    let max_active = limit.min(feature.max_active());
-    let sparse_len = positions.len().checked_mul(max_active).ok_or("validation sparse batch length overflow")?;
-    let mut stm = vec![-1; sparse_len];
-    let mut nstm = vec![-1; sparse_len];
-    let mut buckets = vec![0; positions.len()];
-    let (largest, overflow, invalid) = positions.par_iter()
-        .zip(stm.par_chunks_mut(max_active))
-        .zip(nstm.par_chunks_mut(max_active))
-        .zip(buckets.par_iter_mut())
-        .map(|(((pos, first), second), bucket)| {
-            let board = pos.decode();
-            let (a, b) = options.fill(&board, first, second);
-            if a > max_active || b > max_active { return (0, true, false); }
-            let invalid = first[..a].iter().chain(&second[..b])
-                .any(|&v| v < 0 || v as usize >= feature.base_input_size());
-            *bucket = layerstack.bucket_kind().bucket_from_board_with_progress_params(&board, progress) as i32;
-            (a.max(b), false, invalid)
-        })
-        .reduce(|| (0, false, false), |a, b| (a.0.max(b.0), a.1 || b.1, a.2 || b.2));
-    if overflow { return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress); }
-    if invalid { return Err("packed validation feature index exceeded input size".into()); }
-    let compact_active = largest.max(1);
-    if compact_active < max_active {
-        for i in 1..positions.len() {
-            stm.copy_within(i * max_active..i * max_active + compact_active, i * compact_active);
-            nstm.copy_within(i * max_active..i * max_active + compact_active, i * compact_active);
-        }
-        stm.truncate(positions.len() * compact_active);
-        nstm.truncate(positions.len() * compact_active);
-    }
-    let batch = FastBatchHost { layout: FastBatchLayout { batch_size: positions.len(), max_active: compact_active, output_size: 1, hand_count_dim: 0 },
-        stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None };
-    batch.validate()?;
-    Ok(batch)
-}
+use bulletou_sfnn_validation::build_packed_validation_batch;
 
 fn reference_validation_batch(runner: &sfnn2_runner::Runner, feature: CudaCppSfnnFeatureKind,
     layerstack: LayerStackMode, positions: &[bulletou_lib::shogi::PackedSfenValue],

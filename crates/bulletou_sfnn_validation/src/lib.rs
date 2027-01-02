@@ -155,3 +155,198 @@ pub fn reference_metrics(
     })
 }
 
+
+use bulletou_lib::game::inputs::{ShogiHalfKaHm1, ShogiHalfKaHm2, ShogiHalfKaHm2Cyf, ShogiHalfKaHm2CyfOptions, ShogiHalfKa2, ShogiKa2, SparseInputType};
+use bulletou_lib::game::outputs::ShogiSfnnProgressQ16Params;
+use bulletou_layerstack::LayerStackMode;
+use bulletou_sfnn_arch::CudaCppSfnnFeatureKind;
+
+pub fn fill_sparse_validation_features<I>(
+    input: I,
+    label: &'static str,
+    pos: &bulletou_lib::shogi::PackedSfenValue,
+    stm: &mut [i32],
+    nstm: &mut [i32],
+) -> Result<(usize, usize), String>
+where
+    I: SparseInputType<RequiredDataType = bulletou_lib::shogi::PackedSfenValue>,
+{
+    let mut stm_count = 0usize;
+    let mut nstm_count = 0usize;
+    let mut error = None;
+    input.map_features_split(pos, |stm_opt, nstm_opt| {
+        if error.is_some() {
+            return;
+        }
+        if let Some(feature) = stm_opt {
+            if stm_count >= stm.len() {
+                error = Some(format!("{} STM active feature count exceeded max_active {}", label, stm.len()));
+                return;
+            }
+            stm[stm_count] = feature as i32;
+            stm_count += 1;
+        }
+        if let Some(feature) = nstm_opt {
+            if nstm_count >= nstm.len() {
+                error = Some(format!("{} NSTM active feature count exceeded max_active {}", label, nstm.len()));
+                return;
+            }
+            nstm[nstm_count] = feature as i32;
+            nstm_count += 1;
+        }
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok((stm_count, nstm_count))
+}
+
+pub fn build_sfnn_validation_fast_batch(
+    feature_kind: CudaCppSfnnFeatureKind,
+    layerstack: LayerStackMode,
+    positions: &[bulletou_lib::shogi::PackedSfenValue],
+    progress_params: Option<&ShogiSfnnProgressQ16Params>,
+) -> Result<bulletou_lib::value::FastBatchHost, String> {
+    use bulletou_lib::value::{FastBatchHost, FastBatchLayout};
+
+    let batch_size = positions.len();
+    if batch_size == 0 {
+        return Err(format!("{} SFNN validation batch must not be empty", feature_kind.source_label()));
+    }
+    let max_active = feature_kind.max_active();
+    let input_size = feature_kind.base_input_size();
+    let sparse_len = batch_size
+        .checked_mul(max_active)
+        .ok_or_else(|| format!("{} SFNN validation sparse batch length overflow", feature_kind.source_label()))?;
+    let mut stm = vec![-1_i32; sparse_len];
+    let mut nstm = vec![-1_i32; sparse_len];
+    let mut buckets = vec![0_i32; batch_size];
+    for (sample, pos) in positions.iter().enumerate() {
+        let sparse_offset = sample * max_active;
+        let (stm_count, nstm_count) = match feature_kind {
+            CudaCppSfnnFeatureKind::CyfFull { symdedup } => fill_sparse_validation_features(
+                ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.source_label(), pos,
+                &mut stm[sparse_offset..sparse_offset + max_active], &mut nstm[sparse_offset..sparse_offset + max_active])?,
+            CudaCppSfnnFeatureKind::CyfVariant(a) => fill_sparse_validation_features(
+                CudaCppSfnnFeatureKind::options(a), feature_kind.source_label(), pos,
+                &mut stm[sparse_offset..sparse_offset + max_active], &mut nstm[sparse_offset..sparse_offset + max_active])?,
+            CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => fill_sparse_validation_features(
+                ShogiHalfKaHm2Cyf, feature_kind.source_label(), pos,
+                &mut stm[sparse_offset..sparse_offset + max_active],
+                &mut nstm[sparse_offset..sparse_offset + max_active],
+            )?,
+            CudaCppSfnnFeatureKind::Halfka1hm => fill_sparse_validation_features(
+                ShogiHalfKaHm1,
+                feature_kind.source_label(),
+                pos,
+                &mut stm[sparse_offset..sparse_offset + max_active],
+                &mut nstm[sparse_offset..sparse_offset + max_active],
+            )?,
+            CudaCppSfnnFeatureKind::Halfka2hm => fill_sparse_validation_features(
+                ShogiHalfKaHm2,
+                feature_kind.source_label(),
+                pos,
+                &mut stm[sparse_offset..sparse_offset + max_active],
+                &mut nstm[sparse_offset..sparse_offset + max_active],
+            )?,
+            CudaCppSfnnFeatureKind::Halfka2 => fill_sparse_validation_features(
+                ShogiHalfKa2,
+                feature_kind.source_label(),
+                pos,
+                &mut stm[sparse_offset..sparse_offset + max_active],
+                &mut nstm[sparse_offset..sparse_offset + max_active],
+            )?,
+            CudaCppSfnnFeatureKind::Ka2 => fill_sparse_validation_features(
+                ShogiKa2,
+                feature_kind.source_label(),
+                pos,
+                &mut stm[sparse_offset..sparse_offset + max_active],
+                &mut nstm[sparse_offset..sparse_offset + max_active],
+            )?,
+        };
+        for &idx in &stm[sparse_offset..sparse_offset + stm_count] {
+            if idx < 0 || idx as usize >= input_size {
+                return Err(format!(
+                    "{} STM feature index {idx} exceeded input size {input_size}",
+                    feature_kind.source_label()
+                ));
+            }
+        }
+        for &idx in &nstm[sparse_offset..sparse_offset + nstm_count] {
+            if idx < 0 || idx as usize >= input_size {
+                return Err(format!(
+                    "{} NSTM feature index {idx} exceeded input size {input_size}",
+                    feature_kind.source_label()
+                ));
+            }
+        }
+        let board = pos.decode();
+        buckets[sample] =
+            layerstack.bucket_kind().bucket_from_board_with_progress_params(&board, progress_params) as i32;
+    }
+
+    let batch = FastBatchHost {
+        layout: FastBatchLayout { batch_size, max_active, output_size: 1, hand_count_dim: 0 },
+        stm,
+        nstm,
+        buckets,
+        targets: vec![0.0; batch_size],
+        weights: vec![1.0; batch_size],
+        hand_count: None,
+        progress: None,
+    };
+    batch.validate()?;
+    Ok(batch)
+}
+
+
+pub fn build_packed_validation_batch(
+    feature: CudaCppSfnnFeatureKind, layerstack: LayerStackMode,
+    positions: &[bulletou_lib::shogi::PackedSfenValue],
+    progress: Option<&ShogiSfnnProgressQ16Params>, limit: usize,
+) -> Result<bulletou_lib::value::FastBatchHost, String> {
+    use bulletou_lib::value::{FastBatchHost, FastBatchLayout};
+    let options = match feature {
+        CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed =>
+            ShogiHalfKaHm2CyfOptions::new(true, true, true),
+        CudaCppSfnnFeatureKind::CyfFull { symdedup } => ShogiHalfKaHm2CyfOptions::full_threat(symdedup),
+        CudaCppSfnnFeatureKind::CyfVariant(a) => CudaCppSfnnFeatureKind::options(a),
+        _ => return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress),
+    };
+    if positions.is_empty() || limit == 0 { return Err("invalid packed validation batch size".into()); }
+    let max_active = limit.min(feature.max_active());
+    let sparse_len = positions.len().checked_mul(max_active).ok_or("validation sparse batch length overflow")?;
+    let mut stm = vec![-1; sparse_len];
+    let mut nstm = vec![-1; sparse_len];
+    let mut buckets = vec![0; positions.len()];
+    let (largest, overflow, invalid) = positions.par_iter()
+        .zip(stm.par_chunks_mut(max_active))
+        .zip(nstm.par_chunks_mut(max_active))
+        .zip(buckets.par_iter_mut())
+        .map(|(((pos, first), second), bucket)| {
+            let board = pos.decode();
+            let (a, b) = options.fill(&board, first, second);
+            if a > max_active || b > max_active { return (0, true, false); }
+            let invalid = first[..a].iter().chain(&second[..b])
+                .any(|&v| v < 0 || v as usize >= feature.base_input_size());
+            *bucket = layerstack.bucket_kind().bucket_from_board_with_progress_params(&board, progress) as i32;
+            (a.max(b), false, invalid)
+        })
+        .reduce(|| (0, false, false), |a, b| (a.0.max(b.0), a.1 || b.1, a.2 || b.2));
+    if overflow { return build_sfnn_validation_fast_batch(feature, layerstack, positions, progress); }
+    if invalid { return Err("packed validation feature index exceeded input size".into()); }
+    let compact_active = largest.max(1);
+    if compact_active < max_active {
+        for i in 1..positions.len() {
+            stm.copy_within(i * max_active..i * max_active + compact_active, i * compact_active);
+            nstm.copy_within(i * max_active..i * max_active + compact_active, i * compact_active);
+        }
+        stm.truncate(positions.len() * compact_active);
+        nstm.truncate(positions.len() * compact_active);
+    }
+    let batch = FastBatchHost { layout: FastBatchLayout { batch_size: positions.len(), max_active: compact_active, output_size: 1, hand_count_dim: 0 },
+        stm, nstm, buckets, targets: vec![0.0; positions.len()], weights: vec![1.0; positions.len()], hand_count: None, progress: None };
+    batch.validate()?;
+    Ok(batch)
+}
+

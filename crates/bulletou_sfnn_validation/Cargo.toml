@@ -6,5 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bulletou-sfnn-arch = { path = "../bulletou_sfnn_arch" }
+bulletou-layerstack = { path = "../bulletou_layerstack" }
 bulletou_lib = { path = "../bulletou_lib" }
 rayon = "1.10"
