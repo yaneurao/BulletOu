@@ -26302,11 +26302,6 @@ fn cuda_cpp_should_schedule_quantized_validation(args: &Args) -> bool {
         )
 }
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn next_superbatch_rate_boundary(first_superbatch: usize, rate: usize) -> usize {
-    let rate = rate.max(1);
-    first_superbatch.div_ceil(rate).saturating_mul(rate)
-}
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn cuda_cpp_train_timing(
@@ -26838,71 +26833,18 @@ fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
         let lr_step_positions = effective_lr_step_positions(args, batches_per_superbatch);
         let lr_period = (superbatches as u64).checked_mul(batches_per_superbatch as u64)
             .and_then(|n| n.checked_mul(batch_size as u64)).ok_or("epoch LR period overflow")?;
-        let mut first_superbatch = if epoch == start_epoch { first_epoch_start_superbatch } else { 1 };
-        while first_superbatch <= superbatches {
-            let save_boundary = save_period_sbs.map(|rate| next_superbatch_rate_boundary(first_superbatch, rate));
-            let validation_boundary = if let Some(rate) = validation_period_sbs {
-                next_superbatch_rate_boundary(first_superbatch, rate)
-            } else {
-                usize::MAX
-            };
-            let quantized_validation_boundary = if args.quantized_validation_rate.is_some_and(|rate| rate > 0) {
-                quantized_validation_period_sbs
-                    .map(|rate| next_superbatch_rate_boundary(first_superbatch, rate))
-                    .unwrap_or(usize::MAX)
-            } else {
-                usize::MAX
-            };
-            let last_superbatch = save_boundary
-                .unwrap_or(usize::MAX)
-                .min(validation_boundary)
-                .min(quantized_validation_boundary)
-                .min(superbatches);
-            let save_checkpoint =
-                save_boundary == Some(last_superbatch) || (last_superbatch == superbatches && save_epoch_end);
-            let run_validation = validation_enabled
-                && ((validation_epoch_end_only && last_superbatch == superbatches)
-                    || (!validation_epoch_end_only && (last_superbatch == validation_boundary || save_checkpoint)));
-            let run_quantized_validation = quantized_validation_enabled
-                && ((quantized_validation_epoch_end_only && last_superbatch == superbatches)
-                    || (!quantized_validation_epoch_end_only
-                        && (save_checkpoint || last_superbatch == quantized_validation_boundary)));
-            let superbatch_count = last_superbatch - first_superbatch + 1;
-            let steps = superbatch_count.checked_mul(batches_per_superbatch).ok_or_else(|| {
-                format!("cuda-cpp chunk step overflow at epoch={epoch}, superbatch={last_superbatch}")
-            })?;
-            let chunk_start_step = (first_superbatch - 1).checked_mul(batches_per_superbatch).ok_or("epoch step overflow")?;
-            cumulative_steps = cumulative_steps.checked_add(steps).ok_or_else(|| {
-                format!("cuda-cpp cumulative step overflow at epoch={epoch}, superbatch={last_superbatch}")
-            })?;
-            // The update uses the LR at the first batch of its accumulated group.
-            let chunk_end_step = chunk_start_step.checked_add(steps).ok_or("epoch step overflow")?
-                .saturating_sub(args.batches_per_update.max(1));
-            let (lr_start, lr_end) = if let Some(cycle) = cycle {
-                let prior = (prior_positions / batch_size) as u64;
-                (cycle.lr(prior + (cumulative_steps - steps) as u64),
-                 cycle.lr(prior + (cumulative_steps - 1) as u64))
-            } else {
-                let lr = |step| cuda_cpp_epoch_lr(args, epoch, step, batch_size, lr_period,
-                    lr_step_gamma, lr_step_positions, batches_per_superbatch);
-                (lr(chunk_start_step), lr(chunk_end_step))
-            };
-            chunks.push(CudaCppScheduleChunk {
-                epoch,
-                lr_step_gamma,
-                superbatch: last_superbatch,
-                batches_per_superbatch,
-                batches_per_update: args.batches_per_update,
-                steps,
-                cumulative_steps,
-                save_checkpoint,
-                run_validation,
-                run_quantized_validation,
-                lr_start,
-                lr_end,
-            });
-            first_superbatch = last_superbatch + 1;
-        }
+        let first_superbatch = if epoch == start_epoch { first_epoch_start_superbatch } else { 1 };
+        let chunk_settings = bulletou_schedule::EpochChunkSettings {
+            epoch, first_superbatch, superbatches, batches_per_superbatch,
+            batches_per_update: args.batches_per_update, save_period_sbs, validation_enabled,
+            validation_period_sbs, validation_epoch_end_only, quantized_validation_enabled,
+            quantized_validation_period_sbs, quantized_validation_epoch_end_only,
+            quantized_rate_explicit: args.quantized_validation_rate.is_some_and(|rate| rate > 0),
+            save_epoch_end, lr_step_gamma, batch_size, prior_positions, cycle,
+        };
+        let epoch_lr = |step| cuda_cpp_epoch_lr(args, epoch, step, batch_size, lr_period,
+            lr_step_gamma, lr_step_positions, batches_per_superbatch);
+        bulletou_schedule::append_epoch_chunks(&mut chunks, &mut cumulative_steps, &chunk_settings, &epoch_lr)?;
     }
     let total_steps = chunks.iter().map(|chunk| chunk.steps).sum();
     let batches_per_superbatch = chunks.first().map(|c| c.batches_per_superbatch).unwrap_or(batches_per_superbatch);

@@ -99,9 +99,166 @@ impl CudaCppScheduleProgress {
     }
 }
 
+fn next_superbatch_rate_boundary(first_superbatch: usize, rate: usize) -> usize {
+    let rate = rate.max(1);
+    first_superbatch.div_ceil(rate).saturating_mul(rate)
+}
+
+/// One epoch's save, validation and learning-rate settings.
+#[derive(Clone, Copy, Debug)]
+pub struct EpochChunkSettings {
+    pub epoch: usize,
+    pub first_superbatch: usize,
+    pub superbatches: usize,
+    pub batches_per_superbatch: usize,
+    pub batches_per_update: usize,
+    pub save_period_sbs: Option<usize>,
+    pub validation_enabled: bool,
+    pub validation_period_sbs: Option<usize>,
+    pub validation_epoch_end_only: bool,
+    pub quantized_validation_enabled: bool,
+    pub quantized_validation_period_sbs: Option<usize>,
+    pub quantized_validation_epoch_end_only: bool,
+    pub quantized_rate_explicit: bool,
+    pub save_epoch_end: bool,
+    pub lr_step_gamma: f32,
+    pub batch_size: usize,
+    pub prior_positions: usize,
+    pub cycle: Option<crate::GlobalCycle>,
+}
+
+/// Append the save/validation chunks for an epoch, preserving cumulative steps.
+pub fn append_epoch_chunks(
+    chunks: &mut Vec<CudaCppScheduleChunk>, cumulative: &mut usize,
+    settings: &EpochChunkSettings, epoch_lr: &dyn Fn(usize) -> f32,
+) -> Result<(), String> {
+    let EpochChunkSettings { epoch, first_superbatch, superbatches, batches_per_superbatch,
+        batches_per_update, save_period_sbs, validation_enabled, validation_period_sbs,
+        validation_epoch_end_only, quantized_validation_enabled, quantized_validation_period_sbs,
+        quantized_validation_epoch_end_only, quantized_rate_explicit, save_epoch_end,
+        lr_step_gamma, batch_size, prior_positions, cycle } = *settings;
+    let mut first_superbatch = first_superbatch;
+    let mut cumulative_steps = *cumulative;
+    while first_superbatch <= superbatches {
+        let save_boundary = save_period_sbs.map(|rate| next_superbatch_rate_boundary(first_superbatch, rate));
+        let validation_boundary = if let Some(rate) = validation_period_sbs {
+            next_superbatch_rate_boundary(first_superbatch, rate)
+        } else {
+            usize::MAX
+        };
+        let quantized_validation_boundary = if quantized_rate_explicit {
+            quantized_validation_period_sbs
+                .map(|rate| next_superbatch_rate_boundary(first_superbatch, rate))
+                .unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let last_superbatch = save_boundary
+            .unwrap_or(usize::MAX)
+            .min(validation_boundary)
+            .min(quantized_validation_boundary)
+            .min(superbatches);
+        let save_checkpoint =
+            save_boundary == Some(last_superbatch) || (last_superbatch == superbatches && save_epoch_end);
+        let run_validation = validation_enabled
+            && ((validation_epoch_end_only && last_superbatch == superbatches)
+                || (!validation_epoch_end_only && (last_superbatch == validation_boundary || save_checkpoint)));
+        let run_quantized_validation = quantized_validation_enabled
+            && ((quantized_validation_epoch_end_only && last_superbatch == superbatches)
+                || (!quantized_validation_epoch_end_only
+                    && (save_checkpoint || last_superbatch == quantized_validation_boundary)));
+        let superbatch_count = last_superbatch - first_superbatch + 1;
+        let steps = superbatch_count.checked_mul(batches_per_superbatch).ok_or_else(|| {
+            format!("cuda-cpp chunk step overflow at epoch={epoch}, superbatch={last_superbatch}")
+        })?;
+        let chunk_start_step = (first_superbatch - 1).checked_mul(batches_per_superbatch).ok_or("epoch step overflow")?;
+        cumulative_steps = cumulative_steps.checked_add(steps).ok_or_else(|| {
+            format!("cuda-cpp cumulative step overflow at epoch={epoch}, superbatch={last_superbatch}")
+        })?;
+        // The update uses the LR at the first batch of its accumulated group.
+        let chunk_end_step = chunk_start_step.checked_add(steps).ok_or("epoch step overflow")?
+            .saturating_sub(batches_per_update.max(1));
+        let (lr_start, lr_end) = if let Some(cycle) = cycle {
+            let prior = (prior_positions / batch_size) as u64;
+            (cycle.lr(prior + (cumulative_steps - steps) as u64),
+             cycle.lr(prior + (cumulative_steps - 1) as u64))
+        } else {
+            (epoch_lr(chunk_start_step), epoch_lr(chunk_end_step))
+        };
+        chunks.push(CudaCppScheduleChunk {
+            epoch,
+            lr_step_gamma,
+            superbatch: last_superbatch,
+            batches_per_superbatch,
+            batches_per_update: batches_per_update,
+            steps,
+            cumulative_steps,
+            save_checkpoint,
+            run_validation,
+            run_quantized_validation,
+            lr_start,
+            lr_end,
+        });
+        first_superbatch = last_superbatch + 1;
+    }
+    *cumulative = cumulative_steps;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_boundaries_preserve_save_validation_and_cumulative_steps() {
+        let settings = EpochChunkSettings {
+            epoch: 2, first_superbatch: 1, superbatches: 6, batches_per_superbatch: 2,
+            batches_per_update: 1, save_period_sbs: Some(3), validation_enabled: true,
+            validation_period_sbs: Some(2), validation_epoch_end_only: false,
+            quantized_validation_enabled: true, quantized_validation_period_sbs: Some(4),
+            quantized_validation_epoch_end_only: false, quantized_rate_explicit: true,
+            save_epoch_end: true, lr_step_gamma: 0.9, batch_size: 64, prior_positions: 0, cycle: None,
+        };
+        let mut chunks = Vec::new();
+        let mut cumulative = 4;
+        append_epoch_chunks(&mut chunks, &mut cumulative, &settings, &|step| 1.0 / (step + 1) as f32).unwrap();
+        assert_eq!(cumulative, 16);
+        assert_eq!(chunks.iter().map(|c| c.superbatch).collect::<Vec<_>>(), vec![2, 3, 4, 6]);
+        assert_eq!(chunks.iter().map(|c| c.cumulative_steps).collect::<Vec<_>>(), vec![8, 10, 12, 16]);
+        assert_eq!(chunks.iter().map(|c| c.save_checkpoint).collect::<Vec<_>>(), vec![false, true, false, true]);
+        assert_eq!(chunks.iter().map(|c| c.run_validation).collect::<Vec<_>>(), vec![true, true, true, true]);
+        assert_eq!(chunks.iter().map(|c| c.run_quantized_validation).collect::<Vec<_>>(), vec![false, true, true, true]);
+        assert_eq!((chunks[0].lr_start, chunks[0].lr_end), (1.0, 0.25));
+        assert_eq!((chunks[3].lr_start, chunks[3].lr_end), (1.0 / 9.0, 1.0 / 12.0));
+        let mut empty = Vec::new();
+        let mut prior = 4;
+        append_epoch_chunks(&mut empty, &mut prior, &EpochChunkSettings { first_superbatch: 7, ..settings }, &|_| 0.0).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(prior, 4);
+    }
+
+    #[test]
+    fn chunk_cycle_uses_global_updates_and_never_calls_epoch_lr() {
+        let cycle = crate::GlobalCycle { steps: 100, peak: 0.001, warmup: 0.1, div: 10.0, final_div: 100.0, wsd: None };
+        let settings = EpochChunkSettings {
+            epoch: 2, first_superbatch: 1, superbatches: 3, batches_per_superbatch: 2,
+            batches_per_update: 1, save_period_sbs: Some(2), validation_enabled: false,
+            validation_period_sbs: None, validation_epoch_end_only: false,
+            quantized_validation_enabled: false, quantized_validation_period_sbs: None,
+            quantized_validation_epoch_end_only: false, quantized_rate_explicit: false,
+            save_epoch_end: true, lr_step_gamma: 1.0, batch_size: 64, prior_positions: 128, cycle: Some(cycle),
+        };
+        let mut chunks = Vec::new();
+        let mut cumulative = 4;
+        append_epoch_chunks(&mut chunks, &mut cumulative, &settings, &|_| panic!("cycle must not use epoch LR")).unwrap();
+        assert_eq!(cumulative, 10);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!((chunks[0].lr_start, chunks[0].lr_end), (cycle.lr(6), cycle.lr(9)));
+        assert_eq!((chunks[1].lr_start, chunks[1].lr_end), (cycle.lr(10), cycle.lr(11)));
+        let mut overflow_chunks = Vec::new();
+        let mut near_max = usize::MAX;
+        assert!(append_epoch_chunks(&mut overflow_chunks, &mut near_max, &settings, &|_| 0.0).is_err());
+    }
 
     #[test]
     fn progress_tracks_chunk_and_epoch_boundaries() {

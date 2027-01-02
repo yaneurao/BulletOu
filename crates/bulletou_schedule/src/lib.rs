@@ -1,7 +1,7 @@
 //! One Cycle and warmup-stable-decay learning-rate schedules.
 
 mod run_schedule;
-pub use run_schedule::{CudaCppScheduleChunk, CudaCppRunSchedule, CudaCppScheduleProgress};
+pub use run_schedule::{CudaCppScheduleChunk, CudaCppRunSchedule, CudaCppScheduleProgress, EpochChunkSettings, append_epoch_chunks};
 
 #[derive(Debug, Copy, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GlobalCycle {
