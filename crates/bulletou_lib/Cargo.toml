@@ -29,6 +29,7 @@ threat-profile-same-class = []
 threat-profile-same-class-major-pawn = []
 
 [dev-dependencies]
+bulletou-config = { path = "../bulletou_config" }
 bulletou-progress = { path = "../bulletou_progress" }
 clap = { workspace = true }
 serde = { version = "1", features = ["derive"] }

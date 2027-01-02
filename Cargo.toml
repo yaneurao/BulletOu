@@ -11,6 +11,7 @@ resolver = "2"
 members = [
     "crates/bulletou_lib",
     "crates/bulletou_progress",
+    "crates/bulletou_config",
     "crates/compiler",
     "crates/cuda_cpp",
     "crates/gpu",

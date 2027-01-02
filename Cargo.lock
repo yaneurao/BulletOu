@@ -141,6 +141,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d171953264e8dc3aa62757255e602e507fdd358a94e3cdacb9e481ff3a1c6b0"
 
 [[package]]
+name = "bulletou-config"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "bulletou-cuda-cpp"
 version = "0.1.0"
 dependencies = [
@@ -163,6 +170,7 @@ dependencies = [
  "bullet-gpu",
  "bullet-trainer",
  "bulletformat",
+ "bulletou-config",
  "bulletou-cuda-cpp",
  "bulletou-progress",
  "clap 4.5.60",
