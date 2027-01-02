@@ -151,3 +151,24 @@ pub fn export_packed_nn_bin(path: &Path, state: &bulletou_cuda_cpp::sfnn2_packed
     Ok(())
 }
 
+/// Project effective FT weights on a detached export copy. The factorizer is
+/// applied only to piece rows; virtual rows and the live model are unchanged.
+pub fn clip_export_ft(ft: &mut [f32], physical: usize, virtual_rows: usize, width: usize, factorized_rows: usize) -> Result<(), String> {
+    let rows = physical.checked_add(virtual_rows).ok_or("FT export shape overflow")?;
+    if virtual_rows == 0 || width == 0 || factorized_rows > physical || rows.checked_mul(width) != Some(ft.len()) {
+        return Err("invalid FT export shape".into());
+    }
+    let limit = 127.0 / 256.0;
+    for row in 0..physical {
+        for col in 0..width {
+            let i = row * width + col;
+            let shared = if row < factorized_rows { ft[(physical + row % virtual_rows) * width + col] } else { 0.0 };
+            let effective = ft[i] + shared;
+            if !effective.is_finite() || !shared.is_finite() {
+                return Err("non-finite FT export weight".into());
+            }
+            ft[i] = effective.clamp(-limit, limit) - shared;
+        }
+    }
+    Ok(())
+}
