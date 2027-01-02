@@ -42,10 +42,23 @@ mod tests {
         let err = dispatch_sfnn_teacher_batches(CudaCppSfnnFeatureKind::Halfka2hm, &config, 1, false,
             &mut |_| Err("test callback error".to_string())).unwrap_err();
         assert!(err.contains("test callback error"));
-        let args = Args::try_parse_from(["bulletou", "--teacher", path_str]).unwrap();
+        let mut args = Args::try_parse_from(["bulletou", "--teacher", path_str]).unwrap();
+        args.buffer_mb = 3;
+        args.teacher_shuffle_seed = 17;
+        args.score_drop_abs = 200;
         let options = CudaCppNnueTeacherOptions { batch_size: 2, batch_index: 0,
             dataloader_resume_pos: None, loader_threads: 1, teacher_threads: 1,
             queue_depth: 1, teacher_shuffle_buffer_batches: 0 };
+        let mapped = teacher_batch_config(&args, options);
+        assert_eq!(mapped.teacher, args.teacher);
+        assert_eq!((mapped.batch_size, mapped.batch_index, mapped.dataloader_resume_pos),
+            (options.batch_size, options.batch_index, options.dataloader_resume_pos));
+        assert_eq!((mapped.buffer_mb, mapped.loader_threads, mapped.threads, mapped.queue_depth),
+            (args.buffer_mb, options.loader_threads, options.teacher_threads, options.queue_depth));
+        assert_eq!((mapped.lambda, mapped.scale, mapped.win_rate_model, mapped.wrm_target),
+            (args.lambda, effective_scale(&args), effective_win_rate_model(&args), effective_wrm_target_params(&args)));
+        assert_eq!((mapped.score_drop_abs, mapped.teacher_shuffle_buffer_batches, mapped.teacher_shuffle_seed, mapped.profile_prepare),
+            (Some(args.score_drop_abs), options.teacher_shuffle_buffer_batches, args.teacher_shuffle_seed, args.cuda_cpp_profile_teacher_prepare));
         for kind in [CudaCppNnueFeatureKind::Halfkp, CudaCppNnueFeatureKind::Kp,
                      CudaCppNnueFeatureKind::Ka2, CudaCppNnueFeatureKind::Halfkpe9,
                      CudaCppNnueFeatureKind::Halfkpvm] {
@@ -75,239 +88,41 @@ mod tests {
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-pub(super) fn dispatch_nnue_teacher_batch(
-    args: &Args,
-    feature_kind: CudaCppNnueFeatureKind,
-    options: CudaCppNnueTeacherOptions,
-    batch_count: usize,
-    visitor: &mut dyn FnMut(CudaCppNnueTeacherBatch) -> Result<(), String>,
-) -> Result<usize, String> {
-    match feature_kind {
-        CudaCppNnueFeatureKind::Halfkp => {
-            use bulletou_lib::value::{HalfkpTeacherBatchConfig, for_each_halfkp_teacher_fast_batch};
-            let config = HalfkpTeacherBatchConfig {
-                teacher: &args.teacher,
-                batch_size: options.batch_size,
-                batch_index: options.batch_index,
-                dataloader_resume_pos: options.dataloader_resume_pos,
-                buffer_mb: args.buffer_mb,
-                loader_threads: options.loader_threads,
-                threads: options.teacher_threads,
-                queue_depth: options.queue_depth,
-                lambda: args.lambda,
-                scale: effective_scale(args),
-                win_rate_model: effective_win_rate_model(args),
-                wrm_target: effective_wrm_target_params(args),
-                ft_factorize: false,
-                score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
-                teacher_shuffle_buffer_batches: options.teacher_shuffle_buffer_batches,
-                teacher_shuffle_seed: args.teacher_shuffle_seed,
-                profile_prepare: args.cuda_cpp_profile_teacher_prepare,
-            };
-            for_each_halfkp_teacher_fast_batch(&config, batch_count, |teacher_batch| {
-                visitor(CudaCppNnueTeacherBatch {
-                    batch: teacher_batch.batch,
-                    source: teacher_batch.source,
-                    dataloader_pos: teacher_batch.dataloader_pos,
-                })
-            })
-            .map_err(|e| e.to_string())
-        }
-        CudaCppNnueFeatureKind::Kp => {
-            use bulletou_lib::value::{KpTeacherBatchConfig, for_each_kp_teacher_fast_batch};
-            let config = KpTeacherBatchConfig {
-                teacher: &args.teacher,
-                batch_size: options.batch_size,
-                batch_index: options.batch_index,
-                dataloader_resume_pos: options.dataloader_resume_pos,
-                buffer_mb: args.buffer_mb,
-                loader_threads: options.loader_threads,
-                threads: options.teacher_threads,
-                queue_depth: options.queue_depth,
-                lambda: args.lambda,
-                scale: effective_scale(args),
-                win_rate_model: effective_win_rate_model(args),
-                wrm_target: effective_wrm_target_params(args),
-                score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
-                teacher_shuffle_buffer_batches: options.teacher_shuffle_buffer_batches,
-                teacher_shuffle_seed: args.teacher_shuffle_seed,
-                profile_prepare: args.cuda_cpp_profile_teacher_prepare,
-            };
-            for_each_kp_teacher_fast_batch(&config, batch_count, |teacher_batch| {
-                visitor(CudaCppNnueTeacherBatch {
-                    batch: teacher_batch.batch,
-                    source: teacher_batch.source,
-                    dataloader_pos: teacher_batch.dataloader_pos,
-                })
-            })
-            .map_err(|e| e.to_string())
-        }
-        CudaCppNnueFeatureKind::Ka2 => {
-            use bulletou_lib::value::{KpptTeacherBatchConfig, for_each_kppt_teacher_fast_batch};
-            let config = KpptTeacherBatchConfig {
-                teacher: &args.teacher,
-                batch_size: options.batch_size,
-                batch_index: options.batch_index,
-                dataloader_resume_pos: options.dataloader_resume_pos,
-                buffer_mb: args.buffer_mb,
-                loader_threads: options.loader_threads,
-                threads: options.teacher_threads,
-                queue_depth: options.queue_depth,
-                lambda: args.lambda,
-                scale: effective_scale(args),
-                win_rate_model: effective_win_rate_model(args),
-                wrm_target: effective_wrm_target_params(args),
-                score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
-                teacher_shuffle_buffer_batches: options.teacher_shuffle_buffer_batches,
-                teacher_shuffle_seed: args.teacher_shuffle_seed,
-                profile_prepare: args.cuda_cpp_profile_teacher_prepare,
-            };
-            for_each_kppt_teacher_fast_batch(
-                ShogiKa2,
-                feature_kind.input_label(),
-                &config,
-                batch_count,
-                |teacher_batch| {
-                    visitor(CudaCppNnueTeacherBatch {
-                        batch: teacher_batch.batch,
-                        source: teacher_batch.source,
-                        dataloader_pos: teacher_batch.dataloader_pos,
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())
-        }
-        CudaCppNnueFeatureKind::Halfkpe9 => {
-            use bulletou_lib::value::{KpptTeacherBatchConfig, for_each_kppt_teacher_fast_batch};
-            let config = KpptTeacherBatchConfig {
-                teacher: &args.teacher,
-                batch_size: options.batch_size,
-                batch_index: options.batch_index,
-                dataloader_resume_pos: options.dataloader_resume_pos,
-                buffer_mb: args.buffer_mb,
-                loader_threads: options.loader_threads,
-                threads: options.teacher_threads,
-                queue_depth: options.queue_depth,
-                lambda: args.lambda,
-                scale: effective_scale(args),
-                win_rate_model: effective_win_rate_model(args),
-                wrm_target: effective_wrm_target_params(args),
-                score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
-                teacher_shuffle_buffer_batches: options.teacher_shuffle_buffer_batches,
-                teacher_shuffle_seed: args.teacher_shuffle_seed,
-                profile_prepare: args.cuda_cpp_profile_teacher_prepare,
-            };
-            for_each_kppt_teacher_fast_batch(
-                ShogiHalfKpe9,
-                feature_kind.input_label(),
-                &config,
-                batch_count,
-                |teacher_batch| {
-                    visitor(CudaCppNnueTeacherBatch {
-                        batch: teacher_batch.batch,
-                        source: teacher_batch.source,
-                        dataloader_pos: teacher_batch.dataloader_pos,
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())
-        }
-        CudaCppNnueFeatureKind::Halfkpvm => {
-            use bulletou_lib::value::{KpptTeacherBatchConfig, for_each_kppt_teacher_fast_batch};
-            let config = KpptTeacherBatchConfig {
-                teacher: &args.teacher,
-                batch_size: options.batch_size,
-                batch_index: options.batch_index,
-                dataloader_resume_pos: options.dataloader_resume_pos,
-                buffer_mb: args.buffer_mb,
-                loader_threads: options.loader_threads,
-                threads: options.teacher_threads,
-                queue_depth: options.queue_depth,
-                lambda: args.lambda,
-                scale: effective_scale(args),
-                win_rate_model: effective_win_rate_model(args),
-                wrm_target: effective_wrm_target_params(args),
-                score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
-                teacher_shuffle_buffer_batches: options.teacher_shuffle_buffer_batches,
-                teacher_shuffle_seed: args.teacher_shuffle_seed,
-                profile_prepare: args.cuda_cpp_profile_teacher_prepare,
-            };
-            for_each_kppt_teacher_fast_batch(
-                ShogiHalfKPvm,
-                feature_kind.input_label(),
-                &config,
-                batch_count,
-                |teacher_batch| {
-                    visitor(CudaCppNnueTeacherBatch {
-                        batch: teacher_batch.batch,
-                        source: teacher_batch.source,
-                        dataloader_pos: teacher_batch.dataloader_pos,
-                    })
-                },
-            )
-            .map_err(|e| e.to_string())
-        }
+fn teacher_batch_config<'a>(args: &'a Args, options: CudaCppNnueTeacherOptions) -> bulletou_lib::value::KpptTeacherBatchConfig<'a> {
+    bulletou_lib::value::KpptTeacherBatchConfig {
+        teacher: &args.teacher, batch_size: options.batch_size, batch_index: options.batch_index,
+        dataloader_resume_pos: options.dataloader_resume_pos, buffer_mb: args.buffer_mb,
+        loader_threads: options.loader_threads, threads: options.teacher_threads, queue_depth: options.queue_depth,
+        lambda: args.lambda, scale: effective_scale(args), win_rate_model: effective_win_rate_model(args),
+        wrm_target: effective_wrm_target_params(args), score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
+        teacher_shuffle_buffer_batches: options.teacher_shuffle_buffer_batches, teacher_shuffle_seed: args.teacher_shuffle_seed,
+        profile_prepare: args.cuda_cpp_profile_teacher_prepare,
     }
 }
 
+#[cfg(feature = "cuda-cpp-backend")]
+pub(super) fn dispatch_nnue_teacher_batch(
+    args: &Args, feature_kind: CudaCppNnueFeatureKind, options: CudaCppNnueTeacherOptions, batch_count: usize,
+    visitor: &mut dyn FnMut(CudaCppNnueTeacherBatch) -> Result<(), String>,
+) -> Result<usize, String> {
+    use bulletou_teacher::NnueFeature as F;
+    let feature = match feature_kind {
+        CudaCppNnueFeatureKind::Halfkp => F::Halfkp, CudaCppNnueFeatureKind::Kp => F::Kp,
+        CudaCppNnueFeatureKind::Ka2 => F::Ka2, CudaCppNnueFeatureKind::Halfkpe9 => F::Halfkpe9,
+        CudaCppNnueFeatureKind::Halfkpvm => F::Halfkpvm,
+    };
+    bulletou_teacher::dispatch_nnue_teacher_batch(&teacher_batch_config(args, options), feature,
+        feature_kind.input_label(), batch_count, visitor)
+}
 
 #[cfg(feature = "cuda-cpp-backend")]
 pub(super) fn dispatch_kppt_teacher_batch(
-    args: &Args,
-    component: CudaCppKpptComponent,
-    options: CudaCppNnueTeacherOptions,
-    batch_count: usize,
+    args: &Args, component: CudaCppKpptComponent, options: CudaCppNnueTeacherOptions, batch_count: usize,
     visitor: &mut dyn FnMut(CudaCppKpptTeacherBatch) -> Result<(), String>,
 ) -> Result<usize, String> {
-    use bulletou_lib::value::{KpptTeacherBatchConfig, for_each_kppt_teacher_fast_batch};
-
-    let config = KpptTeacherBatchConfig {
-        teacher: &args.teacher,
-        batch_size: options.batch_size,
-        batch_index: options.batch_index,
-        dataloader_resume_pos: options.dataloader_resume_pos,
-        buffer_mb: args.buffer_mb,
-        loader_threads: options.loader_threads,
-        threads: options.teacher_threads,
-        queue_depth: options.queue_depth,
-        lambda: args.lambda,
-        scale: effective_scale(args),
-        win_rate_model: effective_win_rate_model(args),
-        wrm_target: effective_wrm_target_params(args),
-        score_drop_abs: (args.score_drop_abs > 0).then_some(args.score_drop_abs),
-        teacher_shuffle_buffer_batches: options.teacher_shuffle_buffer_batches,
-        teacher_shuffle_seed: args.teacher_shuffle_seed,
-        profile_prepare: args.cuda_cpp_profile_teacher_prepare,
-    };
-
-    match component {
-        CudaCppKpptComponent::Kk => {
-            for_each_kppt_teacher_fast_batch(ShogiKk, component.input_label(), &config, batch_count, |teacher_batch| {
-                visitor(CudaCppKpptTeacherBatch {
-                    batch: teacher_batch.batch,
-                    source: teacher_batch.source,
-                    dataloader_pos: teacher_batch.dataloader_pos,
-                })
-            })
-        }
-        CudaCppKpptComponent::Kkp => {
-            for_each_kppt_teacher_fast_batch(ShogiKkp, component.input_label(), &config, batch_count, |teacher_batch| {
-                visitor(CudaCppKpptTeacherBatch {
-                    batch: teacher_batch.batch,
-                    source: teacher_batch.source,
-                    dataloader_pos: teacher_batch.dataloader_pos,
-                })
-            })
-        }
-        CudaCppKpptComponent::Kpp => {
-            for_each_kppt_teacher_fast_batch(ShogiKpp, component.input_label(), &config, batch_count, |teacher_batch| {
-                visitor(CudaCppKpptTeacherBatch {
-                    batch: teacher_batch.batch,
-                    source: teacher_batch.source,
-                    dataloader_pos: teacher_batch.dataloader_pos,
-                })
-            })
-        }
-    }
-    .map_err(|e| e.to_string())
+    use bulletou_teacher::KpptComponent as C;
+    let feature = match component { CudaCppKpptComponent::Kk => C::Kk,
+        CudaCppKpptComponent::Kkp => C::Kkp, CudaCppKpptComponent::Kpp => C::Kpp };
+    bulletou_teacher::dispatch_kppt_teacher_batch(&teacher_batch_config(args, options), feature,
+        component.input_label(), batch_count, visitor)
 }

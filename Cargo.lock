@@ -155,6 +155,7 @@ dependencies = [
  "bulletou-sfnn-export",
  "bulletou-sfnn-train",
  "bulletou-sfnn-validation",
+ "bulletou-teacher",
  "bulletou_lib",
  "clap 4.5.60",
  "rayon",
@@ -255,6 +256,13 @@ dependencies = [
  "bulletou-sfnn-arch",
  "bulletou_lib",
  "rayon",
+]
+
+[[package]]
+name = "bulletou-teacher"
+version = "0.1.0"
+dependencies = [
+ "bulletou_lib",
 ]
 
 [[package]]

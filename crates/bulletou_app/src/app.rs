@@ -13530,11 +13530,7 @@ impl SfnnInputSizeForArgs for CudaCppSfnnFeatureKind {
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-struct CudaCppNnueTeacherBatch {
-    batch: bulletou_lib::value::FastBatchHost,
-    source: String,
-    dataloader_pos: Option<bulletou_lib::value::TeacherDataloaderPos>,
-}
+type CudaCppNnueTeacherBatch = bulletou_teacher::TeacherBatch;
 
 #[cfg(feature = "cuda-cpp-backend")]
 #[derive(Clone, Copy)]
@@ -13631,11 +13627,7 @@ impl CudaCppKpptComponent {
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
-struct CudaCppKpptTeacherBatch {
-    batch: bulletou_lib::value::FastBatchHost,
-    source: String,
-    dataloader_pos: Option<bulletou_lib::value::TeacherDataloaderPos>,
-}
+type CudaCppKpptTeacherBatch = bulletou_teacher::TeacherBatch;
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn for_each_cuda_cpp_kppt_teacher_batch<F>(

@@ -6,11 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-cuda-cpp-backend = ["dep:bulletou-cuda-cpp", "dep:bulletou-sfnn-arch", "dep:bulletou-sfnn-train", "dep:bulletou-sfnn-export", "dep:bulletou-sfnn-validation", "bulletou_lib/cuda-cpp-backend"]
+cuda-cpp-backend = ["dep:bulletou-teacher", "dep:bulletou-cuda-cpp", "dep:bulletou-sfnn-arch", "dep:bulletou-sfnn-train", "dep:bulletou-sfnn-export", "dep:bulletou-sfnn-validation", "bulletou_lib/cuda-cpp-backend"]
 threat-profile-same-class = ["bulletou_lib/threat-profile-same-class"]
 threat-profile-same-class-major-pawn = ["bulletou_lib/threat-profile-same-class-major-pawn"]
 
 [dependencies]
+bulletou-teacher = { path = "../bulletou_teacher", optional = true }
 bulletou-io = { path = "../bulletou_io" }
 bulletou-checkpoint = { path = "../bulletou_checkpoint" }
 bulletou-sfnn-train = { path = "../bulletou_sfnn_train", optional = true }
