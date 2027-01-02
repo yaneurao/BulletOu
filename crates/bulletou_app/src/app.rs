@@ -128,6 +128,8 @@ use rayon::prelude::*;
 use bulletou_layerstack::EvalType;
 #[cfg(feature = "cuda-cpp-backend")]
 use bulletou_layerstack::SfnnBucketCounts;
+#[cfg(feature = "cuda-cpp-backend")]
+use bulletou_layerstack::{bucket_stats_percentile, bucket_stats_mean, bucket_stats_stddev, bucket_count_percentile, bucket_count_mean, bucket_count_stddev, add_sfnn_bucket_counts_from_positions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[clap(rename_all = "kebab-case")]
@@ -15494,41 +15496,8 @@ use teacher_dispatch::{dispatch_nnue_teacher_batch, dispatch_kppt_teacher_batch}
 #[cfg(feature = "cuda-cpp-backend")]
 use bulletou_sfnn_train::dispatch_sfnn_teacher_batches;
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn bucket_stats_percentile(values: &[usize], pct: f64) -> usize {
-    if values.is_empty() {
-        return 0;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn bucket_stats_mean(values: &[usize]) -> f64 {
-    if values.is_empty() {
-        0.0
-    } else {
-        values.iter().map(|&value| value as f64).sum::<f64>() / values.len() as f64
-    }
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn bucket_stats_stddev(values: &[usize], mean: f64) -> f64 {
-    if values.len() <= 1 {
-        return 0.0;
-    }
-    let variance = values
-        .iter()
-        .map(|&value| {
-            let diff = value as f64 - mean;
-            diff * diff
-        })
-        .sum::<f64>()
-        / values.len() as f64;
-    variance.sqrt()
-}
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn sfnn_progress_bucket_count_summary(
@@ -15584,41 +15553,8 @@ fn sfnn_progress_bucket_count_summary(
 
 
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn bucket_count_percentile(counts: &[u32], pct: f64) -> u32 {
-    if counts.is_empty() {
-        return 0;
-    }
-    let mut sorted = counts.to_vec();
-    sorted.sort_unstable();
-    let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn bucket_count_mean(counts: &[u32]) -> f64 {
-    if counts.is_empty() {
-        0.0
-    } else {
-        counts.iter().map(|&count| count as f64).sum::<f64>() / counts.len() as f64
-    }
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn bucket_count_stddev(counts: &[u32], mean: f64) -> f64 {
-    if counts.len() <= 1 {
-        return 0.0;
-    }
-    let variance = counts
-        .iter()
-        .map(|&count| {
-            let diff = count as f64 - mean;
-            diff * diff
-        })
-        .sum::<f64>()
-        / counts.len() as f64;
-    variance.sqrt()
-}
 
 #[cfg(feature = "cuda-cpp-backend")]
 #[derive(Clone, Copy)]
@@ -15702,64 +15638,6 @@ fn print_bucket_count_progress(
     );
 }
 
-#[cfg(feature = "cuda-cpp-backend")]
-fn add_sfnn_bucket_counts_from_positions(
-    counts: &mut [u32],
-    positions: &[bulletou_lib::shogi::PackedSfenValue],
-    layerstack: LayerStackMode,
-    stack_count: usize,
-    threads: usize,
-    pool: Option<&rayon::ThreadPool>,
-) -> Result<(), String> {
-    if positions.is_empty() {
-        return Ok(());
-    }
-    let bucket_kind = layerstack.bucket_kind();
-    if threads <= 1 || positions.len() < 4096 {
-        for pos in positions {
-            let bucket = bucket_kind.bucket_fast(pos);
-            if bucket >= stack_count {
-                return Err(format!("teacher position bucket {bucket} is out of range 0..{stack_count}"));
-            }
-            counts[bucket] = counts[bucket]
-                .checked_add(1)
-                .ok_or_else(|| format!("bucket {bucket} count overflowed u32; reduce --positions"))?;
-        }
-        return Ok(());
-    }
-
-    let worker_count = threads.min(positions.len()).max(1);
-    let chunk_size = positions.len().div_ceil(worker_count).max(1);
-    let compute_local_counts = || {
-        positions
-            .par_chunks(chunk_size)
-            .map(|chunk| {
-                let mut local = vec![0u32; stack_count];
-                for pos in chunk {
-                    let bucket = bucket_kind.bucket_fast(pos);
-                    if bucket >= stack_count {
-                        return Err(format!("teacher position bucket {bucket} is out of range 0..{stack_count}"));
-                    }
-                    local[bucket] += 1;
-                }
-                Ok(local)
-            })
-            .collect::<Vec<Result<Vec<u32>, String>>>()
-    };
-    let locals = match pool {
-        Some(pool) => pool.install(compute_local_counts),
-        None => compute_local_counts(),
-    };
-    for local in locals {
-        let local = local?;
-        for (bucket, add) in local.into_iter().enumerate().filter(|&(_, add)| add != 0) {
-            counts[bucket] = counts[bucket]
-                .checked_add(add)
-                .ok_or_else(|| format!("bucket {bucket} count overflowed u32; reduce --positions"))?;
-        }
-    }
-    Ok(())
-}
 
 #[cfg(feature = "cuda-cpp-backend")]
 #[allow(clippy::too_many_arguments)]

@@ -1,3 +1,7 @@
+mod bucket_stats;
+mod bucket_counting;
+pub use bucket_stats::{bucket_stats_percentile, bucket_stats_mean, bucket_stats_stddev, bucket_count_percentile, bucket_count_mean, bucket_count_stddev};
+pub use bucket_counting::add_sfnn_bucket_counts_from_positions;
 mod bucket_counts;
 pub use bucket_counts::SfnnBucketCounts;
 

@@ -6,5 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+rayon = "1.10"
 clap = { workspace = true }
 bulletou_lib = { path = "../bulletou_lib" }
