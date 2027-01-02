@@ -149,6 +149,7 @@ dependencies = [
  "bulletou-cuda-cpp",
  "bulletou-io",
  "bulletou-layerstack",
+ "bulletou-model-edit",
  "bulletou-position-lr",
  "bulletou-progress",
  "bulletou-schedule",
@@ -200,6 +201,15 @@ dependencies = [
  "bulletou_lib",
  "clap 4.5.60",
  "rayon",
+]
+
+[[package]]
+name = "bulletou-model-edit"
+version = "0.1.0"
+dependencies = [
+ "bulletou-layerstack",
+ "bulletou_lib",
+ "clap 4.5.60",
 ]
 
 [[package]]

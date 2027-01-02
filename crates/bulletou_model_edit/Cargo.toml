@@ -1,0 +1,11 @@
+[package]
+name = "bulletou-model-edit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bulletou_lib = { path = "../bulletou_lib" }
+bulletou-layerstack = { path = "../bulletou_layerstack" }
+clap.workspace = true

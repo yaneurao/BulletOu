@@ -11,6 +11,7 @@ resolver = "2"
 members = [
     "crates/bulletou_lib",
     "crates/bulletou_app",
+    "crates/bulletou_model_edit",
     "crates/bulletou_checkpoint",
     "crates/bulletou_io",
     "crates/bulletou_teacher",
