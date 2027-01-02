@@ -155,6 +155,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bulletou-layerstack"
+version = "0.1.0"
+dependencies = [
+ "bulletou_lib",
+]
+
+[[package]]
 name = "bulletou-progress"
 version = "0.1.0"
 dependencies = [
@@ -172,6 +179,7 @@ dependencies = [
  "bulletformat",
  "bulletou-config",
  "bulletou-cuda-cpp",
+ "bulletou-layerstack",
  "bulletou-progress",
  "clap 4.5.60",
  "montyformat",
