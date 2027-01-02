@@ -750,14 +750,11 @@ fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<V
         if let Some(timers) = &timers {
             timers[step % 2].0.record(&ctx).map_err(|e| e.to_string())?;
         }
-        let (previous, current) = if let Some(transfer) = &transfer {
-            unsafe { r.step_overlap_packed24(&ctx, transfer, input, params, loss_kind, output_inv_scale,
-                dense_qat, lrs, adamw, bytes, pending_loss, flush) }.map_err(|e| e.to_string())?
-        } else {
-            let loss = unsafe { r.step_mean_packed24(&ctx, input, params, loss_kind, output_inv_scale,
-                dense_qat, lrs, adamw, bytes) }.map_err(|e| e.to_string())?;
-            (None, Some(loss))
-        };
+        let (previous, current) = unsafe { bulletou_sfnn_train::step_packed_batch(
+            r, &ctx, transfer.as_ref(), input, bulletou_sfnn_train::PackedStep {
+                params, loss_kind, output_inv_scale, dense_qat, lrs, adamw,
+                packed24: bytes, pending_loss, flush,
+            }) }.map_err(|e| e.to_string())?;
         if let Some(timers) = &timers {
             let (start, end) = &timers[step % 2];
             end.record(&ctx).map_err(|e| e.to_string())?;

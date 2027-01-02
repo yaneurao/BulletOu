@@ -375,3 +375,36 @@ pub fn make_checkpoint(
     })
 }
 
+
+/// Configuration for one already validated sparse training batch.
+pub struct PackedStep<'a> {
+    pub params: bulletou_cuda_cpp::RangerUpdateParams,
+    pub loss_kind: bulletou_cuda_cpp::ScalarLossKind,
+    pub output_inv_scale: f32,
+    pub dense_qat: bool,
+    pub lrs: sfnn2_runner::LayerLrMultipliers,
+    pub adamw: bool,
+    pub packed24: Option<(&'a [u8], &'a [u8])>,
+    pub pending_loss: bool,
+    pub flush: bool,
+}
+
+/// Submit one sparse update, optionally overlapping the transfer stream.
+///
+/// # Safety
+/// The batch and packed rows must meet `Runner::step_mean_packed24`'s sparse
+/// input contract. Use the same compute context across an overlap sequence.
+pub unsafe fn step_packed_batch(
+    runner: &sfnn2_runner::Runner, ctx: &Context, transfer: Option<&Context>,
+    input: sfnn2_runner::Batch<'_>, step: PackedStep<'_>,
+) -> bulletou_cuda_cpp::Result<(Option<f32>, Option<f32>)> {
+    if let Some(transfer) = transfer {
+        unsafe { runner.step_overlap_packed24(ctx, transfer, input, step.params, step.loss_kind,
+            step.output_inv_scale, step.dense_qat, step.lrs, step.adamw, step.packed24,
+            step.pending_loss, step.flush) }
+    } else {
+        let loss = unsafe { runner.step_mean_packed24(ctx, input, step.params, step.loss_kind,
+            step.output_inv_scale, step.dense_qat, step.lrs, step.adamw, step.packed24) }?;
+        Ok((None, Some(loss)))
+    }
+}
