@@ -228,6 +228,7 @@ dependencies = [
 name = "bulletou-sfnn-train"
 version = "0.1.0"
 dependencies = [
+ "bulletou-checkpoint",
  "bulletou-cuda-cpp",
  "bulletou-schedule",
  "bulletou-sfnn-arch",
