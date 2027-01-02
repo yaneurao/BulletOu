@@ -286,36 +286,10 @@ fn make_sfnn2_packed_runner(
     Ok(runner)
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct GlobalCycle {
-    steps: u64,
-    peak: f32,
-    warmup: f32,
-    div: f32,
-    final_div: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wsd: Option<WsdPhases>,
-}
+pub(super) use bulletou_schedule::GlobalCycle;
+use bulletou_schedule::WsdPhases;
 
-#[derive(Debug, Copy, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-struct WsdPhases {
-    warmup_steps: u64,
-    decay_start: u64,
-}
-
-impl WsdPhases {
-    fn new(total: u64, warmup: f32, decay: f64) -> Self {
-        // tatara expands the shortest decimal representation of its f32 option
-        // to f64 before truncation (e.g. 0.7 must give 7 steps out of 10).
-        let pct = warmup.to_string().parse::<f64>().unwrap_or(f64::from(warmup));
-        let warmup_steps = ((total as f64 * pct).floor() as u64).max(1);
-        let tail = ((total as f64 * decay).floor() as u64).max(1);
-        Self { warmup_steps, decay_start: total.saturating_sub(tail).max(warmup_steps) }
-    }
-}
-
-impl GlobalCycle {
-    pub(super) fn from_args(args: &Args) -> Result<Option<Self>, String> {
+pub(super) fn cycle_from_args(args: &Args) -> Result<Option<GlobalCycle>, String> {
         let wsd = args.lr_schedule == LrScheduleKind::Wsd;
         if !wsd && args.lr_decay_pct.is_some() {
             return Err("lr_decay_pct requires lr_schedule=wsd".into());
@@ -351,7 +325,7 @@ impl GlobalCycle {
         if wsd && (!(0.0..1.0).contains(&warmup) || !(0.0..=1.0).contains(&decay)) {
             return Err("wsd requires lr_warmup_pct in [0,1) and lr_decay_pct in [0,1]".into());
         }
-        let cycle = Self { steps, peak: args.lr, warmup,
+        let cycle = GlobalCycle { steps, peak: args.lr, warmup,
             wsd: wsd.then(|| WsdPhases::new(steps, warmup, decay)),
             div: args.lr_div_factor.unwrap_or(25.0), final_div: args.lr_final_div_factor.unwrap_or(10000.0) };
         if steps < 2 || !cycle.peak.is_finite() || cycle.peak <= 0.0
@@ -362,51 +336,6 @@ impl GlobalCycle {
         }
         Ok(Some(cycle))
     }
-
-    // Round the configured fraction to a whole update. In particular,
-    // f32(1/30) * 3662400 is slightly above 122080.
-    fn warmup_updates(self) -> u64 {
-        if let Some(phases) = self.wsd { return phases.warmup_steps; }
-        (f64::from(self.warmup) * self.steps as f64).round() as u64
-    }
-
-    // Zero-based global optimizer update. Epoch, teacher and checkpoint
-    // boundaries never restart the cosine phases.
-    pub(super) fn lr(self, update: u64) -> f32 {
-        let peak = self.peak as f64;
-        if let Some(phases) = self.wsd {
-            let last = self.steps - 1;
-            let i = update.min(last);
-            let initial = 1.0 / f64::from(self.div);
-            let end = 1.0 / (f64::from(self.div) * f64::from(self.final_div));
-            let factor = if i < phases.warmup_steps {
-                initial + (1.0 - initial) * (i as f64 / phases.warmup_steps as f64)
-            } else if i < phases.decay_start {
-                1.0
-            } else if i >= last {
-                end
-            } else {
-                let t = (i - phases.decay_start) as f64 / (last - phases.decay_start) as f64;
-                end + 0.5 * (1.0 - end) * (1.0 + (std::f64::consts::PI * t).cos())
-            };
-            return (peak * factor) as f32;
-        }
-        let initial = self.peak / self.div;
-        let start = f64::from(initial);
-        let end = f64::from(initial / self.final_div);
-        let last = (self.steps - 1) as f64;
-        let boundary = f64::from(self.warmup) * self.steps as f64 - 1.0;
-        let x = update.min(self.steps - 1) as f64;
-        let (a,b,t) = if boundary > 0.0 && x <= boundary {
-            (start, peak, x / boundary)
-        } else if boundary == 0.0 && x == 0.0 {
-            return self.peak;
-        } else {
-            (peak, end, (x - boundary) / (last - boundary))
-        };
-        (b + (a - b) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos())) as f32
-    }
-}
 
 fn scheduled_radam_params(args: &Args, step: u64, lr: f32) -> Result<RAdamUpdateParams, String> {
     if !args.optimizer_weight_decay.is_finite() || args.optimizer_weight_decay < 0.0 {
@@ -636,7 +565,7 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         || args.superbatches.is_none() || args.max_epochs.is_none() {
         return Err("SFNNv20 requires cuda-cpp, Ranger, RAdam or AdamW, BCE, wrm or stockfish-2026, lambda=1, a non-plateau LR schedule, superbatches and max_epochs".into());
     }
-    GlobalCycle::from_args(args)?;
+    cycle_from_args(args)?;
     Ok(())
 }
 
@@ -728,7 +657,7 @@ fn check_cycle_metadata(path: &Path, requested: Option<GlobalCycle>) -> Result<(
 }
 
 fn run_scheduled_batches(args: &Args, identity_args: &ReferenceArgs) -> Result<Vec<f32>, String> {
-    let cycle = GlobalCycle::from_args(args)?;
+    let cycle = cycle_from_args(args)?;
     if let Some(c) = cycle {
         eprintln!("  {}: {} updates, initial={} peak={} final={}, warmup={:.3}%",
             args.lr_schedule.cli_name(), c.steps, c.lr(0), c.peak, c.lr(c.steps - 1), c.warmup * 100.);
@@ -1803,7 +1732,7 @@ fn write_numbered_checkpoint_impl(
             .map_err(|e| format!("failed to save SFNNv20 teacher cursor: {e}"))?;
         std::fs::write(tmp.join("teacher.txt"), format!("{}\n", args.teacher))
             .map_err(|e| format!("failed to save SFNNv20 teacher name: {e}"))?;
-        if let Some(cycle) = GlobalCycle::from_args(args)? {
+        if let Some(cycle) = cycle_from_args(args)? {
             std::fs::write(tmp.join(if cycle.wsd.is_some() { "wsd.json" } else { "one-cycle.json" }), serde_json::to_vec(&cycle).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("failed to save LR cycle settings: {e}"))?;
         }
@@ -2980,7 +2909,7 @@ mod tests {
         let raw = expand_settings_file_args(vec!["bulletou".into(), "--settings-file".into(), path]).unwrap();
         let args = Args::try_parse_from(raw.clone()).unwrap();
         validate_cli_options(&args, &raw).unwrap();
-        let cycle = GlobalCycle::from_args(&args).unwrap().unwrap();
+        let cycle = cycle_from_args(&args).unwrap().unwrap();
         for epoch in 1..=args.max_epochs.unwrap() {
             check_scheduled_epoch_settings(&args, epoch).unwrap();
         }
@@ -3048,7 +2977,7 @@ mod tests {
         let mut args = Args::try_parse_from(raw.clone()).unwrap();
         validate_cli_options(&args, &raw).unwrap();
         args.epoch_settings_json = Some(r#"{"teacher":{"epoch1":"test.bin","epoch2":"next.bin"},"superbatches":{"epoch1":4,"epoch2":2}}"#.into());
-        let c = GlobalCycle::from_args(&args).unwrap().unwrap();
+        let c = cycle_from_args(&args).unwrap().unwrap();
         assert_eq!(c.steps, 12);
         assert_eq!(c.warmup_updates(), 3);
         assert_eq!(c.wsd.unwrap().decay_start, 6);
@@ -3066,16 +2995,16 @@ mod tests {
         assert_eq!(restored, c);
         args.lr = 0.000005;
         check_scheduled_epoch_settings(&args, 2).unwrap();
-        assert_eq!(GlobalCycle::from_args(&args).unwrap().unwrap().lr(5), args.lr);
+        assert_eq!(cycle_from_args(&args).unwrap().unwrap().lr(5), args.lr);
         args.lr_decay_pct = None;
-        assert_eq!(GlobalCycle::from_args(&args).unwrap().unwrap().wsd.unwrap().decay_start, 9);
+        assert_eq!(cycle_from_args(&args).unwrap().unwrap().wsd.unwrap().decay_start, 9);
         args.lr_decay_pct = Some(1.01);
-        assert!(GlobalCycle::from_args(&args).is_err());
+        assert!(cycle_from_args(&args).is_err());
         args.lr_decay_pct = Some(0.5);
         args.lr_warmup_pct = Some(1.0);
-        assert!(GlobalCycle::from_args(&args).is_err());
+        assert!(cycle_from_args(&args).is_err());
         args.lr_schedule = LrScheduleKind::OneCycle;
-        assert!(GlobalCycle::from_args(&args).is_err());
+        assert!(cycle_from_args(&args).is_err());
         assert_eq!(WsdPhases::new(10, 0.7, 1.0), WsdPhases { warmup_steps: 7, decay_start: 7 });
         assert_eq!(WsdPhases::new(10, 0., 0.), WsdPhases { warmup_steps: 1, decay_start: 9 });
     }
@@ -3092,7 +3021,7 @@ mod tests {
         validate_cli_options(&args, &raw).unwrap();
         check_scheduled_epoch_settings(&args, 1).unwrap();
         assert_eq!(scheduled_radam_params(&args, 3, args.lr).unwrap().beta1, 0.99);
-        let c = GlobalCycle::from_args(&args).unwrap().unwrap();
+        let c = cycle_from_args(&args).unwrap().unwrap();
         assert_eq!(c.steps, 8);
         let schedule = cuda_cpp_run_schedule(&args).unwrap();
         assert_eq!(schedule.chunks.first().unwrap().lr_start, c.lr(0));
@@ -3110,14 +3039,14 @@ mod tests {
         let restored: GlobalCycle = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(restored.lr(6), c.lr(6));
         args.epoch_settings_json = Some(r#"{"superbatches":{"epoch1":2,"epoch2":4}}"#.into());
-        assert_eq!(GlobalCycle::from_args(&args).unwrap().unwrap().steps, 12);
+        assert_eq!(cycle_from_args(&args).unwrap().unwrap().steps, 12);
         args.lr_total_steps = Some(16);
-        assert_eq!(GlobalCycle::from_args(&args).unwrap().unwrap().steps, 16);
+        assert_eq!(cycle_from_args(&args).unwrap().unwrap().steps, 16);
         args.warmup = true;
-        assert!(GlobalCycle::from_args(&args).is_err());
+        assert!(cycle_from_args(&args).is_err());
         args.warmup = false;
         args.lr_warmup_pct = Some(1.1);
-        assert!(GlobalCycle::from_args(&args).is_err());
+        assert!(cycle_from_args(&args).is_err());
         args.optimizer = OptimizerKind::AdamW;
         assert!(check_scheduled_epoch_settings(&args, 1).is_err());
     }

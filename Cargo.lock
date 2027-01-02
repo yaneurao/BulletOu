@@ -148,6 +148,7 @@ dependencies = [
  "bulletou-cuda-cpp",
  "bulletou-layerstack",
  "bulletou-progress",
+ "bulletou-schedule",
  "bulletou-sfnn-arch",
  "bulletou_lib",
  "clap 4.5.60",
@@ -184,6 +185,13 @@ version = "0.1.0"
 dependencies = [
  "bulletou_lib",
  "clap 4.5.60",
+]
+
+[[package]]
+name = "bulletou-schedule"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

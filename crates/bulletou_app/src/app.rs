@@ -27322,7 +27322,7 @@ fn append_cuda_cpp_progress_log(
 
 #[cfg(feature = "cuda-cpp-backend")]
 fn cuda_cpp_run_schedule(args: &Args) -> Result<CudaCppRunSchedule, String> {
-    let cycle = sfnn2_reference_train::GlobalCycle::from_args(args)?;
+    let cycle = sfnn2_reference_train::cycle_from_args(args)?;
     let starting_args = starting_epoch_settings(args)?;
     let args = &starting_args;
     if args.warmup_sb > 0 {

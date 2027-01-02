@@ -11,6 +11,7 @@ threat-profile-same-class = ["bulletou_lib/threat-profile-same-class"]
 threat-profile-same-class-major-pawn = ["bulletou_lib/threat-profile-same-class-major-pawn"]
 
 [dependencies]
+bulletou-schedule = { path = "../bulletou_schedule" }
 bulletou-sfnn-arch = { path = "../bulletou_sfnn_arch", optional = true }
 bulletou_lib = { path = "../bulletou_lib" }
 bulletou-cuda-cpp = { path = "../cuda_cpp", optional = true }
