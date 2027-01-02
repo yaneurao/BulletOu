@@ -145,6 +145,7 @@ name = "bulletou-app"
 version = "1.0.0"
 dependencies = [
  "bulletou-checkpoint",
+ "bulletou-cli",
  "bulletou-config",
  "bulletou-cuda-cpp",
  "bulletou-io",
@@ -173,6 +174,16 @@ dependencies = [
  "bulletou-io",
  "bulletou_lib",
  "serde_json",
+]
+
+[[package]]
+name = "bulletou-cli"
+version = "0.1.0"
+dependencies = [
+ "bulletou-config",
+ "bulletou-layerstack",
+ "bulletou-position-lr",
+ "clap 4.5.60",
 ]
 
 [[package]]

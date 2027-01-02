@@ -11,6 +11,7 @@ threat-profile-same-class = ["bulletou_lib/threat-profile-same-class"]
 threat-profile-same-class-major-pawn = ["bulletou_lib/threat-profile-same-class-major-pawn"]
 
 [dependencies]
+bulletou-cli = { path = "../bulletou_cli" }
 bulletou-model-edit = { path = "../bulletou_model_edit" }
 bulletou-position-lr = { path = "../bulletou_position_lr" }
 bulletou-teacher = { path = "../bulletou_teacher", optional = true }

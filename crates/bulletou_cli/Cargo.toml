@@ -1,0 +1,12 @@
+[package]
+name = "bulletou-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+bulletou-config = { path = "../bulletou_config" }
+bulletou-layerstack = { path = "../bulletou_layerstack" }
+bulletou-position-lr = { path = "../bulletou_position_lr" }
