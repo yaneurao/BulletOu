@@ -491,7 +491,8 @@ pub(super) fn validate_cli_options(args: &Args, raw: &[std::ffi::OsString]) -> R
         "lr-total-steps", "lr-warmup-pct", "lr-decay-pct", "lr-div-factor", "lr-final-div-factor", "sfnn-norm-loss-strength",
         "lr", "lr-min", "lr-schedule", "lr-step-gamma", "lr-step-positions", "warmup-sb", "warmup", "warmup-start-lr", "sfnn-qat", "optimizer",
         "optimizer-beta1", "optimizer-beta2", "optimizer-epsilon", "ft-weight-decay", "virtual-ft-weight-decay", "dense-weight-decay", "factorized-weight-decay", "lambda",
-        "sfnn-threat-width", "sfnn-threat-factorizer", "ft-grad-keep", "ft-grad-keep-from-l1", "ft-update-interval",
+        "sfnn-threat-width", "sfnn-threat-factorizer", "threat-square-factorize",
+        "threat-pair-virtual-lr-mult", "threat-square-virtual-lr-mult", "ft-grad-keep", "ft-grad-keep-from-l1", "ft-update-interval",
         "loss", "loss-pow-exp", "loss-bce-with-logits", "wrm-nnue2score", "wrm-in-offset", "wrm-in-scaling", "wrm-target-offset",
         "wrm-target-scaling", "wrm-target-epsilon", "bce-error-weight-k", "ft-bucket-lr-mult", "threat-lr-mult",
         "sfnn-l2-bias-lr-mult", "sfnn-l3-lr-mult", "sfnn-progress-bin", "buffer-mb",
@@ -2757,6 +2758,27 @@ mod tests {
     }
 
     #[test]
+    fn threat_square_factorizer_settings_file_passes_preflight() {
+        let path = std::env::temp_dir().join(format!("sfnn2-threat-options-{}.json", std::process::id()));
+        let settings = serde_json::json!({
+            "teacher": "missing.bin", "backend": "cuda-cpp",
+            "arch": "SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4",
+            "superbatches": 1, "max_epochs": 1, "optimizer": "ranger", "loss": "wrm",
+            "sfnn_threat_width": 512, "sfnn_threat_factorizer": true,
+            "threat_square_factorize": true, "threat_pair_virtual_lr_mult": 1.0,
+            "threat_square_virtual_lr_mult": 0.15
+        });
+        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let raw = expand_settings_file_args(vec!["bulletou".into(), "--settings-file".into(), path.as_os_str().into()]).unwrap();
+        let args = Args::try_parse_from(raw.clone()).unwrap();
+        validate_cli_options(&args, &raw).unwrap();
+        assert!(args.threat_square_factorize);
+        assert_eq!(args.threat_pair_virtual_lr_mult, 1.0);
+        assert_eq!(args.threat_square_virtual_lr_mult, 0.15);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn normal_sfnn2_cli_requires_supported_options_and_bce() {
         let raw: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "missing.bin", "--backend", "cuda-cpp",
             "--arch", sfnn2_file::ARCH, "--superbatches", "1", "--max-epochs", "1",
@@ -2764,6 +2786,12 @@ mod tests {
             .into_iter().map(Into::into).collect();
         let args = Args::try_parse_from(raw.clone()).unwrap();
         validate_cli_options(&args, &raw).unwrap();
+        let mut threat_raw = raw.clone();
+        threat_raw.extend(["--sfnn-threat-factorizer", "--threat-square-factorize",
+            "--threat-pair-virtual-lr-mult", "1.0", "--threat-square-virtual-lr-mult", "0.15"]
+            .into_iter().map(std::ffi::OsString::from));
+        let threat_args = Args::try_parse_from(threat_raw.clone()).unwrap();
+        validate_cli_options(&threat_args, &threat_raw).unwrap();
         let mut adam_raw = raw.clone();
         let name = adam_raw.iter().position(|s| s == "radam").unwrap();
         adam_raw[name] = "adamw".into();
