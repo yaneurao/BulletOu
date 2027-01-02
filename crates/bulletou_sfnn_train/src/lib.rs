@@ -408,3 +408,108 @@ pub unsafe fn step_packed_batch(
         Ok((None, Some(loss)))
     }
 }
+
+/// Dispatch a memory-backed SFNN teacher while preserving feature selection.
+pub fn dispatch_sfnn_teacher_batches_from_memory(
+    feature_kind: CudaCppSfnnFeatureKind,
+    config: &bulletou_lib::value::SfnnTeacherBatchConfig<'_>,
+    cache: bulletou_lib::value::PackedSfenMemoryTeacherCache,
+    batch_count: usize,
+    visitor: &mut dyn FnMut(bulletou_lib::value::SfnnTeacherBatch) -> Result<(), String>,
+) -> Result<usize, String> {
+    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_from_memory;
+
+    match feature_kind {
+        CudaCppSfnnFeatureKind::CyfFull { symdedup } => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, cache, batch_count, visitor),
+        CudaCppSfnnFeatureKind::CyfVariant(a) => for_each_sfnn_teacher_fast_batch_from_memory(
+            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, cache, batch_count, visitor),
+        CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, cache, batch_count, visitor,
+        ),
+        CudaCppSfnnFeatureKind::Halfka1hm => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiHalfKaHm1,
+            feature_kind.input_label(),
+            config,
+            cache,
+            batch_count,
+            visitor,
+        ),
+        CudaCppSfnnFeatureKind::Halfka2hm => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiHalfKaHm2,
+            feature_kind.input_label(),
+            config,
+            cache,
+            batch_count,
+            visitor,
+        ),
+        CudaCppSfnnFeatureKind::Halfka2 => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiHalfKa2,
+            feature_kind.input_label(),
+            config,
+            cache,
+            batch_count,
+            visitor,
+        ),
+        CudaCppSfnnFeatureKind::Ka2 => for_each_sfnn_teacher_fast_batch_from_memory(
+            ShogiKa2,
+            feature_kind.input_label(),
+            config,
+            cache,
+            batch_count,
+            visitor,
+        ),
+    }
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod memory_dispatch_tests {
+    use super::*;
+    use bulletou_lib::game::outputs::ShogiSfnnLayerStackBucketKind;
+    use bulletou_lib::shogi::PackedSfenValue;
+    use bulletou_lib::value::{load_packed_sfen_memory_teacher_cache, for_each_sfnn_teacher_fast_batch_from_memory, SfnnTeacherBatchConfig};
+
+    #[test]
+    fn memory_dispatch_matches_direct_batches_and_cursor() {
+        let path = std::env::temp_dir().join(format!("bulletou-memory-dispatch-{}.bin", std::process::id()));
+        let mut pos = PackedSfenValue::default();
+        pos.as_bytes_mut()[0] = 8;
+        pos.as_bytes_mut()[1] = 76;
+        for i in 0..54 { let bit = 94 + i * 3 + 1; pos.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
+        pos.as_bytes_mut()[38] = 1;
+        let mut bytes = Vec::new();
+        for i in 0..4i16 {
+            pos.as_bytes_mut()[32..34].copy_from_slice(&(i * 100).to_le_bytes());
+            bytes.extend_from_slice(pos.as_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let config = SfnnTeacherBatchConfig {
+            skip_in_check: false, refill_score_drop_abs: None, teacher: path.to_str().unwrap(),
+            batch_size: 2, batch_index: 0, dataloader_resume_pos: None,
+            layerstack_bucket: ShogiSfnnLayerStackBucketKind::KingRank9,
+            buffer_mb: 1, loader_threads: 1, threads: 1, queue_depth: 1,
+            lambda: 1.0, scale: 400.0, win_rate_model: false, wrm_target: Default::default(),
+            hard_progress_params: None, score_drop_abs: None, teacher_shuffle_buffer_batches: 0,
+            teacher_shuffle_seed: 0, profile_prepare: false, compact_sparse: false,
+        };
+        let cache = load_packed_sfen_memory_teacher_cache(&config, 4).unwrap();
+        let feature = CudaCppSfnnFeatureKind::CyfFull { symdedup: true };
+        let mut expected = Vec::new();
+        for_each_sfnn_teacher_fast_batch_from_memory(ShogiHalfKaHm2CyfOptions::full_threat(true),
+            feature.input_label(), &config, cache.clone(), 2,
+            |b| { expected.push(b); Ok::<(), String>(()) }).unwrap();
+        let mut actual = Vec::new();
+        dispatch_sfnn_teacher_batches_from_memory(feature, &config, cache, 2,
+            &mut |b| { actual.push(b); Ok(()) }).unwrap();
+        assert_eq!(actual.len(), 2);
+        for (a, b) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.batch.stm, b.batch.stm);
+            assert_eq!(a.batch.nstm, b.batch.nstm);
+            assert_eq!(a.batch.targets, b.batch.targets);
+            assert_eq!(a.batch.buckets, b.batch.buckets);
+            assert_eq!(a.dataloader_pos, b.dataloader_pos);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}

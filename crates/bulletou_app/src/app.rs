@@ -80,8 +80,8 @@ const FT_HASH_SFNN_LEGACY_SUISHO11PLUS: u32 = 0x5F1348B8;
 const NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS: u32 = 0x633376A4;
 use bulletou_lib::{
     game::inputs::{
-        ShogiHalfKP, ShogiHalfKPvm, ShogiHalfKa2, ShogiHalfKaHm1, ShogiHalfKaHm2, ShogiHalfKpe9, ShogiKa2, ShogiKk,
-        ShogiKkp, ShogiKp, ShogiKpp, ShogiHalfKaHm2Cyf, ShogiHalfKaHm2CyfOptions, SparseInputType,
+        ShogiHalfKP, ShogiHalfKPvm, ShogiHalfKa2, ShogiHalfKaHm2, ShogiHalfKpe9, ShogiKa2, ShogiKk,
+        ShogiKkp, ShogiKp, ShogiKpp, SparseInputType,
     },
     game::outputs::{
         SHOGI_SFNN_PROGRESS_WEIGHT_COUNT, ShogiSfnnProgressQ16Params,
@@ -15535,55 +15535,13 @@ fn for_each_cuda_cpp_sfnn_teacher_batch_from_memory<F>(
     config: &bulletou_lib::value::SfnnTeacherBatchConfig<'_>,
     cache: bulletou_lib::value::PackedSfenMemoryTeacherCache,
     batch_count: usize,
-    visitor: F,
+    mut visitor: F,
 ) -> Result<usize, String>
 where
     F: FnMut(bulletou_lib::value::SfnnTeacherBatch) -> Result<(), String>,
 {
-    use bulletou_lib::value::for_each_sfnn_teacher_fast_batch_from_memory;
-
-    match feature_kind {
-        CudaCppSfnnFeatureKind::CyfFull { symdedup } => for_each_sfnn_teacher_fast_batch_from_memory(
-            ShogiHalfKaHm2CyfOptions::full_threat(symdedup), feature_kind.input_label(), config, cache, batch_count, visitor),
-        CudaCppSfnnFeatureKind::CyfVariant(a) => for_each_sfnn_teacher_fast_batch_from_memory(
-            CudaCppSfnnFeatureKind::options(a), feature_kind.input_label(), config, cache, batch_count, visitor),
-        CudaCppSfnnFeatureKind::Halfka2hmCyf | CudaCppSfnnFeatureKind::Halfka2hmCyfMixed => for_each_sfnn_teacher_fast_batch_from_memory(
-            ShogiHalfKaHm2Cyf, feature_kind.input_label(), config, cache, batch_count, visitor,
-        ),
-        CudaCppSfnnFeatureKind::Halfka1hm => for_each_sfnn_teacher_fast_batch_from_memory(
-            ShogiHalfKaHm1,
-            feature_kind.input_label(),
-            config,
-            cache,
-            batch_count,
-            visitor,
-        ),
-        CudaCppSfnnFeatureKind::Halfka2hm => for_each_sfnn_teacher_fast_batch_from_memory(
-            ShogiHalfKaHm2,
-            feature_kind.input_label(),
-            config,
-            cache,
-            batch_count,
-            visitor,
-        ),
-        CudaCppSfnnFeatureKind::Halfka2 => for_each_sfnn_teacher_fast_batch_from_memory(
-            ShogiHalfKa2,
-            feature_kind.input_label(),
-            config,
-            cache,
-            batch_count,
-            visitor,
-        ),
-        CudaCppSfnnFeatureKind::Ka2 => for_each_sfnn_teacher_fast_batch_from_memory(
-            ShogiKa2,
-            feature_kind.input_label(),
-            config,
-            cache,
-            batch_count,
-            visitor,
-        ),
-    }
-    .map_err(|e| e.to_string())
+    bulletou_sfnn_train::dispatch_sfnn_teacher_batches_from_memory(
+        feature_kind, config, cache, batch_count, &mut visitor)
 }
 
 #[cfg(feature = "cuda-cpp-backend")]
