@@ -51,6 +51,7 @@ Usage:
 #![cfg_attr(not(feature = "cuda-cpp-backend"), allow(dead_code, unused_imports))]
 
 use bulletou_config::epoch_setting_value;
+use bulletou_checkpoint::{ensure_no_unusable_checkpoint_payloads, latest_complete_checkpoint_dir_raw, find_latest_state_bin_raw, latest_checkpoint_dir, read_checkpoint_epoch_superbatch, latest_checkpoint_epoch_superbatch};
 use bulletou_checkpoint::{is_complete_checkpoint_dir, checkpoint_dir_name, parse_checkpoint_dir_name, split_log_csv_row, read_dataloader_pos_file, parse_dataloader_pos_text, LEARN_LOG_HEADER, saved_epoch_superbatches, CHECKPOINT_EPOCH_SUPERBATCHES_NAME};
 
 
@@ -28179,103 +28180,13 @@ fn numbered_checkpoint_dirs_desc(output_dir: &std::path::Path) -> Vec<(usize, st
 }
 
 
-// Never silently fall back to an older checkpoint when a save was started but
-// cannot be validated: that could also truncate or delete summary logs.
-fn ensure_no_unusable_checkpoint_payloads(output_dir: &std::path::Path) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(output_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
-        // A process can stop after writing state into the staging directory but
-        // before publishing its final checkpoint name. Do not silently ignore it.
-        if let Some((base, suffix)) = name.split_once(".tmp-") {
-            let mut parts = suffix.split('-');
-            let pid = parts.next().unwrap_or("");
-            let attempt = parts.next();
-            let valid_suffix = !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
-                && attempt.is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                && parts.next().is_none();
-            if parse_checkpoint_dir_name(base).is_some() && valid_suffix
-                && ["state.bin", "state.bin.tmp", "dataloader_pos.txt", "learn.log"]
-                    .iter().any(|name| path.join(name).exists()) {
-                return Err(std::io::Error::other(format!(
-                    "checkpoint staging directory {} contains an interrupted save; refusing automatic resume or log changes; inspect and preserve its contents before moving it aside", path.display())));
-            }
-        }
-        let started = ["state.bin", "dataloader_pos.txt", "learn.log", "nn.bin"]
-            .iter().any(|name| path.join(name).exists());
-        if (parse_checkpoint_dir_name(name).is_some() || name.parse::<usize>().is_ok())
-            && started && !is_complete_checkpoint_dir(&path) {
-            return Err(std::io::Error::other(format!(
-                "checkpoint {} is incomplete or has invalid or mismatched metadata; refusing automatic resume or log changes", path.display())));
-        }
-    }
-    Ok(())
-}
-
-/// Find the latest complete numbered checkpoint under `output_dir`.
-///
-/// A failed checkpoint save can leave a partial directory behind (for example
-/// `state.bin` truncated by `ERROR_DISK_FULL`). Such directories are not
-/// resumable, so auto-resume requires the checkpoint payload plus the metadata
-/// files written after a successful save.
 
 
-fn latest_complete_checkpoint_dir_raw(output_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let mut named = Vec::new();
-    let mut legacy = Vec::new();
-    for entry in std::fs::read_dir(output_dir).ok()?.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
-        if !is_complete_checkpoint_dir(&path) { continue; }
-        if let Some(position) = parse_checkpoint_dir_name(name) {
-            named.push((position, path));
-        } else if let Ok(number) = name.parse::<usize>() {
-            legacy.push((number, path));
-        }
-    }
-    let latest_named = named.into_iter().max_by_key(|(position, _)| *position);
-    let latest_legacy = legacy.into_iter().max_by_key(|(number, _)| *number)
-        .and_then(|(_, path)| read_checkpoint_epoch_superbatch(&path).map(|position| (position, path)));
-    latest_named.into_iter().chain(latest_legacy).max_by_key(|(position, _)| *position).map(|(_, path)| path)
-}
 
-/// Find the latest complete numbered subdirectory under `output_dir` and return
-/// its `state.bin`. Returns `None` if no resumable checkpoint is found.
-fn find_latest_state_bin_raw(output_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    latest_complete_checkpoint_dir_raw(output_dir).map(|dir| dir.join("state.bin"))
-}
 
-fn latest_checkpoint_dir(output_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    latest_complete_checkpoint_dir_raw(output_dir)
-}
 
-fn read_checkpoint_epoch_superbatch(dir: &std::path::Path) -> Option<(usize, usize)> {
-    let content = std::fs::read_to_string(dir.join("learn.log")).ok()?;
-    let mut latest: Option<(usize, usize)> = None;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("eval,") {
-            continue;
-        }
-        let parts = split_log_csv_row(line);
-        if parts.len() < 3 {
-            continue;
-        }
-        let Ok(epoch) = parts[1].parse::<usize>() else { continue };
-        let Ok(superbatch) = parts[2].parse::<usize>() else { continue };
-        latest = Some(latest.map_or((epoch, superbatch), |current| current.max((epoch, superbatch))));
-    }
-    latest
-}
 
-fn latest_checkpoint_epoch_superbatch(output_dir: &std::path::Path) -> Option<(usize, usize)> {
-    latest_complete_checkpoint_dir_raw(output_dir).and_then(|dir| read_checkpoint_epoch_superbatch(&dir))
-}
+
 
 fn truncate_summary_log_after_checkpoint(
     output_dir: &std::path::Path,
