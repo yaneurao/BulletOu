@@ -2319,22 +2319,6 @@ mod tests {
     }
 
     #[test]
-    fn score_filter_handles_boundary_and_i16_min() {
-        assert!(score_is_included(i16::MIN, 0));
-        assert!(score_is_included(31999, 32000));
-        assert!(score_is_included(-31999, 32000));
-        assert!(!score_is_included(32000, 32000));
-        assert!(!score_is_included(-32000, 32000));
-        assert!(!score_is_included(i16::MIN, 32000));
-        let mut positions = [0i16, 31999, -32000, i16::MIN].into_iter().map(|score| {
-            let mut p = bulletou_lib::shogi::PackedSfenValue::default();
-            p.as_bytes_mut()[32..34].copy_from_slice(&score.to_le_bytes());
-            p
-        }).collect::<Vec<_>>();
-        filter_validation_scores(&mut positions, 32000);
-        assert_eq!(positions.iter().map(|p| p.score()).collect::<Vec<_>>(), vec![0, 31999]);
-    }
-    #[test]
     #[ignore = "requires BULLETOU_SFNN2_TEACHER and BULLETOU_SFNN2_PROGRESS"]
     fn actual_teacher_batch_zero_weights_scores_at_limit() {
         use std::io::Read;
@@ -3165,24 +3149,6 @@ mod tests {
             let update = report.trace.iter().find(|t| t.name == group).unwrap();
             assert!(update.changed > 0, "{update:?}");
         }
-    }
-    #[test]
-    fn export_clip_preserves_live_weights_and_only_factors_piece_rows() {
-        let live = vec![0.7, -0.7, 0.45, -0.45, 0.8, -0.8, 0.1, -0.1];
-        let mut export = live.clone();
-        clip_export_ft(&mut export, 3, 1, 2, 2).unwrap();
-        let limit = 127.0 / 256.0;
-        for row in 0..3 {
-            for col in 0..2 {
-                let shared = if row < 2 { live[6 + col] } else { 0.0 };
-                assert!(((export[row * 2 + col] + shared) - (live[row * 2 + col] + shared).clamp(-limit, limit)).abs() < 1e-6);
-            }
-        }
-        assert_eq!(&export[6..], &live[6..]);
-        assert_eq!(live, vec![0.7, -0.7, 0.45, -0.45, 0.8, -0.8, 0.1, -0.1]);
-        assert!(clip_export_ft(&mut export, 3, 1, 2, 4).is_err());
-        export[0] = f32::NAN;
-        assert!(clip_export_ft(&mut export, 3, 1, 2, 2).is_err());
     }
     #[test]
     fn export_clip_matches_gpu_for_halfka_and_cyf() {

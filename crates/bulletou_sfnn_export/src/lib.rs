@@ -172,3 +172,27 @@ pub fn clip_export_ft(ft: &mut [f32], physical: usize, virtual_rows: usize, widt
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_clip_preserves_live_weights_and_only_factors_piece_rows() {
+        let live = vec![0.7, -0.7, 0.45, -0.45, 0.8, -0.8, 0.1, -0.1];
+        let mut export = live.clone();
+        clip_export_ft(&mut export, 3, 1, 2, 2).unwrap();
+        let limit = 127.0 / 256.0;
+        for row in 0..3 {
+            for col in 0..2 {
+                let shared = if row < 2 { live[6 + col] } else { 0.0 };
+                assert!(((export[row * 2 + col] + shared) - (live[row * 2 + col] + shared).clamp(-limit, limit)).abs() < 1e-6);
+            }
+        }
+        assert_eq!(&export[6..], &live[6..]);
+        assert_eq!(live, vec![0.7, -0.7, 0.45, -0.45, 0.8, -0.8, 0.1, -0.1]);
+        assert!(clip_export_ft(&mut export, 3, 1, 2, 4).is_err());
+        export[0] = f32::NAN;
+        assert!(clip_export_ft(&mut export, 3, 1, 2, 2).is_err());
+    }
+}

@@ -532,3 +532,25 @@ pub fn score_is_included(score: i16, cap: u16) -> bool {
 pub fn filter_validation_scores(positions: &mut Vec<bulletou_lib::shogi::PackedSfenValue>, cap: u16) {
     if cap != 0 { positions.retain(|p| score_is_included(p.score(), cap)); }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_filter_handles_boundary_and_i16_min() {
+        assert!(score_is_included(i16::MIN, 0));
+        assert!(score_is_included(31999, 32000));
+        assert!(score_is_included(-31999, 32000));
+        assert!(!score_is_included(32000, 32000));
+        assert!(!score_is_included(-32000, 32000));
+        assert!(!score_is_included(i16::MIN, 32000));
+        let mut positions = [0i16, 31999, -32000, i16::MIN].into_iter().map(|score| {
+            let mut p = bulletou_lib::shogi::PackedSfenValue::default();
+            p.as_bytes_mut()[32..34].copy_from_slice(&score.to_le_bytes());
+            p
+        }).collect::<Vec<_>>();
+        filter_validation_scores(&mut positions, 32000);
+        assert_eq!(positions.iter().map(|p| p.score()).collect::<Vec<_>>(), vec![0, 31999]);
+    }
+}
