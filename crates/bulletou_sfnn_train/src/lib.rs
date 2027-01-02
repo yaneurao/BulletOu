@@ -329,3 +329,49 @@ pub fn progress_fingerprint(path: &Path) -> Result<(u64, u64), String> {
     Ok((bytes.len() as u64, hash))
 }
 
+
+pub fn save_reference_checkpoint(
+    args: &ReferenceArgs,
+    reference_arch: ReferenceArch,
+    identity: &ReferenceIdentity,
+    runner: &sfnn2_runner::Runner,
+    ctx: &Context,
+    active: usize,
+    cursor: bulletou_lib::value::TeacherDataloaderPos,
+    step: u64,
+    path: &Path,
+) -> Result<(), String> {
+    let checkpoint = make_checkpoint(args, reference_arch, identity, runner, ctx, active, cursor, 1, 1, step)?;
+    checkpoint.save_new(path).map_err(|e| format!("reference checkpoint {}: {e}", path.display()))?;
+    println!("[sfnn2-reference] step {step} checkpoint saved: {}", path.display());
+    Ok(())
+}
+
+pub fn make_checkpoint(
+    args: &ReferenceArgs, reference_arch: ReferenceArch, identity: &ReferenceIdentity,
+    runner: &sfnn2_runner::Runner, ctx: &Context, active: usize,
+    cursor: bulletou_lib::value::TeacherDataloaderPos, epoch: u64, superbatch: u64, step: u64,
+) -> Result<sfnn2_checkpoint::Checkpoint, String> {
+    if *identity != input_identity(args)? {
+        return Err("teacher or progress.bin changed during reference training; checkpoint not saved".into());
+    }
+    Ok(sfnn2_checkpoint::Checkpoint {
+        shape: sfnn2_checkpoint::Shape {
+            batch: args.batch_size,
+            active,
+            rows: reference_arch.rows() + 1629,
+            width: reference_arch.width(),
+            stacks: reference_arch.stacks(),
+        },
+        epoch,
+        superbatch,
+        optimizer_step: step,
+        teacher_cursor: serde_json::to_vec(&SavedCursor {
+            identity: identity.clone(),
+            cursor: sfnn2_cursor::encode(cursor).map_err(str::to_owned)?.to_vec(),
+        })
+        .map_err(|e| e.to_string())?,
+        snapshot: runner.snapshot(ctx).map_err(|e| e.to_string())?,
+    })
+}
+
