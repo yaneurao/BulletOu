@@ -27078,6 +27078,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn tatara_optimizer_options_reject_unsafe_combinations() {
         let base = ["bulletou", "--backend", "cuda-cpp", "--teacher", "unused",
@@ -27136,6 +27137,7 @@ mod tests {
         assert!(signature.contains("epoch_settings="));
         assert_eq!(resume_signature(&args_at_epoch(&scheduled, 8).unwrap()), signature);
     }
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn all_optim_schedule_expands_and_survives_epoch_resolution() {
         use super::*;
@@ -30775,6 +30777,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn sfnn_factorizer_alpha_rejects_out_of_range_and_none_factorizer() {
         assert!("100.0".parse::<SfnnFactorizerAlphaSpec>().is_ok());
@@ -30803,6 +30806,7 @@ mod tests {
         assert!(err.contains("--sfnn-l1-factorizer-alpha has no effect"), "{err}");
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn sfnn_factorizer_residual_decay_requires_active_factorizer_and_is_signed() {
         use clap::Parser as _;
@@ -32362,6 +32366,7 @@ mod tests {
         assert!(args_at_epoch(&args,1).unwrap_err().contains("non-BN"));
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn l1_factorizer_epoch_switch_settings() {
         for arch in ["SFNN_ka2_32_1_2_k3k3", "SFNN_ka2_32_1_2_progress8", "SFNN_ka2_32_1_2_k3k3_progress8", "SFNN_ka2_192_2_2_c64_s64x2_k3k3", "SFNN_ka2_128_2_2_c0_s64x2_k3k3_progress8"] {
@@ -32388,6 +32393,7 @@ mod tests {
         assert!(validate_epoch_setting("sfnn_l1_factorizer",&serde_json::json!({"epoch1":true})).is_err());
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn l1_factorizer_scheduled_host_restore_roundtrip() {
         for source_mode in ["axis","pair"] {
@@ -32471,6 +32477,7 @@ mod tests {
     }
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn pair_schedule_and_revival_are_accepted() {
         let mut args=Args::try_parse_from(["bulletou","--backend","cuda-cpp","--teacher","/dev/null",
@@ -35039,6 +35046,7 @@ mod tests {
         assert!(parsed.is_err());
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn value_loss_defaults_to_wrm_and_sigmoid_can_be_forced() {
         use clap::Parser as _;
@@ -35409,6 +35417,7 @@ mod tests {
         assert!(old_name.is_err(), "--sfnn-freeze-l1-sbs should not remain as a CLI alias");
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn sfnn_update_scope_cli_feeds_resume_signature() {
         use clap::Parser as _;
@@ -35493,6 +35502,7 @@ mod tests {
         assert!(!resume_signature_matches(&legacy_partial, &frozen));
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn progress_training_uses_no_freeze_switch() {
         use clap::Parser as _;
@@ -35839,6 +35849,7 @@ mod tests {
         assert_eq!(ranger_params(&disabled).max_weight, f32::MAX);
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn bce_cli_json_validation_and_resume() {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "/dev/null", "--arch", "SFNN_halfka2_1024_7_64_k3k3", "--superbatches", "1", "--max-epochs", "1", "--wrm-in-offset", "0"].map(Into::into).to_vec();
@@ -35869,6 +35880,7 @@ mod tests {
         assert!(matches!(quantized_engine_scale_loss_kind(&q), ValidationLossKind::BceWithLogits { nnue2score: 1.0, .. }));
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn bce_error_weight_cli_json_and_validation_is_plain() {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "/dev/null", "--arch", "SFNN_halfka2_1024_7_64_k3k3", "--superbatches", "1", "--max-epochs", "1", "--wrm-in-offset", "0", "--loss-bce-with-logits"].map(Into::into).to_vec();
@@ -35890,6 +35902,7 @@ mod tests {
         assert!(weighted.validate_backend_flags().is_err());
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn norm_loss_cli_json_and_legacy_resume() {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--teacher", "/dev/null", "--arch", "SFNN_halfka2_1024_7_64_k3k3", "--superbatches", "1", "--max-epochs", "1"].map(Into::into).to_vec();
@@ -35945,6 +35958,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn compact_l1_glorot_uses_connected_fans_and_preserves_other_layers() {
         for arch in ["SFNN_ka2_192_2_2_c64_s64x2_k3k3", "SFNN_ka2_128_2_2_c0_s64x2_k3k3"] {
@@ -35989,6 +36003,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn l1_initialization_choices_are_independent() {
         let argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
@@ -36026,6 +36041,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn ft_and_split_glorot_initialization_choices() {
         let argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
@@ -36071,6 +36087,7 @@ mod tests {
             "sfnn_init_l2_l3_glorot", &serde_json::json!(false), &mut vec![]).unwrap_err().contains("removed"));
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn glorot_l2_l3_initialization_cli_json_and_weights() {
         let mut argv:Vec<std::ffi::OsString>=["bulletou","--backend","cuda-cpp","--teacher","/dev/null",
@@ -36138,6 +36155,7 @@ mod tests {
         assert_eq!(quantized_sfnn_ft_pair_value(-65_500,254,7,QuantizedRoundMode::Floor),17);
         assert_eq!(quantized_sfnn_ft_pair_value(254,254,7,QuantizedRoundMode::Floor),126);
     }
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn l1_effective_weight_clip_cli_json_epoch() {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
@@ -36164,6 +36182,7 @@ mod tests {
         assert!(pair.validate_backend_flags().is_ok());
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn ft_saturation_guard_cli_json_epoch_and_constraints() {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
@@ -36191,6 +36210,7 @@ mod tests {
         assert!(on.validate_arch_flags().is_err());
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn l1_center_cli_json_epoch_and_constraints() {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
@@ -36220,6 +36240,7 @@ mod tests {
         assert!(!args_at_epoch(&scheduled,3).unwrap().sfnn_l1_center);
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn l2_l3_center_cli_json_epoch_and_constraints() {
         let mut argv: Vec<std::ffi::OsString> = ["bulletou", "--backend", "cuda-cpp", "--teacher", "/dev/null",
@@ -36323,6 +36344,7 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn bn_cli_json_defaults_and_constraints() {
         let mut argv:Vec<std::ffi::OsString>=["bulletou","--backend","cuda-cpp","--teacher","/dev/null",
@@ -36743,6 +36765,17 @@ mod tests {
         assert_eq!(ranger.beta2, 0.999);
     }
 
+    #[cfg(not(feature = "cuda-cpp-backend"))]
+    #[test]
+    fn training_reports_when_cuda_backend_is_not_built() {
+        let args = Args::try_parse_from([
+            "bulletou", "--arch", "NNUE_halfkp_256x2_32_32", "--teacher", "/dev/null",
+            "--cuda-cpp-train-steps", "1",
+        ]).unwrap();
+        assert!(args.validate_backend_flags().unwrap_err().contains("requires building with --features cuda-cpp-backend"));
+    }
+
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn adamw_and_radam_are_accepted_but_restricted_to_supported_architectures() {
         let adamw = Args::try_parse_from([
@@ -38075,6 +38108,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "cuda-cpp-backend")]
     #[test]
     fn progress_state_migrates_current_bias_record_and_roundtrips() {
         let mut legacy = vec![0.0; SHOGI_SFNN_PROGRESS_WEIGHT_COUNT + 1];
