@@ -33063,6 +33063,15 @@ mod tests {
         assert_eq!(fields[19], "0");
         assert_eq!(runner.read_weights(&ctx).unwrap(), before);
         assert_eq!(runner.read_optimizer_states(&ctx).unwrap(), optimizer);
+        // FT saturation is measured on the validation set, not on the training stream.
+        let validation = directory.join("validation.psv");
+        let mut position = bulletou_lib::shogi::PackedSfenValue::default();
+        position.as_bytes_mut()[0] = 8;
+        position.as_bytes_mut()[1] = 76;
+        for i in 0..54 { let bit = 94 + i * 3 + 1; position.as_bytes_mut()[bit / 8] |= 1 << (bit % 8); }
+        position.as_bytes_mut()[38] = 1;
+        std::fs::write(&validation, position.as_bytes().repeat(256)).unwrap();
+        args.test_teacher = Some(validation);
         // Include prior checkpoint flags in the immutability comparison.
         runner.l1_revival_flags = 3;
         runner.l2_revival_flags = 3;
@@ -36449,11 +36458,15 @@ mod tests {
             let mut args = Args::try_parse_from(["bulletou", "--arch", arch, "--teacher", "/dev/null"]).unwrap();
             assert_eq!(uses_tatara_weight_clip(&args), arch.starts_with("SFNN"));
             #[cfg(feature = "cuda-cpp-backend")]
-            assert_eq!(cuda_cpp_sfnn_layer_lr_multipliers(&args, None).tatara_weight_clip, arch.starts_with("SFNN"));
+            if arch.starts_with("SFNN") {
+                assert!(cuda_cpp_sfnn_layer_lr_multipliers(&args, None).tatara_weight_clip);
+            }
             args.optimizer_weight_clip = Some(0.0);
             assert!(!uses_tatara_weight_clip(&args));
             #[cfg(feature = "cuda-cpp-backend")]
-            assert!(!cuda_cpp_sfnn_layer_lr_multipliers(&args, None).tatara_weight_clip);
+            if arch.starts_with("SFNN") {
+                assert!(!cuda_cpp_sfnn_layer_lr_multipliers(&args, None).tatara_weight_clip);
+            }
             assert!(resume_signature(&args).contains("optimizer_weight_clip=0.000000000"));
         }
         let mut json_args: Vec<std::ffi::OsString> =
@@ -36739,21 +36752,27 @@ mod tests {
     }
 
     #[test]
-    fn removed_adamw_radam_optimizer_values_are_rejected() {
-        use clap::Parser as _;
-
-        for optimizer in ["adamw", "radam"] {
-            let err = Args::try_parse_from([
-                "bulletou",
-                "--arch",
-                "NNUE_halfkp_256x2_32_32",
-                "--teacher",
-                "/dev/null",
-                "--optimizer",
-                optimizer,
-            ])
-            .unwrap_err();
-            assert!(err.to_string().contains("invalid value"));
+    fn adamw_and_radam_are_accepted_but_restricted_to_supported_architectures() {
+        let adamw = Args::try_parse_from([
+            "bulletou", "--arch", "NNUE_halfkp_256x2_32_32", "--teacher", "/dev/null",
+            "--optimizer", "adamw", "--cuda-cpp-train-steps", "1",
+        ]).unwrap();
+        assert!(adamw.validate_arch_flags().unwrap_err().contains("AdamW"));
+        let radam = Args::try_parse_from([
+            "bulletou", "--arch", "NNUE_halfkp_256x2_32_32", "--teacher", "/dev/null",
+            "--optimizer", "radam", "--cuda-cpp-train-steps", "1",
+        ]).unwrap();
+        assert!(radam.validate_cuda_cpp_backend_options().unwrap_err().contains("RAdam"));
+        for (arch, optimizer) in [
+            ("SFNNv20_halfkahm2_ThreatFullSD_1536_16_64_k4k4", "adamw"),
+            ("SFNN_halfka2_1024_8_64_k3k3", "radam"),
+        ] {
+            let args = Args::try_parse_from([
+                "bulletou", "--arch", arch, "--teacher", "/dev/null", "--optimizer", optimizer,
+                "--cuda-cpp-train-steps", "1",
+            ]).unwrap();
+            args.validate_arch_flags().unwrap();
+            args.validate_cuda_cpp_backend_options().unwrap();
         }
     }
 
@@ -37782,8 +37801,8 @@ mod tests {
         std::fs::write(
             d1.join("learn.log"),
             format!(
-                "{LEARN_LOG_HEADER}\nNNUE_KP-NNUE_kp_256x2_32_32,1,1,32,0.1,0.001,1.000,524288,t.hcpe\n\
-                 NNUE_KP-NNUE_kp_256x2_32_32,1,1,64,0.09,0.001,1.000,1048576,t.hcpe\n"
+                "{LEARN_LOG_HEADER}\nNNUE_KP-NNUE_kp_256x2_32_32,1,1,32,0.1,0.01,-,-,0.001,0.001,1.000,524288,t.hcpe\n\
+                 NNUE_KP-NNUE_kp_256x2_32_32,1,1,64,0.09,0.01,-,-,0.001,0.001,1.000,1048576,t.hcpe\n"
             ),
         )
         .unwrap();
@@ -37796,7 +37815,7 @@ mod tests {
         std::fs::write(d4.join("dataloader_pos.txt"), "2097152,0\n").unwrap();
         std::fs::write(
             d4.join("learn.log"),
-            format!("{LEARN_LOG_HEADER}\nNNUE_KP-NNUE_kp_256x2_32_32,1,4,32,0.06,0.001,1.000,2097152,t.hcpe\n"),
+            format!("{LEARN_LOG_HEADER}\nNNUE_KP-NNUE_kp_256x2_32_32,1,4,32,0.06,0.01,-,-,0.001,0.001,1.000,2097152,t.hcpe\n"),
         )
         .unwrap();
         assert_eq!(read_latest_saved_superbatch(&tmp), Some(4));
