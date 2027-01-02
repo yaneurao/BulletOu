@@ -1,5 +1,8 @@
 //! Settings-file option conversion.
 
+mod cli_types;
+pub use cli_types::{BackendKind, SfnnInitBiasMode, ValidationPositionCount, TestSampleMode, LrScheduleKind, OptimizerKind, QuantizedRoundMode, QuantizedTestMode, QuantizedCalibrateObjective};
+
 pub fn bulletou_settings_json_value_to_args(
     path: &std::path::Path,
     key: &str,

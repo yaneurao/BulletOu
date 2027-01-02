@@ -51,6 +51,9 @@ Usage:
 #![cfg_attr(not(feature = "cuda-cpp-backend"), allow(dead_code, unused_imports))]
 
 use bulletou_config::epoch_setting_value;
+use bulletou_config::{BackendKind, SfnnInitBiasMode, ValidationPositionCount, TestSampleMode, LrScheduleKind, OptimizerKind};
+#[cfg(feature = "cuda-cpp-backend")]
+use bulletou_config::{QuantizedRoundMode, QuantizedTestMode, QuantizedCalibrateObjective};
 use bulletou_position_lr::{GeometricLR, StepLR, CosineLR};
 use bulletou_position_lr::{PlateauLrState, PlateauMetrics, PlateauAction, PlateauMonitor, plateau_action_retries_teacher, plateau_action_rejects_update, plateau_action_epoch_final_metrics, epoch_final_should_stop};
 use bulletou_io::{atomic_replace_file, lock_summary_for_update};
@@ -132,20 +135,7 @@ use bulletou_layerstack::SfnnBucketCounts;
 #[cfg(feature = "cuda-cpp-backend")]
 use bulletou_layerstack::{bucket_stats_percentile, bucket_stats_mean, bucket_stats_stddev, bucket_count_percentile, bucket_count_mean, bucket_count_stddev, add_sfnn_bucket_counts_from_positions};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[clap(rename_all = "kebab-case")]
-enum BackendKind {
-    /// Windows-native C++/CUDA trainer.
-    CudaCpp,
-}
 
-impl BackendKind {
-    fn cli_name(self) -> &'static str {
-        match self {
-            BackendKind::CudaCpp => "cuda-cpp",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[clap(rename_all = "kebab-case")]
@@ -170,21 +160,7 @@ impl SfnnUpdateScopeArg {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[clap(rename_all = "kebab-case")]
-enum SfnnInitBiasMode {
-    Zero,
-    Random,
-}
 
-impl SfnnInitBiasMode {
-    fn cli_name(self) -> &'static str {
-        match self {
-            Self::Zero => "zero",
-            Self::Random => "random",
-        }
-    }
-}
 
 #[cfg(feature = "cuda-cpp-backend")]
 impl From<SfnnUpdateScopeArg> for bulletou_cuda_cpp::SfnnUpdateScope {
@@ -1813,103 +1789,16 @@ const KPPT_KPP_DEFAULT_QUANT_SCALE: f32 = 400.0;
 // (teacher-path expansion and format inference live in
 //  `bulletou_lib::teacher_path` so the single-component examples can share them.)
 
-/// Normalize explicit `all` and omission to the same unlimited reader/cache
-/// key. Do not encode `all` as a large numeric sample size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValidationPositionCount {
-    All,
-    Count(usize),
-}
 
-impl ValidationPositionCount {
-    fn limit(self) -> Option<usize> {
-        match self {
-            Self::All => None,
-            Self::Count(n) => Some(n),
-        }
-    }
-}
 
-impl std::str::FromStr for ValidationPositionCount {
-    type Err = String;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value == "all" {
-            return Ok(Self::All);
-        }
-        value.parse::<usize>().map(Self::Count).map_err(|_| "expected a position count (integer) or 'all'".to_string())
-    }
-}
 
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-#[clap(rename_all = "lowercase")]
-enum TestSampleMode {
-    Random,
-    Sequential,
-}
 
-impl TestSampleMode {
-    fn cli_name(self) -> &'static str {
-        match self {
-            TestSampleMode::Random => "random",
-            TestSampleMode::Sequential => "sequential",
-        }
-    }
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-#[clap(rename_all = "lowercase")]
-enum QuantizedRoundMode {
-    Floor,
-    Nearest,
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-impl QuantizedRoundMode {
-    fn cli_name(self) -> &'static str {
-        match self {
-            QuantizedRoundMode::Floor => "floor",
-            QuantizedRoundMode::Nearest => "nearest",
-        }
-    }
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-#[clap(rename_all = "kebab_case")]
-enum QuantizedTestMode {
-    CpuExact,
-    Gpu,
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-impl QuantizedTestMode {
-    fn cli_name(self) -> &'static str {
-        match self {
-            QuantizedTestMode::CpuExact => "cpu-exact",
-            QuantizedTestMode::Gpu => "gpu",
-        }
-    }
-}
 
-#[cfg(feature = "cuda-cpp-backend")]
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-#[clap(rename_all = "lowercase")]
-enum QuantizedCalibrateObjective {
-    Loss,
-    Accuracy,
-}
-
-#[cfg(feature = "cuda-cpp-backend")]
-impl QuantizedCalibrateObjective {
-    fn cli_name(self) -> &'static str {
-        match self {
-            Self::Loss => "loss",
-            Self::Accuracy => "accuracy",
-        }
-    }
-}
 
 
 
@@ -2467,56 +2356,9 @@ fn print_epoch_banner_for_progress(
     *last_reported_epoch = Some(progress.epoch);
 }
 
-/// Which LR schedule the trainer should follow. `Step` is the
-/// Epoch-local fixed-gamma StepLR; `Geometric` is the old smooth epoch
-/// schedule; `Cos` is SGDR-style cosine annealing with one cycle per epoch.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-#[clap(rename_all = "lowercase")]
-enum LrScheduleKind {
-    #[value(name = "one-cycle", alias = "one_cycle")]
-    OneCycle,
-    Wsd,
-    Step,
-    Geometric,
-    Cos,
-    Plateau,
-}
 
-impl LrScheduleKind {
-    fn cli_name(self) -> &'static str {
-        match self {
-            LrScheduleKind::OneCycle => "one-cycle",
-            LrScheduleKind::Wsd => "wsd",
-            LrScheduleKind::Step => "step",
-            LrScheduleKind::Geometric => "geometric",
-            LrScheduleKind::Cos => "cos",
-            LrScheduleKind::Plateau => "plateau",
-        }
-    }
-}
 
-#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
-#[clap(rename_all = "lowercase")]
-enum OptimizerKind {
-    Ranger,
-    Sgd,
-    RAdam,
-    AdamW,
-    #[value(name = "tatara-sgd")]
-    TataraSgd,
-}
 
-impl OptimizerKind {
-    fn cli_name(self) -> &'static str {
-        match self {
-            OptimizerKind::Ranger => "ranger",
-            OptimizerKind::Sgd => "sgd",
-            OptimizerKind::RAdam => "radam",
-            OptimizerKind::AdamW => "adamw",
-            OptimizerKind::TataraSgd => "tatara-sgd",
-        }
-    }
-}
 
 fn effective_lr_step_positions(args: &Args, batches_per_superbatch: usize) -> u64 {
     args.lr_step_positions
