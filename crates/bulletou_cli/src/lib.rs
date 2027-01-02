@@ -504,7 +504,7 @@ pub struct Args {
     /// game result) in the loss target. Matches YaneuraOu's built-in
     /// trainer convention:
     ///
-    ///     target = lambda * eval_score + (1 - lambda) * game_result
+    /// target = lambda * eval_score + (1 - lambda) * game_result
     ///
     /// where `eval_score` is the teacher engine's score after sigmoid
     /// and `game_result` is W/D/L = 1.0 / 0.5 / 0.0 from side-to-move
