@@ -150,6 +150,7 @@ dependencies = [
  "bulletou-progress",
  "bulletou-schedule",
  "bulletou-sfnn-arch",
+ "bulletou-sfnn-export",
  "bulletou_lib",
  "clap 4.5.60",
  "rayon",
@@ -201,6 +202,16 @@ dependencies = [
  "bulletou-cuda-cpp",
  "bulletou-layerstack",
  "bulletou_lib",
+]
+
+[[package]]
+name = "bulletou-sfnn-export"
+version = "0.1.0"
+dependencies = [
+ "bulletou-cuda-cpp",
+ "bulletou-sfnn-arch",
+ "bulletou_lib",
+ "rayon",
 ]
 
 [[package]]
