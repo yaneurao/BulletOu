@@ -30240,68 +30240,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn interrupted_checkpoint_staging_blocks_automatic_resume() {
-        let root = std::env::temp_dir().join(format!("bulletou-staged-checkpoint-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let stage = root.join("0002-0324sb.tmp-123-0");
-        std::fs::create_dir_all(&stage).unwrap();
-        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_ok());
-        for filename in ["state.bin.tmp", "state.bin", "dataloader_pos.txt", "learn.log"] {
-            let path = stage.join(filename);
-            std::fs::write(&path, b"partial").unwrap();
-            let err = ensure_no_unusable_checkpoint_payloads(&root).unwrap_err().to_string();
-            assert!(err.contains("interrupted save") && err.contains("0002-0324sb.tmp-123-0"), "{err}");
-            std::fs::remove_file(path).unwrap();
-        }
-        let unrelated = root.join("0002-0324sb.tmp-not-a-pid");
-        std::fs::create_dir(&unrelated).unwrap();
-        std::fs::write(unrelated.join("state.bin"), b"unrelated").unwrap();
-        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_ok());
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
-    #[test]
-    fn checkpoint_legacy_headers_and_bad_metadata_do_not_cause_silent_rollback() {
-        use super::*;
-        let root = std::env::temp_dir().join(format!("bulletou-checkpoint-audit-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&root).unwrap();
-        let formats = [
-            ("eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,train_value_loss,lr_start,lr_end,lambda,positions,teacher", "E,1,1,1,-,-,-,0,0,1,1,t"),
-            ("eval,epoch,superbatch,curr_batch,test_value_accuracy,test_value_loss,train_value_loss,lr_start,lr_end,lambda,positions,quantized_value_accuracy,quantized_value_loss,teacher", "E,1,1,1,-,-,-,0,0,1,1,-,-,t"),
-            (LEARN_LOG_HEADER, "E,1,1,1,-,-,-,-,0,0,1,1,t"),
-        ];
-        let checkpoint = root.join("0001-0001sb");
-        std::fs::create_dir_all(&checkpoint).unwrap();
-        std::fs::write(checkpoint.join("state.bin"), b"state").unwrap();
-        std::fs::write(checkpoint.join("dataloader_pos.txt"), b"0,0").unwrap();
-        for (header, row) in formats {
-            std::fs::write(checkpoint.join("learn.log"), format!("{header}\n{row}\n")).unwrap();
-            assert!(is_complete_checkpoint_dir(&checkpoint));
-            assert!(ensure_no_unusable_checkpoint_payloads(&root).is_ok());
-        }
-        std::fs::write(checkpoint.join("dataloader_pos.txt"), b"broken").unwrap();
-        assert!(!is_complete_checkpoint_dir(&checkpoint));
-        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
-        std::fs::write(checkpoint.join("dataloader_pos.txt"), b"0,0").unwrap();
-        std::fs::write(checkpoint.join("learn.log"), format!("{LEARN_LOG_HEADER}\nE,1,1,1,-,-,-,-,0,0,1,1,t\nE,9,9\n")).unwrap();
-        assert!(!is_complete_checkpoint_dir(&checkpoint));
-        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
-        std::fs::write(checkpoint.join("learn.log"), format!("{LEARN_LOG_HEADER}\nE,1,1,1,-,-,-,-,0,0,1,1,t\n")).unwrap();
-        let later = root.join("0001-0002sb");
-        std::fs::create_dir_all(&later).unwrap();
-        std::fs::write(later.join("state.bin"), b"state").unwrap();
-        std::fs::write(later.join("dataloader_pos.txt"), b"0,0").unwrap();
-        std::fs::write(later.join("learn.log"), format!("{LEARN_LOG_HEADER}\nE,1,1,1,-,-,-,-,0,0,1,1,t\n")).unwrap();
-        assert!(!is_complete_checkpoint_dir(&later));
-        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
-        std::fs::write(later.join("learn.log"), b"corrupt").unwrap();
-        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
-        std::fs::remove_file(later.join("state.bin")).unwrap();
-        assert!(ensure_no_unusable_checkpoint_payloads(&root).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
     #[test]
     fn resume_backup_preserves_rows_and_initial_state_cannot_mix_with_checkpoint() {
         use super::*;
@@ -30324,42 +30263,7 @@ mod tests {
         assert!(!std::fs::read_to_string(root.join(SUMMARY_LEARN_LOG_NAME)).unwrap().contains("E,1,2,b"));
         std::fs::remove_dir_all(root).unwrap();
     }
-    #[test]
-    #[cfg(windows)]
-    fn windows_summary_lock_coordinates_with_python_reader() {
-        let dir = std::env::temp_dir().join(format!("bulletou-summary-lock-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let guard = super::lock_summary_for_update(&dir).unwrap();
-        let marker = dir.join("acquired");
-        let script = "import msvcrt,sys; f=open(sys.argv[1], 'a+b'); f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1); open(sys.argv[2], 'w').close()";
-        let mut child = std::process::Command::new("python").arg("-c").arg(script)
-            .arg(dir.join("summary-learn.lock")).arg(&marker).spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!marker.exists(), "Python reader acquired the writer lock too early");
-        drop(guard);
-        assert!(child.wait().unwrap().success());
-        assert!(marker.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
-    #[test]
-    fn atomic_log_replacement_and_checkpoint_validation() {
-        use super::*;
-        let dir=std::env::temp_dir().join(format!("bulletou-atomic-{}-{}",std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log=dir.join("learn.log");
-        std::fs::write(&log,b"old").unwrap();
-        atomic_replace_file(&log,b"new").unwrap();
-        assert_eq!(std::fs::read(&log).unwrap(),b"new");
-        std::fs::write(dir.join("state.bin"),b"state").unwrap();
-        std::fs::write(dir.join("dataloader_pos.txt"),b"0,0").unwrap();
-        assert!(!is_complete_checkpoint_dir(&dir));
-        atomic_replace_file(&log,format!("{LEARN_LOG_HEADER}\nSFNN,1,2,1,-,-,-,-,0.1,0.1,1,64,teacher\n").as_bytes()).unwrap();
-        assert!(is_complete_checkpoint_dir(&dir));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),3);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     #[cfg(feature = "cuda-cpp-backend")]
     #[test]

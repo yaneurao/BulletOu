@@ -65,3 +65,24 @@ pub fn atomic_replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> 
     if result.is_err() { let _ = std::fs::remove_file(&temp); }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn windows_summary_lock_coordinates_with_python_reader() {
+        let dir = std::env::temp_dir().join(format!("bulletou-summary-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = super::lock_summary_for_update(&dir).unwrap();
+        let marker = dir.join("acquired");
+        let script = "import msvcrt,sys; f=open(sys.argv[1], 'a+b'); f.seek(0); msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1); open(sys.argv[2], 'w').close()";
+        let mut child = std::process::Command::new("python").arg("-c").arg(script)
+            .arg(dir.join("summary-learn.lock")).arg(&marker).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "Python reader acquired the writer lock too early");
+        drop(guard);
+        assert!(child.wait().unwrap().success());
+        assert!(marker.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
