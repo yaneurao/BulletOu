@@ -787,60 +787,7 @@ enum TrainArch {
     Sfnn2(Sfnn2Arch),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FullThreatArch {
-    width: usize,
-    king: Option<&'static str>,
-    hand: Option<&'static str>,
-    symdedup: bool,
-}
-
-impl FullThreatArch {
-    fn parse(name: &str) -> Option<Self> {
-        let tail = name.strip_prefix("SFNNV20_HALFKAHM2_THREATFULL")?;
-        let symdedup = tail.starts_with("SD_");
-        let shape = tail.strip_prefix("SD_").or_else(|| tail.strip_prefix('_'))?;
-        let (width, head) = shape.split_once('_')?;
-        let width = match width {
-            "1024" => 1024,
-            "1536" => 1536,
-            "2048" => 2048,
-            "2304" => 2304,
-            _ => return None,
-        };
-        let (head, hand) = match head.rsplit_once('_') {
-            Some((body, suffix)) if suffix.starts_with("HAND") => {
-                let token = ["hand4","hand16","hand64","hand64z","hand256","hand1024"]
-                    .into_iter().find(|h| h.eq_ignore_ascii_case(suffix))?;
-                (body, Some(token))
-            }
-            _ => (head,None),
-        };
-        let king = match head {
-            "16_32_PROGRESS8" => None,
-            _ => {
-                let token = head.strip_prefix("16_64_")?;
-                Some(Self::KING_STACKS.into_iter().find(|k| k.eq_ignore_ascii_case(token))?)
-            }
-        };
-        if let Some(hand) = hand {
-            let spec = parse_sfnn_layerstack_spec(&format!("{hand}_{}",king?),name).ok()?;
-            if spec.num_stacks() > 4096 { return None; }
-        }
-        Some(Self { width, king, hand, symdedup })
-    }
-
-    const KING_STACKS: [&'static str; 10] = [
-        "k3k3", "k4k4", "k5k5", "k8k8", "k9k9", "k9k9z", "k13k13z", "k21k21", "k21k21z", "k29k29",
-    ];
-
-    fn cli_name(self) -> String {
-        let profile = if self.symdedup { "SD" } else { "" };
-        let head = self.king.map_or_else(|| "32_Progress8".to_string(), |king| format!("64_{king}"));
-        let suffix = self.hand.map_or_else(String::new, |hand| format!("_{hand}"));
-        format!("SFNNv20_halfkahm2_ThreatFull{profile}_{}_16_{head}{suffix}", self.width)
-    }
-}
+use bulletou_layerstack::FullThreatArch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sfnn2Arch {
