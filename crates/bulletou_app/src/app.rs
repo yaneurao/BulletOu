@@ -28115,7 +28115,7 @@ fn resume_signature_normalize_defaults(signature: &str) -> String {
     );
     ensure_line_after(&mut out, "loss_bce_with_logits=", "win_rate_model=", "loss_bce_with_logits=false");
     ensure_line_after(&mut out, "loss=", "loss_bce_with_logits=", "loss=none");
-    ensure_line_after(&mut out, "bce_error_weight_k=", "loss_bce_with_logits=", "bce_error_weight_k=0.000000000");
+    ensure_line_after(&mut out, "bce_error_weight_k=", "loss=", "bce_error_weight_k=0.000000000");
     ensure_line_after(&mut out, "loss_pow_exp=", "bce_error_weight_k=", "loss_pow_exp=2.000000000");
     ensure_line_after(&mut out, "wrm_nnue2score=", "loss_pow_exp=", "wrm_nnue2score=600.000000000");
     ensure_line_after(&mut out, "wrm_in_offset=", "wrm_nnue2score=", "wrm_in_offset=270.000000000");
