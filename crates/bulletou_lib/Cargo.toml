@@ -22,13 +22,14 @@ sfbinpack = "0.6.0"
 viriformat = "2.0.1"
 
 [features]
-cuda-cpp-backend = ["dep:bulletou-cuda-cpp"]
+cuda-cpp-backend = ["dep:bulletou-cuda-cpp", "bulletou-app/cuda-cpp-backend"]
 # Threat profile gate. canonical test を除外するために使う build-time フラグ。
 # 通常の build では無効 (= canonical test 有効)。
-threat-profile-same-class = []
-threat-profile-same-class-major-pawn = []
+threat-profile-same-class = ["bulletou-app/threat-profile-same-class"]
+threat-profile-same-class-major-pawn = ["bulletou-app/threat-profile-same-class-major-pawn"]
 
 [dev-dependencies]
+bulletou-app = { path = "../bulletou_app" }
 bulletou-layerstack = { path = "../bulletou_layerstack" }
 bulletou-config = { path = "../bulletou_config" }
 bulletou-progress = { path = "../bulletou_progress" }

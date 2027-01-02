@@ -10,6 +10,7 @@ edition = "2024"
 resolver = "2"
 members = [
     "crates/bulletou_lib",
+    "crates/bulletou_app",
     "crates/bulletou_progress",
     "crates/bulletou_config",
     "crates/bulletou_layerstack",
