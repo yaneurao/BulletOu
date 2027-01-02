@@ -1,4 +1,7 @@
 //! Position-based learning-rate scheduler adapters for Bullet trainers.
+
+mod plateau;
+pub use plateau::{PlateauLrState, PlateauMetrics, PlateauAction, PlateauMonitor, plateau_action_retries_teacher, plateau_action_rejects_update, plateau_action_epoch_final_metrics, epoch_final_should_stop};
 use bulletou_lib::trainer::schedule::lr::LrScheduler;
 
 /// Positions-based LR scheduler. Drops `start * gamma^n` where

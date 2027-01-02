@@ -206,6 +206,7 @@ name = "bulletou-position-lr"
 version = "0.1.0"
 dependencies = [
  "bulletou_lib",
+ "clap 4.5.60",
 ]
 
 [[package]]
