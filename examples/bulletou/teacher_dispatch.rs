@@ -112,6 +112,34 @@ mod tests {
         let err = dispatch_sfnn_teacher_batches(CudaCppSfnnFeatureKind::Halfka2hm, &config, 1, false,
             &mut |_| Err("test callback error".to_string())).unwrap_err();
         assert!(err.contains("test callback error"));
+        let args = Args::try_parse_from(["bulletou", "--teacher", path_str]).unwrap();
+        let options = CudaCppNnueTeacherOptions { batch_size: 2, batch_index: 0,
+            dataloader_resume_pos: None, loader_threads: 1, teacher_threads: 1,
+            queue_depth: 1, teacher_shuffle_buffer_batches: 0 };
+        for kind in [CudaCppNnueFeatureKind::Halfkp, CudaCppNnueFeatureKind::Kp,
+                     CudaCppNnueFeatureKind::Ka2, CudaCppNnueFeatureKind::Halfkpe9,
+                     CudaCppNnueFeatureKind::Halfkpvm] {
+            let mut a = Vec::new();
+            for_each_cuda_cpp_nnue_teacher_batch(&args, kind, options, 1, |b| { a.push(b); Ok(()) }).unwrap();
+            let mut b = Vec::new();
+            dispatch_nnue_teacher_batch(&args, kind, options, 1, &mut |x| { b.push(x); Ok(()) }).unwrap();
+            assert_eq!(a.len(), 1);
+            assert_eq!(a[0].batch.stm, b[0].batch.stm);
+            assert_eq!(a[0].batch.nstm, b[0].batch.nstm);
+            assert_eq!(a[0].batch.targets, b[0].batch.targets);
+            assert_eq!(a[0].dataloader_pos, b[0].dataloader_pos);
+        }
+        for kind in [CudaCppKpptComponent::Kk, CudaCppKpptComponent::Kkp, CudaCppKpptComponent::Kpp] {
+            let mut a = Vec::new();
+            for_each_cuda_cpp_kppt_teacher_batch(&args, kind, options, 1, |b| { a.push(b); Ok(()) }).unwrap();
+            let mut b = Vec::new();
+            dispatch_kppt_teacher_batch(&args, kind, options, 1, &mut |x| { b.push(x); Ok(()) }).unwrap();
+            assert_eq!(a.len(), 1);
+            assert_eq!(a[0].batch.stm, b[0].batch.stm);
+            assert_eq!(a[0].batch.nstm, b[0].batch.nstm);
+            assert_eq!(a[0].batch.targets, b[0].batch.targets);
+            assert_eq!(a[0].dataloader_pos, b[0].dataloader_pos);
+        }
         std::fs::remove_file(path).unwrap();
     }
 }
