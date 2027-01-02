@@ -72,13 +72,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "cuda-cpp-backend")]
 use bulletou_lib::value::nnue_save_sfnn1536::{
-    FT_HASH_SFNN, KHASH_SFNN, NETWORK_HASH_SFNN, QA as SFNN_QA, QB as SFNN_QB,
+    FT_HASH_SFNN, KHASH_SFNN, QA as SFNN_QA, QB as SFNN_QB,
 };
 
 #[cfg(feature = "cuda-cpp-backend")]
 const FT_HASH_SFNN_LEGACY_SUISHO11PLUS: u32 = 0x5F1348B8;
 
-#[cfg(feature = "cuda-cpp-backend")]
+use bulletou_lib::value::nnue_save_sfnn1536::NETWORK_HASH_SFNN;
+
 const NETWORK_HASH_SFNN_LEGACY_SUISHO11PLUS: u32 = 0x633376A4;
 use bulletou_lib::{
     game::inputs::{
@@ -7147,7 +7148,6 @@ fn quantized_engine_scale_model_output_scale(args: &QuantizedTestArgs) -> f32 {
     args.scale as f32
 }
 
-#[cfg(feature = "cuda-cpp-backend")]
 fn read_i32_le(bytes: &[u8], pos: usize, label: &str) -> Result<i32, String> {
     let end = pos.checked_add(4).ok_or_else(|| format!("{label}: offset overflow"))?;
     let slice = bytes.get(pos..end).ok_or_else(|| format!("{label}: truncated at byte {pos}"))?;
@@ -21014,7 +21014,6 @@ fn append_cuda_cpp_direct_summary_log_row(
     Ok(())
 }
 
-#[cfg(feature = "cuda-cpp-backend")]
 fn ensure_cuda_cpp_summary_log_header(output_dir: &std::path::Path) -> Result<(), String> {
     use std::io::Write as _;
 
@@ -28375,7 +28374,6 @@ fn resume_enabled(args: &Args, output_dir: &std::path::Path) -> bool {
     resume_config_matches(output_dir, args).unwrap_or(false)
 }
 
-#[cfg(feature = "cuda-cpp-backend")]
 fn remove_non_resume_cuda_cpp_top_level_logs(output_dir: &std::path::Path) {
     for name in
         [SUMMARY_LEARN_LOG_NAME, CUDA_CPP_PROGRESS_LOG_NAME, CUDA_CPP_DIAGNOSTICS_LOG_NAME]
