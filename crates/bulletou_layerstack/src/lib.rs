@@ -1,3 +1,5 @@
+mod train_arch;
+pub use train_arch::{TrainArch, Sfnn2Arch};
 mod factorizer;
 pub use factorizer::{SfnnFactorizerSpec, SfnnFactorizerAlphaSpec};
 mod bucket_stats;
